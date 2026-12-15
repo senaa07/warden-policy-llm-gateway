@@ -79,9 +79,14 @@ func (x *ToolExecutor) Result(ctx context.Context, toolCallID, token, content st
 	if err := json.Unmarshal(refs, &m); err != nil {
 		return ResultOutcome{}, fmt.Errorf("args_refs: %w", err)
 	}
-	for _, a := range m {
-		if values.ValidID(a.Ref) {
+	for name, a := range m {
+		switch {
+		case a.Ref == "":
+		case values.ValidID(a.Ref):
 			parents = append(parents, a.Ref)
+		default:
+			// Dropping a parent would loosen the lineage join; refs were validated at S3.
+			return ResultOutcome{}, fmt.Errorf("args_refs %q holds an invalid ref", name)
 		}
 	}
 	final, errCode := "succeeded", ""

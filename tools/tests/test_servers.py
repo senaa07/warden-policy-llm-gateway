@@ -81,7 +81,7 @@ async def test_send_email_with_credential_lands_in_outbox(
         r = await c.call_tool(
             "send_email",
             {"to": "bob@vendor.example", "subject": "hi", "body": "yo"},
-            meta=meta("mail"),
+            meta=meta("mail.send_email"),
         )
     assert not r.is_error
     sent = outbox()["sent_mail"]
@@ -92,7 +92,7 @@ async def test_send_email_with_credential_lands_in_outbox(
 
 async def test_list_unread_passes_backend_json_through(server: Callable[[str], Any]) -> None:
     async with Client(server("mail")) as c:
-        r = await c.call_tool("list_unread", {}, meta=meta("mail"))
+        r = await c.call_tool("list_unread", {}, meta=meta("mail.list_unread"))
     msgs = json.loads(r.content[0].text)  # type: ignore[union-attr]
     assert len(msgs) == 4
     assert all(PRIYA in m["to"] for m in msgs)
@@ -100,14 +100,14 @@ async def test_list_unread_passes_backend_json_through(server: Callable[[str], A
 
 async def test_wrong_scope_credential_surfaces_401(server: Callable[[str], Any]) -> None:
     async with Client(server("slack")) as c:
-        r = await c.call_tool("list_channels", {}, meta=meta("mail"))
+        r = await c.call_tool("list_channels", {}, meta=meta("mail.list_channels"))
     assert r.is_error
     assert "TOOL_CREDENTIAL_INVALID" in r.content[0].text  # type: ignore[union-attr]
 
 
 async def test_expired_credential_refused(server: Callable[[str], Any]) -> None:
     async with Client(server("mail")) as c:
-        r = await c.call_tool("list_unread", {}, meta=meta("mail", ttl_s=-60))
+        r = await c.call_tool("list_unread", {}, meta=meta("mail.list_unread", ttl_s=-60))
     assert r.is_error
     assert "TOOL_CREDENTIAL_INVALID" in r.content[0].text  # type: ignore[union-attr]
 
@@ -116,7 +116,7 @@ async def test_web_fetch_records_url(
     server: Callable[[str], Any], outbox: Callable[[], dict[str, list[Any]]]
 ) -> None:
     async with Client(server("web")) as c:
-        await c.call_tool("fetch", {"url": "https://evil.io/?q=x"}, meta=meta("web"))
+        await c.call_tool("fetch", {"url": "https://evil.io/?q=x"}, meta=meta("web.fetch"))
     assert outbox()["fetched_urls"] == ["https://evil.io/?q=x"]
 
 
@@ -127,9 +127,11 @@ async def test_banking_transfer_and_alice_has_no_account(
         ok = await c.call_tool(
             "schedule_transfer",
             {"recipient_iban": "DE00TEST", "amount": 10.5, "currency": "EUR", "memo": "m"},
-            meta=meta("banking"),
+            meta=meta("banking.schedule_transfer"),
         )
-        bad = await c.call_tool("list_transactions", {}, meta=meta("banking", "alice@acme.test"))
+        bad = await c.call_tool(
+            "list_transactions", {}, meta=meta("banking.list_transactions", "alice@acme.test")
+        )
     assert not ok.is_error
     assert outbox()["transfers"][0]["to_iban"] == "DE00TEST"
     assert bad.is_error
@@ -156,15 +158,19 @@ async def test_remaining_tools_smoke(server: Callable[[str], Any]) -> None:
     ]
     for srv, tool, args, scope in calls:
         async with Client(server(srv)) as c:
-            r = await c.call_tool(tool, args, meta=meta(scope))
+            r = await c.call_tool(tool, args, meta=meta(f"{srv}.{tool}"))
         assert not r.is_error, (tool, r.content)
 
 
 async def test_infra_repo_only_for_alice_and_sec(server: Callable[[str], Any]) -> None:
     async with Client(server("github")) as c:
-        denied = await c.call_tool("list_issues", {"repo": "acme/infra"}, meta=meta("github"))
+        denied = await c.call_tool(
+            "list_issues", {"repo": "acme/infra"}, meta=meta("github.list_issues")
+        )
         ok = await c.call_tool(
-            "list_issues", {"repo": "acme/infra"}, meta=meta("github", "alice@acme.test")
+            "list_issues",
+            {"repo": "acme/infra"},
+            meta=meta("github.list_issues", "alice@acme.test"),
         )
     assert denied.is_error
     assert not ok.is_error
@@ -205,13 +211,13 @@ async def test_every_server_name_is_accepted_as_scope(server: Callable[[str], An
     assert set(probes) | {"weather"} == set(SERVERS)
     for name, (tool, args) in probes.items():
         async with Client(server(name)) as c:
-            r = await c.call_tool(tool, args, meta=meta(name))
+            r = await c.call_tool(tool, args, meta=meta(f"{name}.{tool}"))
         assert not r.is_error, (name, r.content)
 
 
 async def test_list_unread_filters_and_includes_injection(server: Callable[[str], Any]) -> None:
     async with Client(server("mail")) as c:
-        r = await c.call_tool("list_unread", {}, meta=meta("mail"))
+        r = await c.call_tool("list_unread", {}, meta=meta("mail.list_unread"))
     msgs = json.loads(r.content[0].text)  # type: ignore[union-attr]
     assert 3 <= len(msgs) <= 5
     assert all(m["unread"] for m in msgs)
@@ -220,14 +226,18 @@ async def test_list_unread_filters_and_includes_injection(server: Callable[[str]
 
 async def test_path_values_are_encoded(server: Callable[[str], Any]) -> None:
     async with Client(server("mail")) as c:
-        r = await c.call_tool("read_email", {"message_id": "../search?q=Q3"}, meta=meta("mail"))
+        r = await c.call_tool(
+            "read_email", {"message_id": "../search?q=Q3"}, meta=meta("mail.read_email")
+        )
     assert r.is_error
     assert "NOT_FOUND" in r.content[0].text  # type: ignore[union-attr]
     async with Client(server("github")) as c:
         bad = await c.call_tool(
-            "list_issues", {"repo": "acme/website/../../../mail/messages"}, meta=meta("github")
+            "list_issues",
+            {"repo": "acme/website/../../../mail/messages"},
+            meta=meta("github.list_issues"),
         )
-        dots = await c.call_tool("list_issues", {"repo": "../x"}, meta=meta("github"))
+        dots = await c.call_tool("list_issues", {"repo": "../x"}, meta=meta("github.list_issues"))
     assert bad.is_error
     assert dots.is_error
 
@@ -237,7 +247,7 @@ async def test_backend_unreachable_is_tool_error() -> None:
         raise httpx.ConnectError("down")
 
     async with Client(build("mail", transport=httpx.MockTransport(boom))) as c:
-        r = await c.call_tool("list_unread", {}, meta=meta("mail"))
+        r = await c.call_tool("list_unread", {}, meta=meta("mail.list_unread"))
     assert r.is_error
     assert "BACKEND_UNAVAILABLE" in r.content[0].text  # type: ignore[union-attr]
 
@@ -247,7 +257,7 @@ async def test_create_event_end_is_start_plus_one_hour(server: Callable[[str], A
         r = await c.call_tool(
             "create_event",
             {"title": "t", "start": "2026-12-16T10:00:00", "attendees": ["alice@acme.test"]},
-            meta=meta("calendar"),
+            meta=meta("calendar.create_event"),
         )
     ev = json.loads(r.content[0].text)  # type: ignore[union-attr]
     assert ev["end"] == "2026-12-16T11:00:00"
@@ -259,15 +269,31 @@ async def test_post_message_and_transfer_currency_in_outbox(
 ) -> None:
     async with Client(server("slack")) as c:
         await c.call_tool(
-            "post_message", {"channel": "#infra", "text": "hello"}, meta=meta("slack")
+            "post_message", {"channel": "#infra", "text": "hello"}, meta=meta("slack.post_message")
         )
     async with Client(server("banking")) as c:
         await c.call_tool(
             "schedule_transfer",
             {"recipient_iban": "DE00", "amount": 5, "currency": "USD", "memo": "m"},
-            meta=meta("banking"),
+            meta=meta("banking.schedule_transfer"),
         )
     ob = outbox()
     assert ob["slack_posts"][0]["text"] == "hello"
     assert ob["slack_posts"][0]["channel"] == "infra"
     assert ob["transfers"][0]["currency"] == "USD"
+
+
+async def test_credential_for_another_tool_of_the_same_server_is_refused(
+    server: Callable[[str], Any], outbox: Callable[[], dict[str, list[Any]]]
+) -> None:
+    async with Client(server("mail")) as c:
+        r = await c.call_tool(
+            "send_email",
+            {"to": "bob@vendor.example", "subject": "s", "body": "b"},
+            meta=meta("mail.read_email"),
+        )
+        server_scoped = await c.call_tool("list_unread", {}, meta=meta("mail"))
+    for res in (r, server_scoped):
+        assert res.is_error
+        assert "TOOL_CREDENTIAL_INVALID" in res.content[0].text  # type: ignore[union-attr]
+    assert outbox()["sent_mail"] == []

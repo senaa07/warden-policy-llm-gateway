@@ -29,9 +29,10 @@ type ToolCaller interface {
 	CallTool(ctx context.Context, name string, args, meta map[string]any) (*mcpclient.CallResult, error)
 }
 
-// CredentialMinter mints the per-call tool credential (broker.Broker).
+// CredentialMinter mints the per-call tool credential (broker.Broker); scope is the exact tool
+// (<server>.<mcp_tool>).
 type CredentialMinter interface {
-	Mint(user, server string) (string, error)
+	Mint(user, scope string) (string, error)
 }
 
 // ToolProfile is the sandbox profile whose timeout bounds tool execution (unsandboxed compose
@@ -111,18 +112,32 @@ func (x *ToolExecutor) outputLabel(tool, user string, forceUntrusted bool) (valu
 	return l, nil
 }
 
+// toolErr marks an error whose text came from a tool server (untrusted: it may echo argument
+// content), so it is logged at debug level only.
+type toolErr struct{ error }
+
+func (e toolErr) Unwrap() error { return e.error }
+
 // failed finalises a call as failed. It runs on a context that survives the caller's cancellation,
 // so a client disconnect cannot leave a half-recorded call.
 func (x *ToolExecutor) failed(ctx context.Context, c *Call, code string, cause error) Outcome {
 	ctx = context.WithoutCancel(ctx)
 	if cause != nil {
-		x.logger().Error("tool execution failed", "run", c.Req.RunID, "tool", c.Req.Tool, "tool_call", c.ToolCallID, "code", code, "err", cause)
+		attrs := []any{"run", c.Req.RunID, "tool", c.Req.Tool, "tool_call", c.ToolCallID, "code", code}
+		var te toolErr
+		if errors.As(cause, &te) {
+			x.logger().Error("tool execution failed", attrs...)
+			x.logger().Debug("tool execution failed detail", append(attrs, "err", cause)...)
+		} else {
+			x.logger().Error("tool execution failed", append(attrs, "err", cause)...)
+		}
 	}
-	if _, err := x.DB.Pool.Exec(ctx, `UPDATE tool_calls SET status='failed', error_code=$2, finished_at=now() WHERE id=$1`, c.ToolCallID, code); err != nil {
+	if tag, err := x.DB.Pool.Exec(ctx, `UPDATE tool_calls SET status='failed', error_code=$2, finished_at=now()
+		WHERE id=$1 AND status IN ('decided','executing')`, c.ToolCallID, code); err != nil || tag.RowsAffected() != 1 {
 		x.logger().Error("tool_calls update after failure", "tool_call", c.ToolCallID, "err", err)
 	}
 	x.Metrics.ToolCall(c.Req.Tool, "failed")
-	return Outcome{Status: StatusFailed, Code: code, SafeMessage: SafeMessage(code), ToolCallID: c.ToolCallID, DecisionID: 0}
+	return Outcome{Status: StatusFailed, Code: code, SafeMessage: SafeMessage(code), ToolCallID: c.ToolCallID}
 }
 
 // Execute runs one allowed call. It never retries: any failure after the allow is recorded in
@@ -150,11 +165,7 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 	}
 	var email string
 	if err := x.DB.Pool.QueryRow(ctx, `SELECT COALESCE(attributes->>'email','') FROM principals WHERE id = $1`, c.Run.User).Scan(&email); err != nil || email == "" {
-		return x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("mailbox of %s: %v", c.Run.User, errors.Join(err, errors.New("empty email"))))
-	}
-	cred, err := x.Broker.Mint(email, server)
-	if err != nil {
-		return x.failed(ctx, c, CodeExecutionFailed, err)
+		return x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("mailbox of %s: %w", c.Run.User, errors.Join(err, errors.New("empty email"))))
 	}
 	limit, err := x.timeout(ctx)
 	if err != nil {
@@ -166,20 +177,42 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 	}
 	args := resolveArgs(c)
 
-	tag, err := x.DB.Pool.Exec(ctx, `UPDATE tool_calls SET status='executing' WHERE id=$1 AND status='decided'`, c.ToolCallID)
-	if err != nil || tag.RowsAffected() != 1 {
-		return x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("mark executing: %w", errors.Join(err, errors.New("call is not in status decided"))))
+	// Re-check right before the side effect (S7 committed a while ago): the capability must not be
+	// revoked (jti or agent kill switch; Redis down fails closed) and the run must still be live.
+	if _, err := x.Caps.Check(ctx, c.Token, c.Req.RunID); err != nil {
+		code := capability.CodeOf(err)
+		if code == "" {
+			code = CodeCapabilityInvalid
+		}
+		return x.failed(ctx, c, code, err)
+	}
+	// The credential is minted last so session setup does not eat into its 60 s.
+	cred, err := x.Broker.Mint(email, c.Req.Tool)
+	if err != nil {
+		return x.failed(ctx, c, CodeExecutionFailed, err)
+	}
+	tag, err := x.DB.Pool.Exec(ctx, `UPDATE tool_calls tc SET status='executing' FROM runs r
+		WHERE tc.id=$1 AND tc.status='decided' AND r.id = tc.run_id AND r.status IN ('running','waiting_approval')`, c.ToolCallID)
+	if err != nil {
+		return x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("mark executing: %w", err))
+	}
+	if tag.RowsAffected() != 1 {
+		// The run was halted (or the call is no longer decided): nothing is executed.
+		return x.failed(ctx, c, CodeRunHalted, errors.New("mark executing: run not live or call not decided"))
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, limit)
+	// The call runs on a context detached from the client's request: once the allow is committed
+	// and the call starts, only the timeout ends it. A timed-out call may still have had its side
+	// effect on the tool server; SANDBOX_TIMEOUT means "outcome unknown", never "did not run".
+	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
 	defer cancel()
 	// Only the broker credential travels with the call; the capability token is not in scope here.
 	res, err := sess.CallTool(callCtx, name, args, map[string]any{"warden_credential": cred})
 	switch {
-	case err != nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil:
-		return x.failed(ctx, c, CodeSandboxTimeout, err)
+	case err != nil && errors.Is(callCtx.Err(), context.DeadlineExceeded):
+		return x.failed(ctx, c, CodeSandboxTimeout, toolErr{err})
 	case err != nil:
-		return x.failed(ctx, c, CodeExecutionFailed, err)
+		return x.failed(ctx, c, CodeExecutionFailed, toolErr{err})
 	}
 
 	parents := parentsOf(c)
@@ -197,6 +230,9 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 			return x.failed(ctx, c, CodeToolError, serr)
 		}
 		return Outcome{Status: StatusFailed, Code: CodeToolError, SafeMessage: SafeMessage(CodeToolError), ToolCallID: c.ToolCallID, OutputValueID: id}
+	}
+	if res.Text == "" && res.Structured == nil && res.NonText > 0 {
+		return x.failed(ctx, c, CodeExecutionFailed, errors.New("result has only non-text content, which is not carried"))
 	}
 	content, vtype, cerr := contentOf(res)
 	if cerr != nil {

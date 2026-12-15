@@ -34,10 +34,13 @@ type ToolAnnotation struct {
 
 // ServerAnnotation is one tools/annotations/<server>.yaml file.
 type ServerAnnotation struct {
-	Server      string                    `yaml:"server"`
-	URL         string                    `yaml:"url"`
-	DefaultRisk string                    `yaml:"default_risk"`
-	Tools       map[string]ToolAnnotation `yaml:"tools"`
+	Server      string `yaml:"server"`
+	URL         string `yaml:"url"`
+	DefaultRisk string `yaml:"default_risk"`
+	// Executor is who runs the server's tools: "sandbox" (the firewall over MCP, default) or
+	// "external" (the caller runs them and posts the result). It is a registry property.
+	Executor string                    `yaml:"executor"`
+	Tools    map[string]ToolAnnotation `yaml:"tools"`
 }
 
 var (
@@ -107,6 +110,9 @@ func (a *ServerAnnotation) validate() error {
 	}
 	if !risks[a.DefaultRisk] {
 		return fmt.Errorf("annotations %s: bad default_risk %q", a.Server, a.DefaultRisk)
+	}
+	if a.Executor != "" && a.Executor != "sandbox" && a.Executor != "external" {
+		return fmt.Errorf("annotations %s: bad executor %q", a.Server, a.Executor)
 	}
 	for name, t := range a.Tools {
 		if !risks[t.Risk] || !integrity[t.Output.Integrity] || !confLevels[t.Output.Confidentiality] {

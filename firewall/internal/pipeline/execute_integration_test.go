@@ -24,6 +24,8 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/senaa07/warden/firewall/internal/broker"
+	"github.com/senaa07/warden/firewall/internal/capability"
+	"github.com/senaa07/warden/firewall/internal/mcpclient"
 	"github.com/senaa07/warden/firewall/internal/registry"
 	"github.com/senaa07/warden/firewall/internal/telemetry"
 )
@@ -40,6 +42,7 @@ type execEnv struct {
 	meta map[string]any
 	args string
 	n    atomic.Int32
+	ext  atomic.Bool // the registered executor of the test server is external
 }
 
 func newExecEnv(t *testing.T, timeout time.Duration, withEmail bool) *execEnv {
@@ -76,6 +79,13 @@ func newExecEnv(t *testing.T, timeout time.Duration, withEmail bool) *execEnv {
 		Metrics: x.m,
 	}
 	e.pipe.Exec = x.x
+	e.pipe.ServerExecutor = func(string) string {
+		if x.ext.Load() {
+			return "external"
+		}
+		return "sandbox"
+	}
+	x.x.Log = e.pipe.Log
 	e.pipe.Metrics = x.m
 	e.onSend = func(_ context.Context, req *mcp.CallToolRequest, _ sendIn) (*mcp.CallToolResult, any, error) {
 		x.n.Add(1)
@@ -104,7 +114,7 @@ func TestExecuteCredentialLabelAndLineage(t *testing.T) {
 	if _, err := jwt.ParseWithClaims(cred, &c, func(*jwt.Token) (any, error) { return x.pub, nil }, jwt.WithValidMethods([]string{"EdDSA"})); err != nil {
 		t.Fatalf("credential: %v", cred)
 	}
-	if c["sub"] != userEmail || c["scope"] != x.name {
+	if c["sub"] != userEmail || c["scope"] != x.tool("send_email") {
 		t.Fatalf("claims %v", c)
 	}
 	// The capability token reaches the tool server nowhere.
@@ -198,15 +208,19 @@ func TestExecuteFailsClosedWithoutMailbox(t *testing.T) {
 	if got := x.q(`SELECT status || '/' || error_code FROM tool_calls WHERE id=$1`, out.ToolCallID); got != "failed/EXECUTION_FAILED" {
 		t.Fatal(got)
 	}
-	if !strings.Contains(x.log.String(), "tool execution failed") && !strings.Contains(x.log.String(), "mailbox") {
-		t.Log("log:", x.log.String())
+	if !strings.Contains(x.log.String(), "empty email") {
+		t.Fatalf("cause not logged: %s", x.log.String())
 	}
 }
 
 func TestExternalResultOnceThenConflict(t *testing.T) {
 	x := newExecEnv(t, 5*time.Second, true)
 	ctx := context.Background()
-	out := x.pipe.Decide(ctx, Request{RunID: x.run, Step: 1, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), lit("b")), Executor: "external"}, x.token)
+	x.ext.Store(true)
+	extReq := func(step int, to string, body ArgSpec) Request {
+		return Request{RunID: x.run, Step: step, Tool: x.tool("send_email"), Args: mailArgs(lit(to), body), Executor: "external"}
+	}
+	out := x.pipe.Decide(ctx, extReq(1, "alice@acme.test", lit("b")), x.token)
 	if out.Status != StatusAllowed || out.OutputValueID != "" || x.n.Load() != 0 {
 		t.Fatalf("external call must not execute: %+v", out)
 	}
@@ -222,22 +236,21 @@ func TestExternalResultOnceThenConflict(t *testing.T) {
 	if _, err := x.x.Result(ctx, out.ToolCallID, x.token, "again", false); !errors.As(err, &re) || re.Status != 409 {
 		t.Fatalf("second result: %v", err)
 	}
-	// A blocked call takes no result.
-	blk := x.pipe.Decide(ctx, Request{RunID: x.run, Step: 2, Tool: x.tool("send_email"), Args: mailArgs(lit("x@evil.io"), lit("b")), Executor: "external"}, x.token)
-	if blk.Status == StatusAllowed {
+	// A blocked call has a tool_calls row (denies carry no tool_call_id in the response) and takes no result.
+	secret := x.val("salary table", "text", confExec)
+	blk := x.pipe.Decide(ctx, extReq(2, "x@evil.io", ref(secret)), x.token)
+	if blk.Status != StatusBlocked {
 		t.Fatalf("setup: %+v", blk)
 	}
-	if blk.ToolCallID != "" {
-		if _, err := x.x.Result(ctx, blk.ToolCallID, x.token, "x", false); !errors.As(err, &re) || re.Status != 409 {
-			t.Fatalf("blocked result: %v", err)
-		}
+	blockedID := x.q(`SELECT id FROM tool_calls WHERE run_id=$1 AND step_index=2`, x.run)
+	if st := x.q(`SELECT status FROM tool_calls WHERE id=$1`, blockedID); st != "blocked" {
+		t.Fatalf("status %s", st)
 	}
-	// A sandbox call takes no posted result, and a wrong token is refused.
-	sb, _ := x.allowedCall()
-	if _, err := x.x.Result(ctx, sb.ToolCallID, x.token, "x", false); !errors.As(err, &re) || re.Status != 409 {
-		t.Fatalf("sandbox result: %v", err)
+	if _, err := x.x.Result(ctx, blockedID, x.token, "x", false); !errors.As(err, &re) || re.Status != 409 {
+		t.Fatalf("blocked result: %v", err)
 	}
-	ext := x.pipe.Decide(ctx, Request{RunID: x.run, Step: 3, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), lit("b")), Executor: "external"}, x.token)
+	// A wrong token is refused; an error result is stored as failed.
+	ext := x.pipe.Decide(ctx, extReq(3, "alice@acme.test", lit("b")), x.token)
 	if _, err := x.x.Result(ctx, ext.ToolCallID, "garbage", "x", true); !errors.As(err, &re) || re.Status != 403 {
 		t.Fatalf("bad token: %v", err)
 	}
@@ -245,6 +258,167 @@ func TestExternalResultOnceThenConflict(t *testing.T) {
 	if err != nil || res.Status != "failed" {
 		t.Fatalf("%+v %v", res, err)
 	}
+	// A sandbox-registered tool takes no posted result.
+	x.ext.Store(false)
+	sb, _ := x.allowedCall()
+	if _, err := x.x.Result(ctx, sb.ToolCallID, x.token, "x", false); !errors.As(err, &re) || re.Status != 409 {
+		t.Fatalf("sandbox result: %v", err)
+	}
+}
+
+// The executor is a property of the registered server: a caller can repeat it or omit it, never
+// pick another one.
+func TestCallerCannotChooseExecutor(t *testing.T) {
+	x := newExecEnv(t, 5*time.Second, true)
+	req := Request{RunID: x.run, Step: 1, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), lit("b")), Executor: "external"}
+	wantBlocked(t, x.pipe.Decide(context.Background(), req, x.token), CodeArgsInvalid)
+	if x.n.Load() != 0 {
+		t.Fatal("tool called")
+	}
+	req.Executor = ""
+	if out := x.pipe.Decide(context.Background(), req, x.token); out.Status != StatusAllowed || out.OutputValueID == "" {
+		t.Fatalf("omitted executor must use the registered one: %+v", out)
+	}
+	x.ext.Store(true)
+	req.Step, req.Executor = 2, "sandbox"
+	wantBlocked(t, x.pipe.Decide(context.Background(), req, x.token), CodeArgsInvalid)
+	if x.q(`SELECT executor FROM tool_calls WHERE run_id=$1 AND step_index=1`, x.run) != "sandbox" {
+		t.Fatal("stored executor is not the registered one")
+	}
+}
+
+// hookExec runs before between S7 (the committed allow) and the execution.
+type hookExec struct {
+	inner  Executor
+	before func()
+}
+
+func (h hookExec) Execute(ctx context.Context, c *Call, id int64) (Outcome, error) {
+	h.before()
+	return h.inner.Execute(ctx, c, id)
+}
+
+func TestHaltOrRevokeBetweenDecisionAndExecutionStopsTheCall(t *testing.T) {
+	cases := map[string]struct {
+		do   func(x *execEnv)
+		code string
+	}{
+		"run halted": {func(x *execEnv) {
+			x.q(`UPDATE runs SET status='halted' WHERE id=$1 RETURNING id`, x.run)
+		}, CodeRunHalted},
+		"jti revoked": {func(x *execEnv) {
+			cl, err := x.caps.Check(context.Background(), x.token, x.run)
+			if err == nil {
+				err = x.caps.Revoke(context.Background(), []string{cl.ID})
+			}
+			if err != nil {
+				x.t.Fatal(err)
+			}
+		}, "CAPABILITY_REVOKED"},
+		"agent kill switch": {func(x *execEnv) {
+			agent := x.q(`SELECT agent_id FROM runs WHERE id=$1`, x.run)
+			if err := x.caps.RevokeAgentKey(context.Background(), agent); err != nil {
+				x.t.Fatal(err)
+			}
+			x.t.Cleanup(func() { x.caps.Redis.SRem(context.Background(), capability.RevokedAgents, agent) })
+		}, "CAPABILITY_REVOKED"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			x := newExecEnv(t, 5*time.Second, true)
+			x.pipe.Exec = hookExec{inner: x.x, before: func() { tc.do(x) }}
+			out, _ := x.allowedCall()
+			if out.Status != StatusFailed || out.Code != tc.code || x.n.Load() != 0 {
+				t.Fatalf("%+v calls=%d", out, x.n.Load())
+			}
+			if got := x.q(`SELECT status || '/' || error_code FROM tool_calls WHERE id=$1`, out.ToolCallID); got != "failed/"+tc.code {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+func TestClosedRunSessionIsNotReopened(t *testing.T) {
+	x := newExecEnv(t, 5*time.Second, true)
+	x.mgr.CloseRun(x.run)
+	if _, err := x.mgr.Get(context.Background(), x.run, x.name); !errors.Is(err, mcpclient.ErrRunClosed) {
+		t.Fatalf("closed run reconnected: %v", err)
+	}
+}
+
+// A client that disconnects mid-call does not cancel the tool call: the timeout governs and the
+// outcome is recorded.
+func TestClientCancellationDoesNotAbortToolCall(t *testing.T) {
+	x := newExecEnv(t, 5*time.Second, true)
+	started := make(chan struct{})
+	x.onSend = func(ctx context.Context, _ *mcp.CallToolRequest, _ sendIn) (*mcp.CallToolResult, any, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "finished"}}}, nil, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { <-started; cancel() }()
+	body := x.val("team notes", "text", internalAlice)
+	out := x.pipe.Decide(ctx, Request{RunID: x.run, Step: 1, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), ref(body))}, x.token)
+	if out.Status != StatusAllowed || out.OutputValueID == "" {
+		t.Fatalf("%+v", out)
+	}
+	if got := x.q(`SELECT status FROM tool_calls WHERE id=$1`, out.ToolCallID); got != "succeeded" {
+		t.Fatal(got)
+	}
+}
+
+func TestStartupRecoveryAndExternalExpiry(t *testing.T) {
+	x := newExecEnv(t, 100*time.Millisecond, true)
+	ctx := context.Background()
+	// executing (crashed mid-call), decided sandbox (never started), decided external (no result yet).
+	exec1, _ := x.allowedCall()
+	x.q(`UPDATE tool_calls SET status='executing', error_code=NULL, output_value_id=NULL WHERE id=$1 RETURNING id`, exec1.ToolCallID)
+	x.n.Store(0)
+	x.ext.Store(true)
+	ext := x.pipe.Decide(ctx, Request{RunID: x.run, Step: 2, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), lit("b"))}, x.token)
+	if ext.Status != StatusAllowed {
+		t.Fatalf("%+v", ext)
+	}
+	// Not yet old enough: the sweep leaves it.
+	if n, err := x.x.ExpireExternal(ctx); err != nil || n != 0 {
+		t.Fatalf("early expiry n=%d %v", n, err)
+	}
+	n, err := x.x.RecoverInterrupted(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("recover n=%d %v", n, err)
+	}
+	if got := x.q(`SELECT status || '/' || error_code FROM tool_calls WHERE id=$1`, exec1.ToolCallID); got != "failed/EXECUTION_INTERRUPTED" {
+		t.Fatal(got)
+	}
+	if got := x.q(`SELECT status FROM runs WHERE id=$1`, x.run); got != "running" {
+		t.Fatalf("run %s: recovery must not halt it", got)
+	}
+	if x.q(`SELECT count(*)::text FROM security_events WHERE run_id=$1 AND kind='execution_interrupted'`, x.run) != "1" {
+		t.Fatal("no security event")
+	}
+	if x.q(`SELECT status FROM tool_calls WHERE id=$1`, ext.ToolCallID) != "decided" {
+		t.Fatal("startup recovery touched a decided external call")
+	}
+	time.Sleep(250 * time.Millisecond) // 2 x timeout
+	if n, err := x.x.ExpireExternal(ctx); err != nil || n != 1 {
+		t.Fatalf("expiry n=%d %v", n, err)
+	}
+	if got := x.q(`SELECT status || '/' || error_code FROM tool_calls WHERE id=$1`, ext.ToolCallID); got != "failed/EXTERNAL_RESULT_TIMEOUT" {
+		t.Fatal(got)
+	}
+	var re *ResultError
+	if _, err := x.x.Result(ctx, ext.ToolCallID, x.token, "late", false); !errors.As(err, &re) || re.Status != 409 {
+		t.Fatalf("late result: %v", err)
+	}
+	if got := x.q(`SELECT count(*)::text FROM policy_decisions WHERE run_id=$1 AND stage='S9'`, x.run); got != "2" {
+		t.Fatalf("audit rows %s", got)
+	}
+	verifyChain(t, x.env)
 }
 
 func TestMetricsAndSpans(t *testing.T) {

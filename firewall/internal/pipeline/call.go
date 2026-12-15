@@ -107,6 +107,8 @@ type Call struct {
 	Run    runRow
 	Claims capability.Claims
 
+	// Executor is the registered executor of the tool's server (never the caller's choice).
+	Executor   string
 	Pin        *registry.Definition
 	Sinks      []sinkSpec
 	ToolCallID string

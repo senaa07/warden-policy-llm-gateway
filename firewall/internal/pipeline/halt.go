@@ -25,6 +25,13 @@ var countsTowardHalt = map[string]bool{
 	CodeAuditUnavailable:         false,
 	"CAPABILITY_REVOKED_UNKNOWN": false,
 
+	// execution outcomes after an allow: never denials, never counted
+	CodeSandboxTimeout:        false,
+	CodeToolError:             false,
+	CodeExecutionFailed:       false,
+	CodeExecInterrupted:       false,
+	CodeExternalResultTimeout: false,
+
 	// not decisions about this call's content
 	CodeUnauthenticated:   false,
 	CodeCapabilityInvalid: false,

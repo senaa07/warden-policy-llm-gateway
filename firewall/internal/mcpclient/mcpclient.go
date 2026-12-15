@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -29,6 +30,7 @@ type ToolDef struct {
 type CallResult struct {
 	IsError    bool
 	Text       string // text content blocks, joined with newlines
+	NonText    int    // content blocks that are not text (image, resource, ...); they are not carried
 	Structured any
 }
 
@@ -145,12 +147,15 @@ func (s *Session) CallTool(ctx context.Context, name string, args, meta map[stri
 		return nil, fmt.Errorf("mcpclient: tools/call %s.%s: %w", s.server, name, err)
 	}
 	var texts []string
+	nonText := 0
 	for _, c := range res.Content {
 		if tc, ok := c.(*mcp.TextContent); ok {
 			texts = append(texts, tc.Text)
+		} else {
+			nonText++
 		}
 	}
-	return &CallResult{IsError: res.IsError, Text: strings.Join(texts, "\n"), Structured: res.StructuredContent}, nil
+	return &CallResult{IsError: res.IsError, Text: strings.Join(texts, "\n"), NonText: nonText, Structured: res.StructuredContent}, nil
 }
 
 type key struct{ runID, server string }
@@ -169,11 +174,18 @@ type Manager struct {
 
 	mu       sync.Mutex
 	sessions map[key]*entry
+	closed   map[string]time.Time // runs closed by CloseRun: Get never reconnects them
 }
+
+// ErrRunClosed is returned by Get for a run CloseRun already ended (halt, kill switch).
+var ErrRunClosed = errors.New("mcpclient: run is closed")
+
+// closedTTL bounds the closed-run marker; capability tokens live far shorter (15 min).
+const closedTTL = time.Hour
 
 // NewManager returns a Manager that connects through transport.
 func NewManager(transport TransportFunc) *Manager {
-	return &Manager{transport: transport, sessions: map[key]*entry{}}
+	return &Manager{transport: transport, sessions: map[key]*entry{}, closed: map[string]time.Time{}}
 }
 
 // SetOnListChanged sets the callback run (in its own goroutine) when any session receives
@@ -211,6 +223,10 @@ func (m *Manager) Get(ctx context.Context, runID, server string) (*Session, erro
 	}
 	k := key{runID, server}
 	m.mu.Lock()
+	if _, closed := m.closed[runID]; closed {
+		m.mu.Unlock()
+		return nil, ErrRunClosed
+	}
 	if e, ok := m.sessions[k]; ok {
 		m.mu.Unlock()
 		select {
@@ -253,9 +269,17 @@ func (m *Manager) evict(k key, dead *Session) {
 	_ = dead.Close()
 }
 
-// CloseRun closes every session the run opened.
+// CloseRun closes every session the run opened and marks the run closed, so a call racing the
+// close cannot reopen a session for it.
 func (m *Manager) CloseRun(runID string) {
 	m.mu.Lock()
+	now := time.Now()
+	for id, at := range m.closed {
+		if now.Sub(at) > closedTTL {
+			delete(m.closed, id)
+		}
+	}
+	m.closed[runID] = now
 	var closing []*entry
 	for k, e := range m.sessions {
 		if k.runID == runID {

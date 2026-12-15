@@ -25,6 +25,7 @@ func isNoRows(err error) bool { return errors.Is(err, pgx.ErrNoRows) }
 // blockedNoAudit answers a call that cannot be audited (unknown run, or Postgres down).
 func (p *Pipeline) blockedNoAudit(c *Call, d *Deny) Outcome {
 	p.logger().Warn("call blocked without audit row", "run", c.Req.RunID, "tool", c.Req.Tool, "code", d.Code, "err", d.Err)
+	p.Metrics.Decision(policy.EffectDeny, d.Code, time.Since(c.Start).Seconds())
 	return Outcome{Status: StatusBlocked, Code: d.Code, SafeMessage: SafeMessage(d.Code)}
 }
 
@@ -113,7 +114,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status, error_code, executor)
 				VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-				id, c.Req.RunID, c.Req.Step, c.Pin.ID, refs, toolCallStatus, errCode, executorOf(c.Req.Executor)); err != nil {
+				id, c.Req.RunID, c.Req.Step, c.Pin.ID, refs, toolCallStatus, errCode, executorOf(c.Executor)); err != nil {
 				return fmt.Errorf("insert tool call: %w", err)
 			}
 			c.ToolCallID = id
@@ -165,6 +166,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 	})
 	if err != nil {
 		p.logger().Error("write-ahead audit failed", "run", c.Req.RunID, "tool", c.Req.Tool, "err", err)
+		p.Metrics.Decision(policy.EffectDeny, CodeAuditUnavailable, time.Since(c.Start).Seconds())
 		return Outcome{Status: StatusBlocked, Code: CodeAuditUnavailable, SafeMessage: SafeMessage(CodeAuditUnavailable)}
 	}
 	p.Metrics.Decision(effect, code, c.Latency.Seconds())

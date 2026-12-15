@@ -21,7 +21,7 @@ func TestMintClaims(t *testing.T) {
 	k := key(t)
 	now := time.Unix(1_800_000_000, 0)
 	b := &Broker{Key: k, Now: func() time.Time { return now }}
-	tok, err := b.Mint("priya@acme.test", "mail")
+	tok, err := b.Mint("priya@acme.test", "mail.send_email")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +30,7 @@ func TestMintClaims(t *testing.T) {
 		jwt.WithValidMethods([]string{"EdDSA"}), jwt.WithTimeFunc(func() time.Time { return now })); err != nil {
 		t.Fatal(err)
 	}
-	if c["sub"] != "priya@acme.test" || c["scope"] != "mail" {
+	if c["sub"] != "priya@acme.test" || c["scope"] != "mail.send_email" {
 		t.Fatalf("claims %v", c)
 	}
 	if exp, _ := c["exp"].(float64); int64(exp) != now.Add(60*time.Second).Unix() {
@@ -42,7 +42,7 @@ func TestMintClaims(t *testing.T) {
 	if len(c) != 4 {
 		t.Fatalf("unexpected claims %v", c)
 	}
-	tok2, _ := b.Mint("priya@acme.test", "mail")
+	tok2, _ := b.Mint("priya@acme.test", "mail.send_email")
 	var c2 jwt.MapClaims
 	_, _ = jwt.ParseWithClaims(tok2, &c2, func(*jwt.Token) (any, error) { return k.Public(), nil })
 	if c2["jti"] == c["jti"] {

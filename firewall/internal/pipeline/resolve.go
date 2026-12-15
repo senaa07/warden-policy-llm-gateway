@@ -37,8 +37,10 @@ func (p *Pipeline) schemaFor(id string, raw json.RawMessage) (*jsonschema.Resolv
 
 // stageS3 resolves refs and literals and validates the arguments against the pinned schema.
 func (p *Pipeline) stageS3(ctx context.Context, c *Call) *Deny {
-	if c.Req.Executor != "sandbox" && c.Req.Executor != "external" {
-		return deny(CodeArgsInvalid, errors.New("executor must be sandbox or external"))
+	// The executor is a property of the registered server; a caller may omit it or repeat it, never
+	// choose a different one (that would route a tool around S9).
+	if c.Req.Executor != "" && c.Req.Executor != c.Executor {
+		return deny(CodeArgsInvalid, errors.New("executor does not match the registered executor of the tool's server"), CodeArgsInvalid+":executor")
 	}
 	c.Args = make(map[string]*argInfo, len(c.Req.Args))
 	instance := make(map[string]any, len(c.Req.Args))

@@ -9,7 +9,7 @@ from fastapi import Depends, FastAPI, Header, Query
 from pydantic import BaseModel, Field
 from warden_common.errors import WardenError, install_error_handlers
 
-from warden_tools.creds import CredentialError, verify
+from warden_tools.creds import CredentialError, verify_area
 from warden_tools.mock_backend.store import Store
 
 
@@ -65,7 +65,7 @@ def create_app() -> FastAPI:
             if scheme.lower() != "bearer" or not token:
                 raise WardenError("TOOL_CREDENTIAL_INVALID", "missing bearer credential", 401)
             try:
-                return verify(token, area)
+                return verify_area(token, area)
             except CredentialError as e:
                 raise WardenError("TOOL_CREDENTIAL_INVALID", str(e), 401) from e
 

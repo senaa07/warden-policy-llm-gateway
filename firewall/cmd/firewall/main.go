@@ -182,6 +182,12 @@ func run(log *slog.Logger) error {
 			_, found = a.Tools[name]
 			return found
 		},
+		ServerExecutor: func(server string) string {
+			if a, ok := anns[server]; ok {
+				return a.Executor
+			}
+			return ""
+		},
 		CloseRun: mcpMgr.CloseRun, Log: log, Metrics: metrics,
 	}
 	executor := &pipeline.ToolExecutor{
@@ -205,6 +211,14 @@ func run(log *slog.Logger) error {
 		Metrics: metrics, Log: log,
 	}
 	pipe.Exec = executor
+	// Calls left executing by a previous process are failed (never retried) before serving; the
+	// sweep expires external calls whose result never arrives.
+	if n, err := executor.RecoverInterrupted(ctx); err != nil {
+		log.Error("recover interrupted tool calls", "err", err)
+	} else if n > 0 {
+		log.Warn("interrupted tool calls marked failed", "calls", n)
+	}
+	go executor.Sweep(ctx, time.Minute)
 	toolCallsAPI := &api.ToolCalls{Pipe: pipe, Log: log, Admin: toolsAdmin, Audit: &audit.Log{DB: sdb}, Results: executor}
 	objects, err := objstore.NewS3(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.PolicyBucket)
 	if err != nil {

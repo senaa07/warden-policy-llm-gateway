@@ -33,6 +33,10 @@ const (
 	CodeSandboxTimeout  = "SANDBOX_TIMEOUT"
 	CodeToolError       = "TOOL_ERROR"
 	CodeExecutionFailed = "EXECUTION_FAILED"
+	// Recovery codes: a call found executing after a restart, and an external call whose result
+	// never arrived.
+	CodeExecInterrupted       = "EXECUTION_INTERRUPTED"
+	CodeExternalResultTimeout = "EXTERNAL_RESULT_TIMEOUT"
 )
 
 // Deny is a stage failure: a machine code, internal reasons for the audit row, and the fixed
@@ -83,9 +87,11 @@ var safeMessages = map[string]string{
 	"UNANNOTATED_HIGH_RISK_TOOL":      "The tool is high risk and has no safety annotation.",
 	"TOOL_RISK_UNKNOWN":               "The tool's risk tier is unknown.",
 	"INPUT_INCOMPLETE":                "The policy input was incomplete, so the call is refused.",
-	CodeSandboxTimeout:                "The tool did not finish in time; the call was not retried.",
+	CodeSandboxTimeout:                "The tool did not finish in time; whether it ran is unknown, and the call was not retried.",
 	CodeToolError:                     "The tool reported an error; its message is stored as an untrusted value.",
 	CodeExecutionFailed:               "The call was allowed but could not be executed; it was not retried.",
+	CodeExecInterrupted:               "The firewall restarted while the call was running; whether it ran is unknown, and it was not retried.",
+	CodeExternalResultTimeout:         "No result was posted for this externally executed call in time.",
 	"approval_required":               "A human approval is required before this call runs.",
 }
 

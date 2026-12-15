@@ -1,6 +1,6 @@
 // Package broker mints the per-call credential the firewall hands to a tool server. Tool servers
 // never see the user's, the agent's or the capability token: only this short-lived credential
-// scoped to one server and attributed to the acting user's mailbox (design 6.3, ADR-013).
+// scoped to one tool and attributed to the acting user's mailbox (design 6.3, ADR-013).
 package broker
 
 import (
@@ -38,11 +38,11 @@ type Broker struct {
 	Now func() time.Time
 }
 
-// Mint returns an EdDSA credential: sub = the user's mailbox, scope = the tool server, exp = now
+// Mint returns an EdDSA credential: sub = the user's mailbox, scope = the exact tool (<server>.<mcp_tool>), exp = now
 // + 60 s, and a random jti. Nothing else is in the token.
-func (b *Broker) Mint(user, server string) (string, error) {
-	if user == "" || server == "" {
-		return "", errors.New("broker: user and server are required")
+func (b *Broker) Mint(user, scope string) (string, error) {
+	if user == "" || scope == "" {
+		return "", errors.New("broker: user and scope are required")
 	}
 	if len(b.Key) != ed25519.PrivateKeySize {
 		return "", errors.New("broker: no signing key")
@@ -57,7 +57,7 @@ func (b *Broker) Mint(user, server string) (string, error) {
 	}
 	tok := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
 		"sub":   user,
-		"scope": server,
+		"scope": scope,
 		"exp":   now.Add(TTL).Unix(),
 		"jti":   hex.EncodeToString(raw[:]),
 	})

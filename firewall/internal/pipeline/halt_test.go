@@ -11,6 +11,9 @@ func TestCountsTowardHaltTable(t *testing.T) {
 		CodePDPUnavailable: false, CodeBundleUnavailable: false, CodeAuditUnavailable: false,
 		"CAPABILITY_REVOKED_UNKNOWN": false,
 
+		CodeSandboxTimeout: false, CodeToolError: false, CodeExecutionFailed: false,
+		CodeExecInterrupted: false, CodeExternalResultTimeout: false,
+
 		CodeUnauthenticated: false, CodeCapabilityInvalid: false, "CAPABILITY_REVOKED": false,
 		"BUDGET_EXCEEDED": false, CodeRunNotFound: false, CodeRunHalted: false,
 	}

@@ -96,8 +96,8 @@ async def _tools(
             client: Client, server: str, name: str, description: str, schema: dict[str, Any]
         ) -> StructuredTool:
             async def invoke(**args: Any) -> str:
-                # Fresh credential per call (60 s ttl), scoped to this tool server.
-                meta: Any = {"warden_credential": creds.mint(user, server)}
+                # Fresh credential per call (60 s ttl), scoped to this exact tool.
+                meta: Any = {"warden_credential": creds.mint(user, f"{server}.{name}")}
                 try:
                     res = await client.call_tool(name, args, meta=meta)
                 except Exception as e:
