@@ -1,0 +1,116 @@
+import json
+import logging
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, replace
+from typing import Any
+
+import asyncpg
+from warden_common.errors import WardenError
+
+from warden_model_serving.tags import normalize_tag
+
+log = logging.getLogger(__name__)
+
+FetchRows = Callable[[], Awaitable[list[Mapping[str, Any]]]]
+WriteQuarantine = Callable[["ServedModel", str | None], Awaitable[None]]
+
+
+class RegistryUnavailable(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class ServedModel:
+    id: str
+    model_tag: str
+    pinned_digest: str
+    roles: tuple[str, ...]
+    status: str
+    max_concurrency: int
+    keep_alive: str
+    embedding_dim: int | None
+
+
+def _model(row: Mapping[str, Any]) -> ServedModel:
+    return ServedModel(
+        id=row["id"],
+        model_tag=row["model_tag"],
+        pinned_digest=row["pinned_digest"],
+        roles=tuple(row["roles"]),
+        status=str(row["status"]),
+        max_concurrency=int(row["max_concurrency"]),
+        keep_alive=row["keep_alive"],
+        embedding_dim=row["embedding_dim"],
+    )
+
+
+class Registry:
+    def __init__(self, fetch_rows: FetchRows, write_quarantine: WriteQuarantine) -> None:
+        self._fetch = fetch_rows
+        self._write = write_quarantine
+        self._models: list[ServedModel] = []
+        self.ready = False
+
+    async def reload(self) -> None:
+        try:
+            rows = await self._fetch()
+            models = [_model(r) for r in rows]
+        except Exception as e:  # keep the last snapshot; callers decide how loudly to fail
+            raise RegistryUnavailable("registry reload failed") from e
+        self._models = [m for m in models if m.status in ("approved", "quarantined")]
+        self.ready = True
+
+    def resolve(self, tag: str) -> ServedModel:
+        if not self.ready:
+            raise WardenError("REGISTRY_UNAVAILABLE", "model registry not loaded", 503)
+        try:
+            tag = normalize_tag(tag)
+        except ValueError:
+            raise WardenError("MODEL_NOT_APPROVED", "model is not approved", 403) from None
+        matches = [m for m in self._models if m.model_tag == tag]
+        for m in matches:
+            if m.status == "approved":
+                return m
+        if matches:
+            raise WardenError("MODEL_QUARANTINED", f"model {tag} is quarantined", 403)
+        raise WardenError("MODEL_NOT_APPROVED", f"model {tag} is not approved", 403)
+
+    def approved(self) -> list[ServedModel]:
+        return [m for m in self._models if m.status == "approved"]
+
+    async def quarantine(self, m: ServedModel, observed_digest: str | None) -> None:
+        await self._write(m, observed_digest)
+        self._models = [
+            replace(x, status="quarantined") if x.id == m.id else x for x in self._models
+        ]
+
+
+_SELECT = """
+    SELECT id, model_tag, pinned_digest, roles, status::text AS status, max_concurrency,
+           keep_alive, embedding_dim
+    FROM served_models WHERE status IN ('approved', 'quarantined')
+"""
+
+
+def from_pool(pool: asyncpg.Pool) -> Registry:
+    async def fetch() -> list[Mapping[str, Any]]:
+        return [dict(r) for r in await pool.fetch(_SELECT)]
+
+    async def write(m: ServedModel, observed: str | None) -> None:
+        details = {
+            "model_id": m.id,
+            "model_tag": m.model_tag,
+            "pinned_digest": m.pinned_digest,
+            "observed_digest": observed,
+        }
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute(
+                "UPDATE served_models SET status = 'quarantined' WHERE id = $1", m.id
+            )
+            await conn.execute(
+                "INSERT INTO security_events (kind, severity, details)"
+                " VALUES ('model_drift', 'high', $1::jsonb)",
+                json.dumps(details),
+            )
+
+    return Registry(fetch, write)

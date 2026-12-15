@@ -8,15 +8,36 @@ import pytest
 import respx
 from warden_model_serving.main import create_app
 from warden_model_serving.ollama import OllamaClient
+from warden_model_serving.registry import Registry, ServedModel
 
 OLLAMA = "http://ollama:11434"
 AUTH = {"Authorization": "Bearer test-token"}
 CHAT = {"model": "llama3.1:latest", "messages": [{"role": "user", "content": "say ok"}]}
 
 
+def _row(tag: str, status: str = "approved") -> dict[str, Any]:
+    return {
+        "id": f"{tag}@abc", "model_tag": tag, "pinned_digest": "sha256:abc", "roles": ["embedder"],
+        "status": status, "max_concurrency": 1, "keep_alive": "30m", "embedding_dim": 768,
+    }  # fmt: skip
+
+
+async def make_registry(*tags: str) -> Registry:
+    async def fetch() -> list[Any]:
+        return [_row(t) for t in tags]
+
+    async def write(m: ServedModel, observed: str | None) -> None:
+        return None
+
+    reg = Registry(fetch, write)
+    await reg.reload()
+    return reg
+
+
 @pytest.fixture
 async def client() -> AsyncIterator[httpx.AsyncClient]:
-    app = create_app(ollama_url=OLLAMA, token="test-token")
+    reg = await make_registry("llama3.1:latest", "nomic-embed-text:latest")
+    app = create_app(ollama_url=OLLAMA, token="test-token", registry=reg)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://svc"
     ) as c:
@@ -145,3 +166,29 @@ async def test_client_connect_timeout_is_2s(monkeypatch: pytest.MonkeyPatch) -> 
         await oc.version()
     assert seen[0].connect == 2.0 and seen[0].read == 120.0
     assert seen[1].connect == 2.0 and seen[1].read == 2.0
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/embeddings"])
+async def test_unapproved_model_403_without_ollama_call(
+    client: httpx.AsyncClient, path: str
+) -> None:
+    with respx.mock(assert_all_called=False) as m:
+        route = m.post(f"{OLLAMA}{path}").respond(200, json={})
+        r = await client.post(
+            path, json={"model": "evil:1b", "messages": [], "input": "x"}, headers=AUTH
+        )
+    assert r.status_code == 403
+    assert r.json()["code"] == "MODEL_NOT_APPROVED"
+    assert not route.called
+
+
+async def test_bare_tag_normalized_on_forward(client: httpx.AsyncClient) -> None:
+    import json
+
+    with respx.mock:
+        route = respx.post(f"{OLLAMA}/v1/embeddings").respond(200, json={"data": []})
+        r = await client.post(
+            "/v1/embeddings", json={"model": "nomic-embed-text", "input": "x"}, headers=AUTH
+        )
+    assert r.status_code == 200
+    assert json.loads(route.calls.last.request.content)["model"] == "nomic-embed-text:latest"

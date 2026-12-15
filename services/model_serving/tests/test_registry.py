@@ -1,0 +1,94 @@
+from collections.abc import Mapping
+from typing import Any
+
+import pytest
+from warden_common.errors import WardenError
+from warden_model_serving.registry import Registry, RegistryUnavailable, ServedModel
+from warden_model_serving.tags import normalize_tag, registry_id
+
+
+def row(tag: str, status: str = "approved", digest: str = "sha256:abc") -> dict[str, Any]:
+    return {
+        "id": registry_id(tag, digest),
+        "model_tag": tag,
+        "pinned_digest": digest,
+        "roles": ["embedder"],
+        "status": status,
+        "max_concurrency": 1,
+        "keep_alive": "30m",
+        "embedding_dim": 768,
+    }
+
+
+def make(rows: list[dict[str, Any]]) -> tuple[Registry, list[tuple[ServedModel, str | None]]]:
+    written: list[tuple[ServedModel, str | None]] = []
+
+    async def fetch() -> list[Mapping[str, Any]]:
+        return list(rows)
+
+    async def write(m: ServedModel, observed: str | None) -> None:
+        written.append((m, observed))
+
+    return Registry(fetch, write), written
+
+
+def test_normalize_tag() -> None:
+    assert normalize_tag("nomic-embed-text") == "nomic-embed-text:latest"
+    assert normalize_tag("llama3.1:latest") == "llama3.1:latest"
+    for bad in (" llama3.1 ", ""):
+        with pytest.raises(ValueError):
+            normalize_tag(bad)
+
+
+def test_registry_id() -> None:
+    assert registry_id("llama3.1", "sha256:46e0c10c039e0191abc") == "llama3.1:latest@46e0c10c039e"
+
+
+async def test_resolve_states() -> None:
+    reg, _ = make([row("a:latest"), row("q:latest", "quarantined")])
+    with pytest.raises(WardenError) as e:
+        reg.resolve("a")
+    assert (e.value.code, e.value.status) == ("REGISTRY_UNAVAILABLE", 503)
+    await reg.reload()
+    assert reg.ready
+    assert reg.resolve("a").model_tag == "a:latest"
+    with pytest.raises(WardenError) as e:
+        reg.resolve("nope")
+    assert (e.value.code, e.value.status) == ("MODEL_NOT_APPROVED", 403)
+    with pytest.raises(WardenError) as e:
+        reg.resolve("q")
+    assert (e.value.code, e.value.status) == ("MODEL_QUARANTINED", 403)
+
+
+async def test_resolve_prefers_approved() -> None:
+    reg, _ = make(
+        [row("a:latest", "quarantined", "sha256:old"), row("a:latest", "approved", "sha256:new")]
+    )
+    await reg.reload()
+    assert reg.resolve("a").pinned_digest == "sha256:new"
+
+
+async def test_reload_failure_keeps_snapshot() -> None:
+    rows = [row("a:latest")]
+    reg, _ = make(rows)
+    await reg.reload()
+
+    async def boom() -> list[Mapping[str, Any]]:
+        raise OSError("db down")
+
+    reg._fetch = boom
+    with pytest.raises(RegistryUnavailable):
+        await reg.reload()
+    assert reg.ready
+    assert reg.resolve("a").model_tag == "a:latest"
+
+
+async def test_quarantine_writes_and_flips_snapshot() -> None:
+    reg, written = make([row("a:latest")])
+    await reg.reload()
+    m = reg.resolve("a")
+    await reg.quarantine(m, "sha256:evil")
+    assert written == [(m, "sha256:evil")]
+    with pytest.raises(WardenError) as e:
+        reg.resolve("a")
+    assert e.value.code == "MODEL_QUARANTINED"

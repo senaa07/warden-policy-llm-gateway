@@ -146,6 +146,12 @@ services:
     environment:
       MODEL_SERVING_TOKEN: ${MODEL_SERVING_TOKEN}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL}
+      WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
     ports:
       - "127.0.0.1:${MODEL_SERVING_HOST_PORT:-8090}:8090"
     networks: [core]
