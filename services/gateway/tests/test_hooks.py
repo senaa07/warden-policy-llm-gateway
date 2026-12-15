@@ -103,13 +103,15 @@ async def test_failure_hook_reshapes() -> None:
     assert r.detail == {"code": "CLAUDE_AUTH_MISSING", "message": "no"}  # type: ignore[comparison-overlap]
     wrapped = Exception("litellm.APIConnectionError: CLAUDE_BAD_ENVELOPE: bad")
     wrapped.status_code = 502  # type: ignore[attr-defined]
-    r2 = await h.async_post_call_failure_hook({}, wrapped, None)
+    r2 = await h.async_post_call_failure_hook({"model": "planner"}, wrapped, None)
     assert r2 is not None and r2.status_code == 502
     assert r2.detail["code"] == "CLAUDE_BAD_ENVELOPE"  # type: ignore[index]
     assert await h.async_post_call_failure_hook({}, ValueError("x"), None) is None
 
 
-async def _failure(exc: Exception, monkeypatch: pytest.MonkeyPatch) -> tuple[int, list[Any]]:
+async def _failure(
+    exc: Exception, monkeypatch: pytest.MonkeyPatch, model: str = "claude-max/x"
+) -> tuple[int, list[Any]]:
     from datetime import datetime
 
     from warden_gateway import hooks as hk
@@ -124,7 +126,7 @@ async def _failure(exc: Exception, monkeypatch: pytest.MonkeyPatch) -> tuple[int
     r = fakeredis.aioredis.FakeRedis()
     h = hooks(UsageCap(r, 50, 10**9))
     h.pool = object()  # type: ignore[assignment]
-    kw = {"model": "claude-max/x", "exception": exc, "litellm_params": {"metadata": {}}}
+    kw = {"model": model, "exception": exc, "litellm_params": {"metadata": {}}}
     now = datetime.now()
     await h.async_log_failure_event(kw, None, now, now)
     assert hk is not None
@@ -139,3 +141,38 @@ async def test_rejection_not_counted(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_upstream_failure_counted(monkeypatch: pytest.MonkeyPatch) -> None:
     calls, ins = await _failure(RuntimeError("boom"), monkeypatch)
     assert calls == 1 and len(ins) == 1
+
+
+async def test_upstream_rate_limit_is_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from warden_gateway.errors import GatewayError
+
+    calls, ins = await _failure(GatewayError(429, "BUDGET_EXCEEDED", "rl"), monkeypatch)
+    assert calls == 1 and len(ins) == 1
+
+
+async def test_predispatch_refusal_not_recorded_even_when_wrapped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from warden_gateway.errors import GatewayError
+
+    inner = GatewayError(429, "BUDGET_EXCEEDED", "cap", dispatched=False)
+    outer = RuntimeError("wrapped")
+    outer.__cause__ = inner
+    calls, ins = await _failure(outer, monkeypatch)
+    assert calls == 0 and ins == []
+
+
+async def test_ollama_error_text_not_reshaped_and_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    exc = RuntimeError("BUDGET_EXCEEDED: from ollama")
+    exc.status_code = 500  # type: ignore[attr-defined]
+    r = await hooks().async_post_call_failure_hook({"model": "extractor"}, exc, None)
+    assert r is not None and r.status_code == 500
+    assert r.detail["code"] == "UPSTREAM_ERROR"  # type: ignore[index]
+    calls, ins = await _failure(exc, monkeypatch, model="ollama/qwen")
+    assert calls == 0 and len(ins) == 1 and ins[0]["provider"] == "ollama"
+
+
+async def test_prehook_rejection_message_is_bare() -> None:
+    with pytest.raises(HTTPException) as e:
+        await run(hooks(), "extractor", {"model": "extractor", "tools": [{}]})
+    assert e.value.detail["message"] == "extractor may not use tools"  # type: ignore[index]

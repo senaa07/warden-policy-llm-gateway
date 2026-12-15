@@ -139,11 +139,15 @@ class ClaudeMaxLLM(CustomLLM):
         **_: Any,
     ) -> ModelResponse:
         if not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
-            raise GatewayError(503, "CLAUDE_AUTH_MISSING", "CLAUDE_CODE_OAUTH_TOKEN not set")
+            raise GatewayError(
+                503, "CLAUDE_AUTH_MISSING", "CLAUDE_CODE_OAUTH_TOKEN not set", dispatched=False
+            )
         # defense in depth: re-check even if the route was not recognised by the pre-call hook
         meta = (_.get("litellm_params") or {}).get("metadata") or {}
         if (meta.get("max_conf") or "restricted") not in ("public", "internal"):
-            raise GatewayError(403, "CONFIDENTIAL_TO_CLOUD", "data may not be sent to Claude")
+            raise GatewayError(
+                403, "CONFIDENTIAL_TO_CLOUD", "data may not be sent to Claude", dispatched=False
+            )
         await self._usage_cap().check()
         model_id = model.removeprefix("claude-max/")
         tools: list[dict[str, Any]] = list(optional_params.get("tools") or [])

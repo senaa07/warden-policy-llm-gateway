@@ -28,7 +28,9 @@ class UsageCap:
         calls = await self.redis.zcard(CALLS_KEY)
         tokens = int(await self.redis.get(_tokens_key()) or 0)
         if calls >= self.max_calls or tokens >= self.max_tokens:
-            raise GatewayError(429, "BUDGET_EXCEEDED", "Claude Max usage cap reached")
+            raise GatewayError(
+                429, "BUDGET_EXCEEDED", "Claude Max usage cap reached", dispatched=False
+            )
 
     async def record(self, tokens: int) -> None:
         await self.redis.zadd(CALLS_KEY, {uuid.uuid4().hex: time.time()})

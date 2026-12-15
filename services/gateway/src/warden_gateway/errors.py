@@ -7,7 +7,11 @@ from litellm.llms.custom_llm import CustomLLMError
 
 
 class GatewayError(CustomLLMError):
-    def __init__(self, status: int, code: str, message: str | None = None) -> None:
+    def __init__(
+        self, status: int, code: str, message: str | None = None, dispatched: bool = True
+    ) -> None:
+        # dispatched=False: refused before the request could reach Claude (no audit/cap record)
+        self.dispatched = dispatched
         self.code = code
         text = message or code
         # code is embedded so it survives litellm's exception wrapping (see hooks.reshape)

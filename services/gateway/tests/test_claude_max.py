@@ -68,7 +68,7 @@ class FakeCap:
     async def check(self) -> None:
         self.checks += 1
         if self.exhausted:
-            raise GatewayError(429, "BUDGET_EXCEEDED")
+            raise GatewayError(429, "BUDGET_EXCEEDED", dispatched=False)
 
 
 async def call(
@@ -227,6 +227,10 @@ async def test_status_code_propagates_through_litellm(monkeypatch: pytest.Monkey
     with pytest.raises(Exception) as e:
         await litellm.acompletion(**kw)
     assert getattr(e.value, "status_code", None) == 503
+    from warden_gateway.hooks import find_gateway_error
+
+    ge = find_gateway_error(e.value)  # litellm keeps the original in the chain
+    assert ge is not None and ge.dispatched is False
     assert "CLAUDE_AUTH_MISSING" in str(e.value)
 
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "t")
@@ -236,3 +240,25 @@ async def test_status_code_propagates_through_litellm(monkeypatch: pytest.Monkey
         await litellm.acompletion(**kw, tools=TOOLS)
     assert getattr(e2.value, "status_code", None) == 502
     assert "CLAUDE_BAD_ENVELOPE" in str(e2.value)
+
+
+async def test_upstream_rate_limit_is_dispatched(monkeypatch: pytest.MonkeyPatch) -> None:
+    m = AssistantMessage(content=[TextBlock(text="limit")], model="m", error="rate_limit")
+    monkeypatch.setattr(claude_max, "query", Fake([m]))
+    with pytest.raises(GatewayError) as e:
+        await call()
+    assert e.value.dispatched is True
+
+
+async def test_predispatch_refusals_flagged(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(claude_max, "query", Fake())
+    with pytest.raises(GatewayError) as e:
+        await call(meta={})
+    assert e.value.dispatched is False
+    with pytest.raises(GatewayError) as e2:
+        await call(cap=FakeCap(exhausted=True))
+    assert e2.value.dispatched is False
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN")
+    with pytest.raises(GatewayError) as e3:
+        await call()
+    assert e3.value.dispatched is False

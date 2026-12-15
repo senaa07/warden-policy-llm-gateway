@@ -16,7 +16,6 @@ from .errors import GatewayError
 from .usage_cap import UsageCap
 
 _NO_TOOLS_KEYS = {"extractor", "embedder"}
-_NOT_DISPATCHED = {"CONFIDENTIAL_TO_CLOUD", "BUDGET_EXCEEDED", "CLAUDE_AUTH_MISSING"}
 _CLOUD_OK = {"public", "internal"}
 
 
@@ -38,26 +37,45 @@ def _ms(start: Any, end: Any) -> int:
 
 
 _CODE_RE = re.compile(r"\b([A-Z][A-Z_]{3,}[A-Z]): ")
-
-
-def reshape(exc: BaseException) -> HTTPException | None:
-    """Turn a (possibly litellm-wrapped) GatewayError into {"code","message"} with its status."""
-    if isinstance(exc, HTTPException):
-        return None
-    if isinstance(exc, GatewayError):
-        return HTTPException(exc.status, {"code": exc.code, "message": exc.detail})
-    status = getattr(exc, "status_code", None)
-    m = _CODE_RE.search(str(exc))
-    if isinstance(status, int) and m and m.group(1) in _KNOWN_CODES:
-        text = str(exc).split(f"{m.group(1)}: ", 1)[1]
-        return HTTPException(status, {"code": m.group(1), "message": text})
-    return None
-
-
 _KNOWN_CODES = {
     "CLAUDE_TOOL_USE_FORBIDDEN", "CLAUDE_AUTH_MISSING", "CLAUDE_UPSTREAM_ERROR",
-    "CLAUDE_BAD_ENVELOPE", "BUDGET_EXCEEDED", "CONFIDENTIAL_TO_CLOUD", "TOOLS_NOT_ALLOWED",
+    "CLAUDE_BAD_ENVELOPE", "BUDGET_EXCEEDED", "CONFIDENTIAL_TO_CLOUD",
 }  # fmt: skip
+
+
+def _chain(exc: BaseException | None) -> list[BaseException]:
+    out: list[BaseException] = []
+    while exc is not None and exc not in out:
+        out.append(exc)
+        exc = exc.__cause__ or exc.__context__
+    return out
+
+
+def find_gateway_error(exc: BaseException | None) -> GatewayError | None:
+    return next((e for e in _chain(exc) if isinstance(e, GatewayError)), None)
+
+
+def reshape(exc: BaseException, claude: bool = False) -> HTTPException | None:
+    """Turn a (possibly litellm-wrapped) error into {"code","message"} with its status.
+
+    Codes are only taken from a GatewayError in the chain, or (Claude routes only) from the
+    "CODE: text" prefix; any other error with a status keeps it under a generic code.
+    """
+    if isinstance(exc, HTTPException):
+        return None
+    ge = find_gateway_error(exc)
+    if ge is not None:
+        return HTTPException(ge.status, {"code": ge.code, "message": ge.detail})
+    status = getattr(exc, "status_code", None)
+    if not isinstance(status, int):
+        return None
+    text = str(exc)
+    m = _CODE_RE.search(text)
+    if claude and m and m.group(1) in _KNOWN_CODES:
+        return HTTPException(
+            status, {"code": m.group(1), "message": text.split(f"{m.group(1)}: ", 1)[1]}
+        )
+    return HTTPException(status, {"code": "UPSTREAM_ERROR", "message": text})
 
 
 class WardenHooks(CustomLogger):
@@ -89,7 +107,7 @@ class WardenHooks(CustomLogger):
         try:
             await self._enforce(user_api_key_dict, data)
         except GatewayError as e:
-            raise HTTPException(e.status, {"code": e.code, "message": e.message}) from e
+            raise HTTPException(e.status, {"code": e.code, "message": e.detail}) from e
         return data
 
     async def _enforce(self, key: Any, data: dict[str, Any]) -> None:
@@ -112,7 +130,7 @@ class WardenHooks(CustomLogger):
         user_api_key_dict: Any,
         traceback_str: str | None = None,
     ) -> HTTPException | None:
-        return reshape(original_exception)
+        return reshape(original_exception, is_claude_route(request_data.get("model")))
 
     async def _log(
         self, kwargs: dict[str, Any], resp: Any, start: Any, end: Any, failed: bool = False
@@ -122,8 +140,8 @@ class WardenHooks(CustomLogger):
             # pre-call-hook rejections (HTTPException) never reached a provider: don't count them
             if isinstance(exc, HTTPException):
                 return
-            shaped = reshape(exc) if exc is not None else None
-            if shaped is not None and shaped.detail["code"] in _NOT_DISPATCHED:  # type: ignore[index]
+            ge = find_gateway_error(exc)
+            if ge is not None and not ge.dispatched:
                 return
         meta = (kwargs.get("litellm_params") or {}).get("metadata") or {}
         model = str(kwargs.get("model") or "")
