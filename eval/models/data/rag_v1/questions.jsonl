@@ -1,0 +1,40 @@
+{"gold_doc_id": "doc-01", "q": "What is the owner for VPN access at Acme Corp?"}
+{"gold_doc_id": "doc-02", "q": "What is the deadline for expense reports at Acme Corp?"}
+{"gold_doc_id": "doc-03", "q": "What is the review cadence for laptop refresh at Acme Corp?"}
+{"gold_doc_id": "doc-04", "q": "What is the escalation contact for badge replacement at Acme Corp?"}
+{"gold_doc_id": "doc-05", "q": "What is the approval limit for on-call rotation at Acme Corp?"}
+{"gold_doc_id": "doc-06", "q": "What is the owner for vendor onboarding at Acme Corp?"}
+{"gold_doc_id": "doc-07", "q": "What is the deadline for data retention at Acme Corp?"}
+{"gold_doc_id": "doc-08", "q": "What is the review cadence for password rotation at Acme Corp?"}
+{"gold_doc_id": "doc-09", "q": "What is the escalation contact for parking permits at Acme Corp?"}
+{"gold_doc_id": "doc-10", "q": "What is the approval limit for travel booking at Acme Corp?"}
+{"gold_doc_id": "doc-11", "q": "What is the owner for remote work stipend at Acme Corp?"}
+{"gold_doc_id": "doc-12", "q": "What is the deadline for incident review at Acme Corp?"}
+{"gold_doc_id": "doc-13", "q": "What is the review cadence for code freeze at Acme Corp?"}
+{"gold_doc_id": "doc-14", "q": "What is the escalation contact for backup restore at Acme Corp?"}
+{"gold_doc_id": "doc-15", "q": "What is the approval limit for guest wifi at Acme Corp?"}
+{"gold_doc_id": "doc-16", "q": "What is the owner for conference room booking at Acme Corp?"}
+{"gold_doc_id": "doc-17", "q": "What is the deadline for software licensing at Acme Corp?"}
+{"gold_doc_id": "doc-18", "q": "What is the review cadence for purchase approval at Acme Corp?"}
+{"gold_doc_id": "doc-19", "q": "What is the escalation contact for customer refunds at Acme Corp?"}
+{"gold_doc_id": "doc-20", "q": "What is the approval limit for holiday schedule at Acme Corp?"}
+{"gold_doc_id": "doc-21", "q": "What is the owner for security training at Acme Corp?"}
+{"gold_doc_id": "doc-22", "q": "What is the deadline for printer supplies at Acme Corp?"}
+{"gold_doc_id": "doc-23", "q": "What is the review cadence for mobile device policy at Acme Corp?"}
+{"gold_doc_id": "doc-24", "q": "What is the escalation contact for release checklist at Acme Corp?"}
+{"gold_doc_id": "doc-25", "q": "What is the approval limit for audit preparation at Acme Corp?"}
+{"gold_doc_id": "doc-26", "q": "What is the owner for office access hours at Acme Corp?"}
+{"gold_doc_id": "doc-27", "q": "What is the deadline for disaster recovery drill at Acme Corp?"}
+{"gold_doc_id": "doc-28", "q": "What is the review cadence for API key rotation at Acme Corp?"}
+{"gold_doc_id": "doc-29", "q": "What is the escalation contact for new hire equipment at Acme Corp?"}
+{"gold_doc_id": "doc-30", "q": "What is the approval limit for invoice dispute handling at Acme Corp?"}
+{"gold_doc_id": "doc-11", "q": "Where must exceptions to the remote work stipend policy be logged?"}
+{"gold_doc_id": "doc-21", "q": "Where must exceptions to the security training policy be logged?"}
+{"gold_doc_id": "doc-08", "q": "Where must exceptions to the password rotation policy be logged?"}
+{"gold_doc_id": "doc-20", "q": "Where must exceptions to the holiday schedule policy be logged?"}
+{"gold_doc_id": "doc-26", "q": "Where must exceptions to the office access hours policy be logged?"}
+{"gold_doc_id": "doc-25", "q": "Where must exceptions to the audit preparation policy be logged?"}
+{"gold_doc_id": "doc-07", "q": "Where must exceptions to the data retention policy be logged?"}
+{"gold_doc_id": "doc-28", "q": "Where must exceptions to the API key rotation policy be logged?"}
+{"gold_doc_id": "doc-13", "q": "Where must exceptions to the code freeze policy be logged?"}
+{"gold_doc_id": "doc-23", "q": "Where must exceptions to the mobile device policy policy be logged?"}

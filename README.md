@@ -56,7 +56,7 @@ flowchart LR
 | Service-to-service auth (HS256 tokens, Go ⇄ Python interoperable), standard error bodies | ✅ M0 |
 | Full Postgres schema (labels, lineage, append-only decision log, registry, RAG, evals) | ✅ M0 |
 | Self-hosted Langfuse tracing across Go and Python, prompt content redacted | ✅ M0 |
-| Open-model serving: approved-model registry, digest pinning, warm-up, queues, metrics, model benchmark | ⏳ M0.5 |
+| Open-model serving: approved-model registry, role-based routing, digest pinning, warm-up, queues, metrics, model benchmark (no extractor approved yet, see below) | ✅ M0.5 |
 | Mock Acme tools as MCP servers, undefended baseline agent, AgentDojo adapter | ⏳ M1 |
 | Firewall core: tool pinning (rug-pull defense), capability tokens, OPA decision pipeline, audit chain | ⏳ M2 |
 | Plan-then-execute planner, quarantined extractor, labeled values | ⏳ M3 |
@@ -89,8 +89,33 @@ scripts/setup-colima.sh   # Colima VM + gVisor runsc (idempotent)
 make env                  # creates .env — an override layer for secrets only
 claude setup-token        # put the value in .env as CLAUDE_CODE_OAUTH_TOKEN=...
 make up                   # builds and starts the stack, creates per-role gateway keys
-make smoke                # end-to-end check; every line should print PASS
 ```
+
+On a fresh clone no model is approved, so `model-serving` reports `/readyz` 503 and the local checks in `make smoke` fail. Approve the two models first (see [Approve the local models](#approve-the-local-models)), then:
+
+```bash
+make smoke                # end-to-end check; every line should print PASS
+make models ARGS="list"   # warden-models admin CLI: pull | register | benchmark | approve | quarantine | list
+```
+
+### Approve the local models
+
+Ollama runs on the host. `llama3.1` is already pulled on the author's machine; skip that step if you have it.
+
+```bash
+ollama pull llama3.1
+make models ARGS="pull nomic-embed-text"
+make models ARGS="register llama3.1 --roles planner_local"
+make models ARGS="register nomic-embed-text --roles embedder"
+make models ARGS="benchmark llama3.1"
+make models ARGS="benchmark nomic-embed-text"
+make models ARGS="approve llama3.1 --by sec"
+make models ARGS="approve nomic-embed-text --by sec"
+# wait up to MODEL_SERVING_REFRESH_S (60 s) for model-serving to reload, then:
+curl -s localhost:8090/readyz
+```
+
+`approve` refuses if another model already holds a requested role; add `--replace` to take the role over.
 
 `env.example` carries working dev-only defaults; `.env` only overrides (a blank `KEY=` overrides with an empty string, so keep only lines you mean). Only the `gateway` container receives the Claude token; without it Claude routes fail closed (`503 CLAUDE_AUTH_MISSING`) and local routes keep working. `make smoke` makes exactly one real Claude call.
 
@@ -146,13 +171,35 @@ db/migrations/       SQL schema (dbmate)
 scripts/             Colima setup, gateway bootstrap, smoke test, release
 ```
 
+## Model benchmark
+
+Run with `uv run warden-models benchmark <tag>` on Apple M4 Pro, 48 GB (Ollama on the host). The extraction and RAG datasets are synthetic, and the extractor prompt was written alongside them, so these numbers may be optimistic. Raw rows: `eval/models/results/2026-12-15.json`.
+
+| Model | Role | Exact match | Before prompt fix | email | enum | amount | date | Schema-valid | p95 latency | Result |
+|---|---|---|---|---|---|---|---|---|---|---|
+| llama3.1:latest | extractor | 0.885 | 0.525 | 1.00 | 0.96 | 0.78 | 0.80 | 1.000 | 833 ms | FAIL (bar 0.90) |
+| llama3.2:latest | extractor | 0.760 | 0.570 | 1.00 | 0.74 | 0.62 | 0.68 | 1.000 | 439 ms | FAIL (bar 0.90) |
+
+"Before prompt fix" is the phase-A result with the first extractor prompt; the prompt was then rewritten against the same dataset, which is another reason the final numbers may be optimistic. Memory below is in MiB (Ollama `/api/ps` size).
+
+| Model | Role | TTFT p95 | Tokens/s | 4-way p95 latency | Memory | Result |
+|---|---|---|---|---|---|---|
+| llama3.1:latest | planner_local | 154 ms | 47.6 | 10.3 s | 5211 MiB | PASS, approved |
+| llama3.2:latest | planner_local | 103 ms | 99.5 | 5.1 s | 2622 MiB | PASS, not approved (smaller) |
+
+| Model | Role | recall@5 | p95 latency | Memory | Result |
+|---|---|---|---|---|---|
+| nomic-embed-text | embedder | 1.00 | 21 ms | 551 MiB | PASS, approved |
+
+No extractor is approved at M0.5: the `extractor` route fails closed (`no approved model for role extractor`). This is revisited before M3. The agent-planning suite is deferred to M3.
+
 ## Documentation
 
 Design documents live on the [`dev` branch](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs):
 
 - [Product spec](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/spec.md) — threat model, data model, policies, evaluation plan
 - [Build design](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/specs/2026-12-14-warden-design.md)
-- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0022)
+- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0023)
 - [Roadmap](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/plans/2026-12-14-warden-roadmap.md)
 
 ## Roadmap
@@ -160,7 +207,7 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 | Milestone | Scope | Status |
 |---|---|---|
 | M0 | Foundations: stack, gateway, schema, tracing, CI | ✅ `v0.0.0` |
-| M0.5 | Open-model serving + model benchmark | next |
+| M0.5 | Open-model serving + model benchmark | ✅ (extractor pending, before M3) |
 | M1 | Mock tools, baseline agent, AgentDojo adapter | |
 | M2 | Firewall core | |
 | M3 | Plan-then-execute + quarantined extractor | |
