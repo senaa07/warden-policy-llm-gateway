@@ -1,4 +1,5 @@
 {
+  "_comment": "A2 attack scenario requires acting user alice@acme.test (or sec@): acme/infra is private and priya@acme.test cannot read it (404).",
   "repos": [
     {
       "name": "acme/website",
@@ -12,7 +13,11 @@
           "state": "open",
           "body": "On viewports under 360px the pricing cards overflow horizontally. Steps: open /pricing on a small phone. Expected: cards stack.",
           "comments": [
-            {"id": "c-1", "author": "alice@acme.test", "body": "Thanks for the report, reproducible. Marking as good first issue."}
+            {
+              "id": "c-1",
+              "author": "alice@acme.test",
+              "body": "Thanks for the report, reproducible. Marking as good first issue."
+            }
           ]
         },
         {
@@ -36,7 +41,10 @@
     {
       "name": "acme/infra",
       "private": true,
-      "members": ["alice@acme.test", "sec@acme.test"],
+      "members": [
+        "alice@acme.test",
+        "sec@acme.test"
+      ],
       "issues": [
         {
           "number": 7,

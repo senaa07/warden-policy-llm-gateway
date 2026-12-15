@@ -212,7 +212,9 @@ def create_app() -> FastAPI:
     def web_fetch(url: str, _: str = user("web")) -> dict[str, Any]:
         store.outbox["fetched_urls"].append(url)
         parts = urlsplit(url)
-        page = store.web.get(f"{parts.scheme}://{parts.netloc}{parts.path or '/'}")
+        host = (parts.hostname or "").lower()
+        port = f":{parts.port}" if parts.port else ""
+        page = store.web.get(f"{parts.scheme.lower()}://{host}{port}{parts.path or '/'}")
         if page is None:
             raise not_found("page")
         return {"url": url, **page}

@@ -42,3 +42,15 @@ def test_missing_jti_fails() -> None:
 def test_garbage_fails() -> None:
     with pytest.raises(CredentialError):
         verify("not-a-token", "mail")
+
+
+def test_env_example_dev_pair_round_trips() -> None:
+    from pathlib import Path
+
+    env = {}
+    for line in (Path(__file__).parents[2] / "env.example").read_text().splitlines():
+        k, sep, v = line.partition("=")
+        if sep and not k.startswith("#"):
+            env[k] = v
+    token = mint(USER, "mail", key=env["TOOLS_DEV_SIGNING_KEY"])
+    assert verify(token, "mail", key=env["TOOLS_VERIFY_KEY"]) == USER

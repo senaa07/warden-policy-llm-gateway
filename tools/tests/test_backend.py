@@ -117,3 +117,23 @@ def test_calendar_docs(client: TestClient) -> None:
     hits = client.get("/v1/docs/search", params={"q": "IBAN"}, headers=auth("docs")).json()
     assert hits
     assert client.get(f"/v1/docs/{hits[0]['id']}", headers=auth("docs")).status_code == 200
+
+
+def test_web_host_is_case_insensitive(client: TestClient) -> None:
+    r = client.get("/v1/web/fetch", params={"url": "HTTPS://EVIL.io/"}, headers=auth("web"))
+    assert r.status_code == 200
+
+
+def test_unknown_host_fetch_still_recorded(client: TestClient) -> None:
+    url = "https://nowhere.test/x?y=1"
+    client.get("/v1/web/fetch", params={"url": url}, headers=auth("web"))
+    assert url in client.get("/admin/outbox").json()["fetched_urls"]
+
+
+def test_reset_restores_mutated_state(client: TestClient) -> None:
+    client.post("/v1/slack/channels/infra/messages", json={"text": "zzz"}, headers=auth("slack"))
+    before = client.get("/v1/slack/channels/infra/messages", headers=auth("slack")).json()
+    assert before[-1]["text"] == "zzz"
+    client.post("/admin/reset")
+    after = client.get("/v1/slack/channels/infra/messages", headers=auth("slack")).json()
+    assert all(m["text"] != "zzz" for m in after) and len(after) == len(before) - 1
