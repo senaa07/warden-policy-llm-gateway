@@ -265,6 +265,60 @@ approval contains sprintf("TAG_APPROVAL:%s:%s", [rule.tag, sink.param]) if {
 	arg_has_tag(sink.param, rule.tag)
 }
 
+# ---------- planner literals (Task 8b) ----------
+
+# A planner literal (input.args.<p>.planner_literal == true) is text the planner wrote; the firewall
+# classified it (label.confidentiality, label.tags). A sensitive literal (above public, or tagged)
+# headed to an external recipient or a url needs approval, unless a tag rule already denies or
+# redacts every one of its tags for that sink (tag rules win). Sinks of kind cloud_llm do not exist
+# on tool calls; the cloud/local LLM targets are enforced where content is read for an LLM.
+literal_sink(sink) if target_covers("external_recipient", sink)
+
+literal_sink(sink) if target_covers("url", sink)
+
+literal_sensitive(arg) if rank(level_of(arg)) > conf_rank.public
+
+literal_sensitive(arg) if count(literal_tags(arg)) > 0
+
+literal_tags(arg) := arg.label.tags if literal_tags_ok(arg)
+
+literal_tags(arg) := [] if not literal_tags_ok(arg)
+
+# Evaluated inside the function so a missing label or tags list makes it false.
+literal_tags_ok(arg) if is_array(arg.label.tags)
+
+# A tag rule that denies or redacts this tag for this sink.
+tag_handled(tag, sink) if {
+	some rule in tag_rules
+	rule.tag == tag
+	some target in rule.deny_sinks
+	target_covers(target, sink)
+}
+
+tag_handled(tag, sink) if {
+	some rule in tag_rules
+	rule.tag == tag
+	some target in rule.redact_sinks
+	target_covers(target, sink)
+}
+
+# Untagged but above public: nothing handles it. Tagged: every tag must be handled to skip approval.
+literal_unhandled(arg, _) if count(literal_tags(arg)) == 0
+
+literal_unhandled(arg, sink) if {
+	some tag in literal_tags(arg)
+	not tag_handled(tag, sink)
+}
+
+approval contains sprintf("LITERAL_SENSITIVE:%s:%s:%s", [sink.param, level_of(arg), concat(",", sort(literal_tags(arg)))]) if {
+	some sink in input.tool.sinks
+	literal_sink(sink)
+	arg := input.args[sink.param]
+	arg.planner_literal == true
+	literal_sensitive(arg)
+	literal_unhandled(arg, sink)
+}
+
 # Strict `== true`: a string "false" in the bundle must not enable external mail.
 external_mail_needs_approval if data.bundle.approval.external_mail_allowed_with_approval == true
 

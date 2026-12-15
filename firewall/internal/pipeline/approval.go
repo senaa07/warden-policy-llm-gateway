@@ -58,16 +58,16 @@ func (p *Pipeline) stageApproval(ctx context.Context, c *Call) *Deny {
 	return nil
 }
 
-// literalPreviewAllowed is the Task 8b hook: planner literals are the user's own text and are
-// shown to the approver today. When literals get a classified label (8b), return false for any
-// literal above public so it is treated like a stored value (withheld unless the viewing
-// approver is a reader).
-func literalPreviewAllowed(*argInfo) bool { return true }
+// literalPreviewAllowed says whether a planner literal's text may be stored in the approval row: only
+// when the classifier labelled it public and untagged. Anything else is kept sealed in the call's
+// args_refs and shown to an approver at read time, if the approver is a reader of the literal's
+// label (task 8b).
+func literalPreviewAllowed(a *argInfo) bool { return !a.sensitiveLiteral() }
 
 // provenanceFor builds shown_provenance: for every argument the value id, effective label,
 // producer (`<tool>#<call_id>` / user_query / planner_literal) and a typed placeholder. Content
-// is stored only when it may be (a public value, or a planner literal via the hook above); a
-// value above public is never copied into this row. The approvals service reveals such content
+// is stored only when it may be (a public value, or a public planner literal via the hook above); a
+// value or literal above public is never copied into this row. The approvals service reveals such content
 // at read time, and only to an approver who is a reader of the value's label.
 func (c *Call) provenanceFor(reasons []string) ([]byte, error) {
 	args := make(map[string]any, len(c.Args))
@@ -83,7 +83,12 @@ func (c *Call) provenanceFor(reasons []string) ([]byte, error) {
 		}
 		showable := a.Label.Confidentiality == values.ConfPublic
 		if a.Literal {
+			e["classification"] = map[string]any{"source": a.Source, "reason": a.Reason}
 			showable = literalPreviewAllowed(a)
+			if !showable {
+				// the sealed text lives in tool_calls.args_refs; the service reveals it per viewer
+				e["literal_sealed"] = true
+			}
 		}
 		if showable {
 			prev, err := preview(a.JSON)

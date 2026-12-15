@@ -15,11 +15,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/senaa07/warden/firewall/internal/capability"
+	"github.com/senaa07/warden/firewall/internal/literals"
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
 	"github.com/senaa07/warden/firewall/internal/policy"
 	"github.com/senaa07/warden/firewall/internal/registry"
@@ -88,6 +90,7 @@ type env struct {
 	anns   map[string]*registry.ServerAnnotation
 	reg    *registry.Registry
 	onSend func(context.Context, *mcp.CallToolRequest, sendIn) (*mcp.CallToolResult, any, error)
+	lit    *litGateway
 }
 
 type syncBuf struct {
@@ -274,6 +277,9 @@ func newEnv(t testing.TB, o envOpts) *env {
 		},
 		CloseRun: mgr.CloseRun, Log: slog.New(slog.NewTextHandler(e.log, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	}
+	// CI never calls Ollama or Claude: the classifier talks to a scripted gateway that says public.
+	e.lit = newLitGateway(t)
+	e.pipe.Literals = literals.New(literals.Config{URL: e.lit.srv.URL, Key: "sk-test", Timeout: 2 * time.Second})
 	if !o.noExecSet {
 		e.pipe.Exec = e.exec
 	}

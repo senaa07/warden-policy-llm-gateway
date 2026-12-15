@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/senaa07/warden/firewall/internal/capability"
+	"github.com/senaa07/warden/firewall/internal/literals"
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
 	"github.com/senaa07/warden/firewall/internal/policy"
 	"github.com/senaa07/warden/firewall/internal/registry"
@@ -59,10 +60,15 @@ type Pipeline struct {
 	Metrics *telemetry.Metrics
 	Tracer  trace.Tracer
 
-	schemas sync.Map // definition id -> *jsonschema.Resolved
-	sinks   sync.Map // definition id -> []sinkSpec
-	engOnce sync.Once
-	engines *engineCache
+	// Literals classifies planner literals (rules + local model). Nil means unconfigured: every
+	// literal is labelled internal + unclassified (fail closed).
+	Literals *literals.Classifier
+
+	litBundles sync.Map // bundle sha -> literals.Bundle
+	schemas    sync.Map // definition id -> *jsonschema.Resolved
+	sinks      sync.Map // definition id -> []sinkSpec
+	engOnce    sync.Once
+	engines    *engineCache
 	// beforeAudit is a test hook run just before the write-ahead transaction.
 	beforeAudit func()
 }

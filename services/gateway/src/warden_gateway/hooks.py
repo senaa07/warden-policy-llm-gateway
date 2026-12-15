@@ -1,4 +1,4 @@
-"""LiteLLM policy hooks: no tools for extractor/embedder, confidential data never to Claude,
+"""LiteLLM policy hooks: no tools for extractor/embedder/classifier, confidential data never to Claude,
 Claude usage cap, and `llm_calls` accounting. Fail closed."""
 
 import os
@@ -15,7 +15,7 @@ from . import llm_calls
 from .errors import GatewayError
 from .usage_cap import UsageCap
 
-_NO_TOOLS_KEYS = {"extractor", "embedder"}
+_NO_TOOLS_KEYS = {"extractor", "embedder", "classifier"}
 _CLOUD_OK = {"public", "internal"}
 
 

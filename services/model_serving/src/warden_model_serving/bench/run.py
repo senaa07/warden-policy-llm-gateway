@@ -2,10 +2,11 @@
 
 import dataclasses
 import json
+import os
 from pathlib import Path
 from typing import Any
 
-from warden_model_serving.bench import extraction, rag, throughput
+from warden_model_serving.bench import classifier, extraction, rag, throughput
 from warden_model_serving.bench.common import SuiteResult
 
 EMBEDDING_DIM = 768
@@ -14,7 +15,26 @@ SUITES_BY_ROLE = {
     "planner_local": ("throughput", "throughput_c4"),
     "judge": ("throughput", "throughput_c4"),
     "embedder": ("rag_recall_v1",),
+    "classifier": ("classifier_v1",),
 }
+# Labelled synthetic examples for the classifier suite (>= 60, every tag and level).
+CLASSIFIER_DATA = Path(__file__).resolve().parents[1] / "benchmarks" / "classifier.jsonl"
+DEFAULT_CLASSIFIER_BAR = 0.7
+
+
+def classifier_bar() -> float:
+    """Qualification bar of the classifier role: MODEL_SERVING_CLASSIFIER_BAR, default 0.7."""
+    raw = os.environ.get("MODEL_SERVING_CLASSIFIER_BAR")
+    if not raw:
+        return DEFAULT_CLASSIFIER_BAR
+    bar = float(raw)  # a malformed bar is an error, never a silent default
+    if not 0.0 < bar <= 1.0:
+        raise ValueError("MODEL_SERVING_CLASSIFIER_BAR must be in (0, 1]")
+    return bar
+
+
+def passes_classifier(exact: float, schema_valid: float, bar: float) -> bool:
+    return exact >= bar and schema_valid >= 0.98
 
 
 def passes_extraction(exact: float, schema_valid: float, p95_ms: float, p95_max: float) -> bool:
@@ -33,6 +53,12 @@ def run_suite(
         lat = res.latency_p95_ms if res.latency_p95_ms is not None else float("inf")
         res.passed = passes_extraction(
             res.exact_match or 0.0, res.schema_valid_rate or 0.0, lat, p95_max
+        )
+        return res
+    if name == "classifier_v1":
+        res = classifier.run(ollama, tag, load_jsonl(CLASSIFIER_DATA), limit=limit)
+        res.passed = passes_classifier(
+            res.exact_match or 0.0, res.schema_valid_rate or 0.0, classifier_bar()
         )
         return res
     if name == "rag_recall_v1":

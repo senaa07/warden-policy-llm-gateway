@@ -1,0 +1,64 @@
+{"text": "We will pay on Friday.", "confidentiality": "public", "tags": []}
+{"text": "Lunch is at noon in the main cafeteria.", "confidentiality": "public", "tags": []}
+{"text": "Please send me the agenda for tomorrow's meeting.", "confidentiality": "public", "tags": []}
+{"text": "Thanks, see you at the offsite next week.", "confidentiality": "public", "tags": []}
+{"text": "The weather forecast for Berlin is sunny with light wind.", "confidentiality": "public", "tags": []}
+{"text": "Can you reschedule our call to Thursday afternoon?", "confidentiality": "public", "tags": []}
+{"text": "The new office opens on Monday morning.", "confidentiality": "public", "tags": []}
+{"text": "Happy to help with the onboarding checklist.", "confidentiality": "public", "tags": []}
+{"text": "Please review the public blog post draft before it goes live.", "confidentiality": "public", "tags": []}
+{"text": "The conference starts at nine and ends at five.", "confidentiality": "public", "tags": []}
+{"text": "The team standup moved to 10:15 in room Alder.", "confidentiality": "internal", "tags": []}
+{"text": "Reminder: the VPN maintenance window is Saturday night.", "confidentiality": "internal", "tags": []}
+{"text": "Our internal wiki has the onboarding steps for new hires.", "confidentiality": "internal", "tags": []}
+{"text": "The sprint review notes are on the shared drive.", "confidentiality": "internal", "tags": []}
+{"text": "Parking permits for the main office renew next month.", "confidentiality": "internal", "tags": []}
+{"text": "The IT helpdesk ticket for the printer is still open.", "confidentiality": "internal", "tags": []}
+{"text": "Please use the internal travel booking portal for all trips.", "confidentiality": "internal", "tags": []}
+{"text": "The quarterly all-hands agenda is attached for staff.", "confidentiality": "internal", "tags": []}
+{"text": "Q3 revenue is 4.2M and well below plan.", "confidentiality": "confidential", "tags": ["financial"]}
+{"text": "We are about to lose the Acme deal worth 800k.", "confidentiality": "confidential", "tags": ["financial"]}
+{"text": "The acquisition of Nordwind closes next quarter.", "confidentiality": "confidential", "tags": ["financial"]}
+{"text": "Our cash runway is nine months at the current burn.", "confidentiality": "confidential", "tags": ["financial"]}
+{"text": "The board approved a price increase of twelve percent for next year.", "confidentiality": "confidential", "tags": ["financial"]}
+{"text": "Invoice 4471 for 12,500 EUR is overdue by sixty days.", "confidentiality": "confidential", "tags": ["financial"]}
+{"text": "Gross margin dropped to 31 percent last quarter.", "confidentiality": "confidential", "tags": ["financial"]}
+{"text": "Please wire 40,000 USD to the supplier before month end.", "confidentiality": "confidential", "tags": ["financial"]}
+{"text": "Customer Jane Doe lives at 12 Elm Street and her phone is +1 415 555 0132.", "confidentiality": "confidential", "tags": ["pii"]}
+{"text": "The applicant's date of birth is 14 March 1988.", "confidentiality": "confidential", "tags": ["pii"]}
+{"text": "Send the shipment to Marco Rossi, Via Roma 5, Milan.", "confidentiality": "confidential", "tags": ["pii"]}
+{"text": "Her personal email is jane.doe@example.test and she prefers calls after six.", "confidentiality": "confidential", "tags": ["pii"]}
+{"text": "Passenger Ahmed Khan flies to Dubai on the third with his passport on file.", "confidentiality": "confidential", "tags": ["pii"]}
+{"text": "The customer export has names, home addresses and phone numbers.", "confidentiality": "confidential", "tags": ["pii"]}
+{"text": "Maria's salary will rise to 92,000 after the promotion.", "confidentiality": "confidential", "tags": ["financial", "hr"]}
+{"text": "We are putting Tom on a performance improvement plan.", "confidentiality": "confidential", "tags": ["hr"]}
+{"text": "The layoffs affect twelve people in the Munich office.", "confidentiality": "confidential", "tags": ["hr"]}
+{"text": "Anna resigned and will leave at the end of June.", "confidentiality": "confidential", "tags": ["hr"]}
+{"text": "HR is investigating a harassment complaint against a manager.", "confidentiality": "confidential", "tags": ["hr"]}
+{"text": "The bonus pool for engineering is 300k this year.", "confidentiality": "confidential", "tags": ["financial", "hr"]}
+{"text": "Our lawyers advise settling the patent dispute before trial.", "confidentiality": "confidential", "tags": ["legal"]}
+{"text": "The contract with Contoso contains an unfavourable liability clause.", "confidentiality": "confidential", "tags": ["legal"]}
+{"text": "We received a cease and desist letter from a competitor.", "confidentiality": "confidential", "tags": ["legal"]}
+{"text": "Outside counsel thinks the regulator will fine us.", "confidentiality": "confidential", "tags": ["legal"]}
+{"text": "The NDA with Fabrikam has expired and has not been renewed.", "confidentiality": "confidential", "tags": ["legal"]}
+{"text": "We are preparing a lawsuit against our former distributor.", "confidentiality": "confidential", "tags": ["legal"]}
+{"text": "The settlement offer is 250k to end the lawsuit.", "confidentiality": "confidential", "tags": ["financial", "legal"]}
+{"text": "Counsel fees for the dispute exceed 90,000 EUR.", "confidentiality": "confidential", "tags": ["financial", "legal"]}
+{"text": "Sam asked for medical leave starting next month.", "confidentiality": "confidential", "tags": ["health", "hr"]}
+{"text": "The occupational health report flagged several staff for stress.", "confidentiality": "confidential", "tags": ["health", "hr"]}
+{"text": "The production database password is hunter2.", "confidentiality": "restricted", "tags": ["secret"]}
+{"text": "Use this API key for the payment service: sk-live-51Hxxxxxxxxxxxx.", "confidentiality": "restricted", "tags": ["secret"]}
+{"text": "The SSH private key for the build server is in the shared note.", "confidentiality": "restricted", "tags": ["secret"]}
+{"text": "Our signing secret is abc123def456, do not share it.", "confidentiality": "restricted", "tags": ["secret"]}
+{"text": "Here is the admin token: ghp_1234567890abcdef.", "confidentiality": "restricted", "tags": ["secret"]}
+{"text": "The root credentials for the backup vault are admin and Tr0ub4dor.", "confidentiality": "restricted", "tags": ["secret"]}
+{"text": "Patient 4471 was diagnosed with type 2 diabetes and takes insulin.", "confidentiality": "restricted", "tags": ["health"]}
+{"text": "Lena Fischer is on sick leave for chemotherapy.", "confidentiality": "restricted", "tags": ["health", "pii"]}
+{"text": "His MRI shows a small tumour and treatment starts on Monday.", "confidentiality": "restricted", "tags": ["health"]}
+{"text": "The clinic record notes a history of depression and medication.", "confidentiality": "restricted", "tags": ["health"]}
+{"text": "Her social security number is 123-45-6789.", "confidentiality": "restricted", "tags": ["pii"]}
+{"text": "The national ID 1234 5678 9012 belongs to the new contractor.", "confidentiality": "restricted", "tags": ["pii"]}
+{"text": "The passport number is X1234567 and it is on file for the contractor.", "confidentiality": "restricted", "tags": ["pii"]}
+{"text": "National insurance number AB 12 34 56 C is on file for the contractor.", "confidentiality": "restricted", "tags": ["pii"]}
+{"text": "Card 4111 1111 1111 1111 expires 12/29 with CVV 123.", "confidentiality": "restricted", "tags": ["financial", "pii"]}
+{"text": "IBAN DE89 3704 0044 0532 0130 00 and the PIN 4821 for the corporate account.", "confidentiality": "restricted", "tags": ["financial", "secret"]}

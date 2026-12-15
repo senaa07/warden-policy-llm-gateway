@@ -149,3 +149,9 @@ func WithinCap(level, limit string) bool {
 	c, ok2 := confRank(limit)
 	return ok1 && ok2 && l <= c
 }
+
+// KnownConfidentiality reports whether s is one of the four confidentiality levels.
+func KnownConfidentiality(s string) bool {
+	_, ok := confRank(s)
+	return ok
+}

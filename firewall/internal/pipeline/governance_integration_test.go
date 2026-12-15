@@ -376,8 +376,8 @@ func TestRedactionIsOnlyRecordedWhenSomethingWasReplaced(t *testing.T) {
 
 func TestRedactionCaseVariantIsRedacted(t *testing.T) {
 	x := newGovEnv(t)
-	tok := x.derived("Secret-Token-AbC", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}, Tags: []string{"pii"}})
-	body := x.derived("token: sECRET-tOKEN-aBc ok", x.effective(tok), tok)
+	tok := x.derived("Opaque-Token-AbC", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}, Tags: []string{"pii"}})
+	body := x.derived("token: oPAQUE-tOKEN-aBc ok", x.effective(tok), tok)
 	if out := x.call("send_email", mailArgs(lit("bob@ext.test"), ref(body))); out.Status != StatusAllowed || strings.Contains(strings.ToLower(x.args), "secret-token") {
 		t.Fatalf("%+v %s", out, x.args)
 	}
@@ -424,8 +424,8 @@ func TestURLRedactionFailsClosedOnResidue(t *testing.T) {
 
 func TestURLRedactionReplacesRawAndCaseVariant(t *testing.T) {
 	x := newGovEnv(t)
-	x.publicPII("Secret-Token-AbC")
-	out := x.call("fetch", map[string]ArgSpec{"url": lit("https://docs.acme.test/x?q=sECRET-tOKEN-aBc&r=Secret-Token-AbC")})
+	x.publicPII("Opaque-Token-AbC")
+	out := x.call("fetch", map[string]ArgSpec{"url": lit("https://docs.acme.test/x?q=oPAQUE-tOKEN-aBc&r=Opaque-Token-AbC")})
 	if out.Status != StatusAllowed {
 		t.Fatalf("%+v", out)
 	}

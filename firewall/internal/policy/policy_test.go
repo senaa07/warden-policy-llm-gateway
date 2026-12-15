@@ -247,6 +247,13 @@ func TestDataRulesSchema(t *testing.T) {
 		"sinks not a list":   "\n  tags: [{tag: pii, deny_sinks: any}]\n",
 		"duplicate tag rule": "\n  tags: [{tag: pii, deny_sinks: [any]}, {tag: pii, deny_sinks: [url]}]\n",
 		"legacy bad level":   "\n  cloud_llm_max_confidentiality: 7\n",
+		"terms not a list":   "\n  literal_terms: revenue\n",
+		"term not a map":     "\n  literal_terms: [revenue]\n",
+		"term no pattern":    "\n  literal_terms: [{confidentiality: internal}]\n",
+		"term bad level":     "\n  literal_terms: [{pattern: x, confidentiality: secret}]\n",
+		"term bad regex":     "\n  literal_terms: [{pattern: '(', confidentiality: internal}]\n",
+		"term bad tag":       "\n  literal_terms: [{pattern: x, confidentiality: internal, tags: [Bad]}]\n",
+		"term unknown key":   "\n  literal_terms: [{pattern: x, confidentiality: internal, tag: pii}]\n",
 	}
 	for name, extra := range bad {
 		t.Run(name, func(t *testing.T) {
@@ -264,7 +271,7 @@ func TestDataRulesSchema(t *testing.T) {
 	if _, err := Compile([]byte(head+"data_rules: []\n"), r); err == nil {
 		t.Fatal("non-map data_rules accepted")
 	}
-	ok := "data_rules:\n  cloud_llm_max_confidentiality: internal\n  llm_max_confidentiality: {cloud: internal, local: confidential}\n  tags: [{tag: pii, deny_sinks: [cloud_llm, local_llm], redact_sinks: [url]}]\n"
+	ok := "data_rules:\n  cloud_llm_max_confidentiality: internal\n  llm_max_confidentiality: {cloud: internal, local: confidential}\n  tags: [{tag: pii, deny_sinks: [cloud_llm, local_llm], redact_sinks: [url]}]\n  literal_terms: [{pattern: 'revenue|salary', confidentiality: confidential, tags: [financial]}]\n"
 	if _, err := Compile([]byte(head+ok), r); err != nil {
 		t.Fatal(err)
 	}

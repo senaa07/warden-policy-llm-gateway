@@ -13,11 +13,6 @@ import (
 	"github.com/senaa07/warden/firewall/internal/values"
 )
 
-// planner literals are trusted, public, readable by everyone: the planner sees only the trusted
-// user query and handles, never untrusted or confidential text (design 6.2, 7.2). This is safe
-// only with the M3 planner (ADR).
-var literalLabel = values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}}
-
 // resolver caches compiled schemas per immutable definition id.
 func (p *Pipeline) schemaFor(id string, raw json.RawMessage) (*jsonschema.Resolved, error) {
 	if v, ok := p.schemas.Load(id); ok {
@@ -146,12 +141,15 @@ func stringsOf(v any) []string {
 	return nil
 }
 
-// stageS4 computes the effective label of every argument: literals are trusted, refs get the
-// lineage join. Callers can never supply a label.
+// stageS4 computes the effective label of every argument: literals are trusted and classified
+// (rules, then the local classifier model, raise-only; design 6.2, task 8b), refs get the lineage
+// join. Callers can never supply a label.
 func (p *Pipeline) stageS4(ctx context.Context, c *Call) *Deny {
 	for name, a := range c.Args {
 		if a.Literal {
-			a.Label = literalLabel
+			if d := p.classifyLiteral(ctx, c, name, a); d != nil {
+				return d
+			}
 			continue
 		}
 		l, err := p.Values.Effective(ctx, a.ValueID)

@@ -40,7 +40,10 @@ type Service struct {
 	FourEyes func(ctx context.Context, bundleSHA []byte, tool string) (bool, error)
 	// Content reads a stored value's plaintext for read-time previews (nil: nothing is revealed).
 	Content func(ctx context.Context, valueID string) ([]byte, error)
-	Log     *slog.Logger
+	// LiteralContent reads a sealed planner literal (above public) of a tool call's argument, as the
+	// text the approver is shown (nil: nothing is revealed).
+	LiteralContent func(ctx context.Context, toolCallID, param string) ([]byte, error)
+	Log            *slog.Logger
 	// Now is a test clock (default time.Now).
 	Now func() time.Time
 }

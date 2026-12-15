@@ -92,11 +92,15 @@ type sinkSpec struct {
 
 // argInfo is one resolved argument.
 type argInfo struct {
-	ValueID    string
-	Label      values.Label
-	JSON       any      // value for schema validation
-	Strings    []string // string forms (recipients, url, scan)
-	Literal    bool     // planner literal
+	ValueID string
+	Label   values.Label
+	JSON    any      // value for schema validation
+	Strings []string // string forms (recipients, url, scan)
+	Literal bool     // planner literal
+	// Classified, Source and Reason record how a literal's label was decided (never the text).
+	Classified bool
+	Source     string
+	Reason     string
 	Provenance []string
 }
 

@@ -57,7 +57,9 @@ func (s *Service) reveal(ctx context.Context, v *View, viewer string) error {
 			continue
 		}
 		id, _ := a["value_id"].(string)
-		if id == "" || s.Content == nil {
+		sealed, _ := a["literal_sealed"].(bool)
+		switch {
+		case sealed && s.LiteralContent == nil, !sealed && (id == "" || s.Content == nil):
 			a["preview_withheld"] = WithheldNonPublic
 			continue
 		}
@@ -79,7 +81,12 @@ func (s *Service) reveal(ctx context.Context, v *View, viewer string) error {
 			a["preview_withheld"] = WithheldNotReader
 			continue
 		}
-		content, err := s.Content(ctx, id)
+		var content []byte
+		if sealed {
+			content, err = s.LiteralContent(ctx, v.ToolCallID, name)
+		} else {
+			content, err = s.Content(ctx, id)
+		}
 		if err != nil {
 			s.logger().Warn("approval preview unavailable", "approval", v.ID, "arg", name, "err", err)
 			a["preview_withheld"] = WithheldUnavailable

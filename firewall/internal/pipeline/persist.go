@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -146,11 +147,17 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 		var refs []byte
 		if c.Pin != nil {
 			var err error
+			// refs binds approvals (digest over the plain call); the stored row seals any literal the
+			// classifier did not label public (or never reached): no sensitive text at rest in the clear.
 			refs, err = argsRefs(c.Req.Args)
 			if err != nil {
 				return err
 			}
 			id := "tc_" + uuid.NewString()
+			stored, err := p.storedArgs(c, id)
+			if err != nil {
+				return err
+			}
 			var errCode *string
 			if code != "" {
 				errCode = &code
@@ -158,7 +165,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status, error_code, executor, approval_id)
 				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-				id, c.Req.RunID, c.Req.Step, c.Pin.ID, refs, toolCallStatus, errCode, executorOf(c.Executor), approvalUsed); err != nil {
+				id, c.Req.RunID, c.Req.Step, c.Pin.ID, stored, toolCallStatus, errCode, executorOf(c.Executor), approvalUsed); err != nil {
 				return fmt.Errorf("insert tool call: %w", err)
 			}
 			c.ToolCallID = id
@@ -277,6 +284,38 @@ func executorOf(e string) string {
 		return "external"
 	}
 	return "sandbox"
+}
+
+// storedArgs is the args_refs row for tool call id: argsRefs, with every literal that is not
+// classified public and untagged replaced by its sealed form (AES-GCM, bound to the call id and the
+// parameter). A literal denied before classification is sealed too.
+func (p *Pipeline) storedArgs(c *Call, id string) ([]byte, error) {
+	m := make(map[string]any, len(c.Req.Args))
+	plain, err := argsRefs(c.Req.Args)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(plain, &m); err != nil {
+		return nil, fmt.Errorf("args refs: %w", err)
+	}
+	for k, spec := range c.Req.Args {
+		if !spec.HasLiteral {
+			continue
+		}
+		k = strings.ReplaceAll(k, "\x00", "?")
+		if e, ok := m[k].(map[string]any); !ok || e["literal"] == nil {
+			continue // an invalid literal holds no text
+		}
+		if a := c.Args[k]; a != nil && !a.sensitiveLiteral() {
+			continue
+		}
+		sealed, err := p.Values.SealText(id+"/"+k, spec.Literal)
+		if err != nil {
+			return nil, fmt.Errorf("seal literal: %w", err)
+		}
+		m[k] = map[string]any{"literal_sealed": base64.StdEncoding.EncodeToString(sealed)}
+	}
+	return json.Marshal(m)
 }
 
 func argsRefs(args map[string]ArgSpec) ([]byte, error) {

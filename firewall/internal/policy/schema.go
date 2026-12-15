@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/senaa07/warden/firewall/internal/literals"
 	"github.com/senaa07/warden/firewall/internal/values"
 )
 
@@ -171,6 +172,11 @@ func validateDataRules(v any) []error {
 				if _, present := caps[need]; !present {
 					add("data_rules.llm_max_confidentiality.%s is required", need)
 				}
+			}
+		case "literal_terms":
+			// Planner-literal sensitivity terms: a malformed list rejects the bundle (fail closed).
+			if _, err := literals.ParseTerms(map[string]any{"literal_terms": val}); err != nil {
+				add("%v", err)
 			}
 		case "tags":
 			rules, ok := val.([]any)

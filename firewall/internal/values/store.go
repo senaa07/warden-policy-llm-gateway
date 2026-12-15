@@ -501,3 +501,11 @@ func (s *Store) Tagged(ctx context.Context, runID, tag string) ([]RunValue, erro
 	}
 	return out, nil
 }
+
+// SealText encrypts text with the value key, bound to aad (for example a tool call id and
+// parameter). It is how a sensitive planner literal is kept in tool_calls.args_refs: never in
+// plaintext. OpenText is the inverse.
+func (s *Store) SealText(aad string, plaintext []byte) ([]byte, error) { return s.seal(aad, plaintext) }
+
+// OpenText decrypts what SealText produced for the same aad.
+func (s *Store) OpenText(aad string, sealed []byte) ([]byte, error) { return s.open(aad, sealed) }

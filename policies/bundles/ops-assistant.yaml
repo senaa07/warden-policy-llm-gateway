@@ -60,3 +60,10 @@ data_rules:
     - {tag: pii, redact_sinks: [external_recipient, url], deny_sinks: [cloud_llm]}
     - {tag: financial, approval_sinks: [external_recipient]}
     - {tag: secret, deny_sinks: [any]}
+  # Planner literals (text the planner writes into a plan) are classified by rules (money, card, IBAN,
+  # phone, email, national ID) plus these terms, then by the local classifier model (raise-only).
+  # pattern: case-insensitive whole-word regular expression. A sensitive literal to an external
+  # recipient / url is approval-gated (LITERAL_SENSITIVE) unless a tag rule above denies/redacts it.
+  literal_terms:
+    - {pattern: 'revenue|salary|payroll|acquisition', confidentiality: confidential, tags: [financial]}
+    - {pattern: 'password|api key|secret', confidentiality: restricted, tags: [secret]}

@@ -30,6 +30,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/config"
 	"github.com/senaa07/warden/firewall/internal/health"
 	"github.com/senaa07/warden/firewall/internal/httpx"
+	"github.com/senaa07/warden/firewall/internal/literals"
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
 	"github.com/senaa07/warden/firewall/internal/objstore"
 	"github.com/senaa07/warden/firewall/internal/pipeline"
@@ -190,6 +191,12 @@ func run(log *slog.Logger) error {
 			return ""
 		},
 		CloseRun: mcpMgr.CloseRun, Log: log, Metrics: metrics,
+		Literals: literals.New(literals.Config{
+			URL: cfg.LiteralClassifierURL, Key: cfg.LiteralClassifierKey, Timeout: cfg.LiteralClassifierTimeout, Log: log,
+		}),
+	}
+	if cfg.LiteralClassifierKey == "" {
+		log.Warn("WARDEN_LITERAL_CLASSIFIER_KEY is empty: planner literals of three words or more fall back to internal+unclassified (approval for external sinks)")
 	}
 	valuesAPI.Gate = pipe
 	executor := &pipeline.ToolExecutor{
@@ -220,7 +227,7 @@ func run(log *slog.Logger) error {
 	}
 	go executor.Sweep(ctx, time.Minute)
 	toolCallsAPI := &api.ToolCalls{Pipe: pipe, Log: log, Admin: toolsAdmin, Audit: &audit.Log{DB: sdb}, Results: executor}
-	approvalSvc := &approvals.Service{DB: sdb, FourEyes: pipe.FourEyes, Content: valueStore.Content, Log: log}
+	approvalSvc := &approvals.Service{DB: sdb, FourEyes: pipe.FourEyes, Content: valueStore.Content, LiteralContent: pipe.LiteralContent, Log: log}
 	go approvalSvc.Sweep(ctx, 30*time.Second)
 	approvalsAPI := &api.ApprovalsAPI{Svc: approvalSvc, Admin: toolsAdmin, Log: log}
 	objects, err := objstore.NewS3(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.PolicyBucket)

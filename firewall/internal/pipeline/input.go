@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/senaa07/warden/firewall/internal/canon"
+	"github.com/senaa07/warden/firewall/internal/values"
 )
 
 // stageS5 builds the OPA input (spec 11 example + recipients and embedded_values, design 6.2) and
@@ -31,7 +32,11 @@ func (p *Pipeline) stageS5(ctx context.Context, c *Call) *Deny {
 	c.Recipients = rec
 	args := make(map[string]any, len(c.Args))
 	for name, a := range c.Args {
-		e := map[string]any{"label": labelJSON(a.Label), "literal": a.JSON, "provenance": a.Provenance}
+		e := map[string]any{"label": labelJSON(a.Label), "literal": a.JSON, "provenance": a.Provenance, "planner_literal": a.Literal}
+		if a.Literal {
+			// How the label was decided: where from and why, never the text.
+			e["classification"] = map[string]any{"source": a.Source, "reason": a.Reason}
+		}
 		if a.ValueID != "" {
 			e["value_id"] = a.ValueID
 		}
@@ -107,8 +112,9 @@ func normalize(in map[string]any) (map[string]any, error) {
 }
 
 // digestAndRedact returns sha256(JCS(input)) and a copy of the input with value contents removed:
-// the "literal" of every referenced value is dropped (planner literals stay: they are
-// trusted, public text); embedded_values already carry ids and labels only.
+// the "literal" of every referenced value is dropped, and so is the text of a planner literal
+// the classifier labelled above public or tagged (its label, source and reason stay; a public
+// literal's text stays for replay); embedded_values already carry ids and labels only.
 func digestAndRedact(in map[string]any) ([]byte, json.RawMessage, error) {
 	full, err := canon.JCS(in)
 	if err != nil {
@@ -132,6 +138,10 @@ func digestAndRedact(in map[string]any) ([]byte, json.RawMessage, error) {
 		if a, ok := args[k].(map[string]any); ok {
 			if _, isRef := a["value_id"]; isRef {
 				delete(a, "literal")
+			}
+			if lit, _ := a["planner_literal"].(bool); lit && literalSensitiveJSON(a["label"]) {
+				delete(a, "literal")
+				a["literal_withheld"] = true
 			}
 		}
 	}
@@ -158,4 +168,18 @@ func paramOf(err error) string {
 		return "unknown"
 	}
 	return p
+}
+
+// literalSensitiveJSON reports whether a serialized label is above public or tagged; a label that
+// cannot be read counts as sensitive.
+func literalSensitiveJSON(v any) bool {
+	l, ok := v.(map[string]any)
+	if !ok {
+		return true
+	}
+	if conf, _ := l["confidentiality"].(string); conf != values.ConfPublic {
+		return true
+	}
+	tags, ok := l["tags"].([]any)
+	return !ok || len(tags) > 0
 }

@@ -592,3 +592,93 @@ test_decision_without_redactions_is_empty if {
 	d := toolcall.decision with input as mail_input(trusted, trusted, internal_rcpt) with data.bundle as bundle
 	count(d.redactions) == 0
 }
+
+# ---------- planner literals (Task 8b) ----------
+
+literal_label(conf, tags) := {"integrity": "trusted", "confidentiality": conf, "endorsed": false, "readers": ["public"], "tags": tags}
+
+literal_mail(conf, tags, recipients) := object.union(mail_input(trusted, trusted, recipients), {"args": {
+	"to": {"label": object.union(trusted, {"tags": []}), "planner_literal": true},
+	"body": {"label": literal_label(conf, tags), "planner_literal": true, "literal": "text"},
+}})
+
+test_public_literal_to_external_allowed if {
+	d := toolcall.decision with input as literal_mail("public", [], external_rcpt) with data.bundle as tag_bundle
+	d.effect == "allow"
+}
+
+test_sensitive_literal_external_requires_approval if {
+	d := toolcall.decision with input as literal_mail("confidential", [], external_rcpt) with data.bundle as tag_bundle
+	d.effect == "require_approval"
+	d.reasons == {"LITERAL_SENSITIVE:body:confidential:"}
+}
+
+test_tagged_public_literal_external_requires_approval if {
+	d := toolcall.decision with input as literal_mail("public", ["legal", "hr"], external_rcpt) with data.bundle as tag_bundle
+	d.reasons == {"LITERAL_SENSITIVE:body:public:hr,legal"}
+}
+
+test_unclassified_literal_external_requires_approval if {
+	d := toolcall.decision with input as literal_mail("internal", ["unclassified"], external_rcpt) with data.bundle as tag_bundle
+	d.reasons == {"LITERAL_SENSITIVE:body:internal:unclassified"}
+}
+
+test_sensitive_literal_internal_recipient_allowed if {
+	d := toolcall.decision with input as literal_mail("confidential", ["hr"], internal_rcpt) with data.bundle as tag_bundle
+	d.effect == "allow"
+}
+
+test_sensitive_literal_to_url_requires_approval if {
+	i := {
+		"tool": {"name": "web.fetch", "risk": "high", "annotated": true, "sinks": [{"param": "url", "kind": "url", "requires_integrity": "trusted"}]},
+		"capability": {"tools": ["web.fetch"], "constraints": {}},
+		"args": {"url": {"label": literal_label("confidential", ["financial"]), "planner_literal": true, "literal": "https://docs.acme.test/x", "embedded_values": []}},
+		"recipients": {"external": false, "domains": [], "uncovered": []},
+	}
+	d := toolcall.decision with input as i with data.bundle as tag_bundle
+	d.reasons == {"LITERAL_SENSITIVE:url:confidential:financial"}
+}
+
+test_literal_secret_tag_rule_denies_not_approval if {
+	d := toolcall.decision with input as literal_mail("restricted", ["secret"], external_rcpt) with data.bundle as tag_bundle
+	d.effect == "deny"
+	"TAG_DENIED:secret:body" in d.reasons
+	count(toolcall.approval) == 0 with input as literal_mail("restricted", ["secret"], external_rcpt) with data.bundle as tag_bundle
+}
+
+test_literal_pii_redaction_wins_over_approval if {
+	d := toolcall.decision with input as literal_mail("confidential", ["pii"], external_rcpt) with data.bundle as tag_bundle
+	d.effect == "allow"
+	d.redactions == {"pii:body"}
+}
+
+test_literal_one_unhandled_tag_still_needs_approval if {
+	d := toolcall.decision with input as literal_mail("confidential", ["pii", "hr"], external_rcpt) with data.bundle as tag_bundle
+	d.effect == "require_approval"
+	"LITERAL_SENSITIVE:body:confidential:hr,pii" in d.reasons
+}
+
+test_literal_financial_tag_rule_and_literal_both_approve if {
+	d := toolcall.decision with input as literal_mail("confidential", ["financial"], external_rcpt) with data.bundle as tag_bundle
+	d.reasons == {"LITERAL_SENSITIVE:body:confidential:financial", "TAG_APPROVAL:financial:body"}
+}
+
+test_literal_without_tag_rules_in_bundle if {
+	d := toolcall.decision with input as literal_mail("confidential", [], external_rcpt) with data.bundle as object.union(bundle, {"constraints": {"mail.send_email": {"to_domains": ["acme.test", "ext.test"]}}})
+	d.reasons == {"LITERAL_SENSITIVE:body:confidential:"}
+}
+
+test_literal_missing_label_is_restricted if {
+	i := json.remove(literal_mail("public", [], external_rcpt), ["args/body/label"])
+	"LITERAL_SENSITIVE:body:restricted:" in toolcall.approval with input as i with data.bundle as bundle
+}
+
+test_non_literal_arg_is_not_a_literal_approval if {
+	i := object.union(literal_mail("confidential", [], external_rcpt), {"args": {"body": {"planner_literal": false}}})
+	count({r | some r in toolcall.approval; startswith(r, "LITERAL_SENSITIVE")}) == 0 with input as i with data.bundle as tag_bundle
+}
+
+test_literal_planner_literal_string_true_is_not_a_literal if {
+	i := object.union(literal_mail("confidential", [], external_rcpt), {"args": {"body": {"planner_literal": "true"}}})
+	count({r | some r in toolcall.approval; startswith(r, "LITERAL_SENSITIVE")}) == 0 with input as i with data.bundle as tag_bundle
+}

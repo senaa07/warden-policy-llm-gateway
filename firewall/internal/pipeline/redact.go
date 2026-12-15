@@ -67,7 +67,8 @@ func (p *Pipeline) applyRedactions(ctx context.Context, c *Call) error {
 func (p *Pipeline) redactArg(ctx context.Context, c *Call, a *argInfo, cur any, tag string) (any, bool, error) {
 	// An argument whose value carries the tag itself (its own tags or any ancestor's, whatever
 	// produced it: a tool, an extractor, a composition) is the tagged data: it becomes "<tag/>" whole.
-	if a.ValueID != "" && slices.Contains(a.Label.Tags, tag) {
+	// A planner literal the classifier tagged is the tagged data too (task 8b).
+	if (a.ValueID != "" || a.Literal) && slices.Contains(a.Label.Tags, tag) {
 		return governance.Placeholder(tag), true, nil
 	}
 	// Otherwise the argument only embeds other tagged values' content (a URL, a planner literal):

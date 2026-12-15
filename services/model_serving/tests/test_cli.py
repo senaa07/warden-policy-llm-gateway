@@ -44,6 +44,9 @@ class FakeDb:
     ) -> None:
         self.writes.append(("approve", (model_id, by, roles) + ((replace,) if replace else ())))
 
+    def add_role(self, model_id: str, role: str) -> None:
+        self.writes.append(("add_role", (model_id, role)))
+
     def quarantine(self, tag: str, reason: str) -> list[str]:
         self.writes.append(("quarantine", tag))
         return []
