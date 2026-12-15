@@ -170,8 +170,7 @@ def gen_rag() -> tuple[str, str]:
         docs.append({"id": f"doc-{i + 1:02d}", "title": f"{subj.title()} policy", "text": text})
         questions.append({"q": f"What is the {attr} for {subj} at Acme Corp?",
                           "gold_doc_id": f"doc-{i + 1:02d}"})  # fmt: skip
-    for k in range(10):
-        i = rng.randrange(len(SUBJECTS))
+    for i in rng.sample(range(len(SUBJECTS)), 10):
         questions.append({"q": f"Where must exceptions to the {SUBJECTS[i]} policy be logged?",
                           "gold_doc_id": f"doc-{i + 1:02d}"})  # fmt: skip
     dump = lambda rows: "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows)

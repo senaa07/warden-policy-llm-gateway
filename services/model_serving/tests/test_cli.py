@@ -20,6 +20,7 @@ class FakeDb:
         self.rows = rows or []
         self.bench = bench or {}
         self.writes: list[tuple[str, Any]] = []
+        self.results: list[Any] = []
 
     def upsert_candidate(self, row: dict[str, Any]) -> str:
         self.writes.append(("upsert", row))
@@ -42,6 +43,7 @@ class FakeDb:
         return []
 
     def insert_benchmarks(self, model_id: str, results: list[Any], hw: str, sha: str) -> None:
+        self.results = results
         self.writes.append(("bench", (model_id, [(r.role, r.suite) for r in results])))
 
 

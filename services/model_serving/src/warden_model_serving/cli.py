@@ -4,7 +4,6 @@ import argparse
 import asyncio
 import json
 import os
-import platform
 import shutil
 import subprocess
 import sys
@@ -362,7 +361,7 @@ def _hardware() -> str:
         except (OSError, subprocess.SubprocessError):
             return ""
 
-    brand = sysctl("machdep.cpu.brand_string") or platform.processor() or platform.machine()
+    brand = sysctl("machdep.cpu.brand_string") or "unknown-cpu"
     mem = sysctl("hw.memsize")
     return f"{brand} {int(mem) // GIB}GB" if mem.isdigit() else brand
 
@@ -391,11 +390,16 @@ def cmd_benchmark(args: argparse.Namespace, ollama: str, db: Db) -> int:
     row = next((r for r in db.rows_for_tag(tag) if r["id"] == mid), None)
     if row is None:
         raise Refusal(f"{mid} is not registered (run `warden-models register {tag}`)")
+    if not row["roles"]:
+        raise Refusal(f"{mid} is registered with no roles; re-register with --roles")
     root = _repo_root()
     results = run_for_roles(
         ollama, tag, list(row["roles"]), row["embedding_dim"], root / "eval" / "models" / "data",
         limit=args.limit, p95_max=args.extractor_p95_ms,
     )  # fmt: skip
+    if args.limit:
+        for r in results:
+            r.passed = False  # a partial run must never satisfy the approval gate
     db.insert_benchmarks(mid, results, _hardware(), _git_sha(root))
     print(f"{'ROLE':<14} {'SUITE':<15} {'EXACT':>6} {'VALID':>6} {'R@5':>5} {'TTFT95':>8}"
           f" {'TOK/S':>7} {'LAT95':>8} {'MEM_MB':>7}  RESULT")  # fmt: skip
@@ -408,6 +412,8 @@ def cmd_benchmark(args: argparse.Namespace, ollama: str, db: Db) -> int:
             f"  {'PASS' if r.passed else 'FAIL'}"
         )
     print("plan_agentdojo_subset: skipped (M3)")
+    if args.limit:
+        print(f"partial run (--limit {args.limit}): not eligible for approval")
     return 0
 
 

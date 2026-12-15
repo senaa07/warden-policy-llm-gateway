@@ -33,8 +33,8 @@
 {"gold_doc_id": "doc-08", "q": "Where must exceptions to the password rotation policy be logged?"}
 {"gold_doc_id": "doc-20", "q": "Where must exceptions to the holiday schedule policy be logged?"}
 {"gold_doc_id": "doc-26", "q": "Where must exceptions to the office access hours policy be logged?"}
-{"gold_doc_id": "doc-26", "q": "Where must exceptions to the office access hours policy be logged?"}
 {"gold_doc_id": "doc-25", "q": "Where must exceptions to the audit preparation policy be logged?"}
-{"gold_doc_id": "doc-28", "q": "Where must exceptions to the API key rotation policy be logged?"}
 {"gold_doc_id": "doc-07", "q": "Where must exceptions to the data retention policy be logged?"}
-{"gold_doc_id": "doc-26", "q": "Where must exceptions to the office access hours policy be logged?"}
+{"gold_doc_id": "doc-28", "q": "Where must exceptions to the API key rotation policy be logged?"}
+{"gold_doc_id": "doc-13", "q": "Where must exceptions to the code freeze policy be logged?"}
+{"gold_doc_id": "doc-23", "q": "Where must exceptions to the mobile device policy policy be logged?"}

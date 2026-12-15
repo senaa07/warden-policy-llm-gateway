@@ -13,6 +13,7 @@ from warden_model_serving.bench import extraction, rag, throughput
 from warden_model_serving.bench.run import passes_extraction
 
 GEN = Path(__file__).resolve().parents[3] / "eval" / "models" / "gen_datasets.py"
+DATA = GEN.parent / "data"
 TAG = "llama3.2:latest"
 MID = f"{TAG}@{'a' * 12}"
 
@@ -147,3 +148,50 @@ def test_benchmark_extractor_inserts_rows(
     assert mid == MID and suites == [("extractor", "extraction_v1"), ("extractor", "throughput")]
     out = capsys.readouterr().out
     assert "FAIL" in out and "skipped (M3)" in out
+
+
+def test_partial_run_never_passes(respx_mock: respx.MockRouter) -> None:
+    _tags(respx_mock)
+    respx_mock.get(f"{OLLAMA}/api/ps").respond(json={"models": []})
+    items = [json.loads(ln) for ln in (DATA / "extraction_v1.jsonl").read_text().splitlines()]
+    by_text = {i["text"]: i for i in items}
+
+    def chat(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["stream"]:
+            lines = [{"message": {"content": "x"}, "done": False}, {"done": True}]
+            return httpx.Response(200, content="".join(json.dumps(m) + "\n" for m in lines))
+        it = by_text[body["messages"][1]["content"]]  # perfect answer
+        return httpx.Response(200, json={"message": {"content": json.dumps(it["expected"])}})
+
+    respx_mock.post(f"{OLLAMA}/api/chat").mock(side_effect=chat)
+    row = {
+        "id": MID, "model_tag": TAG, "pinned_digest": DIGEST, "roles": ["extractor"],
+        "embedding_dim": None, "status": "candidate",
+    }  # fmt: skip
+    db = FakeDb(rows=[row])
+    assert cli.main(["benchmark", TAG, "--limit", "5"], db) == 0
+    ext = next(r for r in db.results if r.suite == "extraction_v1")
+    assert ext.exact_match == 1.0
+    assert db.results and not any(r.passed for r in db.results)
+
+
+def test_benchmark_empty_roles_exit_2(respx_mock: respx.MockRouter) -> None:
+    _tags(respx_mock)
+    row: dict[str, Any] = {
+        "id": MID, "model_tag": TAG, "pinned_digest": DIGEST, "roles": [],
+        "embedding_dim": None, "status": "candidate",
+    }  # fmt: skip
+    db = FakeDb(rows=[row])
+    assert cli.main(["benchmark", TAG], db) == 2
+    assert db.writes == []
+
+
+def test_committed_datasets_match_generator() -> None:
+    g = _gen()
+    docs, qs = g.gen_rag()
+    assert (DATA / "extraction_v1.jsonl").read_text() == g.gen_extraction()
+    assert (DATA / "rag_v1" / "docs.jsonl").read_text() == docs
+    assert (DATA / "rag_v1" / "questions.jsonl").read_text() == qs
+    gold = [json.loads(ln)["q"] for ln in qs.splitlines()]
+    assert len(gold) == len(set(gold))

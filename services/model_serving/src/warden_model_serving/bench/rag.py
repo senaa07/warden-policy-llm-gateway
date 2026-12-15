@@ -4,7 +4,7 @@ from typing import Any
 
 import httpx
 
-from warden_model_serving.bench.common import SuiteResult, loaded_memory_mb
+from warden_model_serving.bench.common import SuiteResult, loaded_memory_mb, p95
 
 
 def _cos(a: list[float], b: list[float]) -> float:
@@ -25,10 +25,14 @@ def _embed(c: httpx.Client, ollama_url: str, tag: str, texts: list[str]) -> list
 def run(
     ollama_url: str, tag: str, docs: list[dict[str, Any]], questions: list[dict[str, Any]]
 ) -> SuiteResult:
-    t0 = time.perf_counter()
+    lat_ms: list[float] = []
+    qv: list[list[float]] = []
     with httpx.Client(timeout=httpx.Timeout(300, connect=5)) as c:
         dv = _embed(c, ollama_url, tag, [f"{d['title']}\n{d['text']}" for d in docs])
-        qv = _embed(c, ollama_url, tag, [q["q"] for q in questions])
+        for q in questions:  # one request per question: per-request latency
+            t0 = time.perf_counter()
+            qv.extend(_embed(c, ollama_url, tag, [q["q"]]))
+            lat_ms.append((time.perf_counter() - t0) * 1000)
     hits = 0
     for q, v in zip(questions, qv, strict=True):
         ranked = sorted(range(len(docs)), key=lambda i: _cos(v, dv[i]), reverse=True)[:5]
@@ -36,6 +40,6 @@ def run(
     return SuiteResult(
         suite="rag_recall_v1",
         recall_at_5=hits / len(questions) if questions else 0.0,
-        latency_p95_ms=(time.perf_counter() - t0) * 1000,
+        latency_p95_ms=p95(lat_ms),
         peak_memory_mb=loaded_memory_mb(ollama_url, tag),
     )

@@ -51,8 +51,8 @@ def run(
     tokens = 0
     eval_ns = 0
     with httpx.Client(timeout=httpx.Timeout(300, connect=5)) as c:
-        for it in chosen:
-            t0 = time.perf_counter()
+
+        def call(it: dict[str, Any]) -> httpx.Response:
             r = c.post(
                 f"{ollama_url}/api/chat",
                 json={
@@ -67,6 +67,13 @@ def run(
                 },
             )
             r.raise_for_status()
+            return r
+
+        if chosen:
+            call(chosen[0])  # warm-up (model load), not scored or timed
+        for it in chosen:
+            t0 = time.perf_counter()
+            r = call(it)
             lat_ms.append((time.perf_counter() - t0) * 1000)
             body = r.json()
             v, e = score(it, (body.get("message") or {}).get("content", ""))
