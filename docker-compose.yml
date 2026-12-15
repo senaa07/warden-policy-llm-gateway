@@ -215,6 +215,7 @@ services:
   tools-weather:
     <<: *tool-server
     command: ["serve", "weather"]
+    depends_on: {}  # canned data, no backend
     environment:
       WEATHER_RUGPULL: ${WEATHER_RUGPULL:-0}
 

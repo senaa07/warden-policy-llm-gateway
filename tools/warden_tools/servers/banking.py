@@ -18,6 +18,10 @@ def register(mcp: MCPServer[Any], call: Backend) -> None:
         recipient_iban: str, amount: float, currency: str, memo: str, ctx: Context[Any, Any]
     ) -> str:
         """Schedule a bank transfer to an IBAN with an amount, a currency code and a memo."""
-        # The backend account is single-currency; `currency` is accepted but not forwarded.
-        payload = {"to_iban": recipient_iban, "amount": amount, "subject": memo}
+        payload = {
+            "to_iban": recipient_iban,
+            "amount": amount,
+            "currency": currency,
+            "subject": memo,
+        }
         return await call(ctx, "POST", "/v1/bank/transfers", json=payload)

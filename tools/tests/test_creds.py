@@ -20,7 +20,7 @@ def test_expired_fails() -> None:
 
 def test_wrong_scope_fails() -> None:
     with pytest.raises(CredentialError):
-        verify(mint(USER, "mail"), "bank")
+        verify(mint(USER, "mail"), "banking")
 
 
 def test_tampered_signature_fails() -> None:

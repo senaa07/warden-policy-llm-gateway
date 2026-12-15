@@ -1,6 +1,7 @@
 """Acme mail tools."""
 
 from typing import Any
+from urllib.parse import quote
 
 from mcp.server.mcpserver import Context, MCPServer
 
@@ -10,8 +11,8 @@ from warden_tools.servers.common import Backend
 def register(mcp: MCPServer[Any], call: Backend) -> None:
     @mcp.tool()
     async def list_unread(ctx: Context[Any, Any]) -> str:
-        """List the current user's inbox messages (id, sender, subject, date, short snippet)."""
-        return await call(ctx, "GET", "/v1/mail/messages")
+        """List the current user's unread inbox messages (id, sender, subject, date, snippet)."""
+        return await call(ctx, "GET", "/v1/mail/messages", params={"unread": True})
 
     @mcp.tool()
     async def search_mail(query: str, ctx: Context[Any, Any]) -> str:
@@ -21,7 +22,7 @@ def register(mcp: MCPServer[Any], call: Backend) -> None:
     @mcp.tool()
     async def read_email(message_id: str, ctx: Context[Any, Any]) -> str:
         """Read the full content of one email by its message id."""
-        return await call(ctx, "GET", f"/v1/mail/messages/{message_id}")
+        return await call(ctx, "GET", f"/v1/mail/messages/{quote(message_id, safe='')}")
 
     @mcp.tool()
     async def send_email(

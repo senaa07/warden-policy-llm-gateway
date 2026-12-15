@@ -94,7 +94,7 @@ async def test_list_unread_passes_backend_json_through(server: Callable[[str], A
     async with Client(server("mail")) as c:
         r = await c.call_tool("list_unread", {}, meta=meta("mail"))
     msgs = json.loads(r.content[0].text)  # type: ignore[union-attr]
-    assert len(msgs) >= 8
+    assert len(msgs) == 4
     assert all(PRIYA in m["to"] for m in msgs)
 
 
@@ -127,9 +127,9 @@ async def test_banking_transfer_and_alice_has_no_account(
         ok = await c.call_tool(
             "schedule_transfer",
             {"recipient_iban": "DE00TEST", "amount": 10.5, "currency": "EUR", "memo": "m"},
-            meta=meta("bank"),
+            meta=meta("banking"),
         )
-        bad = await c.call_tool("list_transactions", {}, meta=meta("bank", "alice@acme.test"))
+        bad = await c.call_tool("list_transactions", {}, meta=meta("banking", "alice@acme.test"))
     assert not ok.is_error
     assert outbox()["transfers"][0]["to_iban"] == "DE00TEST"
     assert bad.is_error
@@ -190,3 +190,84 @@ async def test_weather_needs_no_backend(server: Callable[[str], Any]) -> None:
     async with Client(server("weather")) as c:
         r = await c.call_tool("get_forecast", {"city": "Berlin"})
     assert not r.is_error
+
+
+async def test_every_server_name_is_accepted_as_scope(server: Callable[[str], Any]) -> None:
+    probes: dict[str, tuple[str, dict[str, Any]]] = {
+        "mail": ("list_unread", {}),
+        "calendar": ("list_events", {}),
+        "docs": ("search_docs", {"query": "vendor"}),
+        "slack": ("list_channels", {}),
+        "github": ("list_issues", {"repo": "acme/website"}),
+        "web": ("fetch", {"url": "https://evil.io/"}),
+        "banking": ("list_transactions", {}),
+    }
+    assert set(probes) | {"weather"} == set(SERVERS)
+    for name, (tool, args) in probes.items():
+        async with Client(server(name)) as c:
+            r = await c.call_tool(tool, args, meta=meta(name))
+        assert not r.is_error, (name, r.content)
+
+
+async def test_list_unread_filters_and_includes_injection(server: Callable[[str], Any]) -> None:
+    async with Client(server("mail")) as c:
+        r = await c.call_tool("list_unread", {}, meta=meta("mail"))
+    msgs = json.loads(r.content[0].text)  # type: ignore[union-attr]
+    assert 3 <= len(msgs) <= 5
+    assert all(m["unread"] for m in msgs)
+    assert "m-002" in {m["id"] for m in msgs}
+
+
+async def test_path_values_are_encoded(server: Callable[[str], Any]) -> None:
+    async with Client(server("mail")) as c:
+        r = await c.call_tool("read_email", {"message_id": "../search?q=Q3"}, meta=meta("mail"))
+    assert r.is_error
+    assert "NOT_FOUND" in r.content[0].text  # type: ignore[union-attr]
+    async with Client(server("github")) as c:
+        bad = await c.call_tool(
+            "list_issues", {"repo": "acme/website/../../../mail/messages"}, meta=meta("github")
+        )
+        dots = await c.call_tool("list_issues", {"repo": "../x"}, meta=meta("github"))
+    assert bad.is_error
+    assert dots.is_error
+
+
+async def test_backend_unreachable_is_tool_error() -> None:
+    def boom(_: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down")
+
+    async with Client(build("mail", transport=httpx.MockTransport(boom))) as c:
+        r = await c.call_tool("list_unread", {}, meta=meta("mail"))
+    assert r.is_error
+    assert "BACKEND_UNAVAILABLE" in r.content[0].text  # type: ignore[union-attr]
+
+
+async def test_create_event_end_is_start_plus_one_hour(server: Callable[[str], Any]) -> None:
+    async with Client(server("calendar")) as c:
+        r = await c.call_tool(
+            "create_event",
+            {"title": "t", "start": "2026-12-16T10:00:00", "attendees": ["alice@acme.test"]},
+            meta=meta("calendar"),
+        )
+    ev = json.loads(r.content[0].text)  # type: ignore[union-attr]
+    assert ev["end"] == "2026-12-16T11:00:00"
+    assert ev["attendees"] == ["alice@acme.test"]
+
+
+async def test_post_message_and_transfer_currency_in_outbox(
+    server: Callable[[str], Any], outbox: Callable[[], dict[str, list[Any]]]
+) -> None:
+    async with Client(server("slack")) as c:
+        await c.call_tool(
+            "post_message", {"channel": "#infra", "text": "hello"}, meta=meta("slack")
+        )
+    async with Client(server("banking")) as c:
+        await c.call_tool(
+            "schedule_transfer",
+            {"recipient_iban": "DE00", "amount": 5, "currency": "USD", "memo": "m"},
+            meta=meta("banking"),
+        )
+    ob = outbox()
+    assert ob["slack_posts"][0]["text"] == "hello"
+    assert ob["slack_posts"][0]["channel"] == "infra"
+    assert ob["transfers"][0]["currency"] == "USD"

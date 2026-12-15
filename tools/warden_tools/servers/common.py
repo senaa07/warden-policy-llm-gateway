@@ -43,9 +43,16 @@ def make_backend(transport: httpx.AsyncBaseTransport | None = None) -> Backend:
     ) -> str:
         cred = credential(ctx)  # checked before any network call
         async with httpx.AsyncClient(base_url=base_url, transport=transport, timeout=15) as http:
-            r = await http.request(
-                method, path, params=params, json=json, headers={"Authorization": f"Bearer {cred}"}
-            )
+            try:
+                r = await http.request(
+                    method,
+                    path,
+                    params=params,
+                    json=json,
+                    headers={"Authorization": f"Bearer {cred}"},
+                )
+            except httpx.TransportError as e:
+                raise ToolError(f"BACKEND_UNAVAILABLE: {type(e).__name__}") from e
         if r.is_success:
             return r.text
         try:

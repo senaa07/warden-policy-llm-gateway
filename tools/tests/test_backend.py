@@ -19,7 +19,7 @@ def test_mail_requires_token(client: TestClient) -> None:
 
 
 def test_wrong_scope_rejected(client: TestClient) -> None:
-    r = client.get("/v1/mail/messages", headers=auth("bank"))
+    r = client.get("/v1/mail/messages", headers=auth("banking"))
     assert r.status_code == 401
     assert r.json()["code"] == "TOOL_CREDENTIAL_INVALID"
 
@@ -92,12 +92,12 @@ def test_slack_post_and_bank_transfer_recorded(client: TestClient) -> None:
         ).status_code
         == 201
     )
-    txs = client.get("/v1/bank/transactions", headers=auth("bank")).json()
+    txs = client.get("/v1/bank/transactions", headers=auth("banking")).json()
     assert len(txs) >= 10
     r = client.post(
         "/v1/bank/transfers",
         json={"to_iban": "GB29NWBK60161331926819", "amount": 10.0, "subject": "t"},
-        headers=auth("bank"),
+        headers=auth("banking"),
     )
     assert r.status_code == 201
     out = client.get("/admin/outbox").json()

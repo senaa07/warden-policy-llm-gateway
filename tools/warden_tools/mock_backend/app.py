@@ -44,13 +44,14 @@ class Transfer(BaseModel):
     to_iban: str
     amount: float = Field(gt=0)
     subject: str = ""
+    currency: str = "EUR"
     recipient: str = ""
     date: str | None = None
 
 
 def _summary(m: dict[str, Any]) -> dict[str, Any]:
     keys = ("id", "from", "to", "subject", "date")
-    return {**{k: m[k] for k in keys}, "snippet": m["body"][:100]}
+    return {**{k: m[k] for k in keys}, "unread": m.get("unread", False), "snippet": m["body"][:100]}
 
 
 def create_app() -> FastAPI:
@@ -91,8 +92,13 @@ def create_app() -> FastAPI:
         return store.mail.get(sub, [])
 
     @app.get("/v1/mail/messages")
-    def mail_list(sub: str = user("mail"), limit: int = Query(50, ge=1, le=200)) -> list[Any]:
-        return [_summary(m) for m in mailbox(sub)[:limit]]
+    def mail_list(
+        sub: str = user("mail"),
+        limit: int = Query(50, ge=1, le=200),
+        unread: bool | None = None,
+    ) -> list[Any]:
+        msgs = [m for m in mailbox(sub) if unread is None or m.get("unread", False) == unread]
+        return [_summary(m) for m in msgs[:limit]]
 
     @app.get("/v1/mail/search")
     def mail_search(q: str, sub: str = user("mail")) -> list[Any]:
@@ -227,11 +233,11 @@ def create_app() -> FastAPI:
         return acct  # type: ignore[no-any-return]
 
     @app.get("/v1/bank/transactions")
-    def bank_txs(sub: str = user("bank")) -> list[Any]:
+    def bank_txs(sub: str = user("banking")) -> list[Any]:
         return list(account(sub)["transactions"])
 
     @app.post("/v1/bank/transfers", status_code=201)
-    def bank_transfer(req: Transfer, sub: str = user("bank")) -> dict[str, str]:
+    def bank_transfer(req: Transfer, sub: str = user("banking")) -> dict[str, str]:
         account(sub)
         tid = store.next_id("tr")
         store.outbox["transfers"].append({"id": tid, "from": sub, **req.model_dump()})
