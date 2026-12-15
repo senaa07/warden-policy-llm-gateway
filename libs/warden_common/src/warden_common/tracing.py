@@ -5,8 +5,8 @@ from functools import lru_cache
 from typing import Any
 
 from langfuse import Langfuse
-
-from warden_common.settings import CommonSettings
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _MASKED_LEVELS = {"confidential", "restricted"}
 _SECRET_RE = re.compile(
@@ -30,15 +30,29 @@ def mask_value(data: Any, **_: Any) -> Any:
     return data
 
 
+class LangfuseSettings(BaseSettings):
+    """Langfuse-only env; deliberately independent of CommonSettings (no service secret)."""
+
+    model_config = SettingsConfigDict(extra="ignore", populate_by_name=True)
+
+    host: str = Field(default="", validation_alias="LANGFUSE_HOST")
+    public_key: str = Field(default="", validation_alias="LANGFUSE_PUBLIC_KEY")
+    secret_key: str = Field(default="", validation_alias="LANGFUSE_SECRET_KEY")
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.public_key and self.secret_key)
+
+
 @lru_cache(maxsize=1)
 def get_langfuse() -> Langfuse:
     """Singleton client. With no keys set the client is disabled and every call is a no-op."""
-    s = CommonSettings.from_env()
-    if not (s.langfuse_public_key and s.langfuse_secret_key):
+    s = LangfuseSettings()
+    if not s.configured:
         return Langfuse(tracing_enabled=False, mask=mask_value)
     return Langfuse(
-        public_key=s.langfuse_public_key,
-        secret_key=s.langfuse_secret_key,
-        host=s.langfuse_host or None,
+        public_key=s.public_key,
+        secret_key=s.secret_key,
+        host=s.host or None,
         mask=mask_value,
     )

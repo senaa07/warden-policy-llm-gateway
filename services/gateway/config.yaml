@@ -6,17 +6,19 @@ model_list:
     litellm_params: {model: claude-max/claude-haiku-5-5}
   - model_name: baseline
     litellm_params: {model: claude-max/claude-sonnet-5-5}
-  # Local models via model-serving (real model choice happens in M0.5).
+  # Local models via model-serving; `model` is a ROLE, model-serving maps it to the approved tag.
   - model_name: planner-local
     litellm_params: &local
-      model: openai/llama3.1:latest
+      model: openai/planner_local
       api_base: http://model-serving:8090/v1
       api_key: os.environ/MODEL_SERVING_TOKEN
   - model_name: extractor
-    litellm_params: *local
+    litellm_params:
+      <<: *local
+      model: openai/extractor
   - model_name: embedder
     litellm_params:
-      model: openai/nomic-embed-text
+      model: openai/embedder
       api_base: http://model-serving:8090/v1
       api_key: os.environ/MODEL_SERVING_TOKEN
 

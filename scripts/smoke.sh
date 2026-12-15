@@ -53,7 +53,17 @@ check "make check-runtime" make -s check-runtime
 echo "== 2. readiness"
 check "api        /readyz"              ready "http://127.0.0.1:$API_PORT/readyz"
 check "firewall   /readyz"              ready "http://127.0.0.1:$FW_PORT/readyz"
-check "model-srv  /readyz"              ready "http://127.0.0.1:$MS_PORT/readyz"
+ms_ready() {
+  local body code
+  body="$(mktemp)"
+  code="$(curl -s -o "$body" -w '%{http_code}' --max-time 10 "http://127.0.0.1:$MS_PORT/readyz")"
+  if [ "$code" = 200 ]; then rm -f "$body"; return 0; fi
+  if grep -q "no approved model" "$body"; then
+    echo "hint: no approved model yet; see README section 'Approve the local models'"
+  fi
+  rm -f "$body"; return 1
+}
+check "model-srv  /readyz"              ms_ready
 check "gateway    /health/readiness"    ready "http://127.0.0.1:$GW_PORT/health/readiness"
 check "langfuse   /api/public/health"   ready "http://127.0.0.1:$LF_PORT/api/public/health"
 
@@ -152,6 +162,43 @@ tools_check() {
   echo "HTTP $code: $(head -c 300 "$body")"; rm -f "$body"; return 1
 }
 check "extractor + tools -> 403 TOOLS_NOT_ALLOWED" tools_check
+
+echo "== 8. local routes via model-serving (role-based routing, no Claude calls)"
+local_post() { # local_post <key-name> <path> <json>; prints "<http_code> <body>"
+  local key body code
+  key="$(gwkey "$1")"; [ -n "$key" ] || { echo "no LITELLM_KEY_$1"; return 1; }
+  body="$(mktemp)"
+  code="$(curl -s -o "$body" -w '%{http_code}' --max-time 120 "http://127.0.0.1:$GW_PORT$2" \
+    -H "Authorization: Bearer $key" -H 'Content-Type: application/json' -d "$3")"
+  printf '%s ' "$code"; cat "$body"; rm -f "$body"
+}
+planner_local_check() {
+  local out
+  out="$(local_post PLANNER_LOCAL /v1/chat/completions \
+    '{"model":"planner-local","max_tokens":16,"messages":[{"role":"user","content":"Reply with: ok"}]}')" || { echo "$out"; return 1; }
+  printf '%s' "${out#* }" | python3 -c '
+import sys, json
+c = json.load(sys.stdin)["choices"][0]["message"]["content"]
+sys.exit(0 if c and c.strip() else 1)' 2>/dev/null || { echo "$out" | head -c 400; return 1; }
+}
+check "planner-local returns content (approved planner_local model)" planner_local_check
+embedder_check() {
+  local out
+  out="$(local_post EMBEDDER /v1/embeddings '{"model":"embedder","input":"smoke test"}')" || { echo "$out"; return 1; }
+  printf '%s' "${out#* }" | python3 -c '
+import sys, json
+sys.exit(0 if len(json.load(sys.stdin)["data"][0]["embedding"]) == 768 else 1)' 2>/dev/null || { echo "$out" | head -c 400; return 1; }
+}
+check "embedder returns 768 dims" embedder_check
+# No extractor passes the 90% bar yet (llama3.1 0.885), so none is approved: model-serving must
+# refuse (fail closed). Flip this to a json_schema success check once one is approved (before M3).
+extractor_refused_check() {
+  local out
+  out="$(local_post EXTRACTOR /v1/chat/completions '{"model":"extractor","messages":[{"role":"user","content":"hi"}]}')" || { echo "$out"; return 1; }
+  case "$out" in 403\ *"no approved model for role extractor"*) return 0;; esac
+  echo "$out" | head -c 400; return 1
+}
+check "extractor refused (no approved extractor, fail closed)" extractor_refused_check
 
 echo
 if [ "$failed" = 0 ]; then echo "SMOKE: all checks passed"; else echo "SMOKE: FAILED"; fi
