@@ -12,7 +12,7 @@ from warden_common.tracing import get_langfuse
 
 from warden_api.baseline import build_agent
 from warden_api.firewall_client import FirewallClient
-from warden_api.runs import AgentFactory, build_router
+from warden_api.runs import BASELINE_AGENT, AgentFactory, build_router
 
 Check = Callable[[], Awaitable[None]]
 
@@ -24,6 +24,7 @@ def create_app(
     check_redis: Check | None = None,
     pool: asyncpg.Pool | None = None,
     agent_factory: AgentFactory | None = None,
+    baseline_agent_id: str = BASELINE_AGENT,
 ) -> FastAPI:
     settings = CommonSettings.from_env()
     firewall = FirewallClient(
@@ -68,6 +69,7 @@ def create_app(
             secret if secret is not None else settings.service_secret.get_secret_value(),
             get_pool,
             agent_factory or build_agent,
+            baseline_agent_id,
         )
     )
 

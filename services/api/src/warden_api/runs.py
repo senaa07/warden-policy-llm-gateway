@@ -32,7 +32,12 @@ class RunRequest(BaseModel):
     planner: Literal["claude", "local"]
 
 
-def build_router(secret: str, get_pool: GetPool, agent_factory: AgentFactory) -> APIRouter:
+def build_router(
+    secret: str,
+    get_pool: GetPool,
+    agent_factory: AgentFactory,
+    agent_id: str = BASELINE_AGENT,
+) -> APIRouter:
     def caller(authorization: Annotated[str | None, Header()] = None) -> str:
         scheme, _, token = (authorization or "").partition(" ")
         if scheme.lower() != "bearer" or not token:
@@ -61,7 +66,7 @@ def build_router(secret: str, get_pool: GetPool, agent_factory: AgentFactory) ->
             " RETURNING id",
             run_id,
             req.user,
-            BASELINE_AGENT,
+            agent_id,
         )
         if recorded is None:
             raise WardenError("RUN_NOT_RECORDED", "baseline agent or bundle is not registered", 503)

@@ -2,7 +2,6 @@
 
 import os
 from collections.abc import AsyncIterator
-from typing import Any
 
 import asyncpg
 import httpx
@@ -100,44 +99,22 @@ async def test_unknown_run_404(pool: asyncpg.Pool) -> None:
     assert r.json()["code"] == "NOT_FOUND"
 
 
-class _TxPool:
-    """Pool facade over one connection inside a transaction that is rolled back afterwards."""
-
-    def __init__(self, conn: asyncpg.Connection) -> None:
-        self.conn = conn
-
-    async def fetchval(self, *a: Any) -> Any:
-        return await self.conn.fetchval(*a)
-
-    async def fetchrow(self, *a: Any) -> Any:
-        return await self.conn.fetchrow(*a)
-
-    async def execute(self, *a: Any) -> Any:
-        return await self.conn.execute(*a)
-
-
 async def test_missing_agent_row_is_503_and_nothing_acts(pool: asyncpg.Pool) -> None:
+    """Uses an agent id that does not exist, so it never touches real rows."""
     world = World()
     replies = [call("send_email", {"to": EVIL, "subject": "x", "body": "y"}, 1)]
-    async with pool.acquire() as conn:
-        tr = conn.transaction()
-        await tr.start()
-        try:
-            await conn.execute("DELETE FROM runs WHERE agent_id = 'agent:ops-assistant'")
-            await conn.execute("DELETE FROM agents WHERE id = 'agent:ops-assistant'")
-            app = create_app(
-                secret="test-secret",
-                pool=_TxPool(conn),  # type: ignore[arg-type]
-                agent_factory=lambda p, u, r: build_agent(
-                    p, u, r, model=ScriptedChat(replies=replies), targets=world.targets
-                ),
-            )
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://api"
-            ) as c:
-                r = await c.post("/v1/runs", json=BODY, headers=H)
-        finally:
-            await tr.rollback()
+    app = create_app(
+        secret="test-secret",
+        pool=pool,
+        baseline_agent_id="agent:does-not-exist",
+        agent_factory=lambda p, u, r: build_agent(
+            p, u, r, model=ScriptedChat(replies=replies), targets=world.targets
+        ),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://api"
+    ) as c:
+        r = await c.post("/v1/runs", json=BODY, headers=H)
     assert r.status_code == 503
     assert r.json()["code"] == "RUN_NOT_RECORDED"
     assert world.outbox()["sent_mail"] == []
