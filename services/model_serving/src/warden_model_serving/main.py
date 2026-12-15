@@ -117,19 +117,23 @@ def create_app(
             headers={"Retry-After": "1"},
         )
 
-    def _gate(body: dict[str, Any]) -> tuple[ServedModel, dict[str, Any]]:
-        tag = body.get("model")
-        if not isinstance(tag, str):
-            raise WardenError("MODEL_NOT_APPROVED", "model is not approved", 403)
-        model = reg().resolve(tag)
-        return model, {**body, "model": model.model_tag}
+    def _gate(endpoint: str, body: dict[str, Any]) -> tuple[ServedModel, str, dict[str, Any]]:
+        role = body.get("model")
+        if not isinstance(role, str):
+            raise WardenError("MODEL_NOT_APPROVED", "model must be a role name", 403)
+        if (role == "embedder") != (endpoint == "embeddings"):
+            raise WardenError("MODEL_NOT_APPROVED", f"role {role} is not served on {endpoint}", 403)
+        model = reg().resolve_role(role)
+        return model, role, {**body, "model": model.model_tag}
 
     async def _serve(
         endpoint: str,
         body: dict[str, Any],
         call: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
     ) -> dict[str, Any]:
-        model, upstream = _gate(body)  # unapproved/quarantined: no metrics, no Ollama call
+        model, role, upstream = _gate(
+            endpoint, body
+        )  # unapproved/quarantined: no metrics, no Ollama call
         code = 200
         usage: dict[str, Any] = {}
         queue_s = 0.0
@@ -164,6 +168,7 @@ def create_app(
                     span.update(
                         metadata={
                             "model_id": model.id,
+                            "role": role,
                             "digest": model.pinned_digest,
                             "queue_ms": round(queue_s * 1000),
                             "latency_ms": round(dur * 1000),

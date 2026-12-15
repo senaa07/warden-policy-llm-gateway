@@ -14,12 +14,13 @@ from warden_model_serving.registry import Registry, ServedModel
 
 OLLAMA = "http://ollama:11434"
 AUTH = {"Authorization": "Bearer test-token"}
-CHAT = {"model": "llama3.1:latest", "messages": [{"role": "user", "content": "say ok"}]}
+CHAT = {"model": "planner_local", "messages": [{"role": "user", "content": "say ok"}]}
 
 
 def _row(tag: str, status: str = "approved") -> dict[str, Any]:
     return {
-        "id": f"{tag}@abc", "model_tag": tag, "pinned_digest": "sha256:abc", "roles": ["embedder"],
+        "id": f"{tag}@abc", "model_tag": tag, "pinned_digest": "sha256:abc",
+        "roles": ["embedder"] if "nomic" in tag else ["planner_local"],
         "status": status, "max_concurrency": 1, "keep_alive": "30m", "embedding_dim": 768,
     }  # fmt: skip
 
@@ -53,11 +54,11 @@ async def test_chat_passthrough(client: httpx.AsyncClient) -> None:
         r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
     assert r.status_code == 200
     assert r.json() == reply
-    assert json.loads(route.calls.last.request.content) == CHAT
+    assert json.loads(route.calls.last.request.content) == {**CHAT, "model": "llama3.1:latest"}
 
 
 async def test_embeddings_passthrough(client: httpx.AsyncClient) -> None:
-    body = {"model": "llama3.1:latest", "input": "hi"}
+    body = {"model": "embedder", "input": "hi"}
     reply = {"data": [{"embedding": [0.1]}]}
     with respx.mock:
         respx.post(f"{OLLAMA}/v1/embeddings").respond(200, json=reply)
@@ -143,11 +144,37 @@ async def test_unapproved_model_403_without_ollama_call(
     assert not route.called
 
 
-async def test_bare_tag_normalized_on_forward(client: httpx.AsyncClient) -> None:
+@pytest.mark.parametrize(
+    ("path", "model", "code"),
+    [
+        ("/v1/chat/completions", "llama3.1:latest", "MODEL_NOT_APPROVED"),  # raw tag refused
+        ("/v1/chat/completions", "extractor", "MODEL_NOT_APPROVED"),  # no approved extractor
+        ("/v1/chat/completions", "embedder", "MODEL_NOT_APPROVED"),  # embedder not on chat
+        ("/v1/embeddings", "planner_local", "MODEL_NOT_APPROVED"),  # non-embedder on embeddings
+        ("/v1/embeddings", "nomic-embed-text:latest", "MODEL_NOT_APPROVED"),
+    ],
+)
+async def test_role_routing_refusals_no_ollama_call(
+    client: httpx.AsyncClient, path: str, model: str, code: str
+) -> None:
+    with respx.mock(assert_all_called=False) as m:
+        route = m.post(f"{OLLAMA}{path}").respond(200, json={})
+        r = await client.post(path, json={"model": model, "input": "x"}, headers=AUTH)
+    assert r.status_code == 403
+    assert r.json()["code"] == code
+    assert not route.called
+
+
+async def test_extractor_message_names_role(client: httpx.AsyncClient) -> None:
+    r = await client.post("/v1/chat/completions", json={**CHAT, "model": "extractor"}, headers=AUTH)
+    assert r.json()["message"] == "no approved model for role extractor"
+
+
+async def test_role_resolved_to_tag_on_forward(client: httpx.AsyncClient) -> None:
     with respx.mock:
         route = respx.post(f"{OLLAMA}/v1/embeddings").respond(200, json={"data": []})
         r = await client.post(
-            "/v1/embeddings", json={"model": "nomic-embed-text", "input": "x"}, headers=AUTH
+            "/v1/embeddings", json={"model": "embedder", "input": "x"}, headers=AUTH
         )
     assert r.status_code == 200
     assert json.loads(route.calls.last.request.content)["model"] == "nomic-embed-text:latest"
@@ -173,7 +200,7 @@ async def test_metrics_after_chat_no_text(client: httpx.AsyncClient) -> None:
     reply = {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 5}}
     with respx.mock:
         respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=reply)
-        body = {"model": "llama3.1:latest", "messages": [{"role": "user", "content": "SECRET-X"}]}
+        body = {"model": "planner_local", "messages": [{"role": "user", "content": "SECRET-X"}]}
         await client.post("/v1/chat/completions", json=body, headers=AUTH)
     r = await client.get("/metrics")
     assert r.status_code == 200
@@ -240,7 +267,7 @@ async def test_langfuse_span_metadata_only(
         "choices": [{"message": {"role": "assistant", "content": "COMPLETION-TXT"}}],
         "usage": {"prompt_tokens": 3, "completion_tokens": 5},
     }
-    body = {"model": "llama3.1:latest", "messages": [{"role": "user", "content": "PROMPT-TXT"}]}
+    body = {"model": "planner_local", "messages": [{"role": "user", "content": "PROMPT-TXT"}]}
     with respx.mock:
         respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=reply)
         await client.post("/v1/chat/completions", json=body, headers=AUTH)
@@ -250,7 +277,7 @@ async def test_langfuse_span_metadata_only(
     sent = span.updates[-1]
     assert set(sent) == {"metadata"}
     assert set(sent["metadata"]) == {
-        "model_id", "digest", "queue_ms", "latency_ms",
+        "model_id", "role", "digest", "queue_ms", "latency_ms",
         "prompt_tokens", "completion_tokens", "code",
     }  # fmt: skip
     assert sent["metadata"]["code"] == 200

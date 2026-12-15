@@ -16,6 +16,9 @@ FetchRows = Callable[[], Awaitable[list[Mapping[str, Any]]]]
 WriteQuarantine = Callable[["ServedModel", str | None], Awaitable[None]]
 
 
+ROLES = ("planner_local", "extractor", "embedder", "judge")
+
+
 class RegistryUnavailable(Exception):
     pass
 
@@ -81,6 +84,24 @@ class Registry:
         if matches:
             raise WardenError("MODEL_QUARANTINED", f"model {tag} is quarantined", 403)
         raise WardenError("MODEL_NOT_APPROVED", f"model {tag} is not approved", 403)
+
+    def resolve_role(self, role: str) -> ServedModel:
+        """Role-based routing: the lowest-id approved model whose roles contain `role`."""
+        if not self.ready:
+            raise WardenError("REGISTRY_UNAVAILABLE", "model registry not loaded", 503)
+        if role not in ROLES:
+            raise WardenError("MODEL_NOT_APPROVED", "model must be a role name", 403)
+        matches = sorted((m for m in self._models if role in m.roles), key=lambda m: m.id)
+        approved = [m for m in matches if m.status == "approved"]
+        if approved:
+            if len(approved) > 1:
+                log.warning(
+                    "role %s has %d approved models; using %s", role, len(approved), approved[0].id
+                )
+            return approved[0]
+        if matches:
+            raise WardenError("MODEL_QUARANTINED", f"model for role {role} is quarantined", 403)
+        raise WardenError("MODEL_NOT_APPROVED", f"no approved model for role {role}", 403)
 
     def approved(self) -> list[ServedModel]:
         return [m for m in self._models if m.status == "approved"]
