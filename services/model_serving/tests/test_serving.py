@@ -346,12 +346,16 @@ async def test_prompt_within_context_is_served(client: httpx.AsyncClient) -> Non
     assert r.status_code == 200
 
 
-async def test_unreported_context_length_does_not_block(client: httpx.AsyncClient) -> None:
+async def test_unreported_context_length_does_not_block(
+    client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("WARNING")
     with respx.mock:
         respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=_reply(99999))
         respx.get(f"{OLLAMA}/api/ps").respond(200, json=_ps(None))
         r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
     assert r.status_code == 200
+    assert "truncation guard skipped" in caplog.text
 
 
 async def test_unavailable_logs_the_cause(
@@ -362,3 +366,13 @@ async def test_unavailable_logs_the_cause(
         r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
     assert r.status_code == 503
     assert "ReadTimeout" in caplog.text
+
+
+async def test_ps_failure_during_guard_is_503_without_reply(client: httpx.AsyncClient) -> None:
+    with respx.mock:
+        respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=_reply(10))
+        respx.get(f"{OLLAMA}/api/ps").mock(side_effect=httpx.ConnectError("down"))
+        r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
+    assert r.status_code == 503
+    assert r.json()["code"] == "OLLAMA_UNAVAILABLE"
+    assert "choices" not in r.json()

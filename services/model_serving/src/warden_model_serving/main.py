@@ -155,7 +155,12 @@ def create_app(
                     # Ollama silently truncates over-long prompts to its loaded context window:
                     # prompt_tokens == context_length means the model never saw the whole prompt.
                     ctx = await ollama.context_length(model.model_tag)
-                    if ctx is not None and pt >= ctx:
+                    if ctx is None:
+                        log.warning(
+                            "truncation guard skipped for %s: context_length unknown",
+                            model.model_tag,
+                        )
+                    elif pt >= ctx:
                         raise WardenError(
                             "PROMPT_TRUNCATED",
                             f"prompt exceeds the model context window ({ctx} tokens)",
