@@ -78,6 +78,32 @@ services:
     networks: [core]
     restart: "no"
 
+  firewall:
+    build:
+      context: ./firewall
+      args:
+        GIT_SHA: ${GIT_SHA:-dev}
+    environment:
+      WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks: [core, toolnet]
+    healthcheck:
+      # Distroless has no shell or curl; the binary probes itself.
+      test: ["CMD", "/firewall", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
 networks:
   core:
   toolnet:
