@@ -1,0 +1,81 @@
+name: ci
+
+on:
+  push:
+    branches: [main, dev, "feature/**"]
+  pull_request:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+# No Claude or Ollama calls in CI (ADR-009): tests use scripted/fake LLMs only.
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --all-packages --frozen
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      # one mypy run per package: each tests/conftest.py would otherwise be a duplicate module
+      - run: |
+          uv run mypy libs
+          for d in services/*/; do uv run mypy "$d"; done
+      - run: uv run pytest -m "not integration"
+
+  go:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: firewall
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache-dependency-path: firewall/go.sum
+      - run: go vet ./...
+      # Pinned like the Makefile (no global install); Go auto-downloads the toolchain it needs.
+      - run: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run
+      - run: go test -race ./...
+
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: warden
+          POSTGRES_USER: warden
+          POSTGRES_PASSWORD: ci-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U warden -d warden" --health-interval 5s
+          --health-timeout 3s --health-retries 10
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s
+          --health-timeout 3s --health-retries 10
+    env:
+      WARDEN_DATABASE_URL: postgres://warden:ci-only@localhost:5432/warden?sslmode=disable
+      REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --all-packages --frozen
+      - name: Apply migrations (dbmate, same image as compose)
+        run: |
+          docker run --rm --network host -v "$PWD/db:/db:ro" \
+            -e DATABASE_URL="$WARDEN_DATABASE_URL" \
+            ghcr.io/amacneil/dbmate:2.39.0 --wait up
+      - run: uv run pytest -m integration

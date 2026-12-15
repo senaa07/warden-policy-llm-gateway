@@ -4,7 +4,7 @@ export DOCKER_CONTEXT := colima
 COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-file .env)
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: test lint fmt env check-runtime up-infra migrate migrate-new bootstrap-gateway up down logs ps
+.PHONY: test lint fmt env check-runtime up-infra migrate migrate-new bootstrap-gateway up down logs ps smoke
 
 test:
 	uv run pytest -m "not integration"
@@ -54,3 +54,6 @@ logs:
 
 ps:
 	$(COMPOSE) ps -a
+
+smoke:
+	./scripts/smoke.sh
