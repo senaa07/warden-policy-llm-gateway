@@ -227,8 +227,11 @@ func (v *Values) content(w http.ResponseWriter, r *http.Request) {
 	b, err := v.Store.Content(r.Context(), id)
 	switch {
 	case err == nil:
+	case errors.Is(err, values.ErrExpired):
+		httpx.WriteError(w, http.StatusGone, "VALUE_EXPIRED", "value content expired and was removed by retention")
+		return
 	case errors.Is(err, values.ErrNotFound):
-		httpx.WriteError(w, http.StatusNotFound, "VALUE_NOT_FOUND", "value content expired or removed")
+		httpx.WriteError(w, http.StatusNotFound, "VALUE_NOT_FOUND", "value content missing")
 		return
 	case errors.Is(err, values.ErrCorrupt):
 		v.logger().Error("value content failed authentication", "value_id", id, "run_id", m.RunID, "err", err)

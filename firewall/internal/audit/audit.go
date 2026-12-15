@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -252,35 +253,54 @@ func MerkleRoot(leaves [][]byte) []byte {
 	return level[0]
 }
 
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// anchorLeaves returns the anchor leaves of day d0 (UTC midnight): the chain head (run_id,
+// chain_seq, row_hash) of every run that had a decision that day, as of the end of that day.
+// Rows are append-only, so the same day always yields the same leaves.
+func anchorLeaves(ctx context.Context, q querier, d0 time.Time) ([][]byte, error) {
+	rows, err := q.Query(ctx, `
+		SELECT DISTINCT ON (run_id) run_id, chain_seq, row_hash FROM policy_decisions
+		WHERE run_id IN (SELECT run_id FROM policy_decisions WHERE decided_at >= $1 AND decided_at < $1 + interval '1 day')
+		  AND decided_at < $1 + interval '1 day'
+		ORDER BY run_id, chain_seq DESC`, d0)
+	if err != nil {
+		return nil, fmt.Errorf("audit: anchor heads: %w", err)
+	}
+	defer rows.Close()
+	var leaves [][]byte
+	for rows.Next() {
+		var run string
+		var seq int
+		var h []byte
+		if err := rows.Scan(&run, &seq, &h); err != nil {
+			return nil, fmt.Errorf("audit: anchor scan: %w", err)
+		}
+		leaves = append(leaves, []byte(fmt.Sprintf("%s|%d|%x", run, seq, h)))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("audit: anchor heads: %w", err)
+	}
+	return leaves, nil
+}
+
+func utcDay(t time.Time) time.Time {
+	t = t.UTC()
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+}
+
 // Anchor stores the Merkle root of every run's chain head (run_id, chain_seq, row_hash) among
 // runs that had a decision on day (UTC) into audit_anchors. Anchoring the same day again fails:
 // an anchor is never overwritten.
 func (l *Log) Anchor(ctx context.Context, day time.Time) (int, error) {
-	d0 := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.UTC)
+	d0 := utcDay(day)
 	var n int
 	err := l.DB.Tx(ctx, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT DISTINCT ON (run_id) run_id, chain_seq, row_hash FROM policy_decisions
-			WHERE run_id IN (SELECT run_id FROM policy_decisions WHERE decided_at >= $1 AND decided_at < $1 + interval '1 day')
-			  AND decided_at < $1 + interval '1 day'
-			ORDER BY run_id, chain_seq DESC`, d0)
+		leaves, err := anchorLeaves(ctx, tx, d0)
 		if err != nil {
-			return fmt.Errorf("audit: anchor heads: %w", err)
-		}
-		var leaves [][]byte
-		for rows.Next() {
-			var run string
-			var seq int
-			var h []byte
-			if err := rows.Scan(&run, &seq, &h); err != nil {
-				rows.Close()
-				return fmt.Errorf("audit: anchor scan: %w", err)
-			}
-			leaves = append(leaves, []byte(fmt.Sprintf("%s|%d|%x", run, seq, h)))
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return fmt.Errorf("audit: anchor heads: %w", err)
+			return err
 		}
 		n = len(leaves)
 		if _, err := tx.Exec(ctx, `INSERT INTO audit_anchors (day, merkle_root, runs_included) VALUES ($1,$2,$3)`,
@@ -290,4 +310,115 @@ func (l *Log) Anchor(ctx context.Context, day time.Time) (int, error) {
 		return nil
 	})
 	return n, err
+}
+
+// AnchorBreak is the first anchor whose recomputed root differs from the stored one.
+type AnchorBreak struct {
+	Day      string `json:"day"`
+	Reason   string `json:"reason"`
+	Expected string `json:"expected"`
+	Stored   string `json:"stored"`
+}
+
+// VerifyAnchors recomputes the Merkle root of every stored anchor from the current rows and
+// returns the first mismatch, or nil. A rewritten or deleted decision row changes the heads of
+// its day, so it is caught here even when the per-run chain of an unrelated run is intact.
+func (l *Log) VerifyAnchors(ctx context.Context) (*AnchorBreak, error) {
+	rows, err := l.DB.Pool.Query(ctx, `SELECT day, merkle_root, runs_included FROM audit_anchors ORDER BY day`)
+	if err != nil {
+		return nil, fmt.Errorf("audit: read anchors: %w", err)
+	}
+	type anchor struct {
+		day  time.Time
+		root []byte
+		runs int
+	}
+	var anchors []anchor
+	for rows.Next() {
+		var a anchor
+		if err := rows.Scan(&a.day, &a.root, &a.runs); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("audit: scan anchor: %w", err)
+		}
+		anchors = append(anchors, a)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("audit: read anchors: %w", err)
+	}
+	for _, a := range anchors {
+		leaves, err := anchorLeaves(ctx, l.DB.Pool, utcDay(a.day))
+		if err != nil {
+			return nil, err
+		}
+		want := MerkleRoot(leaves)
+		day := a.day.Format("2006-01-02")
+		switch {
+		case !bytes.Equal(want, a.root):
+			return &AnchorBreak{Day: day, Reason: "merkle root does not match the chain heads of that day",
+				Expected: hex.EncodeToString(want), Stored: hex.EncodeToString(a.root)}, nil
+		case len(leaves) != a.runs:
+			return &AnchorBreak{Day: day, Reason: "runs_included does not match the chain heads of that day",
+				Expected: fmt.Sprint(len(leaves)), Stored: fmt.Sprint(a.runs)}, nil
+		}
+	}
+	return nil, nil
+}
+
+// AnchorPending anchors every UTC day before today's that has decisions and no anchor yet (the
+// nightly job, spec 14: "nightly, a job builds a Merkle root ..."). It considers every past day,
+// so a day missed while the process was down is caught up. It returns the days it anchored.
+func (l *Log) AnchorPending(ctx context.Context, now time.Time) ([]string, error) {
+	today := utcDay(now)
+	rows, err := l.DB.Pool.Query(ctx, `
+		SELECT DISTINCT (decided_at AT TIME ZONE 'UTC')::date AS d FROM policy_decisions
+		WHERE decided_at < $1
+		  AND (decided_at AT TIME ZONE 'UTC')::date NOT IN (SELECT day FROM audit_anchors)
+		ORDER BY d`, today)
+	if err != nil {
+		return nil, fmt.Errorf("audit: pending anchor days: %w", err)
+	}
+	var days []time.Time
+	for rows.Next() {
+		var d time.Time
+		if err := rows.Scan(&d); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("audit: scan anchor day: %w", err)
+		}
+		days = append(days, d)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("audit: pending anchor days: %w", err)
+	}
+	var done []string
+	for _, d := range days {
+		if _, err := l.Anchor(ctx, d); err != nil {
+			return done, err
+		}
+		done = append(done, d.Format("2006-01-02"))
+	}
+	return done, nil
+}
+
+// RunAnchors runs AnchorPending every interval until ctx ends. A failure is logged and retried
+// at the next tick. Single-instance assumption: two replicas racing on one day make the loser's
+// insert fail on the primary key (logged), which is harmless: the anchor exists.
+func (l *Log) RunAnchors(ctx context.Context, interval time.Duration, log *slog.Logger) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		days, err := l.AnchorPending(ctx, time.Now())
+		switch {
+		case err != nil && ctx.Err() == nil:
+			log.Error("audit anchor failed", "err", err, "anchored", days)
+		case len(days) > 0:
+			log.Info("audit anchored", "days", days)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }

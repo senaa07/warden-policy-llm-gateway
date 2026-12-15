@@ -36,6 +36,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/pipeline"
 	"github.com/senaa07/warden/firewall/internal/policy"
 	"github.com/senaa07/warden/firewall/internal/registry"
+	"github.com/senaa07/warden/firewall/internal/retention"
 	"github.com/senaa07/warden/firewall/internal/store"
 	"github.com/senaa07/warden/firewall/internal/telemetry"
 	"github.com/senaa07/warden/firewall/internal/values"
@@ -45,6 +46,8 @@ import (
 const (
 	serviceName     = "firewall"
 	shutdownTimeout = 10 * time.Second
+	// anchorInterval is how often the anchor job looks for finished, unanchored UTC days.
+	anchorInterval = time.Hour
 )
 
 func main() {
@@ -159,6 +162,12 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// Hourly retention sweep (design 6.4): expired values lose their content, rows and lineage
+	// stay; unreferenced objects older than an hour are removed. Single-instance assumption.
+	go (&retention.Job{DB: sdb, Objects: valueObjects, Log: log}).Run(ctx, retention.DefaultInterval)
+	// Nightly Merkle anchors of the audit chain heads (also hourly catch-up of missed days).
+	auditLog := &audit.Log{DB: sdb}
+	go auditLog.RunAnchors(ctx, anchorInterval, log)
 	valuesAPI := &api.Values{Store: valueStore, Log: log}
 	capSvc := &capability.Service{Key: capKey, Redis: rdb}
 	runsAPI := &api.RunsAPI{
@@ -226,7 +235,7 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	go executor.Sweep(ctx, time.Minute)
-	toolCallsAPI := &api.ToolCalls{Pipe: pipe, Log: log, Admin: toolsAdmin, Audit: &audit.Log{DB: sdb}, Results: executor}
+	toolCallsAPI := &api.ToolCalls{Pipe: pipe, Log: log, Admin: toolsAdmin, Audit: auditLog, Results: executor}
 	approvalSvc := &approvals.Service{DB: sdb, FourEyes: pipe.FourEyes, Content: valueStore.Content, LiteralContent: pipe.LiteralContent, Log: log}
 	go approvalSvc.Sweep(ctx, 30*time.Second)
 	approvalsAPI := &api.ApprovalsAPI{Svc: approvalSvc, Admin: toolsAdmin, Log: log}

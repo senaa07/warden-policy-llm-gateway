@@ -17,6 +17,7 @@ const (
 	CodeToolChanged          = "TOOL_DEFINITION_CHANGED"
 	CodeArgsInvalid          = "ARGS_INVALID"
 	CodeValueNotFound        = "VALUE_NOT_FOUND"
+	CodeValueExpired         = "VALUE_EXPIRED"
 	CodeLabelFailed          = "LABEL_RESOLUTION_FAILED"
 	CodePDPUnavailable       = "PDP_UNAVAILABLE"
 	CodeAuditUnavailable     = "AUDIT_UNAVAILABLE"
@@ -87,6 +88,7 @@ var safeMessages = map[string]string{
 	CodeRecipientUnparseable:          "A recipient could not be understood as exactly one address, channel or account.",
 	CodeValueUnavailable:              "A referenced value could not be read.",
 	CodeValueNotFound:                 "A referenced value does not exist in this run.",
+	CodeValueExpired:                  "A referenced value has expired and its content was removed.",
 	CodeLabelFailed:                   "The security label of an argument could not be determined.",
 	CodePDPUnavailable:                "The policy engine could not decide, so the call is refused.",
 	CodeAuditUnavailable:              "The audit log is unavailable, so nothing runs.",

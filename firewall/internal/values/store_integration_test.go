@@ -203,7 +203,7 @@ func TestExpiredAndMissingObjectAre404Style(t *testing.T) {
 	if _, err := db.Pool.Exec(t.Context(), `UPDATE "values" SET expires_at = now() - interval '1 second' WHERE id=$1`, id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Content(t.Context(), id); !errors.Is(err, values.ErrNotFound) {
+	if _, err := s.Content(t.Context(), id); !errors.Is(err, values.ErrExpired) {
 		t.Fatalf("expired: %v", err)
 	}
 	// Large value whose object disappeared.

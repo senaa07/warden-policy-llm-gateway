@@ -8,7 +8,7 @@ func TestCountsTowardHaltTable(t *testing.T) {
 		CodeArgsInvalid: true, CodeValueNotFound: true, CodeRecipientUnparseable: true,
 		CodeApprovalRejected: true, CodeApprovalMismatch: true, CodeApprovalTimeout: false, CodeApprovalUnavail: false, CodeApprovalPending: false,
 
-		CodeRegistryUnavail: false, CodeValueUnavailable: false, CodeLabelFailed: false,
+		CodeRegistryUnavail: false, CodeValueUnavailable: false, CodeValueExpired: false, CodeLabelFailed: false,
 		CodePDPUnavailable: false, CodeBundleUnavailable: false, CodeAuditUnavailable: false,
 		"CAPABILITY_REVOKED_UNKNOWN": false,
 

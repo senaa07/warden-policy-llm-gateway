@@ -107,3 +107,56 @@ func TestAnchor(t *testing.T) {
 		t.Fatalf("anchor of the day with our decision: %d %v", n, err)
 	}
 }
+
+func TestVerifyAnchorsAndAnchorPending(t *testing.T) {
+	ctx := context.Background()
+	db := testenv.DB(t)
+	run := testenv.Run(t, db)
+	testenv.PurgeRunAudit(t, db, run)
+	// A day far in the past that no other test or real run touches.
+	day := time.Now().UTC().AddDate(0, 0, -900)
+	dayStr := day.Format("2006-01-02")
+	t.Cleanup(func() { _, _ = db.Pool.Exec(ctx, `DELETE FROM audit_anchors WHERE day=$1`, dayStr) })
+	var seqs int
+	for i := 0; i < 3; i++ {
+		if err := db.Tx(ctx, func(tx pgx.Tx) error {
+			_, err := Append(ctx, tx, Decision{RunID: run, Stage: "S6", Effect: "allow", BundleSHA: []byte{1}, InputSHA256: []byte{2}, DecidedAt: day.Add(time.Duration(i) * time.Minute)})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		seqs++
+	}
+	log := &Log{DB: db}
+	// The nightly job anchors the day (and only days before "now").
+	days, err := log.AnchorPending(ctx, day.AddDate(0, 0, 1))
+	if err != nil || len(days) != 1 || days[0] != dayStr {
+		t.Fatalf("AnchorPending: %v %v", days, err)
+	}
+	if days, err := log.AnchorPending(ctx, day.AddDate(0, 0, 1)); err != nil || len(days) != 0 {
+		t.Fatalf("second AnchorPending must find nothing: %v %v", days, err)
+	}
+	if brk, err := log.VerifyAnchors(ctx); err != nil || brk != nil {
+		t.Fatalf("intact anchors: %+v %v", brk, err)
+	}
+	// Rewriting the head of the anchored chain (trigger bypassed) changes the day's Merkle root.
+	err = db.Tx(ctx, func(tx pgx.Tx) error {
+		for _, q := range []string{
+			`ALTER TABLE policy_decisions DISABLE TRIGGER policy_decisions_append_only`,
+			fmt.Sprintf(`UPDATE policy_decisions SET row_hash = '\x00' WHERE run_id='%s' AND chain_seq=%d`, run, seqs),
+			`ALTER TABLE policy_decisions ENABLE TRIGGER policy_decisions_append_only`,
+		} {
+			if _, err := tx.Exec(ctx, q); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	brk, err := log.VerifyAnchors(ctx)
+	if err != nil || brk == nil || brk.Day != dayStr {
+		t.Fatalf("anchor tamper not reported for %s: %+v %v", dayStr, brk, err)
+	}
+}

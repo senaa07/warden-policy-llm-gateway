@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -52,6 +53,30 @@ func TestAuditVerifyRouteAndToolCallCallers(t *testing.T) {
 	}
 	if rec := do("GET", "/admin/audit/verify", "gateway", "sec", ""); rec.Code != 403 {
 		t.Fatalf("wrong caller verify: %d", rec.Code)
+	}
+	// Anchor route: cli + admin only, finished UTC days only, a day is anchored once.
+	day := time.Now().UTC().AddDate(0, 0, -950).Format("2006-01-02")
+	t.Cleanup(func() { _, _ = db.Pool.Exec(ctx, `DELETE FROM audit_anchors WHERE day=$1`, day) })
+	if rec := do("POST", "/admin/audit/anchor?day="+day, "api", "sec", ""); rec.Code != 403 {
+		t.Fatalf("non-cli anchor: %d", rec.Code)
+	}
+	if rec := do("POST", "/admin/audit/anchor?day="+day, "cli", "priya", ""); rec.Code != 403 {
+		t.Fatalf("non-admin anchor: %d", rec.Code)
+	}
+	if rec := do("POST", "/admin/audit/anchor?day=nope", "cli", "sec", ""); rec.Code != 400 {
+		t.Fatalf("bad day: %d", rec.Code)
+	}
+	if rec := do("POST", "/admin/audit/anchor?day="+time.Now().UTC().Format("2006-01-02"), "cli", "sec", ""); rec.Code != 400 {
+		t.Fatalf("today anchored: %d", rec.Code)
+	}
+	if rec := do("POST", "/admin/audit/anchor?day="+day, "cli", "sec", ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"runs_included":0`) {
+		t.Fatalf("anchor: %d %s", rec.Code, rec.Body)
+	}
+	if rec := do("POST", "/admin/audit/anchor?day="+day, "cli", "sec", ""); rec.Code != 409 || !strings.Contains(rec.Body.String(), "ALREADY_ANCHORED") {
+		t.Fatalf("second anchor: %d %s", rec.Code, rec.Body)
+	}
+	if rec := do("GET", "/admin/audit/verify", "cli", "sec", ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("whole-log verify incl. anchors: %d %s", rec.Code, rec.Body)
 	}
 	if rec := do("POST", "/v1/toolcalls", "gateway", "", `{}`); rec.Code != 403 {
 		t.Fatalf("wrong caller toolcalls: %d", rec.Code)

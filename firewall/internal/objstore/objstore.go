@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -89,4 +90,30 @@ func (s *S3) EnsureBucket(ctx context.Context) error {
 		return fmt.Errorf("objstore: make bucket %s: %w", s.bucket, err)
 	}
 	return nil
+}
+
+// Object is a listed object: its key and when it was last written.
+type Object struct {
+	Key      string
+	Modified time.Time
+}
+
+// Delete removes the object under key. Deleting a key that does not exist is not an error (S3).
+func (s *S3) Delete(ctx context.Context, key string) error {
+	if err := s.c.RemoveObject(ctx, s.bucket, key, minio.RemoveObjectOptions{}); err != nil {
+		return fmt.Errorf("objstore: delete %s: %w", key, err)
+	}
+	return nil
+}
+
+// List returns every object whose key starts with prefix.
+func (s *S3) List(ctx context.Context, prefix string) ([]Object, error) {
+	var out []Object
+	for o := range s.c.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
+		if o.Err != nil {
+			return nil, fmt.Errorf("objstore: list %s: %w", prefix, o.Err)
+		}
+		out = append(out, Object{Key: o.Key, Modified: o.LastModified})
+	}
+	return out, nil
 }

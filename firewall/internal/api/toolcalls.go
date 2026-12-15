@@ -8,6 +8,9 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/senaa07/warden/firewall/internal/audit"
 	"github.com/senaa07/warden/firewall/internal/auth"
@@ -15,7 +18,11 @@ import (
 	"github.com/senaa07/warden/firewall/internal/pipeline"
 )
 
-const maxToolCallBody = 4 << 20
+const (
+	maxToolCallBody = 4 << 20
+	// pgUniqueViolation is the SQLSTATE of a duplicate primary key (an already anchored day).
+	pgUniqueViolation = "23505"
+)
 
 // CapabilityHeader carries the run's capability token ("Capability <token>"). The service token
 // owns Authorization (Bearer), so the capability travels in its own header.
@@ -36,6 +43,7 @@ func (t *ToolCalls) Register(mux *http.ServeMux, auth func(http.Handler) http.Ha
 	mux.Handle("POST /v1/toolcalls", auth(http.HandlerFunc(t.decide)))
 	mux.Handle("POST /v1/toolcalls/{id}/result", auth(http.HandlerFunc(t.result)))
 	mux.Handle("GET /admin/audit/verify", auth(http.HandlerFunc(t.verify)))
+	mux.Handle("POST /admin/audit/anchor", auth(http.HandlerFunc(t.anchor)))
 }
 
 func (t *ToolCalls) logger() *slog.Logger {
@@ -133,7 +141,8 @@ func (t *ToolCalls) verify(w http.ResponseWriter, r *http.Request) {
 	if t.Admin.requireAdmin(w, r) == "" {
 		return
 	}
-	brk, err := t.Audit.Verify(r.Context(), r.URL.Query().Get("run_id"))
+	runID := r.URL.Query().Get("run_id")
+	brk, err := t.Audit.Verify(r.Context(), runID)
 	if err != nil {
 		t.logger().Error("audit verify", "err", err)
 		httpx.WriteError(w, http.StatusServiceUnavailable, "AUDIT_UNAVAILABLE", "audit log unavailable")
@@ -143,5 +152,55 @@ func (t *ToolCalls) verify(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": false, "break": brk})
 		return
 	}
+	// The whole-log check also recomputes every stored daily anchor; a single run is checked
+	// against its own chain only (an anchor covers many runs).
+	if runID == "" {
+		abrk, err := t.Audit.VerifyAnchors(r.Context())
+		if err != nil {
+			t.logger().Error("audit verify anchors", "err", err)
+			httpx.WriteError(w, http.StatusServiceUnavailable, "AUDIT_UNAVAILABLE", "audit anchors unavailable")
+			return
+		}
+		if abrk != nil {
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": false, "anchor_break": abrk})
+			return
+		}
+	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// anchor stores the Merkle anchor of one UTC day (default: yesterday), the manual twin of the
+// nightly job. A day that is already anchored is 409: anchors are never overwritten.
+func (t *ToolCalls) anchor(w http.ResponseWriter, r *http.Request) {
+	if caller := auth.Caller(r.Context()); caller != "cli" {
+		httpx.WriteError(w, http.StatusForbidden, "FORBIDDEN", "only the cli service may anchor the audit log")
+		return
+	}
+	if t.Admin.requireAdmin(w, r) == "" {
+		return
+	}
+	day := time.Now().UTC().AddDate(0, 0, -1)
+	if q := r.URL.Query().Get("day"); q != "" {
+		d, err := time.Parse("2006-01-02", q)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "day must be YYYY-MM-DD")
+			return
+		}
+		day = d
+	}
+	if !day.Before(time.Now().UTC().Truncate(24 * time.Hour)) {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "only a finished UTC day can be anchored")
+		return
+	}
+	n, err := t.Audit.Anchor(r.Context(), day)
+	var pg *pgconn.PgError
+	switch {
+	case err == nil:
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"day": day.Format("2006-01-02"), "runs_included": n})
+	case errors.As(err, &pg) && pg.Code == pgUniqueViolation:
+		httpx.WriteError(w, http.StatusConflict, "ALREADY_ANCHORED", "this day is already anchored")
+	default:
+		t.logger().Error("audit anchor", "err", err)
+		httpx.WriteError(w, http.StatusServiceUnavailable, "AUDIT_UNAVAILABLE", "audit log unavailable")
+	}
 }

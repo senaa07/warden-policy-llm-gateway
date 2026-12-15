@@ -67,6 +67,8 @@ func (p *Pipeline) stageS3(ctx context.Context, c *Call) *Deny {
 			}
 			content, err := p.Values.Content(ctx, spec.Ref)
 			switch {
+			case errors.Is(err, values.ErrExpired):
+				return deny(CodeValueExpired, err, CodeValueExpired+":"+name)
 			case errors.Is(err, values.ErrNotFound):
 				return deny(CodeValueNotFound, err, CodeValueNotFound+":"+name)
 			case err != nil:

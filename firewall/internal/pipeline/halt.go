@@ -26,6 +26,7 @@ var countsTowardHalt = map[string]bool{
 	// infrastructure: denied, but not counted
 	CodeRegistryUnavail:          false,
 	CodeValueUnavailable:         false,
+	CodeValueExpired:             false, // retention removed the content: a stale ref, not a verdict on the call
 	CodeLabelFailed:              false, // S4/S5 label and principal lookups are database reads
 	CodePDPUnavailable:           false,
 	CodeBundleUnavailable:        false,

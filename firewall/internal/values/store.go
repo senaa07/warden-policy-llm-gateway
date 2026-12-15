@@ -33,6 +33,7 @@ const (
 // Errors callers can match with errors.Is.
 var (
 	ErrNotFound       = errors.New("values: value not found")
+	ErrExpired        = errors.New("values: value content expired") // retention: row and lineage stay, content is gone
 	ErrParentNotFound = errors.New("values: parent not found in this run")
 	ErrInvalid        = errors.New("values: invalid value")
 	ErrCorrupt        = errors.New("values: stored content failed authentication")
@@ -311,22 +312,24 @@ func cloneLabel(l Label) Label {
 }
 
 // Content decrypts and returns the plaintext. A tampered or truncated ciphertext returns ErrCorrupt;
-// a value past retention (content deleted or expired) returns ErrNotFound.
+// a value past retention (content expired or already removed by the retention job) returns
+// ErrExpired; a live value whose stored object is missing returns ErrNotFound.
 func (s *Store) Content(ctx context.Context, id string) ([]byte, error) {
 	var inline []byte
 	var uri *string
 	var wantSum []byte
 	var expires time.Time
-	err := s.DB.Pool.QueryRow(ctx, `SELECT inline_content, content_uri, content_sha256, expires_at FROM "values" WHERE id = $1`, id).
-		Scan(&inline, &uri, &wantSum, &expires)
+	var removed *time.Time
+	err := s.DB.Pool.QueryRow(ctx, `SELECT inline_content, content_uri, content_sha256, expires_at, content_expired_at FROM "values" WHERE id = $1`, id).
+		Scan(&inline, &uri, &wantSum, &expires, &removed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("values: content %s: %w", id, err)
 	}
-	if !expires.After(s.now()) {
-		return nil, ErrNotFound
+	if removed != nil || !expires.After(s.now()) {
+		return nil, ErrExpired
 	}
 	blob := inline
 	if uri != nil {

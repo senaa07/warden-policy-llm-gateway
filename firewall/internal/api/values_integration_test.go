@@ -146,6 +146,18 @@ func TestValuesEndpoints(t *testing.T) {
 	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=answer", nil); rec.Code != 403 {
 		t.Fatalf("non-api content: %d", rec.Code)
 	}
+	// Retention removed the content: 410 VALUE_EXPIRED, while the metadata stays readable.
+	caller = "api"
+	if _, err := db.Pool.Exec(context.Background(),
+		`UPDATE "values" SET inline_content = NULL, content_expired_at = now(), expires_at = now() - interval '1 second' WHERE id = $1`, trustedPub); err != nil {
+		t.Fatal(err)
+	}
+	if rec := do("GET", "/v1/values/"+trustedPub+"/content?purpose=answer", nil); rec.Code != http.StatusGone || code(rec) != "VALUE_EXPIRED" {
+		t.Fatalf("expired content: %d %s", rec.Code, rec.Body)
+	}
+	if rec := do("GET", "/v1/values/"+trustedPub, nil); rec.Code != http.StatusOK {
+		t.Fatalf("metadata after expiry: %d %s", rec.Code, rec.Body)
+	}
 }
 
 func newTestLogger(w io.Writer) *slog.Logger { return slog.New(slog.NewJSONHandler(w, nil)) }
