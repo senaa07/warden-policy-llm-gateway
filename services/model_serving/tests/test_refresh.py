@@ -1,0 +1,239 @@
+import asyncio
+import json
+from collections.abc import Mapping
+from typing import Any
+
+import asyncpg
+import httpx
+import pytest
+import respx
+from warden_model_serving.main import create_app
+from warden_model_serving.ollama import OllamaClient
+from warden_model_serving.refresh import ReadyState, refresh_once, run_refresh_loop
+from warden_model_serving.registry import LazyPool, Registry, ServedModel
+from warden_model_serving.tags import registry_id
+
+OLLAMA = "http://ollama:11434"
+ROLES = {"extractor", "embedder"}
+
+
+def row(tag: str, roles: list[str], digest: str = "sha256:aaa", status: str = "approved") -> Any:
+    return {
+        "id": registry_id(tag, digest), "model_tag": tag, "pinned_digest": digest,
+        "roles": roles, "status": status, "max_concurrency": 1, "keep_alive": "30m",
+        "embedding_dim": 768 if "embedder" in roles else None,
+    }  # fmt: skip
+
+
+class FakeDb:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = rows
+        self.written: list[tuple[ServedModel, str | None]] = []
+
+    async def fetch(self) -> list[Mapping[str, Any]]:
+        return [dict(r) for r in self.rows]
+
+    async def write(self, m: ServedModel, observed: str | None) -> None:
+        self.written.append((m, observed))
+        for r in self.rows:
+            if r["id"] == m.id:
+                r["status"] = "quarantined"
+
+
+def setup(rows: list[dict[str, Any]]) -> tuple[Registry, FakeDb, OllamaClient]:
+    db = FakeDb(rows)
+    return Registry(db.fetch, db.write), db, OllamaClient(OLLAMA)
+
+
+def ps(*tags: str) -> dict[str, Any]:
+    return {"models": [{"name": t, "model": t, "digest": "x"} for t in tags]}
+
+
+def tags_body(**m: str) -> dict[str, Any]:
+    return {"models": [{"name": k.replace("__", ":"), "digest": v} for k, v in m.items()]}
+
+
+async def test_digest_mismatch_quarantines() -> None:
+    reg, db, ol = setup([row("a:latest", ["extractor"])])
+    with respx.mock:
+        respx.get(f"{OLLAMA}/api/tags").respond(200, json=tags_body(a__latest="evil"))
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json=ps())
+        state = await refresh_once(reg, ol, {"extractor"})
+    assert [(m.model_tag, o) for m, o in db.written] == [("a:latest", "evil")]
+    assert not state.ok
+    with pytest.raises(Exception) as e:
+        reg.resolve("a")
+    assert getattr(e.value, "code", "") == "MODEL_QUARANTINED"
+
+
+async def test_sha256_prefix_is_not_drift() -> None:
+    reg, db, ol = setup([row("a:latest", ["planner_local"], "sha256:aaa")])
+    with respx.mock:
+        respx.get(f"{OLLAMA}/api/tags").respond(200, json=tags_body(a__latest="aaa"))
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json=ps())
+        await refresh_once(reg, ol, set())
+    assert db.written == []
+
+
+async def test_missing_tag_quarantined_with_none() -> None:
+    reg, db, ol = setup([row("a:latest", ["extractor"])])
+    with respx.mock:
+        respx.get(f"{OLLAMA}/api/tags").respond(200, json={"models": []})
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json=ps())
+        await refresh_once(reg, ol, set())
+    assert [o for _, o in db.written] == [None]
+
+
+async def test_warm_routes_and_ready() -> None:
+    reg, _, ol = setup(
+        [
+            row("ex:latest", ["extractor"]),
+            row("emb:latest", ["embedder"]),
+            row("pl:latest", ["planner_local"]),
+        ]
+    )
+    loaded: list[str] = []
+
+    def ps_cb(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=ps(*loaded))
+
+    def gen(request: httpx.Request) -> httpx.Response:
+        loaded.append("ex:latest")
+        return httpx.Response(200, json={})
+
+    def emb(request: httpx.Request) -> httpx.Response:
+        loaded.append("emb:latest")
+        return httpx.Response(200, json={})
+
+    with respx.mock:
+        respx.get(f"{OLLAMA}/api/tags").respond(
+            200, json=tags_body(ex__latest="aaa", emb__latest="aaa", pl__latest="aaa")
+        )
+        respx.get(f"{OLLAMA}/api/ps").mock(side_effect=ps_cb)
+        g = respx.post(f"{OLLAMA}/api/generate").mock(side_effect=gen)
+        e = respx.post(f"{OLLAMA}/api/embed").mock(side_effect=emb)
+        state = await refresh_once(reg, ol, ROLES)
+    assert g.call_count == 1 and e.call_count == 1  # planner_local-only not warmed
+    assert json.loads(g.calls.last.request.content) == {"model": "ex:latest", "keep_alive": "30m"}
+    assert json.loads(e.calls.last.request.content) == {
+        "model": "emb:latest", "input": "warm", "keep_alive": "30m",
+    }  # fmt: skip
+    assert state.ok and state.loaded == {"ex:latest", "emb:latest"}
+
+
+async def test_not_ready_without_embedder() -> None:
+    reg, _, ol = setup([row("ex:latest", ["extractor"])])
+    with respx.mock:
+        respx.get(f"{OLLAMA}/api/tags").respond(200, json=tags_body(ex__latest="aaa"))
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json=ps("ex:latest"))
+        state = await refresh_once(reg, ol, ROLES)
+    assert not state.ok
+    assert state.reasons == ["no approved model for role embedder"]
+
+
+async def test_loop_survives_error_and_stops() -> None:
+    reg, _, ol = setup([row("ex:latest", ["extractor"])])
+    states: list[ReadyState] = []
+    stop = asyncio.Event()
+    with respx.mock:
+        respx.get(f"{OLLAMA}/api/tags").mock(
+            side_effect=[
+                httpx.Response(503),
+                httpx.Response(200, json=tags_body(ex__latest="aaa")),
+            ]
+        )
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json=ps("ex:latest"))
+        task = asyncio.create_task(
+            run_refresh_loop(reg, ol, {"extractor"}, 0.05, stop, states.append)
+        )
+        for _ in range(100):
+            await asyncio.sleep(0.02)
+            if len(states) >= 2:
+                break
+        assert not task.done()
+        stop.set()
+        await asyncio.wait_for(task, 1)
+    assert not states[0].ok and states[0].reasons == ["OLLAMA_ERROR"]
+    assert states[1].ok
+
+
+async def test_loop_recovers_when_db_returns_after_boot() -> None:
+    down = [True]
+    rows = [row("ex:latest", ["extractor"])]
+
+    async def fetch() -> list[Mapping[str, Any]]:
+        if down:
+            raise OSError("db down")
+        return rows
+
+    async def write(m: ServedModel, o: str | None) -> None:
+        return None
+
+    reg = Registry(fetch, write)
+    states: list[ReadyState] = []
+    stop = asyncio.Event()
+    with respx.mock:
+        respx.get(f"{OLLAMA}/api/tags").respond(200, json=tags_body(ex__latest="aaa"))
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json=ps("ex:latest"))
+        task = asyncio.create_task(
+            run_refresh_loop(reg, OllamaClient(OLLAMA), {"extractor"}, 0.05, stop, states.append)
+        )
+        await asyncio.sleep(0.12)
+        assert not reg.ready and not states[-1].ok
+        down.clear()
+        await asyncio.sleep(0.15)
+        stop.set()
+        await task
+    assert reg.ready and states[-1].ok
+
+
+async def _app_client(state: ReadyState | None) -> tuple[Any, httpx.AsyncClient]:
+    reg, _, _ = setup([])
+    app = create_app(ollama_url=OLLAMA, token="t", registry=reg)
+    if state is not None:
+        app.state.ready_state = state
+    return app, httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://s")
+
+
+async def test_readyz_ready() -> None:
+    _, c = await _app_client(ReadyState(True, [], {"a:latest"}))
+    async with c:
+        r = await c.get("/readyz")
+    assert r.status_code == 200
+    assert r.json() == {"status": "ready", "loaded": ["a:latest"]}
+
+
+async def test_readyz_not_ready_and_healthz_ok() -> None:
+    _, c = await _app_client(ReadyState(False, ["x", "y"], set()))
+    async with c:
+        r = await c.get("/readyz")
+        h = await c.get("/healthz")
+    assert r.status_code == 503
+    assert r.json() == {"code": "MODELS_NOT_READY", "message": "x; y"}
+    assert h.status_code == 200
+
+
+async def test_readyz_before_first_refresh_is_503() -> None:
+    _, c = await _app_client(None)
+    async with c:
+        r = await c.get("/readyz")
+    assert r.status_code == 503
+    assert r.json()["code"] == "MODELS_NOT_READY"
+
+
+async def test_lazypool_concurrent_first_use_creates_one_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[object] = []
+
+    async def fake_create_pool(*a: Any, **k: Any) -> object:
+        await asyncio.sleep(0.05)
+        p = object()
+        created.append(p)
+        return p
+
+    monkeypatch.setattr(asyncpg, "create_pool", fake_create_pool)
+    lazy = LazyPool("postgres://x")
+    pools = await asyncio.gather(*(lazy.get() for _ in range(5)))
+    assert len(created) == 1
+    assert all(p is created[0] for p in pools)

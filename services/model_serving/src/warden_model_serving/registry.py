@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping
@@ -131,13 +132,17 @@ class LazyPool:
     def __init__(self, url: str) -> None:
         self._url = url
         self._pool: asyncpg.Pool | None = None
+        self._lock = asyncio.Lock()
 
     async def get(self) -> asyncpg.Pool:
-        if self._pool is None:
-            self._pool = await asyncpg.create_pool(
-                self._url, min_size=1, max_size=4, timeout=5, command_timeout=5
-            )
-        return self._pool
+        if self._pool is not None:
+            return self._pool
+        async with self._lock:
+            if self._pool is None:
+                self._pool = await asyncpg.create_pool(
+                    self._url, min_size=1, max_size=4, timeout=5, command_timeout=5
+                )
+            return self._pool
 
     async def close(self) -> None:
         if self._pool is not None:

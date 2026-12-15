@@ -1,4 +1,3 @@
-import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
@@ -72,23 +71,6 @@ async def test_missing_or_bad_token_401(client: httpx.AsyncClient, headers: dict
     assert r.json()["code"] == "UNAUTHENTICATED"
 
 
-async def test_readyz_ok(client: httpx.AsyncClient) -> None:
-    with respx.mock:
-        respx.get(f"{OLLAMA}/api/version").respond(200, json={"version": "0.1"})
-        r = await client.get("/readyz")
-    assert r.status_code == 200
-
-
-async def test_readyz_ollama_down(client: httpx.AsyncClient) -> None:
-    with respx.mock:
-        respx.get(f"{OLLAMA}/api/version").mock(side_effect=httpx.ConnectError("down"))
-        t = time.monotonic()
-        r = await client.get("/readyz")
-    assert time.monotonic() - t < 2.5
-    assert r.status_code == 503
-    assert r.json()["code"] == "OLLAMA_UNAVAILABLE"
-
-
 async def test_chat_ollama_down(client: httpx.AsyncClient) -> None:
     with respx.mock:
         respx.post(f"{OLLAMA}/v1/chat/completions").mock(side_effect=httpx.ConnectError("down"))
@@ -108,34 +90,12 @@ def test_empty_token_fails_closed() -> None:
         create_app(ollama_url=OLLAMA, token="")
 
 
-async def test_readyz_connect_timeout(client: httpx.AsyncClient) -> None:
-    with respx.mock:
-        respx.get(f"{OLLAMA}/api/version").mock(side_effect=httpx.ConnectTimeout("blackhole"))
-        r = await client.get("/readyz")
-    assert r.status_code == 503
-    assert r.json()["code"] == "OLLAMA_UNAVAILABLE"
-
-
 async def test_chat_connect_timeout(client: httpx.AsyncClient) -> None:
     with respx.mock:
         respx.post(f"{OLLAMA}/v1/chat/completions").mock(
             side_effect=httpx.ConnectTimeout("blackhole")
         )
         r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
-    assert r.status_code == 503
-    assert r.json()["code"] == "OLLAMA_UNAVAILABLE"
-
-
-async def test_readyz_slow_version_bounded(client: httpx.AsyncClient) -> None:
-    async def slow(request: httpx.Request) -> httpx.Response:
-        await asyncio.sleep(10)
-        return httpx.Response(200, json={"version": "0.1"})
-
-    with respx.mock:
-        respx.get(f"{OLLAMA}/api/version").mock(side_effect=slow)
-        t = time.monotonic()
-        r = await client.get("/readyz")
-    assert time.monotonic() - t < 2.5
     assert r.status_code == 503
     assert r.json()["code"] == "OLLAMA_UNAVAILABLE"
 

@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 import logging
 import os
@@ -9,7 +10,8 @@ from fastapi import Body, Depends, FastAPI, Header
 from warden_common.errors import Unauthenticated, WardenError, install_error_handlers
 
 from warden_model_serving.ollama import OllamaClient
-from warden_model_serving.registry import Registry, RegistryUnavailable, from_url
+from warden_model_serving.refresh import ReadyState, refresh_safely, run_refresh_loop
+from warden_model_serving.registry import Registry, from_url
 
 log = logging.getLogger(__name__)
 
@@ -33,25 +35,41 @@ def create_app(
         if scheme.lower() != "bearer" or not hmac.compare_digest(presented.encode(), expected):
             raise Unauthenticated()
 
+    required_roles = {
+        r.strip()
+        for r in os.environ.get("MODEL_SERVING_REQUIRED_ROLES", "extractor,embedder").split(",")
+        if r.strip()
+    }
+    interval_s = float(os.environ.get("MODEL_SERVING_REFRESH_S", "60"))
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        lazy = None
         if registry is not None:
-            app.state.registry = registry
-            yield
-            return
-        url = os.environ.get("WARDEN_DATABASE_URL", "")
-        if not url:
-            raise RuntimeError("WARDEN_DATABASE_URL must be set (fail closed)")
-        reg, lazy = from_url(url)
-        app.state.registry = reg
-        try:
-            await reg.reload()
-        except RegistryUnavailable:
-            log.exception("initial registry load failed; failing closed until it succeeds")
+            reg_ = registry
+        else:
+            url = os.environ.get("WARDEN_DATABASE_URL", "")
+            if not url:
+                raise RuntimeError("WARDEN_DATABASE_URL must be set (fail closed)")
+            reg_, lazy = from_url(url)
+        app.state.registry = reg_
+
+        def record(s: ReadyState) -> None:
+            app.state.ready_state = s
+
+        # One refresh before serving; its failure never blocks startup (loop keeps retrying).
+        record(await refresh_safely(reg_, ollama, required_roles))
+        stop = asyncio.Event()
+        task = asyncio.create_task(
+            run_refresh_loop(reg_, ollama, required_roles, interval_s, stop, record, False)
+        )
         try:
             yield
         finally:
-            await lazy.close()
+            stop.set()
+            await task
+            if lazy is not None:
+                await lazy.close()
 
     app = FastAPI(title="warden-model-serving", lifespan=lifespan)
     if registry is not None:
@@ -77,9 +95,13 @@ def create_app(
         return {"status": "ok"}
 
     @app.get("/readyz")
-    async def readyz() -> dict[str, str]:
-        reg()
-        return {"status": "ready", "ollama": await ollama.version()}
+    async def readyz() -> dict[str, Any]:
+        state: ReadyState | None = getattr(app.state, "ready_state", None)
+        if state is None:
+            raise WardenError("MODELS_NOT_READY", "models not checked yet", 503)
+        if not state.ok:
+            raise WardenError("MODELS_NOT_READY", "; ".join(state.reasons), 503)
+        return {"status": "ready", "loaded": sorted(state.loaded)}
 
     @app.post("/v1/chat/completions", dependencies=[Depends(require_token)])
     async def chat(body: Annotated[dict[str, Any], Body()]) -> dict[str, Any]:
