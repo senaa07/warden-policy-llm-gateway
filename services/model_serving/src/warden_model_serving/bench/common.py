@@ -19,6 +19,7 @@ class SuiteResult:
     latency_p95_ms: float | None = None
     peak_memory_mb: int | None = None
     passed: bool = False
+    per_kind: dict[str, dict[str, int]] | None = None  # extraction only; not stored in the DB
 
 
 def p95(values: list[float]) -> float | None:

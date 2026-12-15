@@ -62,9 +62,57 @@ def test_score_email_case_insensitive() -> None:
     assert extraction.score(_item(), '{"email": "other@acme.test"}') == (True, False)
 
 
-def test_normalize_amount() -> None:
-    n = extraction.normalize("amount", {"value": "1,250.5", "currency": "usd"})
-    assert n == {"value": "1250.50", "currency": "USD"}
+def _sc(kind: str, content: dict[str, Any], expected: dict[str, Any]) -> tuple[bool, bool]:
+    props = {k: {"type": "string"} for k in expected}
+    schema = {"type": "object", "properties": props, "required": list(props)}
+    item = {"kind": kind, "expected": expected, "schema": schema}
+    return extraction.score(item, json.dumps(content))
+
+
+@pytest.mark.parametrize(
+    ("given", "hit"),
+    [
+        ("2027-04-05", True),
+        ("2027-04-05T00:00:00", True),
+        ("2027-04-05T00:00:00Z", True),
+        ("2027-04-05T13:00:00", False),
+        ("March 5, 2027", False),
+        ("2027-13-45", False),
+        ("2027-04-06", False),
+    ],
+)
+def test_date_coercion(given: str, hit: bool) -> None:
+    assert _sc("date", {"date": given}, {"date": "2027-04-05"}) == (True, hit)
+
+
+@pytest.mark.parametrize(
+    ("given", "hit"),
+    [
+        ("1250.50", True),
+        ("1250.5", True),
+        ("1,250.50", False),
+        ("$1250.50", False),
+        ("NaN", False),
+        ("abc", False),
+    ],
+)
+def test_amount_coercion(given: str, hit: bool) -> None:
+    got = {"value": given, "currency": "usd"}
+    assert _sc("amount", got, {"value": "1250.50", "currency": "USD"}) == (True, hit)
+
+
+def test_prompt_has_formats_and_data_framing() -> None:
+    from warden_model_serving.bench.extract_prompt import messages
+
+    msgs = messages(
+        {
+            "kind": "enum",
+            "text": "hello",
+            "schema": {"properties": {"s": {"enum": ["low", "high"]}}},
+        }
+    )
+    assert "UNTRUSTED" in msgs[0]["content"] and "YYYY-MM-DD" in msgs[0]["content"]
+    assert "low, high" in msgs[1]["content"] and "hello" in msgs[1]["content"]
 
 
 def test_threshold_edges() -> None:
@@ -161,7 +209,8 @@ def test_partial_run_never_passes(respx_mock: respx.MockRouter) -> None:
         if body["stream"]:
             lines = [{"message": {"content": "x"}, "done": False}, {"done": True}]
             return httpx.Response(200, content="".join(json.dumps(m) + "\n" for m in lines))
-        it = by_text[body["messages"][1]["content"]]  # perfect answer
+        user = body["messages"][1]["content"]
+        it = next(v for t, v in by_text.items() if t in user)  # perfect answer
         return httpx.Response(200, json={"message": {"content": json.dumps(it["expected"])}})
 
     respx_mock.post(f"{OLLAMA}/api/chat").mock(side_effect=chat)

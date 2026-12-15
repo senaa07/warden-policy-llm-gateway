@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import os
 import shutil
@@ -411,6 +412,13 @@ def cmd_benchmark(args: argparse.Namespace, ollama: str, db: Db) -> int:
             f" {_fmt(r.latency_p95_ms, '.0f'):>8} {_fmt(r.peak_memory_mb, 'd'):>7}"
             f"  {'PASS' if r.passed else 'FAIL'}"
         )
+    for r in results:
+        if r.per_kind:
+            print(
+                f"{r.role}/{r.suite} per kind: "
+                + " ".join(f"{k}={v['exact']}/{v['n']}" for k, v in r.per_kind.items())
+            )
+    print(json.dumps([dataclasses.asdict(r) for r in results]))
     print("plan_agentdojo_subset: skipped (M3)")
     if args.limit:
         print(f"partial run (--limit {args.limit}): not eligible for approval")
