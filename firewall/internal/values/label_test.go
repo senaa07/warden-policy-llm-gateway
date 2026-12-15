@@ -3,7 +3,6 @@ package values
 import (
 	"reflect"
 	"testing"
-	"time"
 )
 
 func TestJoin(t *testing.T) {
@@ -37,19 +36,5 @@ func TestJoinDoesNotAliasInput(t *testing.T) {
 	Join(a, Label{Trusted, ConfPublic, []string{"a", "b"}, false})
 	if a.Readers[0] != "b" {
 		t.Fatal("Join mutated its input")
-	}
-}
-
-func TestULID(t *testing.T) {
-	a, err := newULID(time.UnixMilli(1_700_000_000_000))
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, _ := newULID(time.UnixMilli(1_700_000_000_001))
-	if len(a) != 26 || a == b || a[:10] >= b[:10] && a[:10] != b[:10] {
-		t.Fatalf("bad ulids %s %s", a, b)
-	}
-	if a > "7ZZZZZZZZZZZZZZZZZZZZZZZZZ" {
-		t.Fatal("overflow first char")
 	}
 }

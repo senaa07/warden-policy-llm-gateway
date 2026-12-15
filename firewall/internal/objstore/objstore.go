@@ -13,6 +13,9 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
+// ErrNotFound is returned by Get when the key does not exist.
+var ErrNotFound = errors.New("objstore: not found")
+
 // Store reads and writes objects in one bucket.
 type Store interface {
 	Put(ctx context.Context, key string, data []byte) error
@@ -62,6 +65,9 @@ func (s *S3) Get(ctx context.Context, key string) ([]byte, error) {
 	data, err := io.ReadAll(o)
 	closeErr := o.Close()
 	if err != nil {
+		if minio.ToErrorResponse(err).Code == "NoSuchKey" {
+			return nil, fmt.Errorf("%w: %s", ErrNotFound, key)
+		}
 		return nil, fmt.Errorf("objstore: read %s: %w", key, err)
 	}
 	if closeErr != nil {

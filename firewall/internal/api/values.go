@@ -8,15 +8,17 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
-
-	"github.com/jackc/pgx/v5"
+	"strings"
 
 	"github.com/senaa07/warden/firewall/internal/auth"
 	"github.com/senaa07/warden/firewall/internal/httpx"
 	"github.com/senaa07/warden/firewall/internal/values"
 )
 
-const maxDeriveBody = 8 << 20
+const (
+	maxDeriveBody = 8 << 20
+	maxParents    = 64
+)
 
 // Values serves the /v1/values routes (design 6.1).
 type Values struct {
@@ -59,6 +61,11 @@ func (v *Values) unavailable(w http.ResponseWriter, op string, err error) {
 }
 
 func (v *Values) derive(w http.ResponseWriter, r *http.Request) {
+	if caller := auth.Caller(r.Context()); caller != "api" {
+		v.logger().Warn("value derive denied", "caller", caller)
+		httpx.WriteError(w, http.StatusForbidden, "FORBIDDEN", "only the api service may derive values")
+		return
+	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxDeriveBody))
 	if err != nil {
 		var tooBig *http.MaxBytesError
@@ -74,8 +81,8 @@ func (v *Values) derive(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "body must be a JSON object")
 		return
 	}
-	for _, k := range labelFields {
-		if _, ok := keys[k]; ok {
+	for k := range keys {
+		if slices.ContainsFunc(labelFields, func(f string) bool { return strings.EqualFold(f, k) }) {
 			httpx.WriteError(w, http.StatusBadRequest, "LABEL_NOT_ALLOWED", "labels are computed by the firewall and cannot be set")
 			return
 		}
@@ -91,6 +98,11 @@ func (v *Values) derive(w http.ResponseWriter, r *http.Request) {
 		!slices.Contains(deriveKinds, req.ProducerKind) {
 		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST",
 			"parents (non-empty), content, value_type and producer_kind (extractor|composed) are required")
+		return
+	}
+	req.Parents = slices.Compact(slices.Sorted(slices.Values(req.Parents)))
+	if len(req.Parents) > maxParents {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "too many parents")
 		return
 	}
 	ctx := r.Context()
@@ -124,12 +136,7 @@ func (v *Values) derive(w http.ResponseWriter, r *http.Request) {
 		ValueType: req.ValueType, Content: []byte(*req.Content), Parents: req.Parents,
 	}
 	nv.Label.Endorsed = false
-	var id string
-	err = v.Store.DB.Tx(ctx, func(tx pgx.Tx) error {
-		var perr error
-		id, perr = v.Store.Put(ctx, tx, nv)
-		return perr
-	})
+	id, err := v.Store.Create(ctx, nv)
 	switch {
 	case err == nil:
 	case errors.Is(err, values.ErrParentNotFound):

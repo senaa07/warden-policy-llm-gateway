@@ -56,13 +56,16 @@ type Meta struct {
 	ProducerRef  string    `json:"producer_ref,omitempty"`
 	Label        Label     `json:"label"`
 	ValueType    string    `json:"value_type"`
-	ContentSHA   string    `json:"content_sha256"`
 	Parents      []string  `json:"parents"`
 	CreatedAt    time.Time `json:"created_at"`
 	ExpiresAt    time.Time `json:"expires_at"`
 }
 
-// Store reads and writes values. Rows are immutable, so effective labels are cached forever.
+// Store reads and writes values. Value and lineage rows are immutable (nothing updates a row after
+// insert; endorsed_by is deliberately never read), so effective labels are cached per id.
+//
+// Limit: labels live in plain columns and are not covered by the AEAD, so an attacker with database
+// write access could relabel a value undetected. Out of scope for the threat model (spec 12).
 type Store struct {
 	DB      *store.DB
 	Objects objstore.Store // bucket for values > InlineMax
@@ -194,28 +197,36 @@ func (s *Store) Put(ctx context.Context, tx pgx.Tx, v NewValue) (string, error) 
 	return id, nil
 }
 
+// Create stores v in its own transaction and returns its id.
+func (s *Store) Create(ctx context.Context, v NewValue) (string, error) {
+	var id string
+	err := s.DB.Tx(ctx, func(tx pgx.Tx) (err error) {
+		id, err = s.Put(ctx, tx, v)
+		return err
+	})
+	return id, err
+}
+
 // Meta returns a value's metadata, or ErrNotFound.
 func (s *Store) Meta(ctx context.Context, id string) (Meta, error) {
 	m := Meta{ID: id, Parents: []string{}}
-	var sum []byte
 	var ref *string
-	var endorsed bool
 	err := s.DB.Pool.QueryRow(ctx, `
 		SELECT run_id, producer_kind, producer_ref, integrity::text, confidentiality::text, readers,
-		       endorsed_by IS NOT NULL, value_type, content_sha256, created_at, expires_at
+		       value_type, created_at, expires_at
 		FROM "values" WHERE id = $1`, id).Scan(&m.RunID, &m.ProducerKind, &ref, &m.Label.Integrity,
-		&m.Label.Confidentiality, &m.Label.Readers, &endorsed, &m.ValueType, &sum, &m.CreatedAt, &m.ExpiresAt)
+		&m.Label.Confidentiality, &m.Label.Readers, &m.ValueType, &m.CreatedAt, &m.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Meta{}, ErrNotFound
 	}
 	if err != nil {
 		return Meta{}, fmt.Errorf("values: meta %s: %w", id, err)
 	}
-	m.Label.Endorsed = endorsed
+	// Endorsement is per call (an approval endorses arguments for one resubmitted call, Task 7), never
+	// a stored property: Label.Endorsed is always false here, whatever values.endorsed_by holds.
 	if ref != nil {
 		m.ProducerRef = *ref
 	}
-	m.ContentSHA = fmt.Sprintf("%x", sum)
 	rows, err := s.DB.Pool.Query(ctx, `SELECT parent_id FROM value_lineage WHERE child_id = $1 ORDER BY parent_id`, id)
 	if err != nil {
 		return Meta{}, fmt.Errorf("values: lineage %s: %w", id, err)
@@ -250,7 +261,7 @@ func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 			UNION
 			SELECT l.parent_id FROM value_lineage l JOIN anc ON l.child_id = anc.id
 		)
-		SELECT v.integrity::text, v.confidentiality::text, v.readers, v.endorsed_by IS NOT NULL
+		SELECT v.integrity::text, v.confidentiality::text, v.readers, false
 		FROM "values" v JOIN anc ON v.id = anc.id`, id)
 	if err != nil {
 		return Label{}, fmt.Errorf("values: effective %s: %w", id, err)
@@ -273,7 +284,10 @@ func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 	out := Join(ls...)
 	s.mu.Lock()
 	if len(s.cache) >= maxCache {
-		clear(s.cache)
+		for k := range s.cache { // evict one arbitrary entry
+			delete(s.cache, k)
+			break
+		}
 	}
 	s.cache[id] = cloneLabel(out)
 	s.mu.Unlock()
@@ -305,7 +319,9 @@ func (s *Store) Content(ctx context.Context, id string) ([]byte, error) {
 	}
 	blob := inline
 	if uri != nil {
-		if blob, err = s.Objects.Get(ctx, *uri); err != nil {
+		if blob, err = s.Objects.Get(ctx, *uri); errors.Is(err, objstore.ErrNotFound) {
+			return nil, ErrNotFound
+		} else if err != nil {
 			return nil, fmt.Errorf("values: load large value %s: %w", id, err)
 		}
 	}

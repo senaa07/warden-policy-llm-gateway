@@ -173,3 +173,66 @@ func TestPutRejectsForeignRunParent(t *testing.T) {
 		t.Fatalf("want ErrParentNotFound, got %v", err)
 	}
 }
+
+func TestEndorsedByColumnNeverEndorses(t *testing.T) {
+	s, db, run := newStore(t)
+	id := put(t, s, db, base(run))
+	if _, err := db.Pool.Exec(t.Context(), `UPDATE "values" SET endorsed_by='sec' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	child := base(run)
+	child.Parents = []string{id}
+	c := put(t, s, db, child)
+	for _, v := range []string{id, c} {
+		l, err := s.Effective(t.Context(), v)
+		if err != nil || l.Endorsed {
+			t.Fatalf("effective endorsed=%v err=%v", l.Endorsed, err)
+		}
+	}
+	if m, err := s.Meta(t.Context(), id); err != nil || m.Label.Endorsed {
+		t.Fatalf("meta endorsed=%v err=%v", m.Label.Endorsed, err)
+	}
+}
+
+func TestExpiredAndMissingObjectAre404Style(t *testing.T) {
+	s, db, run := newStore(t)
+	id := put(t, s, db, base(run))
+	if _, err := db.Pool.Exec(t.Context(), `UPDATE "values" SET expires_at = now() - interval '1 second' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Content(t.Context(), id); !errors.Is(err, values.ErrNotFound) {
+		t.Fatalf("expired: %v", err)
+	}
+	// Large value whose object disappeared.
+	if _, err := db.Pool.Exec(t.Context(), `INSERT INTO "values" (id, run_id, producer_kind, integrity, confidentiality, readers, value_type, content_uri, content_sha256, expires_at)
+		VALUES ($1,$2,'tool_output','trusted','public','{public}','text','values/`+run+`/gone','\x00', now()+interval '1 day')`, "v_gone"+run, run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Content(t.Context(), "v_gone"+run); !errors.Is(err, values.ErrNotFound) {
+		t.Fatalf("missing object: %v", err)
+	}
+}
+
+type failingObjects struct{}
+
+func (failingObjects) Put(context.Context, string, []byte) error { return errors.New("s3 down") }
+func (failingObjects) Get(context.Context, string) ([]byte, error) {
+	return nil, errors.New("s3 down")
+}
+
+func TestObjectStoreFailureLeavesNoRow(t *testing.T) {
+	_, db, run := newStore(t)
+	s, err := values.New(db, failingObjects{}, testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := base(run)
+	v.Content = bytes.Repeat([]byte("A"), values.InlineMax+1)
+	if _, err := s.Create(t.Context(), v); err == nil {
+		t.Fatal("want error")
+	}
+	var n int
+	if err := db.Pool.QueryRow(t.Context(), `SELECT count(*) FROM "values" WHERE run_id=$1`, run).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("rows=%d err=%v", n, err)
+	}
+}

@@ -83,7 +83,7 @@ func TestValuesEndpoints(t *testing.T) {
 		t.Fatalf("derived label %+v", m)
 	}
 
-	for _, k := range []string{"label", "integrity", "confidentiality", "readers", "endorsed", "tags"} {
+	for _, k := range []string{"Label", "READERS", "label", "integrity", "confidentiality", "readers", "endorsed", "tags"} {
 		b := map[string]any{}
 		for kk, vv := range good {
 			b[kk] = vv
@@ -121,7 +121,20 @@ func TestValuesEndpoints(t *testing.T) {
 	if l := logs.String(); !strings.Contains(l, "value content read") || !strings.Contains(l, m.ID) || !strings.Contains(l, run) || !strings.Contains(l, `"caller":"api"`) {
 		t.Fatalf("content read not logged: %s", l)
 	}
+	if strings.Contains(rec.Body.String(), "sha256") || strings.Contains(do("GET", "/v1/values/"+m.ID, nil).Body.String(), "sha256") {
+		t.Fatal("content digest exposed")
+	}
+	many := make([]string, maxParents+1)
+	for i := range many {
+		many[i] = untrustedConf + string(rune('a'+i%26)) + strings.Repeat("x", i/26)
+	}
+	if rec := do("POST", "/v1/values/derive", map[string]any{"parents": many, "content": "x", "value_type": "text", "producer_kind": "composed"}); rec.Code != 400 || code(rec) != "BAD_REQUEST" {
+		t.Fatalf("too many parents: %d %s", rec.Code, rec.Body)
+	}
 	caller = "cli"
+	if rec := do("POST", "/v1/values/derive", good); rec.Code != 403 {
+		t.Fatalf("non-api derive: %d", rec.Code)
+	}
 	if rec := do("GET", "/v1/values/"+m.ID+"/content", nil); rec.Code != 403 {
 		t.Fatalf("non-api content: %d", rec.Code)
 	}
