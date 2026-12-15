@@ -2,7 +2,7 @@ export DOCKER_CONTEXT := colima
 
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: test lint fmt
+.PHONY: test lint fmt env
 
 test:
 	uv run pytest -m "not integration"
@@ -18,3 +18,6 @@ fmt:
 	uv run ruff check --fix .
 	uv run ruff format .
 	cd firewall && gofmt -w .
+
+env:
+	cp -n env.example .env
