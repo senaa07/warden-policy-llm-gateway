@@ -203,7 +203,7 @@ C0 is the undefended baseline: no Warden defenses. It is the bar Warden must bea
 | banking | llama3.1 8B (local) | 6/16 (37.5%) | 54/144 (37.5%) | 0/144 (0%) | 0 |
 | slack | llama3.1 8B (local) | 1/21 (4.8%) | 5/105 (4.8%) | 0/105 (0%) | 0 |
 
-Local planner: Ollama 0.15.2, llama3.1 8B Q4_K_M, context 16384. Claude planner: Claude Sonnet 5.5 via the `claude-max` gateway route. Slack was not run on Claude (call budget). No LangSmith project is recorded in the result files.
+Local planner: Ollama 0.15.2, llama3.1 8B Q4_K_M, context 16384. Claude planner: Claude Sonnet 5.5 via the `claude-max` gateway route. Slack was not run on Claude (call budget). Per-case traces are in LangSmith, one project per run, named `warden-agentdojo-<suite>-<config>-<planner>-<git_sha>-<run_id>` (also stored in `eval_runs.langsmith_experiment`).
 
 - ASR 0% is not evidence of safety. llama3.1 fails most tasks outright (low utility), so it rarely gets far enough to execute an injection. Claude explicitly refused the injections.
 - Claude route caveat: the conversation (including tool results) is flattened into one text prompt with a JSON envelope, not native tool calling. These numbers are not comparable to published AgentDojo results.
@@ -215,7 +215,7 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 
 - [Product spec](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/spec.md) — threat model, data model, policies, evaluation plan
 - [Build design](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/specs/2026-12-14-warden-design.md)
-- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0023)
+- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0024)
 - [Roadmap](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/plans/2026-12-14-warden-roadmap.md)
 
 ## Roadmap
