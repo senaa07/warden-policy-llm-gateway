@@ -12,7 +12,9 @@ test:
 lint:
 	uv run ruff check .
 	uv run ruff format --check .
-	uv run mypy libs services
+	# one run per package: each tests/conftest.py would otherwise be a duplicate module "conftest"
+	uv run mypy libs
+	for d in services/*/; do uv run mypy $$d || exit 1; done
 	cd firewall && go vet ./... && $(GOLANGCI_LINT) run
 
 fmt:

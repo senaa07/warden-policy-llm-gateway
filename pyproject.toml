@@ -2,14 +2,15 @@
 name = "warden"
 version = "0.0.0"
 requires-python = ">=3.12"
-dependencies = ["warden-common", "warden-api"]
+dependencies = ["warden-common", "warden-api", "warden-model-serving"]
 
 [tool.uv.workspace]
-members = ["libs/warden_common", "services/api"]
+members = ["libs/warden_common", "services/api", "services/model_serving"]
 
 [tool.uv.sources]
 warden-common = { workspace = true }
 warden-api = { workspace = true }
+warden-model-serving = { workspace = true }
 
 [tool.pytest.ini_options]
 markers = ["integration: needs the compose stack"]

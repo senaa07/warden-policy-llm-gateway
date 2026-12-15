@@ -135,6 +135,22 @@ services:
       timeout: 4s
       retries: 10
 
+  model-serving:
+    build:
+      context: .
+      dockerfile: services/model_serving/Dockerfile
+    environment:
+      MODEL_SERVING_TOKEN: ${MODEL_SERVING_TOKEN}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL}
+    ports:
+      - "127.0.0.1:${MODEL_SERVING_HOST_PORT:-8090}:8090"
+    networks: [core]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8090/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+
 networks:
   core:
   toolnet:
