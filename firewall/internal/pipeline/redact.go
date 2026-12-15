@@ -74,8 +74,18 @@ func (p *Pipeline) redactArg(ctx context.Context, c *Call, a *argInfo, cur any, 
 	// A planner literal the classifier tagged (task 8b): only the spans the deterministic rules
 	// found are replaced, so "call me at +49... tomorrow" keeps its sentence. A tag only the
 	// model raised has no span: the whole literal becomes "<tag/>".
+	litChanged := false
 	if a.Literal && slices.Contains(a.Label.Tags, tag) {
-		return redactLiteral(cur, tag, a)
+		out, _, err := redactLiteral(cur, tag, a)
+		if err != nil {
+			return nil, false, err
+		}
+		if s, ok := out.(string); ok && s == governance.Placeholder(tag) {
+			return out, true, nil // nothing of the literal is left
+		}
+		// The literal may also quote tagged tool-output content: always continue with the
+		// tool-output path and the S5 embedded-value check on the span-redacted result.
+		cur, litChanged = out, true
 	}
 	// Otherwise the argument only embeds other tagged values' content (a URL, a planner literal):
 	// replace that content, then check what the S5 embedded-value detector would still see.
@@ -90,7 +100,7 @@ func (p *Pipeline) redactArg(ctx context.Context, c *Call, a *argInfo, cur any, 
 		}
 	}
 	if len(secrets) == 0 {
-		return cur, false, nil
+		return cur, litChanged, nil
 	}
 	// Aho-Corasick over the lowercased secrets finds which occur in the argument at all.
 	lowered := make([]string, len(secrets))
@@ -116,7 +126,7 @@ func (p *Pipeline) redactArg(ctx context.Context, c *Call, a *argInfo, cur any, 
 	if governance.Residual(out, secrets, tag) || p.embedsTagged(out, secrets, tag) {
 		return nil, false, errRedactionFailed
 	}
-	return out, changed, nil
+	return out, changed || litChanged, nil
 }
 
 // embedsTagged runs the S5 embedded-value detector (the same windows, normalisation and matcher)

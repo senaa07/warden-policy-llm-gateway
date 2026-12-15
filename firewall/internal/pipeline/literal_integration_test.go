@@ -377,3 +377,15 @@ func TestLiteralsOfOneCallAreClassifiedConcurrently(t *testing.T) {
 		t.Fatal("both literals must have been asked")
 	}
 }
+
+func TestLiteralRedactionAlsoReplacesQuotedToolOutput(t *testing.T) {
+	x := newGovEnv(t)
+	x.piiField("Jane Quartermain") // a pii-tagged tool-output value the rules cannot detect
+	out := x.sendLit(extTo, "ping Jane Quartermain on +49 151 5550 0102 now")
+	if out.Status != StatusAllowed {
+		t.Fatalf("%+v", out)
+	}
+	if strings.Contains(x.args, "Quartermain") || strings.Contains(x.args, "5550") || strings.Count(x.args, "pii/") != 2 {
+		t.Fatalf("the tool received %s", x.args)
+	}
+}

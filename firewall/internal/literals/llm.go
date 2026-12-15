@@ -119,7 +119,9 @@ func (c *Classifier) ask(ctx context.Context, text string) (answer, error) {
 		}
 	}
 	// A canceled caller is not a gateway failure; everything else counts toward the breaker.
-	if !errors.Is(last, context.Canceled) {
+	if errors.Is(last, context.Canceled) {
+		c.endTrial()
+	} else {
 		c.record(last)
 	}
 	return answer{}, last

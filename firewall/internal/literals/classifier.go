@@ -103,6 +103,7 @@ type Classifier struct {
 	mu        sync.Mutex
 	failures  int
 	openUntil time.Time
+	trial     bool // half-open: one request is testing the gateway
 }
 
 // New returns a Classifier.
@@ -132,20 +133,37 @@ func (c *Classifier) now() time.Time {
 	return time.Now()
 }
 
-// breakerOpen reports whether the breaker is open (a cooldown is running).
+// breakerOpen reports whether a request must fall back at once. During the cooldown it is open.
+// After it, exactly one trial request is let through (half-open); the others keep falling back
+// until the trial succeeds.
 func (c *Classifier) breakerOpen() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.now().Before(c.openUntil)
+	if c.openUntil.IsZero() {
+		return false
+	}
+	if c.now().Before(c.openUntil) || c.trial {
+		return true
+	}
+	c.trial = true
+	return false
 }
 
-// record updates the breaker after a model call. Unconfigured/too-long never reach it. A failure
-// after the cooldown re-opens it at once (the counter is kept at the threshold until a success).
+// endTrial releases the half-open trial without a verdict (the caller went away).
+func (c *Classifier) endTrial() {
+	c.mu.Lock()
+	c.trial = false
+	c.mu.Unlock()
+}
+
+// record updates the breaker after a model call: a success closes it; a failure counts, and at the
+// threshold (or on a failed trial) opens it for the cooldown.
 func (c *Classifier) record(err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.trial = false
 	if err == nil {
-		c.failures = 0
+		c.failures, c.openUntil = 0, time.Time{}
 		return
 	}
 	c.failures++

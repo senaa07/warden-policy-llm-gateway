@@ -567,3 +567,33 @@ func TestMaxConfUnknownIsRestricted(t *testing.T) {
 		t.Fatal("unknown level must be restricted")
 	}
 }
+
+func TestBreakerHalfOpenAllowsOneTrial(t *testing.T) {
+	g := newGateway(t)
+	now := time.Now()
+	c := New(Config{URL: g.srv.URL, Key: "k", Timeout: time.Second, BreakerFailures: 1, BreakerCooldown: time.Minute, Now: func() time.Time { return now }})
+	c.record(errInvalid) // opens
+	if !c.breakerOpen() {
+		t.Fatal("must be open during the cooldown")
+	}
+	now = now.Add(2 * time.Minute)
+	if c.breakerOpen() { // the one trial request
+		t.Fatal("the first request after the cooldown is the trial")
+	}
+	calls := g.calls()
+	if _, src, reason := classify(t, c, "another text that needs the model"); src != SourceFallback || !strings.Contains(reason, "breaker_open") || g.calls() != calls {
+		t.Fatalf("others must fall back while the trial runs: %s %q", src, reason)
+	}
+	c.record(errInvalid) // the trial failed: open again for a full cooldown
+	if !c.breakerOpen() {
+		t.Fatal("a failed trial must re-open the breaker")
+	}
+	now = now.Add(2 * time.Minute)
+	g.say("public", nil, "x")
+	if _, src, _ := classify(t, c, "a text for the successful trial"); src != SourceLLM {
+		t.Fatalf("trial should reach the model: %s", src)
+	}
+	if c.breakerOpen() {
+		t.Fatal("a successful trial closes the breaker")
+	}
+}
