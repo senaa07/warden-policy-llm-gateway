@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"go.opentelemetry.io/otel"
@@ -68,6 +69,7 @@ func Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		normalizeTraceparent(r.Header)
 		ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 		ctx, span := otel.Tracer(tracerName).Start(ctx, r.Method+" "+r.URL.Path,
 			trace.WithSpanKind(trace.SpanKindServer),
@@ -83,4 +85,19 @@ func Middleware(next http.Handler) http.Handler {
 			span.SetStatus(codes.Error, http.StatusText(sw.status))
 		}
 	})
+}
+
+// normalizeTraceparent clears trace-flag bits other than "sampled". Newer Python OTel SDKs emit the
+// W3C level-2 "random trace id" bit (flags 03), which the Go propagator rejects, orphaning the trace.
+func normalizeTraceparent(h http.Header) {
+	tp := h.Get("traceparent")
+	const flagsAt = len("00-") + 32 + len("-") + 16 + len("-") // version 00 only
+	if len(tp) != flagsAt+2 || !strings.HasPrefix(tp, "00-") {
+		return
+	}
+	flags, err := strconv.ParseUint(tp[flagsAt:], 16, 8)
+	if err != nil {
+		return
+	}
+	h.Set("traceparent", tp[:flagsAt]+fmt.Sprintf("%02x", flags&1))
 }

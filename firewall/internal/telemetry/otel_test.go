@@ -49,3 +49,19 @@ func TestSetupNoKeysIsNoop(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestNormalizeTraceparent(t *testing.T) {
+	const base = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-"
+	for in, want := range map[string]string{"03": "01", "01": "01", "02": "00", "00": "00"} {
+		h := http.Header{"Traceparent": {base + in}}
+		normalizeTraceparent(h)
+		if got := h.Get("traceparent"); got != base+want {
+			t.Errorf("flags %s: got %s, want %s", in, got, base+want)
+		}
+	}
+	h := http.Header{"Traceparent": {"garbage"}}
+	normalizeTraceparent(h)
+	if h.Get("traceparent") != "garbage" {
+		t.Error("malformed header must be left alone")
+	}
+}

@@ -113,6 +113,7 @@ services:
       dockerfile: services/api/Dockerfile
     environment:
       WARDEN_SERVICE_NAME: api
+      OTEL_SERVICE_NAME: warden-api  # Langfuse resource attribute service.name
       WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET}
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
