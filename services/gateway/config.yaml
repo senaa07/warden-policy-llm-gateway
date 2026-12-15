@@ -25,6 +25,7 @@ litellm_settings:
     - provider: claude-max
       custom_handler: warden_gateway.claude_max.claude_max_llm
   callbacks: [warden_gateway.hooks.proxy_hooks, langfuse]
+  turn_off_message_logging: true # traces keep metadata/usage, not prompt or completion text
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY

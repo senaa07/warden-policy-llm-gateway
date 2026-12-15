@@ -7,3 +7,7 @@
 .superpowers
 docs
 firewall
+.env
+.env.*
+*.local
+gateway-keys.local

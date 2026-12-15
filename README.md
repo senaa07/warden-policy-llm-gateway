@@ -2,6 +2,8 @@
 
 Warden is a policy-enforcing firewall for AI agents: a Go trusted core in front of Python services (uv workspace), run with docker compose inside Colima with gVisor. See `docs/spec.md` and `docs/adr/`.
 
+Note: `docs/` is stripped from `main` by the release process; it lives on the `dev` branch, so the `docs/` links below only resolve there.
+
 ## Prerequisites
 
 - macOS with Homebrew and Docker Desktop (only its `docker` / `docker compose` CLIs are used; it is not modified)
@@ -11,7 +13,7 @@ Warden is a policy-enforcing firewall for AI agents: a Go trusted core in front 
 ## Quickstart
 
 ```bash
-scripts/setup-colima.sh   # Colima VM + gVisor (runsc); see docs/runbooks/colima-runsc.md
+scripts/setup-colima.sh   # Colima VM + gVisor (runsc); see docs/runbooks/colima-runsc.md, on dev
 make env                  # creates .env (override layer; see below)
 claude setup-token        # then put the value in .env as CLAUDE_CODE_OAUTH_TOKEN=...
 make up                   # starts the stack, then creates the per-role gateway keys

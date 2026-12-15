@@ -105,22 +105,24 @@ echo "== 6. usage cap -> 429 BUDGET_EXCEEDED"
 redis() { "${COMPOSE[@]}" exec -T redis redis-cli "$@"; }
 KEY=warden:claude:calls
 SAVED="$(mktemp)"
+saved_ok=0 # set only after the snapshot of real usage succeeded; never DEL the key before that
 restore_calls() {
-  [ -f "$SAVED" ] || return 0
+  [ "$saved_ok" = 1 ] || { rm -f "$SAVED"; return 0; }
   redis DEL "$KEY" >/dev/null
   if [ -s "$SAVED" ]; then # lines alternate member, score
     local args=() member score
     while IFS= read -r member && IFS= read -r score; do args+=("$score" "$member"); done <"$SAVED"
     redis ZADD "$KEY" "${args[@]}" >/dev/null
-    redis EXPIRE "$KEY" 18000 >/dev/null
   fi
   rm -f "$SAVED"
+  saved_ok=0
 }
 trap restore_calls EXIT
 cap_check() {
   local key now args=() i code body
   key="$(gwkey PLANNER)"; [ -n "$key" ] || { echo "no LITELLM_KEY_PLANNER"; return 1; }
   redis ZRANGE "$KEY" 0 -1 WITHSCORES >"$SAVED" || return 1  # real usage history, restored on exit
+  saved_ok=1
   redis DEL "$KEY" >/dev/null
   now="$(python3 -c 'import time; print(time.time())')"
   for ((i = 0; i < MAX_CALLS; i++)); do args+=("$now" "smoke-$i"); done

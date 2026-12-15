@@ -30,6 +30,8 @@ jobs:
 
   go:
     runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: auto # golangci-lint v2.16 needs a newer Go than setup-go installs
     defaults:
       run:
         working-directory: firewall

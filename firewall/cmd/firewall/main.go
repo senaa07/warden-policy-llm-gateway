@@ -101,15 +101,12 @@ func run(log *slog.Logger) error {
 	}
 	defer db.Close()
 
-	var rdb *redis.Client
-	if cfg.RedisURL != "" {
-		opts, err := redis.ParseURL(cfg.RedisURL)
-		if err != nil {
-			return fmt.Errorf("redis config: %w", err)
-		}
-		rdb = redis.NewClient(opts)
-		defer func() { _ = rdb.Close() }()
+	redisOpts, err := redis.ParseURL(cfg.RedisURL)
+	if err != nil {
+		return fmt.Errorf("redis config: %w", err)
 	}
+	rdb := redis.NewClient(redisOpts)
+	defer func() { _ = rdb.Close() }()
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
