@@ -1,7 +1,9 @@
 """Needs the compose postgres (`make up-infra && make migrate`). Cleans up all rows it makes."""
 
+import asyncio
 import uuid
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
+from typing import Any, TypeVar
 
 import asyncpg
 import pytest
@@ -10,6 +12,7 @@ from warden_model_serving import cli
 
 pytestmark = pytest.mark.integration
 OLLAMA = "http://127.0.0.1:11434"
+T = TypeVar("T")
 
 
 @pytest.fixture
@@ -17,53 +20,128 @@ def url() -> str:
     return cli.admin_database_url(cli.load_env()).replace("@postgres:", "@127.0.0.1:")
 
 
+def run[T](url: str, fn: Callable[[asyncpg.Connection], Awaitable[T]]) -> T:
+    async def go() -> T:
+        c = await asyncpg.connect(url)
+        try:
+            return await fn(c)
+        finally:
+            await c.close()
+
+    return asyncio.run(go())
+
+
 @pytest.fixture
 def tag(url: str) -> Iterator[str]:
     t = f"cli-{uuid.uuid4().hex[:8]}:latest"
     yield t
-    import asyncio
 
-    async def clean() -> None:
-        c = await asyncpg.connect(url)
+    async def clean(c: asyncpg.Connection) -> None:
         ids = [r["id"] for r in await c.fetch("SELECT id FROM served_models WHERE model_tag=$1", t)]
         await c.execute("DELETE FROM model_benchmarks WHERE served_model_id = ANY($1)", ids)
         await c.execute("DELETE FROM security_events WHERE details->>'model_tag' = $1", t)
         await c.execute("DELETE FROM served_models WHERE model_tag = $1", t)
-        await c.close()
 
-    asyncio.run(clean())
+    run(url, clean)
 
 
-def test_register_benchmark_approve_list(
+def _ollama(m: respx.MockRouter, tag: str, digest_char: str) -> str:
+    m.get(f"{OLLAMA}/api/tags").respond(
+        json={"models": [{"name": tag, "digest": digest_char * 64}]}
+    )
+    m.post(f"{OLLAMA}/api/show").respond(
+        json={
+            "details": {"quantization_level": "Q4"},
+            "model_info": {"general.architecture": "llama", "llama.context_length": 4096},
+        }
+    )
+    return f"{tag}@{digest_char * 12}"
+
+
+def _pass(url: str, mid: str, role: str) -> None:
+    async def f(c: asyncpg.Connection) -> None:
+        await c.execute(
+            "INSERT INTO model_benchmarks (served_model_id, role, suite, hardware, git_sha,"
+            " passed_thresholds) VALUES ($1,$2,'extraction_v1','test','test',true)",
+            mid,
+            role,
+        )
+
+    run(url, f)
+
+
+def _status(url: str, mid: str) -> Any:
+    async def f(c: asyncpg.Connection) -> Any:
+        return await c.fetchrow(
+            "SELECT status::text AS status, approved_by, approved_at, roles"
+            " FROM served_models WHERE id = $1",
+            mid,
+        )
+
+    return run(url, f)
+
+
+def test_register_benchmark_approve_list_quarantine(
     url: str, tag: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    import asyncio
-
-    digest = "b" * 64
-    mid = f"{tag}@{'b' * 12}"
     db = cli.PgDb(url)
-    with respx.mock(assert_all_called=False) as m:
-        m.get(f"{OLLAMA}/api/tags").respond(json={"models": [{"name": tag, "digest": digest}]})
-        m.post(f"{OLLAMA}/api/show").respond(
-            json={"details": {"quantization_level": "Q4"}, "model_info": {
-                "general.architecture": "llama", "llama.context_length": 4096}}
-        )  # fmt: skip
+    with respx.mock() as m:
+        mid = _ollama(m, tag, "b")
         assert cli.main(["register", tag, "--roles", "extractor"], db) == 0
         assert cli.main(["approve", tag, "--by", "sec"], db) == 2  # no benchmark yet
-
-        async def bench() -> None:
-            c = await asyncpg.connect(url)
-            await c.execute(
-                "INSERT INTO model_benchmarks (served_model_id, role, suite, hardware, git_sha,"
-                " passed_thresholds) VALUES ($1,'extractor','extraction_v1','test','test',true)",
-                mid,
-            )
-            await c.close()
-
-        asyncio.run(bench())
+        _pass(url, mid, "extractor")
         assert cli.main(["approve", tag, "--by", "sec"], db) == 0
         capsys.readouterr()
         assert cli.main(["list"], db) == 0
         line = next(ln for ln in capsys.readouterr().out.splitlines() if mid in ln)
         assert "approved" in line and "extractor=pass" in line
         assert cli.main(["quarantine", tag, "--reason", "test"], db) == 0
+    assert _status(url, mid)["status"] == "quarantined"
+
+    async def events(c: asyncpg.Connection) -> int:
+        return int(
+            await c.fetchval(
+                "SELECT count(*) FROM security_events WHERE kind='model_drift'"
+                " AND severity='medium' AND details->>'model_id' = $1",
+                mid,
+            )
+        )
+
+    assert run(url, events) == 1
+
+
+def test_reregister_with_wider_roles_resets_to_candidate(url: str, tag: str) -> None:
+    db = cli.PgDb(url)
+    with respx.mock() as m:
+        mid = _ollama(m, tag, "c")
+        assert cli.main(["register", tag, "--roles", "extractor"], db) == 0
+        _pass(url, mid, "extractor")
+        assert cli.main(["approve", tag, "--by", "sec"], db) == 0
+        assert _status(url, mid)["status"] == "approved"
+        # identical re-register is a no-op: stays approved
+        assert cli.main(["register", tag, "--roles", "extractor"], db) == 0
+        assert _status(url, mid)["status"] == "approved"
+        # widening must not be silent
+        assert cli.main(["register", tag, "--roles", "extractor,judge"], db) == 0
+        row = _status(url, mid)
+        assert row["status"] == "candidate"
+        assert row["approved_by"] is None and row["approved_at"] is None
+        assert sorted(row["roles"]) == ["extractor", "judge"]
+        assert cli.main(["approve", tag, "--by", "sec"], db) == 2  # judge has no benchmark
+        assert _status(url, mid)["status"] == "candidate"
+
+
+def test_approve_retires_other_approved_digest(url: str, tag: str) -> None:
+    db = cli.PgDb(url)
+    with respx.mock() as m:
+        old = _ollama(m, tag, "d")
+        assert cli.main(["register", tag, "--roles", "extractor"], db) == 0
+        _pass(url, old, "extractor")
+        assert cli.main(["approve", tag, "--by", "sec"], db) == 0
+    with respx.mock() as m:
+        new = _ollama(m, tag, "e")
+        assert cli.main(["register", tag, "--roles", "extractor"], db) == 0
+        _pass(url, new, "extractor")
+        assert cli.main(["approve", tag, "--by", "sec"], db) == 0
+    assert _status(url, old)["status"] == "retired"
+    assert _status(url, new)["status"] == "approved"

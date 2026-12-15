@@ -54,7 +54,7 @@ class Refusal(Exception):
 
 
 class Db(Protocol):
-    def upsert_candidate(self, row: dict[str, Any]) -> None: ...
+    def upsert_candidate(self, row: dict[str, Any]) -> str: ...
     def rows_for_tag(self, tag: str) -> list[dict[str, Any]]: ...
     def latest_benchmark_pass(self, model_id: str, role: str) -> bool | None: ...
     def approve(self, model_id: str, tag: str, by: str, roles: list[str]) -> None: ...
@@ -78,21 +78,42 @@ class PgDb:
 
         return asyncio.run(go())
 
-    def upsert_candidate(self, row: dict[str, Any]) -> None:
-        async def fn(c: asyncpg.Connection) -> None:
-            await c.execute(
-                "INSERT INTO served_models (id, model_tag, pinned_digest, roles, context_tokens,"
-                " quantization, embedding_dim, max_concurrency, keep_alive, status)"
-                " VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'candidate')"
-                " ON CONFLICT (model_tag, pinned_digest) DO UPDATE SET"
-                " roles = EXCLUDED.roles, max_concurrency = EXCLUDED.max_concurrency,"
-                " keep_alive = EXCLUDED.keep_alive",
-                row["id"], row["model_tag"], row["pinned_digest"], row["roles"],
-                row["context_tokens"], row["quantization"], row["embedding_dim"],
-                row["max_concurrency"], row["keep_alive"],
-            )  # fmt: skip
+    def upsert_candidate(self, row: dict[str, Any]) -> str:
+        async def fn(c: asyncpg.Connection) -> str:
+            async with c.transaction():
+                old = await c.fetchrow(
+                    "SELECT id, roles, max_concurrency, keep_alive, status::text AS status"
+                    " FROM served_models WHERE model_tag = $1 AND pinned_digest = $2 FOR UPDATE",
+                    row["model_tag"], row["pinned_digest"],
+                )  # fmt: skip
+                if old is None:
+                    await c.execute(
+                        "INSERT INTO served_models (id, model_tag, pinned_digest, roles,"
+                        " context_tokens, quantization, embedding_dim, max_concurrency,"
+                        " keep_alive, status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'candidate')",
+                        row["id"], row["model_tag"], row["pinned_digest"], row["roles"],
+                        row["context_tokens"], row["quantization"], row["embedding_dim"],
+                        row["max_concurrency"], row["keep_alive"],
+                    )  # fmt: skip
+                    return "created"
+                same = (
+                    sorted(old["roles"]) == sorted(row["roles"])
+                    and old["max_concurrency"] == row["max_concurrency"]
+                    and old["keep_alive"] == row["keep_alive"]
+                )
+                if same:
+                    return "unchanged"
+                # FR-26: a changed role set / limits must be re-approved against benchmarks.
+                await c.execute(
+                    "UPDATE served_models SET roles = $2, max_concurrency = $3, keep_alive = $4,"
+                    " embedding_dim = $5, status = 'candidate', approved_by = NULL,"
+                    " approved_at = NULL WHERE id = $1",
+                    old["id"], row["roles"], row["max_concurrency"], row["keep_alive"],
+                    row["embedding_dim"],
+                )  # fmt: skip
+                return "reset" if old["status"] != "candidate" else "updated"
 
-        self._run(fn)
+        return self._run(fn)
 
     def rows_for_tag(self, tag: str) -> list[dict[str, Any]]:
         async def fn(c: asyncpg.Connection) -> list[dict[str, Any]]:
@@ -183,8 +204,8 @@ class PgDb:
 # ---- Ollama -------------------------------------------------------------------------------
 
 
-def _free_bytes() -> int:
-    d = Path(os.environ.get("OLLAMA_MODELS_DIR", "~/.ollama/models")).expanduser()
+def _free_bytes(env: dict[str, str]) -> int:
+    d = Path(env.get("OLLAMA_MODELS_DIR", "~/.ollama/models")).expanduser()
     while not d.exists() and d != d.parent:
         d = d.parent
     return shutil.disk_usage(d).free
@@ -196,9 +217,9 @@ def _refuse_disk(need_bytes: int, free: int) -> Refusal:
     )
 
 
-def cmd_pull(args: argparse.Namespace, ollama: str) -> int:
+def cmd_pull(args: argparse.Namespace, ollama: str, env: dict[str, str]) -> int:
     tag = normalize_tag(args.tag)
-    free = _free_bytes()
+    free = _free_bytes(env)
     if free < MIN_FREE_BYTES:
         raise _refuse_disk(MIN_FREE_BYTES, free)
     with httpx.stream(
@@ -217,7 +238,7 @@ def cmd_pull(args: argparse.Namespace, ollama: str) -> int:
             total = msg.get("total")
             if total:
                 remaining = int(total) - int(msg.get("completed", 0))
-                free = _free_bytes()
+                free = _free_bytes(env)
                 if free - remaining < MIN_FREE_BYTES:
                     raise _refuse_disk(remaining + MIN_FREE_BYTES, free)  # leaving `with` closes
             print(msg.get("status", ""), flush=True)
@@ -251,7 +272,7 @@ def cmd_register(args: argparse.Namespace, ollama: str, db: Db) -> int:
     ctx = info.get(f"{arch}.context_length")
     dim = info.get(f"{arch}.embedding_length") if "embedder" in roles else None
     mid = registry_id(tag, digest)
-    db.upsert_candidate(
+    outcome = db.upsert_candidate(
         {
             "id": mid,
             "model_tag": tag,
@@ -265,6 +286,10 @@ def cmd_register(args: argparse.Namespace, ollama: str, db: Db) -> int:
         }
     )
     print(mid)
+    if outcome == "reset":
+        print("roles/limits changed: status reset to candidate; re-approve (needs benchmarks)")
+    elif outcome == "unchanged":
+        print("unchanged")
     return 0
 
 
@@ -277,6 +302,8 @@ def cmd_approve(args: argparse.Namespace, ollama: str, db: Db) -> int:
     row = next((r for r in db.rows_for_tag(tag) if r["id"] == mid), None)
     if row is None:
         raise Refusal(f"{mid} is not registered (run `warden-models register {tag}`)")
+    # Approving a quarantined row (same digest) is intended re-approval: the benchmark gate
+    # below must pass fresh for every requested role.
     roles = [x.strip() for x in args.roles.split(",")] if args.roles else list(row["roles"])
     extra = [x for x in roles if x not in row["roles"]]
     if extra:
@@ -349,7 +376,7 @@ def main(argv: list[str] | None = None, db: Db | None = None) -> int:
     ollama = env.get("OLLAMA_HOST_URL", "http://127.0.0.1:11434").rstrip("/")
     try:
         if args.cmd == "pull":
-            return cmd_pull(args, ollama)
+            return cmd_pull(args, ollama, env)
         if args.cmd == "benchmark":
             print("benchmark: not implemented yet", file=sys.stderr)
             return 1
@@ -361,13 +388,17 @@ def main(argv: list[str] | None = None, db: Db | None = None) -> int:
         if args.cmd == "quarantine":
             return cmd_quarantine(args, store)
         return cmd_list(store)
+    except (
+        json.JSONDecodeError, httpx.HTTPError, OSError, RuntimeError, KeyError, TypeError,
+        asyncpg.PostgresError,
+    ) as e:  # fmt: skip
+        # runtime failure (Ollama/DB down, malformed Ollama body); JSONDecodeError is a
+        # ValueError, so it must be matched before the usage-error clause below.
+        print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
     except (Refusal, ValueError) as e:
         print(str(e), file=sys.stderr)
         return 2
-    except (httpx.HTTPError, OSError, RuntimeError, KeyError, asyncpg.PostgresError) as e:
-        # runtime failure: Ollama/DB down, bad response
-        print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
-        return 1
 
 
 if __name__ == "__main__":

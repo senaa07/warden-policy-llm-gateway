@@ -21,8 +21,9 @@ class FakeDb:
         self.bench = bench or {}
         self.writes: list[tuple[str, Any]] = []
 
-    def upsert_candidate(self, row: dict[str, Any]) -> None:
+    def upsert_candidate(self, row: dict[str, Any]) -> str:
         self.writes.append(("upsert", row))
+        return "created"
 
     def rows_for_tag(self, tag: str) -> list[dict[str, Any]]:
         return [r for r in self.rows if r["model_tag"] == tag]
@@ -141,3 +142,50 @@ def test_pull_refusal_message(
     )
     assert cli.main(["pull", "nomic-embed-text"]) == 2
     assert "refused: not enough disk (need 4.0 GiB, free 3.0 GiB)" in capsys.readouterr().err
+
+
+def test_register_invalid_role_exit_2(respx_mock: respx.MockRouter) -> None:
+    _tags(respx_mock)
+    db = FakeDb()
+    assert cli.main(["register", "nomic-embed-text", "--roles", "wizard"], db) == 2
+    assert db.writes == []
+
+
+def test_register_bad_ollama_json_exit_1(respx_mock: respx.MockRouter) -> None:
+    respx_mock.get(f"{OLLAMA}/api/tags").respond(content=b"not json")
+    db = FakeDb()
+    assert cli.main(["register", "nomic-embed-text", "--roles", "embedder"], db) == 1
+    assert db.writes == []
+
+
+def test_approve_roles_subset(respx_mock: respx.MockRouter) -> None:
+    _tags(respx_mock)
+    db = FakeDb(rows=[_row(768, ["embedder", "judge"])], bench={"embedder": True})
+    assert cli.main(["approve", "nomic-embed-text", "--by", "sec", "--roles", "embedder"], db) == 0
+    assert db.writes == [("approve", (MID, "sec", ["embedder"]))]
+    # the other registered role has no benchmark: full approval is refused
+    assert cli.main(["approve", "nomic-embed-text", "--by", "sec"], db) == 2
+
+
+def _free(monkeypatch: pytest.MonkeyPatch, free_gib: float) -> None:
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: usage(0, 0, int(free_gib * GIB)))
+
+
+def test_pull_floor_refused_before_download(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    _free(monkeypatch, 1)
+    monkeypatch.setenv("OLLAMA_MODELS_DIR", str(tmp_path))
+    route = respx_mock.post(f"{OLLAMA}/api/pull").respond(content=b"{}")
+    assert cli.main(["pull", "nomic-embed-text"]) == 2
+    assert not route.called
+
+
+def test_pull_success(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> None:
+    _free(monkeypatch, 100)
+    route = respx_mock.post(f"{OLLAMA}/api/pull").respond(
+        content=b'{"status":"pulling","total":1000,"completed":10}\n{"status":"success"}\n'
+    )
+    assert cli.main(["pull", "nomic-embed-text"]) == 0
+    assert route.called
