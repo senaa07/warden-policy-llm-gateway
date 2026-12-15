@@ -9,7 +9,9 @@ from warden_common.errors import WardenError, install_error_handlers
 from warden_common.settings import CommonSettings
 from warden_common.tracing import get_langfuse
 
+from warden_api.baseline import build_agent
 from warden_api.firewall_client import FirewallClient
+from warden_api.runs import AgentFactory, build_router
 
 Check = Callable[[], Awaitable[None]]
 
@@ -19,6 +21,8 @@ def create_app(
     secret: str | None = None,
     check_postgres: Check | None = None,
     check_redis: Check | None = None,
+    pool: asyncpg.Pool | None = None,
+    agent_factory: AgentFactory | None = None,
 ) -> FastAPI:
     settings = CommonSettings.from_env()
     firewall = FirewallClient(
@@ -43,8 +47,22 @@ def create_app(
     pg = check_postgres or pg_check
     rd = check_redis or redis_check
 
+    pools: list[asyncpg.Pool] = [pool] if pool else []
+
+    async def get_pool() -> asyncpg.Pool:
+        if not pools:
+            pools.append(await asyncpg.create_pool(settings.database_url, min_size=1, max_size=4))
+        return pools[0]
+
     app = FastAPI(title="warden-api")
     install_error_handlers(app)
+    app.include_router(
+        build_router(
+            secret if secret is not None else settings.service_secret.get_secret_value(),
+            get_pool,
+            agent_factory or build_agent,
+        )
+    )
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
