@@ -136,8 +136,11 @@ var (
 	tagRuleKeyKinds = map[string][]string{"deny_sinks": tagTargets, "redact_sinks": tagSinkTargets, "approval_sinks": tagSinkTargets}
 )
 
-// validateDataRules checks data_rules (tag rules and LLM confidentiality caps). Anything the
-// firewall would not enforce is rejected rather than silently ignored.
+// validateDataRules checks data_rules (tag rules and LLM confidentiality caps). A value the
+// firewall can never act on is rejected (redact/approval on an LLM target, unknown keys, bad
+// levels). Cloud-LLM rules (deny_sinks cloud_llm, llm_max_confidentiality.cloud) are accepted but
+// enforced by design only: no M2/M3 path sends value content to a cloud model (the extractor is
+// local, the planner sees metadata, answers are rendered without an LLM); see design 6.4.
 func validateDataRules(v any) []error {
 	var errs []error
 	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf("policy: bundle: "+format, a...)) }

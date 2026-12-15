@@ -5,6 +5,7 @@ package governance
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -47,52 +48,75 @@ func (p Path) Name() string { return p[len(p)-1].Key }
 
 // Hit is one concrete occurrence of a path inside a document.
 type Hit struct {
-	Path   string // concrete path, e.g. "[0].salary"
+	Path   string // concrete path using the document's own key spelling, e.g. "[0].salary"
 	Parent map[string]any
 	Key    string
 }
 
-// Find returns every object member of root that matches p.
-func Find(root any, p Path) []Hit {
-	var hits []Hit
+// Find returns every object member of root that matches p and the places where the document does
+// not have the shape the path declares (fail closed: the caller treats any mismatch as a reason to
+// label the whole output conservatively). Keys match case-insensitively. A mismatch is an object
+// where an array was declared (or the reverse), a scalar in the middle of the path, or a key that
+// is absent.
+func Find(root any, p Path) (hits []Hit, mismatches []string) {
 	var walk func(v any, i int, at string)
 	walk = func(v any, i int, at string) {
 		seg := p[i]
 		last := i == len(p)-1
+		where := at
+		if where == "" {
+			where = "$"
+		}
 		switch t := v.(type) {
 		case map[string]any:
 			if seg.Any {
+				mismatches = append(mismatches, where+": expected an array, found an object")
 				return
 			}
-			child, ok := t[seg.Key]
-			if !ok {
-				return
+			found := false
+			for _, k := range sortedKeys(t) {
+				if !strings.EqualFold(k, seg.Key) {
+					continue
+				}
+				found = true
+				next := join(at, k)
+				if last {
+					hits = append(hits, Hit{Path: next, Parent: t, Key: k})
+				} else {
+					walk(t[k], i+1, next)
+				}
 			}
-			next := join(at, seg.Key)
-			if last {
-				hits = append(hits, Hit{Path: next, Parent: t, Key: seg.Key})
-				return
+			if !found {
+				mismatches = append(mismatches, join(at, seg.Key)+": missing")
 			}
-			walk(child, i+1, next)
 		case []any:
 			if !seg.Any {
+				mismatches = append(mismatches, where+": expected an object, found an array")
 				return
 			}
 			for n, e := range t {
 				walk(e, i+1, fmt.Sprintf("%s[%d]", at, n))
 			}
+		default:
+			mismatches = append(mismatches, where+": expected "+map[bool]string{true: "an array", false: "an object"}[seg.Any]+", found a scalar")
 		}
 	}
 	walk(root, 0, "")
-	return hits
+	return hits, mismatches
+}
+
+func sortedKeys(m map[string]any) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	slices.Sort(ks)
+	return ks
 }
 
 func join(at, key string) string {
 	if at == "" {
 		return key
-	}
-	if strings.HasSuffix(at, "]") {
-		return at + "." + key
 	}
 	return at + "." + key
 }

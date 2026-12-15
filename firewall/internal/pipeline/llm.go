@@ -29,7 +29,7 @@ var errBundleData = fmt.Errorf("bundle data_rules unreadable")
 // returns a non-empty denial reason when the value's effective confidentiality is above the
 // bundle's data_rules.llm_max_confidentiality.local cap (absent: public, so a bundle that does not
 // say never lets non-public data reach an LLM) or a tag rule denies local_llm (or any) for one of
-// its effective tags. A denial is written to the run's audit chain (stage S10, effect deny,
+// its effective tags. A denial is written to the run's audit chain (stage content_read, effect deny,
 // reason LLM_CONFIDENTIALITY_EXCEEDED:<value id>:...) before it is returned; if that write fails
 // the error is returned and the caller must not release the content. purpose=answer is allowed.
 func (p *Pipeline) CheckContentUse(ctx context.Context, valueID, purpose string) (string, error) {
@@ -67,7 +67,7 @@ func (p *Pipeline) CheckContentUse(ctx context.Context, valueID, purpose string)
 	sum := sha256.Sum256(red)
 	err = p.DB.Tx(ctx, func(tx pgx.Tx) error {
 		_, err := audit.Append(ctx, tx, audit.Decision{
-			RunID: m.RunID, Stage: "S10", Effect: "deny", Reasons: reasons,
+			RunID: m.RunID, Stage: "content_read", Effect: "deny", Reasons: reasons,
 			BundleSHA: sha, InputSHA256: sum[:], InputRedacted: red,
 		})
 		return err

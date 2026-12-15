@@ -106,9 +106,28 @@ func (x *ToolExecutor) putOutput(ctx context.Context, tx pgx.Tx, oc outCtx, l va
 		kids = append(kids, child{c, lab})
 		labels = append(labels, lab)
 	}
+	if len(res.Mismatch) > 0 {
+		// The output is not shaped like its annotation: label the whole output with the maximum of
+		// every governed field (their confidentiality, readers and tags), whether or not it was found.
+		for _, p := range names {
+			f := ann.Fields[p]
+			if f.Forbidden {
+				continue
+			}
+			lab, err := fieldLabel(l, f, oc.User)
+			if err != nil {
+				return "", fmt.Errorf("field %s label: %w", p, err)
+			}
+			labels = append(labels, lab)
+		}
+	}
 	whl := values.Join(labels...)
 	whl.Endorsed = false
-	id, err := put("tool_output", whole, whl, "json", res.Content)
+	vt := "json"
+	if res.NotJSON {
+		vt = "text"
+	}
+	id, err := put("tool_output", whole, whl, vt, res.Content)
 	if err != nil {
 		return "", err
 	}
@@ -117,12 +136,18 @@ func (x *ToolExecutor) putOutput(ctx context.Context, tx pgx.Tx, oc outCtx, l va
 			return "", err
 		}
 	}
-	if len(res.Forbidden) > 0 {
-		reasons := make([]string, len(res.Forbidden))
-		for i, p := range res.Forbidden {
-			reasons[i] = "FIELD_FORBIDDEN:" + p
+	if len(res.Forbidden) > 0 || len(res.Mismatch) > 0 {
+		var reasons []string
+		for _, p := range res.Forbidden {
+			reasons = append(reasons, "FIELD_FORBIDDEN:"+p)
 		}
-		red, err := json.Marshal(map[string]any{"tool": oc.Tool, "forbidden_fields": res.Forbidden})
+		if res.ForbiddenMore > 0 {
+			reasons = append(reasons, fmt.Sprintf("FIELD_FORBIDDEN:+%d more", res.ForbiddenMore))
+		}
+		for _, m := range capList(res.Mismatch, 20) {
+			reasons = append(reasons, "FIELD_SHAPE_MISMATCH:"+m)
+		}
+		red, err := json.Marshal(map[string]any{"tool": oc.Tool, "forbidden_fields": res.Forbidden, "shape_mismatches": len(res.Mismatch)})
 		if err != nil {
 			return "", err
 		}
@@ -135,4 +160,11 @@ func (x *ToolExecutor) putOutput(ctx context.Context, tx pgx.Tx, oc outCtx, l va
 		}
 	}
 	return id, nil
+}
+
+func capList(l []string, n int) []string {
+	if len(l) <= n {
+		return l
+	}
+	return append(slices.Clone(l[:n]), fmt.Sprintf("+%d more", len(l)-n))
 }

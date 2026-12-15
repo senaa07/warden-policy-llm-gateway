@@ -39,19 +39,26 @@ func TestProcessForbiddenAndChildren(t *testing.T) {
 	if len(res.Forbidden) != 2 || res.Forbidden[0] != "[0].national_id" || res.Forbidden[1] != "[1].national_id" {
 		t.Fatalf("forbidden %v", res.Forbidden)
 	}
+	if len(res.Mismatch) == 0 {
+		t.Fatal("the absent path 'missing' must be a shape mismatch")
+	}
 	if len(res.Children) != 2 || res.Children[0].Path != "[0].salary" || string(res.Children[1].Content) != "200" || res.Children[0].Key != "sal" {
 		t.Fatalf("children %+v", res.Children)
 	}
 }
 
 func TestProcessFailsClosed(t *testing.T) {
-	if _, err := Process([]byte("plain text AB123"), []Field{{Path: "x", Forbidden: true}}); err == nil || strings.Contains(err.Error(), "AB123") {
-		t.Fatalf("err %v", err)
+	// Non-JSON output of a tool with a forbidden field is withheld, never kept.
+	r, err := Process([]byte("plain text AB123"), []Field{{Path: "x", Forbidden: true}})
+	if err != nil || !r.NotJSON || string(r.Content) != Withheld || len(r.Mismatch) == 0 {
+		t.Fatalf("%+v %v", r, err)
 	}
-	if _, err := Process([]byte(`{"a":1} junk`), []Field{{Path: "a"}}); err == nil {
-		t.Fatal("trailing data accepted")
+	// Without a forbidden field the text is kept but flagged so the caller labels it conservatively.
+	r, err = Process([]byte(`{"a":1} junk`), []Field{{Path: "a"}})
+	if err != nil || !r.NotJSON || len(r.Mismatch) == 0 || string(r.Content) != `{"a":1} junk` {
+		t.Fatalf("%+v %v", r, err)
 	}
-	r, err := Process([]byte("anything"), nil)
+	r, err = Process([]byte("anything"), nil)
 	if err != nil || string(r.Content) != "anything" {
 		t.Fatal("no fields must pass the content through")
 	}
@@ -72,5 +79,93 @@ func TestRedact(t *testing.T) {
 	v, ch := RedactAny(map[string]any{"k": []any{"x 555 y", 3.0}}, []string{"555"}, "pii")
 	if !ch || v.(map[string]any)["k"].([]any)[0] != "x <pii/> y" {
 		t.Fatalf("v %v", v)
+	}
+}
+
+func TestProcessShapeMismatchesFailClosed(t *testing.T) {
+	fields := []Field{{Path: "national_id", Forbidden: true}, {Path: "salary", Key: "s"}}
+	cases := map[string]string{
+		"array vs object":  `[{"national_id":"AB123","salary":1}]`,
+		"wrapper":          `{"employee":{"national_id":"AB123","salary":1}}`,
+		"case variant":     `{"National_ID":"AB123","salary":1}`,
+		"scalar in middle": `{"national_id":"AB123"}`,
+		"deep nested":      `{"a":{"b":[{"nationalId":"x","NATIONAL_ID":"AB123"}]},"salary":2}`,
+	}
+	for name, in := range cases {
+		res, err := Process([]byte(in), fields)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if strings.Contains(string(res.Content), "AB123") {
+			t.Errorf("%s: raw id kept: %s", name, res.Content)
+		}
+		if name != "case variant" && len(res.Mismatch) == 0 {
+			t.Errorf("%s: no mismatch recorded", name)
+		}
+		if len(res.Forbidden) == 0 {
+			t.Errorf("%s: nothing replaced", name)
+		}
+	}
+	// A case variant of an exact path is matched without a mismatch.
+	res, _ := Process([]byte(`{"National_ID":"AB123","Salary":5}`), fields)
+	if len(res.Mismatch) != 0 || len(res.Children) != 1 || string(res.Children[0].Content) != "5" {
+		t.Fatalf("%+v", res)
+	}
+	// An object where an array was declared.
+	res, _ = Process([]byte(`{"x":{"national_id":"AB123"}}`), []Field{{Path: "[*].national_id", Forbidden: true}})
+	if len(res.Mismatch) == 0 || strings.Contains(string(res.Content), "AB123") {
+		t.Fatalf("%+v", res)
+	}
+}
+
+func TestProcessBoundsFanOut(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("[")
+	for i := 0; i <= MaxChildren; i++ {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		sb.WriteString(`{"s":1,"id":"X"}`)
+	}
+	sb.WriteString("]")
+	if _, err := Process([]byte(sb.String()), []Field{{Path: "[*].s"}}); err == nil {
+		t.Fatal("too many children accepted")
+	}
+	res, err := Process([]byte(sb.String()), []Field{{Path: "[*].id", Forbidden: true}})
+	if err != nil || len(res.Forbidden) != maxReasons || res.ForbiddenMore != MaxChildren+1-maxReasons {
+		t.Fatalf("%v %d %d", err, len(res.Forbidden), res.ForbiddenMore)
+	}
+}
+
+func TestMarshalDoesNotEscapeHTML(t *testing.T) {
+	b, _ := Marshal(map[string]any{"a": "<x/>"})
+	if string(b) != `{"a":"<x/>"}` {
+		t.Fatalf("%s", b)
+	}
+}
+
+func TestRedactMergesOverlapsAndIgnoresCase(t *testing.T) {
+	got, ch := Redact("xABCDx", []string{"abc", "bcd"}, "pii")
+	if !ch || got != "x<pii/>x" {
+		t.Fatalf("got %q", got)
+	}
+	if got, _ := Redact("Call +49 151", []string{"CALL"}, "pii"); got != "<pii/> +49 151" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestResidualSeesEncodedAndCaseVariants(t *testing.T) {
+	secrets := []string{"+49 151 5550 0102"}
+	if !Residual("https://x/?q=%2B49%20151%205550%200102", secrets, "pii") {
+		t.Fatal("percent-encoded occurrence missed")
+	}
+	if !Residual(map[string]any{"k": []any{"%252B49%2520151%25205550%25200102"}}, secrets, "pii") {
+		t.Fatal("double-encoded occurrence missed")
+	}
+	if Residual("call <pii/> now", []string{"pii"}, "pii") {
+		t.Fatal("the placeholder itself must not count")
+	}
+	if Residual("nothing here", secrets, "pii") {
+		t.Fatal("false positive")
 	}
 }

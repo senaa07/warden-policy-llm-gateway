@@ -138,8 +138,13 @@ func (p *Pipeline) decide(ctx context.Context, req Request, token string) (Outco
 	if c.Decision.Effect != policy.EffectDeny {
 		if err := p.applyRedactions(ctx, c); err != nil {
 			code := CodeValueUnavailable
-			if c.Executor == "external" {
+			switch {
+			case c.Executor == "external":
 				code = CodeTagRedactionUnsupported
+			case errors.Is(err, errRedactionFailed):
+				code = CodeTagRedactionFailed
+			case errors.Is(err, errRedactionBad):
+				code = CodePDPUnavailable // a policy that returns a broken redaction is a broken decision
 			}
 			d := deny(code, err)
 			d.Stage = "S6"

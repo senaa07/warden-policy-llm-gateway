@@ -15,12 +15,23 @@ import (
 // firewall cannot rewrite (executor=external: the caller runs the tool with its own arguments).
 const CodeTagRedactionUnsupported = "TAG_REDACTION_UNSUPPORTED"
 
-// applyRedactions performs the policy's tag redactions ("<tag>:<param>") on the call's arguments:
-// every occurrence of the content of a value that carries the tag (in its own tags) inside the
-// argument is replaced by "<tag/>". An argument that is itself a tagged root value (no parents) is
-// replaced whole. The result goes to c.Redacted (what the tool receives) and c.RedactedReasons
-// (the audit reasons TAG_REDACTED:<tag>:<param>). Any failure is an error: the call must not run
-// with unredacted data.
+// CodeTagRedactionFailed denies a call whose tagged data could not be removed from an argument:
+// it was found (for instance percent-encoded) in a form the replacement cannot rewrite.
+const CodeTagRedactionFailed = "TAG_REDACTION_FAILED"
+
+var (
+	errRedactionFailed = errors.New("tagged content remains after redaction")
+	errRedactionBad    = errors.New("malformed redaction")
+)
+
+// applyRedactions performs the policy's tag redactions ("<tag>:<param>") on the call's arguments.
+// An argument that is itself a tool output (or one of its fields) carrying the tag is replaced
+// whole by "<tag/>". Otherwise the content of every run value carrying the tag in its own tags
+// (the argument's lineage and the rest of the run; not the argument itself) is replaced inside the
+// argument, ASCII case-insensitively. A redaction is only recorded (c.RedactedReasons,
+// c.Redacted) when something was replaced; afterwards the argument is re-scanned in normalised
+// form (case-folded, percent-decoded, like the embedded-value detection) and any remaining tagged
+// content is an error: the call must not run with data the policy says must not leave.
 func (p *Pipeline) applyRedactions(ctx context.Context, c *Call) error {
 	if len(c.Decision.Redactions) == 0 {
 		return nil
@@ -34,15 +45,18 @@ func (p *Pipeline) applyRedactions(ctx context.Context, c *Call) error {
 		tag, param, ok := strings.Cut(r, ":")
 		a := c.Args[param]
 		if !ok || a == nil {
-			return fmt.Errorf("redaction %q does not name a tag and an argument", r)
+			return fmt.Errorf("%w: %q does not name a tag and an argument", errRedactionBad, r)
 		}
 		cur := a.JSON
 		if prev, done := c.Redacted[param]; done {
 			cur = prev
 		}
-		out, err := p.redactArg(ctx, c, a, cur, tag)
+		out, changed, err := p.redactArg(ctx, c, a, cur, tag)
 		if err != nil {
 			return err
+		}
+		if !changed {
+			continue
 		}
 		c.Redacted[param] = out
 		c.RedactedReasons = append(c.RedactedReasons, "TAG_REDACTED:"+tag+":"+param)
@@ -50,51 +64,57 @@ func (p *Pipeline) applyRedactions(ctx context.Context, c *Call) error {
 	return nil
 }
 
-func (p *Pipeline) redactArg(ctx context.Context, c *Call, a *argInfo, cur any, tag string) (any, error) {
+func (p *Pipeline) redactArg(ctx context.Context, c *Call, a *argInfo, cur any, tag string) (any, bool, error) {
 	if a.ValueID != "" {
 		m, err := p.Values.Meta(ctx, a.ValueID)
 		if err != nil {
-			return nil, fmt.Errorf("redaction meta: %w", err)
+			return nil, false, fmt.Errorf("redaction meta: %w", err)
 		}
-		if len(m.Parents) == 0 && slices.Contains(m.Label.Tags, tag) {
-			return governance.Placeholder(tag), nil // the argument is itself the tagged data
+		if slices.Contains(m.Label.Tags, tag) && (m.ProducerKind == "tool_output" || m.ProducerKind == "tool_output_field") {
+			return governance.Placeholder(tag), true, nil // the argument is itself the tagged data
 		}
 	}
 	tagged, err := p.Values.Tagged(ctx, c.Req.RunID, tag)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var secrets []string
 	for _, v := range tagged {
 		if v.ID == a.ValueID {
 			continue // a derived argument is rewritten, not replaced by its own tag
 		}
-		secrets = append(secrets, secretText(v.ValueType, v.Content))
+		if s := secretText(v.ValueType, v.Content); s != "" {
+			secrets = append(secrets, s)
+		}
 	}
 	if len(secrets) == 0 {
-		return cur, nil
+		return cur, false, nil
 	}
-	// Aho-Corasick over the secrets finds which occur in the argument at all.
-	m := newMatcher(secrets)
+	// Aho-Corasick over the lowercased secrets finds which occur in the argument at all.
+	lowered := make([]string, len(secrets))
+	for i, s := range secrets {
+		lowered[i] = strings.ToLower(s)
+	}
+	m := newMatcher(lowered)
 	var texts []string
 	collectStrings(cur, &texts)
 	hit := map[int]bool{}
 	for _, t := range texts {
-		for i := range m.find(t) {
+		for i := range m.find(strings.ToLower(t)) {
 			hit[i] = true
 		}
 	}
 	var present []string
 	for i, s := range secrets {
-		if hit[i] && s != "" {
+		if hit[i] {
 			present = append(present, s)
 		}
 	}
-	if len(present) == 0 {
-		return cur, nil
+	out, changed := governance.RedactAny(cur, present, tag)
+	if governance.Residual(out, secrets, tag) {
+		return nil, false, errRedactionFailed
 	}
-	out, _ := governance.RedactAny(cur, present, tag)
-	return out, nil
+	return out, changed, nil
 }
 
 // secretText is the text a tagged value's content takes inside other text: a JSON string is its

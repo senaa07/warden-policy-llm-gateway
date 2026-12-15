@@ -96,6 +96,7 @@ var safeMessages = map[string]string{
 	"URL_CONTAINS_NONPUBLIC_DATA":     "The URL would carry non-public data out of the system.",
 	"TAG_DENIED":                      "The data carries a tag that may not go to this destination.",
 	CodeTagRedactionUnsupported:       "The data must be redacted for this destination, which this tool cannot do.",
+	CodeTagRedactionFailed:            "Tagged data in the arguments could not be removed for this destination.",
 	CodeLLMConfidentialityExceeded:    "This value is too confidential to be read by a language model.",
 	"CAPABILITY_CONSTRAINT":           "The call violates a limit of this run's capability.",
 	"TOOL_NOT_IN_CAPABILITY":          "This run is not allowed to use that tool.",

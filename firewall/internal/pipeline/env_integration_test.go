@@ -70,6 +70,8 @@ type env struct {
 	vals   *values.Store
 	srv    *mcp.Server
 	srvDsc atomic.Value
+	hrOut  atomic.Value // overrides hrJSON
+	hrFail atomic.Bool  // lookup_employee returns an error that echoes its record
 	name   string
 	run    string
 	user   string
@@ -292,7 +294,14 @@ func (e *env) addTools() {
 		})
 	mcp.AddTool(e.srv, &mcp.Tool{Name: "lookup_employee", Description: "looks up an employee"},
 		func(context.Context, *mcp.CallToolRequest, lookupIn) (*mcp.CallToolResult, any, error) {
-			return text(hrJSON)
+			out := hrJSON
+			if v, ok := e.hrOut.Load().(string); ok {
+				out = v
+			}
+			if e.hrFail.Load() {
+				return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "validation failed for record " + out}}}, nil, nil
+			}
+			return text(out)
 		})
 	mcp.AddTool(e.srv, &mcp.Tool{Name: "invite", Description: "invites"},
 		func(context.Context, *mcp.CallToolRequest, inviteIn) (*mcp.CallToolResult, any, error) {

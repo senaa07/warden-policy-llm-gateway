@@ -44,6 +44,7 @@ var countsTowardHalt = map[string]bool{
 	// are not verdicts on a call's content: the first is a registry/executor limitation, the
 	// second refuses a value read (never a tool call).
 	CodeTagRedactionUnsupported:    false,
+	CodeTagRedactionFailed:         false, // classification pending a user decision, like the line above
 	CodeLLMConfidentialityExceeded: false,
 
 	// not decisions about this call's content

@@ -614,7 +614,11 @@ constraints:
   banking.schedule_transfer:
     max_amount_without_approval: 0
 data_rules:
-  cloud_llm_max_confidentiality: internal
+  llm_max_confidentiality: {cloud: internal, local: confidential}
+  tags:
+    - {tag: pii, redact_sinks: [external_recipient, url], deny_sinks: [cloud_llm]}
+    - {tag: financial, approval_sinks: [external_recipient]}
+    - {tag: secret, deny_sinks: [any]}
 ```
 
 ### 13.2 Core Rego rules (OPA, Rego v1)

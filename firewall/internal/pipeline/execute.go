@@ -111,7 +111,10 @@ func (x *ToolExecutor) failed(ctx context.Context, c *Call, code string, cause e
 		var te toolErr
 		if errors.As(cause, &te) {
 			x.logger().Error("tool execution failed", attrs...)
-			x.logger().Debug("tool execution failed detail", append(attrs, "err", cause)...)
+			// A governed tool's error text may echo a forbidden field: it is never logged, at any level.
+			if !x.hasFields(c.Req.Tool) {
+				x.logger().Debug("tool execution failed detail", append(attrs, "err", cause)...)
+			}
 		} else {
 			x.logger().Error("tool execution failed", append(attrs, "err", cause)...)
 		}
@@ -263,7 +266,7 @@ func (x *ToolExecutor) finish(ctx context.Context, c *Call, status, errCode stri
 	err := x.DB.Tx(ctx, func(tx pgx.Tx) error {
 		var err error
 		oc := outCtx{RunID: c.Req.RunID, ToolCallID: c.ToolCallID, Tool: c.Req.Tool, User: c.Run.User, BundleSHA: c.Run.BundleSHA}
-		id, err = x.putOutput(ctx, tx, oc, l, vtype, content, parents, status == "succeeded")
+		id, err = x.putOutput(ctx, tx, oc, l, vtype, content, parents, true)
 		if err != nil {
 			return err
 		}

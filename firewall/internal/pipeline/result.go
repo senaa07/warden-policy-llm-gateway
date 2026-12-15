@@ -104,7 +104,7 @@ func (x *ToolExecutor) Result(ctx context.Context, toolCallID, token, content st
 		}
 		var err error
 		oc := outCtx{RunID: runID, ToolCallID: toolCallID, Tool: tool, User: user, BundleSHA: bundle}
-		id, err = x.putOutput(ctx, tx, oc, label, "text", []byte(content), parents, !isError)
+		id, err = x.putOutput(ctx, tx, oc, label, "text", []byte(content), parents, true)
 		if err != nil {
 			return err
 		}
