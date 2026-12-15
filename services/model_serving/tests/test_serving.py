@@ -1,7 +1,8 @@
 import asyncio
+import contextlib
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import httpx
@@ -207,3 +208,51 @@ async def test_busy_http_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
     assert r.status_code == 503
     assert r.json()["code"] == "MODEL_BUSY"
     assert r.headers["retry-after"] == "1"
+
+
+class _FakeSpan:
+    def __init__(self) -> None:
+        self.updates: list[dict[str, Any]] = []
+
+    def update(self, **kw: Any) -> None:
+        self.updates.append(kw)
+
+
+class _FakeLangfuse:
+    def __init__(self) -> None:
+        self.spans: list[tuple[str, _FakeSpan]] = []
+
+    @contextlib.contextmanager
+    def start_as_current_observation(self, name: str) -> Iterator[_FakeSpan]:
+        span = _FakeSpan()
+        self.spans.append((name, span))
+        yield span
+
+
+async def test_langfuse_span_metadata_only(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _FakeLangfuse()
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk")
+    monkeypatch.setattr("warden_model_serving.main.get_langfuse", lambda: fake)
+    reply = {
+        "choices": [{"message": {"role": "assistant", "content": "COMPLETION-TXT"}}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 5},
+    }
+    body = {"model": "llama3.1:latest", "messages": [{"role": "user", "content": "PROMPT-TXT"}]}
+    with respx.mock:
+        respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=reply)
+        await client.post("/v1/chat/completions", json=body, headers=AUTH)
+    assert len(fake.spans) == 1
+    name, span = fake.spans[0]
+    assert name == "model-serving:chat"
+    sent = span.updates[-1]
+    assert set(sent) == {"metadata"}
+    assert set(sent["metadata"]) == {
+        "model_id", "digest", "queue_ms", "latency_ms",
+        "prompt_tokens", "completion_tokens", "code",
+    }  # fmt: skip
+    assert sent["metadata"]["code"] == 200
+    assert "PROMPT-TXT" not in str(fake.spans) + str(span.updates)
+    assert "COMPLETION-TXT" not in str(span.updates)

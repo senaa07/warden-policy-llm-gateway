@@ -35,7 +35,9 @@ class ModelLimiter:
 
     @asynccontextmanager
     async def slot(self, m: ServedModel) -> AsyncIterator[float]:
-        sem = self._sems.setdefault(m.id, asyncio.Semaphore(m.max_concurrency))
+        if m.id not in self._sems:
+            self._sems[m.id] = asyncio.Semaphore(m.max_concurrency)
+        sem = self._sems[m.id]
         start = monotonic()
         if sem.locked():
             if self._waiting.get(m.id, 0) >= self._queue_max:
@@ -44,6 +46,8 @@ class ModelLimiter:
             try:
                 await asyncio.wait_for(sem.acquire(), self._timeout)
             except TimeoutError:
+                if self._metrics:
+                    self._metrics.queue_wait.labels(m.id).observe(monotonic() - start)
                 raise ModelBusy("timed out waiting for the model") from None
             finally:
                 self._depth(m.id, -1)

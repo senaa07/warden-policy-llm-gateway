@@ -147,6 +147,9 @@ services:
       MODEL_SERVING_TOKEN: ${MODEL_SERVING_TOKEN}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL}
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
     depends_on:
       migrate:
         condition: service_completed_successfully

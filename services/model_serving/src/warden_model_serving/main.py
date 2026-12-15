@@ -10,10 +10,9 @@ from typing import Annotated, Any
 
 from fastapi import Body, Depends, FastAPI, Header, Request, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-from pydantic import ValidationError
 from starlette.responses import JSONResponse
 from warden_common.errors import Unauthenticated, WardenError, install_error_handlers
-from warden_common.tracing import get_langfuse
+from warden_common.tracing import LangfuseSettings, get_langfuse
 
 from warden_model_serving.limiter import ModelBusy, ModelLimiter
 from warden_model_serving.metrics import Metrics
@@ -26,14 +25,11 @@ log = logging.getLogger(__name__)
 
 @contextlib.contextmanager
 def _span(name: str) -> Iterator[Any]:
-    """Langfuse span, or None when tracing is unconfigured (this service has no service secret,
-    so CommonSettings may be invalid; that is not an error here)."""
-    try:
-        client = get_langfuse()
-    except ValidationError:
+    """Langfuse span, or None when LANGFUSE_* env is empty (tracing off)."""
+    if not LangfuseSettings().configured:
         yield None
         return
-    with client.start_as_current_observation(name=name) as span:
+    with get_langfuse().start_as_current_observation(name=name) as span:
         yield span
 
 
@@ -153,6 +149,9 @@ def create_app(
                 return result
             except WardenError as e:
                 code = e.status
+                raise
+            except asyncio.CancelledError:
+                code = 499  # client disconnected
                 raise
             except BaseException:
                 code = 500
