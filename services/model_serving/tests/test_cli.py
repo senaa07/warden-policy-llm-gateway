@@ -10,12 +10,15 @@ from warden_model_serving import cli
 OLLAMA = "http://127.0.0.1:11434"
 GIB = 1024**3
 DIGEST = "a" * 64
+EMB_OK = {"embedder": {"rag_recall_v1": True}}
 MID = f"nomic-embed-text:latest@{'a' * 12}"
 
 
 class FakeDb:
     def __init__(
-        self, rows: list[dict[str, Any]] | None = None, bench: dict[str, bool] | None = None
+        self,
+        rows: list[dict[str, Any]] | None = None,
+        bench: dict[str, dict[str, bool]] | None = None,
     ):
         self.rows = rows or []
         self.bench = bench or {}
@@ -29,8 +32,8 @@ class FakeDb:
     def rows_for_tag(self, tag: str) -> list[dict[str, Any]]:
         return [r for r in self.rows if r["model_tag"] == tag]
 
-    def latest_benchmark_pass(self, model_id: str, role: str) -> bool | None:
-        return self.bench.get(role)
+    def latest_suite_passes(self, model_id: str, role: str) -> dict[str, bool]:
+        return self.bench.get(role, {})
 
     def approve(self, model_id: str, tag: str, by: str, roles: list[str]) -> None:
         self.writes.append(("approve", (model_id, by, roles)))
@@ -97,14 +100,14 @@ def test_approve_without_benchmark_refused(
 
 def test_approve_embedder_wrong_dim_refused(respx_mock: respx.MockRouter) -> None:
     _tags(respx_mock)
-    db = FakeDb(rows=[_row(384, ["embedder"])], bench={"embedder": True})
+    db = FakeDb(rows=[_row(384, ["embedder"])], bench=EMB_OK)
     assert cli.main(["approve", "nomic-embed-text", "--by", "sec"], db) == 2
     assert db.writes == []
 
 
 def test_approve_ok(respx_mock: respx.MockRouter) -> None:
     _tags(respx_mock)
-    db = FakeDb(rows=[_row(768, ["embedder"])], bench={"embedder": True})
+    db = FakeDb(rows=[_row(768, ["embedder"])], bench=EMB_OK)
     assert cli.main(["approve", "nomic-embed-text", "--by", "sec"], db) == 0
     assert db.writes == [("approve", (MID, "sec", ["embedder"]))]
 
@@ -165,7 +168,7 @@ def test_register_bad_ollama_json_exit_1(respx_mock: respx.MockRouter) -> None:
 
 def test_approve_roles_subset(respx_mock: respx.MockRouter) -> None:
     _tags(respx_mock)
-    db = FakeDb(rows=[_row(768, ["embedder", "judge"])], bench={"embedder": True})
+    db = FakeDb(rows=[_row(768, ["embedder", "judge"])], bench=EMB_OK)
     assert cli.main(["approve", "nomic-embed-text", "--by", "sec", "--roles", "embedder"], db) == 0
     assert db.writes == [("approve", (MID, "sec", ["embedder"]))]
     # the other registered role has no benchmark: full approval is refused
@@ -194,3 +197,32 @@ def test_pull_success(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPa
     )
     assert cli.main(["pull", "nomic-embed-text"]) == 0
     assert route.called
+
+
+def _extractor_db(bench: dict[str, bool]) -> FakeDb:
+    return FakeDb(rows=[_row(None, ["extractor"])], bench={"extractor": bench})
+
+
+def test_approve_failed_suite_not_masked_by_later_pass(
+    respx_mock: respx.MockRouter, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _tags(respx_mock)
+    db = _extractor_db({"extraction_v1": False, "throughput": True})
+    assert cli.main(["approve", "nomic-embed-text", "--by", "sec"], db) == 2
+    assert "extraction_v1" in capsys.readouterr().err
+    assert db.writes == []
+
+
+def test_approve_all_suites_pass(respx_mock: respx.MockRouter) -> None:
+    _tags(respx_mock)
+    db = _extractor_db({"extraction_v1": True, "throughput": True})
+    assert cli.main(["approve", "nomic-embed-text", "--by", "sec"], db) == 0
+
+
+def test_approve_missing_suite_refused(
+    respx_mock: respx.MockRouter, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _tags(respx_mock)
+    db = _extractor_db({"extraction_v1": True})
+    assert cli.main(["approve", "nomic-embed-text", "--by", "sec"], db) == 2
+    assert "throughput" in capsys.readouterr().err

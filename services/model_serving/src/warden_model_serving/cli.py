@@ -17,7 +17,7 @@ import asyncpg
 import httpx
 
 from warden_model_serving.bench.common import SuiteResult
-from warden_model_serving.bench.run import run_for_roles
+from warden_model_serving.bench.run import SUITES_BY_ROLE, run_for_roles
 from warden_model_serving.tags import normalize_tag, registry_id
 
 GIB = 1024**3
@@ -61,7 +61,7 @@ class Refusal(Exception):
 class Db(Protocol):
     def upsert_candidate(self, row: dict[str, Any]) -> str: ...
     def rows_for_tag(self, tag: str) -> list[dict[str, Any]]: ...
-    def latest_benchmark_pass(self, model_id: str, role: str) -> bool | None: ...
+    def latest_suite_passes(self, model_id: str, role: str) -> dict[str, bool]: ...
     def approve(self, model_id: str, tag: str, by: str, roles: list[str]) -> None: ...
     def quarantine(self, tag: str, reason: str) -> list[str]: ...
     def list_rows(self) -> list[dict[str, Any]]: ...
@@ -72,6 +72,27 @@ class Db(Protocol):
 
 def _num(v: float | None) -> Decimal | None:
     return None if v is None else Decimal(str(round(v, 4)))
+
+
+async def _suite_passes(c: asyncpg.Connection, model_id: str, role: str) -> dict[str, bool]:
+    """Latest `passed_thresholds` per suite for (model, role)."""
+    rows = await c.fetch(
+        "SELECT DISTINCT ON (suite) suite, passed_thresholds FROM model_benchmarks"
+        " WHERE served_model_id = $1 AND role = $2 ORDER BY suite, id DESC",
+        model_id,
+        role,
+    )
+    return {r["suite"]: bool(r["passed_thresholds"]) for r in rows}
+
+
+def gate_failure(role: str, passes: dict[str, bool]) -> str | None:
+    """Why `role` may not be approved, or None: every suite of the role must pass (latest row)."""
+    for suite in SUITES_BY_ROLE[role]:
+        if suite not in passes:
+            return f"no benchmark for role {role} suite {suite}"
+        if not passes[suite]:
+            return f"role {role} suite {suite} did not pass thresholds"
+    return None
 
 
 class PgDb:
@@ -138,17 +159,8 @@ class PgDb:
 
         return self._run(fn)
 
-    def latest_benchmark_pass(self, model_id: str, role: str) -> bool | None:
-        async def fn(c: asyncpg.Connection) -> bool | None:
-            v = await c.fetchval(
-                "SELECT passed_thresholds FROM model_benchmarks"
-                " WHERE served_model_id = $1 AND role = $2 ORDER BY id DESC LIMIT 1",
-                model_id,
-                role,
-            )
-            return None if v is None else bool(v)
-
-        return self._run(fn)
+    def latest_suite_passes(self, model_id: str, role: str) -> dict[str, bool]:
+        return self._run(lambda c: _suite_passes(c, model_id, role))
 
     def approve(self, model_id: str, tag: str, by: str, roles: list[str]) -> None:
         async def fn(c: asyncpg.Connection) -> None:
@@ -218,15 +230,7 @@ class PgDb:
             out = []
             for r in rs:
                 d = dict(r)
-                d["bench"] = {
-                    role: await c.fetchval(
-                        "SELECT passed_thresholds FROM model_benchmarks"
-                        " WHERE served_model_id = $1 AND role = $2 ORDER BY id DESC LIMIT 1",
-                        d["id"],
-                        role,
-                    )
-                    for role in d["roles"]
-                }
+                d["suites"] = {role: await _suite_passes(c, d["id"], role) for role in d["roles"]}
                 out.append(d)
             return out
 
@@ -341,8 +345,9 @@ def cmd_approve(args: argparse.Namespace, ollama: str, db: Db) -> int:
     if extra:
         raise Refusal(f"roles {extra} were not registered for {mid}")
     for role in roles:
-        if db.latest_benchmark_pass(mid, role) is not True:
-            raise Refusal(f"refused: no passing benchmark for role {role} on {mid}")
+        why = gate_failure(role, db.latest_suite_passes(mid, role))
+        if why:
+            raise Refusal(f"refused: {why} on {mid}")
         if role == "embedder" and row["embedding_dim"] != EMBEDDING_DIM:
             raise Refusal(
                 f"refused: embedder {mid} has embedding_dim {row['embedding_dim']},"
@@ -439,8 +444,8 @@ def cmd_list(db: Db) -> int:
     print(f"{'ID':<40} {'STATUS':<12} {'ROLES':<22} {'CTX':>7} {'QUANT':<8} {'DIM':>5}  BENCH")
     for r in db.list_rows():
         bench = " ".join(
-            f"{k}={'pass' if v else 'fail' if v is False else '-'}"
-            for k, v in (r.get("bench") or {}).items()
+            f"{role}={'-' if not p else 'pass' if gate_failure(role, p) is None else 'fail'}"
+            for role, p in (r.get("suites") or {}).items()
         )
         print(
             f"{r['id']:<40} {r['status']:<12} {','.join(r['roles']):<22}"

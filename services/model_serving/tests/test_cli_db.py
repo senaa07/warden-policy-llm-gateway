@@ -58,16 +58,26 @@ def _ollama(m: respx.MockRouter, tag: str, digest_char: str) -> str:
     return f"{tag}@{digest_char * 12}"
 
 
-def _pass(url: str, mid: str, role: str) -> None:
+SUITES = {"extractor": ["extraction_v1", "throughput"], "embedder": ["rag_recall_v1"]}
+
+
+def _bench(url: str, mid: str, role: str, suite: str, passed: bool = True) -> None:
     async def f(c: asyncpg.Connection) -> None:
         await c.execute(
             "INSERT INTO model_benchmarks (served_model_id, role, suite, hardware, git_sha,"
-            " passed_thresholds) VALUES ($1,$2,'extraction_v1','test','test',true)",
+            " passed_thresholds) VALUES ($1,$2,$3,'test','test',$4)",
             mid,
             role,
+            suite,
+            passed,
         )
 
     run(url, f)
+
+
+def _pass(url: str, mid: str, role: str) -> None:
+    for suite in SUITES[role]:
+        _bench(url, mid, role, suite)
 
 
 def _status(url: str, mid: str) -> Any:
@@ -145,3 +155,24 @@ def test_approve_retires_other_approved_digest(url: str, tag: str) -> None:
         assert cli.main(["approve", tag, "--by", "sec"], db) == 0
     assert _status(url, old)["status"] == "retired"
     assert _status(url, new)["status"] == "approved"
+
+
+def test_failed_suite_not_masked_by_later_passing_suite(
+    url: str, tag: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = cli.PgDb(url)
+    with respx.mock() as m:
+        mid = _ollama(m, tag, "f")
+        assert cli.main(["register", tag, "--roles", "extractor"], db) == 0
+        _bench(url, mid, "extractor", "extraction_v1", passed=False)
+        _bench(url, mid, "extractor", "throughput", passed=True)
+        capsys.readouterr()
+        assert cli.main(["approve", tag, "--by", "sec"], db) == 2
+        assert "extraction_v1" in capsys.readouterr().err
+        assert _status(url, mid)["status"] == "candidate"
+        assert cli.main(["list"], db) == 0
+        assert "extractor=fail" in next(
+            ln for ln in capsys.readouterr().out.splitlines() if mid in ln
+        )
+        _bench(url, mid, "extractor", "extraction_v1", passed=True)  # fresh pass supersedes
+        assert cli.main(["approve", tag, "--by", "sec"], db) == 0
