@@ -128,7 +128,7 @@ func TestRecipientsNeverSilentlySkipped(t *testing.T) {
 // I4: the cause of an audited deny is logged (never the value content).
 func TestDenyCauseIsLogged(t *testing.T) {
 	e := newEnv(t, envOpts{rego: func(r string) string {
-		return strings.Replace(r, "decision := {\"effect\": \"allow\", \"reasons\": []} if {", "decision := {\"effect\": \"allow\", \"reasons\": []} if {\n\tfalse", 1)
+		return strings.Replace(r, "decision := {\"effect\": \"allow\", \"reasons\": [], \"redactions\": redactions} if {", "decision := {\"effect\": \"allow\", \"reasons\": [], \"redactions\": redactions} if {\n\tfalse", 1)
 	}})
 	secret := e.val("TOP-SECRET-CONTENT-123", "text", confExec)
 	_ = secret
@@ -211,7 +211,7 @@ func (e *env) runState() string {
 func TestInfrastructureDenialsDoNotHalt(t *testing.T) {
 	// PDP unavailable (undefined decision).
 	e := newEnv(t, envOpts{rego: func(r string) string {
-		return strings.Replace(r, "decision := {\"effect\": \"allow\", \"reasons\": []} if {", "decision := {\"effect\": \"allow\", \"reasons\": []} if {\n\tfalse", 1)
+		return strings.Replace(r, "decision := {\"effect\": \"allow\", \"reasons\": [], \"redactions\": redactions} if {", "decision := {\"effect\": \"allow\", \"reasons\": [], \"redactions\": redactions} if {\n\tfalse", 1)
 	}})
 	for i := 0; i < 5; i++ {
 		wantBlocked(t, e.call("fetch", fetchOK), "PDP_UNAVAILABLE")

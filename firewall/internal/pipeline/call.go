@@ -120,6 +120,11 @@ type Call struct {
 	// consumed in the decision transaction.
 	Approval *approvals.Grant
 
+	// Redacted holds the arguments rewritten by tag redaction (param -> JSON the tool receives);
+	// RedactedReasons are the audit reasons TAG_REDACTED:<tag>:<param>.
+	Redacted        map[string]any
+	RedactedReasons []string
+
 	Recipients map[string]any
 	Input      map[string]any
 	Engine     *policy.Engine

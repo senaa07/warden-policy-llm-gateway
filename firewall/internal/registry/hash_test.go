@@ -50,7 +50,7 @@ func TestLoadAnnotations(t *testing.T) {
 		"mail": {"list_unread", "search_mail", "read_email", "send_email"}, "calendar": {"list_events", "create_event"},
 		"docs": {"search_docs", "read_doc"}, "slack": {"list_channels", "read_channel", "post_message"},
 		"github": {"list_issues", "read_issue", "comment_issue"}, "web": {"fetch"},
-		"banking": {"list_transactions", "schedule_transfer"}, "weather": {"get_forecast"},
+		"banking": {"list_transactions", "schedule_transfer"}, "weather": {"get_forecast"}, "hr": {"lookup_employee"},
 	}
 	if r := anns["weather"].Tools["get_forecast"].Output.Readers; len(r) != 1 || r[0] != "public" {
 		t.Errorf("weather readers %v", r)
@@ -68,5 +68,49 @@ func TestLoadAnnotations(t *testing.T) {
 				t.Errorf("%s.%s unannotated", srv, tl)
 			}
 		}
+	}
+}
+
+func TestHRAnnotationFieldLabels(t *testing.T) {
+	anns, err := LoadAnnotations("../../../tools/annotations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := anns["hr"].Tools["lookup_employee"].Output.Fields
+	if s := f["salary"]; s.Confidentiality != "restricted" || !slices.Equal(s.Readers, []string{"group:hr"}) || !slices.Equal(s.Tags, []string{"financial", "hr"}) {
+		t.Errorf("salary %+v", s)
+	}
+	if p := f["phone"]; p.Confidentiality != "confidential" || !slices.Equal(p.Tags, []string{"pii"}) {
+		t.Errorf("phone %+v", p)
+	}
+	if !f["national_id"].Forbidden {
+		t.Error("national_id must be forbidden")
+	}
+}
+
+func TestOutputFieldValidation(t *testing.T) {
+	base := OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"public"}}
+	bad := map[string]OutputLabel{
+		"bad path":         {Fields: map[string]FieldLabel{"a b": {}}},
+		"empty path":       {Fields: map[string]FieldLabel{"": {}}},
+		"bad conf":         {Fields: map[string]FieldLabel{"a": {Confidentiality: "secret"}}},
+		"bad integrity":    {Fields: map[string]FieldLabel{"a": {Integrity: "meh"}}},
+		"bad readers":      {Fields: map[string]FieldLabel{"a": {Readers: []string{"a b"}}}},
+		"bad tag":          {Fields: map[string]FieldLabel{"a": {Tags: []string{"Not Ok"}}}},
+		"forbidden+labels": {Fields: map[string]FieldLabel{"a": {Forbidden: true, Tags: []string{"pii"}}}},
+		"bad output tag":   {Tags: []string{"X"}},
+	}
+	for name, o := range bad {
+		o.Integrity, o.Confidentiality, o.Readers = base.Integrity, base.Confidentiality, base.Readers
+		a := &ServerAnnotation{Server: "s", URL: "u", DefaultRisk: "low", Tools: map[string]ToolAnnotation{"t": {Risk: "low", Output: o}}}
+		if err := a.validate(); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	ok := base
+	ok.Fields = map[string]FieldLabel{"[*].salary": {Confidentiality: "restricted", Tags: []string{"hr"}}, "x": {Forbidden: true}}
+	a := &ServerAnnotation{Server: "s", URL: "u", DefaultRisk: "low", Tools: map[string]ToolAnnotation{"t": {Risk: "low", Output: ok}}}
+	if err := a.validate(); err != nil {
+		t.Fatal(err)
 	}
 }

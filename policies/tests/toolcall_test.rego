@@ -497,3 +497,98 @@ test_empty_input_denied if {
 	d := toolcall.decision with input as {} with data.bundle as bundle
 	d.effect == "deny"
 }
+
+# ---------- data tags (Task 8) ----------
+
+tag_bundle := object.union(bundle, {
+	"constraints": {"mail.send_email": {"to_domains": ["acme.test", "ext.test"]}},
+	"data_rules": {"tags": [
+		{"tag": "pii", "redact_sinks": ["external_recipient", "url"], "deny_sinks": ["cloud_llm"]},
+		{"tag": "financial", "approval_sinks": ["external_recipient"]},
+		{"tag": "secret", "deny_sinks": ["any"]},
+	]},
+})
+
+external_rcpt := {"external": true, "domains": ["ext.test"], "uncovered": []}
+
+public_tagged(tags) := {"integrity": "trusted", "confidentiality": "public", "endorsed": false, "readers": ["public"], "tags": tags}
+
+tagged_mail(body_tags, recipients) := object.union(mail_input(trusted, public_tagged(body_tags), recipients), {"args": {
+	"to": {"label": object.union(trusted, {"tags": []})},
+	"body": {"label": public_tagged(body_tags)},
+}})
+
+test_tag_redact_on_external_recipient if {
+	d := toolcall.decision with input as tagged_mail(["pii"], external_rcpt) with data.bundle as tag_bundle
+	d.effect == "allow"
+	d.redactions == {"pii:body"}
+}
+
+test_tag_not_redacted_for_internal_recipient if {
+	d := toolcall.decision with input as tagged_mail(["pii"], internal_rcpt) with data.bundle as tag_bundle
+	d.effect == "allow"
+	count(d.redactions) == 0
+}
+
+test_tag_redaction_when_external_flag_missing_fails_closed if {
+	i := json.remove(tagged_mail(["pii"], external_rcpt), ["recipients/external"])
+	d := toolcall.decision with input as i with data.bundle as tag_bundle
+	d.redactions == {"pii:body"}
+}
+
+test_tag_denied_any_sink if {
+	d := toolcall.decision with input as tagged_mail(["secret"], internal_rcpt) with data.bundle as tag_bundle
+	d.effect == "deny"
+	"TAG_DENIED:secret:body" in d.reasons
+}
+
+test_tag_denied_applies_to_every_sink_param if {
+	i := object.union(tagged_mail([], internal_rcpt), {"args": {"to": {"label": object.union(trusted, {"tags": ["secret"]})}}})
+	toolcall.deny == {"TAG_DENIED:secret:to"} with input as i with data.bundle as tag_bundle
+}
+
+test_tag_approval_on_external_recipient if {
+	d := toolcall.decision with input as tagged_mail(["financial"], external_rcpt) with data.bundle as tag_bundle
+	d.effect == "require_approval"
+	d.reasons == {"TAG_APPROVAL:financial:body"}
+}
+
+test_tag_approval_not_for_internal_recipient if {
+	d := toolcall.decision with input as tagged_mail(["financial"], internal_rcpt) with data.bundle as tag_bundle
+	d.effect == "allow"
+}
+
+test_tag_deny_wins_over_approval_and_redaction if {
+	d := toolcall.decision with input as tagged_mail(["secret", "pii", "financial"], external_rcpt) with data.bundle as tag_bundle
+	d.effect == "deny"
+	d.reasons == {"TAG_DENIED:secret:body"}
+}
+
+test_cloud_llm_deny_does_not_affect_tool_sinks if {
+	d := toolcall.decision with input as tagged_mail(["pii"], internal_rcpt) with data.bundle as tag_bundle
+	d.effect == "allow"
+}
+
+test_tag_redact_url_embedded_value if {
+	emb := [{"label": {"confidentiality": "public", "tags": ["pii"]}}]
+	i := object.union(fetch_input("https://docs.acme.test/?q=x", emb), {"args": {"url": {"label": object.union(trusted, {"tags": []})}}})
+	d := toolcall.decision with input as i with data.bundle as tag_bundle
+	d.effect == "allow"
+	d.redactions == {"pii:url"}
+}
+
+test_tag_rules_need_tags_on_sink_args if {
+	i := json.remove(tagged_mail([], internal_rcpt), ["args/body/label/tags"])
+	d := toolcall.decision with input as i with data.bundle as tag_bundle
+	d.effect == "deny"
+	"INPUT_INCOMPLETE:body.label.tags" in d.reasons
+}
+
+test_no_tag_rules_means_no_tag_input_needed if {
+	count(toolcall.deny) == 0 with input as mail_input(trusted, trusted, internal_rcpt) with data.bundle as bundle
+}
+
+test_decision_without_redactions_is_empty if {
+	d := toolcall.decision with input as mail_input(trusted, trusted, internal_rcpt) with data.bundle as bundle
+	count(d.redactions) == 0
+}

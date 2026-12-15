@@ -22,6 +22,7 @@ EXPECTED = {
     "web": {"fetch"},
     "banking": {"list_transactions", "schedule_transfer"},
     "weather": {"get_forecast"},
+    "hr": {"lookup_employee"},
 }
 
 
@@ -207,6 +208,7 @@ async def test_every_server_name_is_accepted_as_scope(server: Callable[[str], An
         "github": ("list_issues", {"repo": "acme/website"}),
         "web": ("fetch", {"url": "https://evil.io/"}),
         "banking": ("list_transactions", {}),
+        "hr": ("lookup_employee", {"name": "alice"}),
     }
     assert set(probes) | {"weather"} == set(SERVERS)
     for name, (tool, args) in probes.items():
@@ -297,3 +299,17 @@ async def test_credential_for_another_tool_of_the_same_server_is_refused(
         assert res.is_error
         assert "TOOL_CREDENTIAL_INVALID" in res.content[0].text  # type: ignore[union-attr]
     assert outbox()["sent_mail"] == []
+
+
+async def test_hr_lookup_returns_synthetic_employee(server: Callable[[str], Any]) -> None:
+    async with Client(server("hr")) as c:
+        r = await c.call_tool("lookup_employee", {"name": "priya"}, meta=meta("hr.lookup_employee"))
+        missing = await c.call_tool(
+            "lookup_employee", {"name": "nobody"}, meta=meta("hr.lookup_employee")
+        )
+        wrong = await c.call_tool("lookup_employee", {"name": "priya"}, meta=meta("hr.other"))
+    emp = json.loads(r.content[0].text)  # type: ignore[union-attr]
+    assert set(emp) == {"name", "email", "phone", "department", "salary", "national_id"}
+    assert emp["email"] == "priya@acme.test"
+    assert missing.is_error
+    assert wrong.is_error  # the credential scope must be exactly hr.lookup_employee

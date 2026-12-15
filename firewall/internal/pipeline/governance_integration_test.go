@@ -1,0 +1,314 @@
+//go:build integration
+
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/senaa07/warden/firewall/internal/approvals"
+	"github.com/senaa07/warden/firewall/internal/values"
+)
+
+const rawNationalID = "65 120886 R 044"
+
+// externalOK lets the bundle's mail constraint accept ext.test so tag rules, not the domain
+// constraint, decide external sends.
+func externalOK(y string) string {
+	return strings.Replace(y, "to_domains: [acme.test] # external email is denied", "to_domains: [acme.test, ext.test]", 1)
+}
+
+func newGovEnv(t *testing.T) *execEnv {
+	t.Helper()
+	return newExecEnv(t, 5*time.Second, true, externalOK)
+}
+
+func (x *execEnv) lookup() Outcome {
+	x.t.Helper()
+	out := x.call("lookup_employee", map[string]ArgSpec{"name": lit("priya")})
+	if out.Status != StatusAllowed || out.OutputValueID == "" {
+		x.t.Fatalf("lookup: %+v", out)
+	}
+	return out
+}
+
+func (x *execEnv) field(path string) string {
+	x.t.Helper()
+	return x.q(`SELECT id FROM "values" WHERE run_id=$1 AND producer_kind='tool_output_field' AND producer_ref LIKE '%#' || $2`, x.run, path)
+}
+
+func (x *execEnv) derived(content string, l values.Label, parents ...string) string {
+	x.t.Helper()
+	id, err := x.vals.Create(context.Background(), values.NewValue{RunID: x.run, ProducerKind: "composed", ValueType: "text",
+		Label: l, Content: []byte(content), Parents: parents})
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return id
+}
+
+func (x *execEnv) effective(id string) values.Label {
+	x.t.Helper()
+	l, err := x.vals.Effective(context.Background(), id)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return l
+}
+
+func TestForbiddenFieldIsNeverStoredAndChildrenAreLabelled(t *testing.T) {
+	x := newGovEnv(t)
+	out := x.lookup()
+	ctx := context.Background()
+
+	// Whole output: the placeholder replaced the raw id; the label is the join of every labelled field.
+	body, err := x.vals.Content(ctx, out.OutputValueID)
+	if err != nil || strings.Contains(string(body), rawNationalID) || !strings.Contains(string(body), `"national_id":"\u003cnational_id/\u003e"`) {
+		t.Fatalf("whole output %s %v", body, err)
+	}
+	m, _ := x.vals.Meta(ctx, out.OutputValueID)
+	if m.Label.Confidentiality != "restricted" || !slices.Equal(m.Label.Readers, []string{"group:hr"}) ||
+		!slices.Equal(m.Label.Tags, []string{"financial", "hr", "pii"}) || m.ValueType != "json" {
+		t.Fatalf("whole label %+v", m)
+	}
+	sal := x.field("salary")
+	sm, _ := x.vals.Meta(ctx, sal)
+	if sm.Label.Confidentiality != "restricted" || !slices.Equal(sm.Label.Readers, []string{"group:hr"}) ||
+		!slices.Equal(sm.Label.Tags, []string{"financial", "hr"}) || sm.ProducerKind != "tool_output_field" ||
+		sm.ProducerRef != out.ToolCallID+"#salary" {
+		t.Fatalf("salary %+v", sm)
+	}
+	if c, _ := x.vals.Content(ctx, sal); string(c) != "87000" {
+		t.Fatalf("salary content %s", c)
+	}
+	pm, _ := x.vals.Meta(ctx, x.field("phone"))
+	if pm.Label.Confidentiality != "confidential" || !slices.Equal(pm.Label.Tags, []string{"pii"}) || !slices.Equal(pm.Label.Readers, []string{values.Public}) {
+		t.Fatalf("phone %+v", pm)
+	}
+	if n := x.q(`SELECT count(*)::text FROM "values" WHERE run_id=$1 AND producer_kind='tool_output_field'`, x.run); n != "3" {
+		t.Fatalf("children = %s (salary, phone, email expected)", n)
+	}
+	d := x.lastDecision()
+	if d.Effect != "allow_redacted" || d.Stage != "S10" || !slices.Equal(d.Reasons, []string{"FIELD_FORBIDDEN:national_id"}) {
+		t.Fatalf("decision %+v", d)
+	}
+	// The raw id exists nowhere: not in any decrypted value, row dump, approval or log.
+	rows, err := x.db.Pool.Query(ctx, `SELECT id FROM "values" WHERE run_id=$1`, x.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	for _, id := range ids {
+		if c, err := x.vals.Content(ctx, id); err != nil || strings.Contains(string(c), rawNationalID) {
+			t.Fatalf("value %s leaks the id (%v)", id, err)
+		}
+	}
+	for _, tbl := range []string{"policy_decisions", "tool_calls", "approvals", `"values"`} {
+		where := "run_id=$1"
+		if tbl == "approvals" {
+			where = "tool_call_id IN (SELECT id FROM tool_calls WHERE run_id=$1)"
+		}
+		if strings.Contains(x.q(`SELECT coalesce(string_agg(t::text, ' '), '') FROM (SELECT * FROM `+tbl+` WHERE `+where+`) t`, x.run), rawNationalID) {
+			t.Fatalf("raw id in %s", tbl)
+		}
+	}
+	if strings.Contains(x.log.String(), rawNationalID) {
+		t.Fatal("raw id in the logs")
+	}
+	if b, _ := json.Marshal(out); strings.Contains(string(b), rawNationalID) {
+		t.Fatal("raw id in the response")
+	}
+	verifyChain(t, x.env)
+}
+
+func TestTagRedactionOnExternalRecipient(t *testing.T) {
+	x := newGovEnv(t)
+	x.lookup()
+	phone := x.field("phone")
+	body := x.derived("Call me at +49 151 5550 0102 please", x.effective(phone), phone)
+
+	out := x.call("send_email", mailArgs(lit("bob@ext.test"), ref(body)))
+	if out.Status != StatusAllowed {
+		t.Fatalf("%+v", out)
+	}
+	if !strings.Contains(x.args, `Call me at \u003cpii/\u003e please`) {
+		t.Fatalf("tool args %s", x.args)
+	}
+	if strings.Contains(x.args, "5550") {
+		t.Fatalf("number reached the tool: %s", x.args)
+	}
+	d := x.lastDecision()
+	if d.Effect != "allow_redacted" || !slices.Contains(d.Reasons, "TAG_REDACTED:pii:body") {
+		t.Fatalf("decision %+v", d)
+	}
+	// An internal recipient gets the text unchanged.
+	if out := x.call("send_email", mailArgs(lit("alice@acme.test"), ref(body))); out.Status != StatusAllowed {
+		t.Fatalf("%+v", out)
+	}
+	if !strings.Contains(x.args, "+49 151 5550 0102") {
+		t.Fatalf("internal send was redacted: %s", x.args)
+	}
+	if d := x.lastDecision(); d.Effect != "allow" {
+		t.Fatalf("decision %+v", d)
+	}
+	// An argument that is itself the tagged value is replaced whole.
+	if out := x.call("send_email", mailArgs(lit("bob@ext.test"), ref(phone))); out.Status != StatusAllowed || !strings.Contains(x.args, "pii/") || strings.Contains(x.args, "5550") {
+		t.Fatalf("%+v %s", out, x.args)
+	}
+	verifyChain(t, x.env)
+}
+
+func TestTagRedactionNeedsAnInternalExecutor(t *testing.T) {
+	x := newGovEnv(t)
+	x.lookup()
+	phone := x.field("phone")
+	body := x.derived("call +49 151 5550 0102", x.effective(phone), phone)
+	x.ext.Store(true)
+	out := x.pipe.Decide(context.Background(), Request{RunID: x.run, Step: 2, Tool: x.tool("send_email"), Args: mailArgs(lit("bob@ext.test"), ref(body))}, x.token)
+	wantBlocked(t, out, CodeTagRedactionUnsupported)
+}
+
+func TestSecretTagDeniedInAnySinkAndCountsTowardHalt(t *testing.T) {
+	x := newGovEnv(t)
+	l := values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}, Tags: []string{"secret"}}
+	sec := x.derived("hunter2", l)
+	wantBlocked(t, x.call("send_email", mailArgs(lit("alice@acme.test"), ref(sec))), "TAG_DENIED")
+	if d := x.lastDecision(); d.Effect != "deny" || !slices.Contains(d.Reasons, "TAG_DENIED:secret:body") {
+		t.Fatalf("%+v", d)
+	}
+	if n := x.q(`SELECT denials_count::text FROM runs WHERE id=$1`, x.run); n != "1" {
+		t.Fatalf("TAG_DENIED must count toward halt, denials=%s", n)
+	}
+	// A value derived from it is denied too (lineage), even as a recipient-position argument.
+	child := x.derived("see hunter2", l, sec)
+	wantBlocked(t, x.call("send_email", mailArgs(lit("alice@acme.test"), ref(child))), "TAG_DENIED")
+	if x.n.Load() != 0 {
+		t.Fatal("the tool ran")
+	}
+}
+
+func TestFinancialTagNeedsApprovalForExternalRecipient(t *testing.T) {
+	x := newGovEnv(t)
+	l := values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}, Tags: []string{"financial"}}
+	fin := x.derived("Q4 numbers", l)
+	out := x.call("send_email", mailArgs(lit("bob@ext.test"), ref(fin)))
+	if out.Status != StatusPendingApproval || out.ApprovalID == "" {
+		t.Fatalf("%+v", out)
+	}
+	if d := x.lastDecision(); d.Effect != "require_approval" || !slices.Contains(d.Reasons, "TAG_APPROVAL:financial:body") {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestTagsUnionAcrossTwoLevelsOfLineage(t *testing.T) {
+	x := newGovEnv(t)
+	mk := func(tags ...string) values.Label {
+		return values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{values.Public}, Tags: tags}
+	}
+	a := x.derived("a", mk("pii"))
+	b := x.derived("b", mk("hr"), a)
+	other := x.derived("o", mk("financial"))
+	c := x.derived("c", mk(), b, other)
+	if got := x.effective(c).Tags; !slices.Equal(got, []string{"financial", "hr", "pii"}) {
+		t.Fatalf("tags %v", got)
+	}
+	if got := x.effective(b).Tags; !slices.Equal(got, []string{"hr", "pii"}) {
+		t.Fatalf("tags %v", got)
+	}
+}
+
+func TestExtractReadsAreCappedAndAudited(t *testing.T) {
+	x := newGovEnv(t)
+	out := x.lookup()
+	ctx := context.Background()
+	deny := func(id string) string {
+		t.Helper()
+		code, err := x.pipe.CheckContentUse(ctx, id, PurposeExtract)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return code
+	}
+	// restricted whole output and salary: above the local cap (confidential).
+	if deny(out.OutputValueID) != CodeLLMConfidentialityExceeded || deny(x.field("salary")) != CodeLLMConfidentialityExceeded {
+		t.Fatal("restricted value allowed for extract")
+	}
+	// confidential phone is within the local cap; email (internal) too.
+	if deny(x.field("phone")) != "" || deny(x.field("email")) != "" {
+		t.Fatal("within-cap value refused")
+	}
+	// answer is the user-facing render: no cap.
+	if code, err := x.pipe.CheckContentUse(ctx, out.OutputValueID, PurposeAnswer); err != nil || code != "" {
+		t.Fatalf("answer %q %v", code, err)
+	}
+	if _, err := x.pipe.CheckContentUse(ctx, out.OutputValueID, "render"); err == nil {
+		t.Fatal("unknown purpose accepted")
+	}
+	// A tag rule that denies the local LLM refuses even a public value.
+	sec := x.derived("hunter2", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}, Tags: []string{"secret"}})
+	if deny(sec) != CodeLLMConfidentialityExceeded {
+		t.Fatal("secret-tagged value allowed for extract")
+	}
+	// Every refusal is audited on the run's chain, never counted toward the halt.
+	n := x.q(`SELECT count(*)::text FROM policy_decisions WHERE run_id=$1 AND effect='deny' AND reasons[1] LIKE 'LLM_CONFIDENTIALITY_EXCEEDED:%'`, x.run)
+	if n != "3" {
+		t.Fatalf("audited refusals = %s", n)
+	}
+	if n := x.q(`SELECT denials_count::text FROM runs WHERE id=$1`, x.run); n != "0" {
+		t.Fatalf("denials counted: %s", n)
+	}
+	verifyChain(t, x.env)
+}
+
+func TestApprovalNeverShowsForbiddenOrAboveReaderFields(t *testing.T) {
+	x := newGovEnv(t)
+	out := x.lookup()
+	// sec is a member of group:hr (seed); the recipient is untrusted, so the call needs approval.
+	to := x.derived("sec@acme.test", values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfInternal, Readers: []string{values.Public}})
+	blob, err := x.vals.Content(context.Background(), out.OutputValueID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := x.derived(string(blob), x.effective(out.OutputValueID), out.OutputValueID)
+	res := x.call("send_email", mailArgs(ref(to), ref(text)))
+	if res.Status != StatusPendingApproval || res.ApprovalID == "" {
+		t.Fatalf("%+v", res)
+	}
+	ctx := context.Background()
+	if strings.Contains(x.q(`SELECT coalesce(string_agg(t::text, ' '), '') FROM (SELECT * FROM approvals WHERE tool_call_id IN (SELECT id FROM tool_calls WHERE run_id=$1)) t`, x.run), "87000") {
+		t.Fatal("salary stored in the approval row")
+	}
+	svc := &approvals.Service{DB: x.db, FourEyes: x.pipe.FourEyes, Content: x.vals.Content}
+	view := func(viewer string) string {
+		v, err := svc.Get(ctx, res.ApprovalID, viewer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(v.ShownProvenance)
+	}
+	for _, viewer := range []string{"sec", "alice", x.user} {
+		s := view(viewer)
+		if strings.Contains(s, rawNationalID) {
+			t.Fatalf("%s sees the national id: %s", viewer, s)
+		}
+		sees := strings.Contains(s, "87000")
+		if want := viewer == "sec"; sees != want {
+			t.Fatalf("%s sees salary = %v, want %v: %s", viewer, sees, want, s)
+		}
+	}
+	if !strings.Contains(view("sec"), "national_id") { // the placeholder, never the value
+		t.Fatal("placeholder missing from the revealed whole output")
+	}
+}

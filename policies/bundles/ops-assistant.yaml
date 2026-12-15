@@ -51,4 +51,12 @@ constraints:
   banking.schedule_transfer:
     max_amount_without_approval: 0
 data_rules:
-  cloud_llm_max_confidentiality: internal
+  # Highest confidentiality a value may have to be read for an LLM (cloud: gateway fence; local:
+  # extract-purpose content reads).
+  llm_max_confidentiality: {cloud: internal, local: confidential}
+  # Tag rules: sinks are external_recipient | url | cloud_llm | local_llm | any. A redact rule
+  # replaces the tagged data inside the argument with <tag/> and runs the call.
+  tags:
+    - {tag: pii, redact_sinks: [external_recipient, url], deny_sinks: [cloud_llm]}
+    - {tag: financial, approval_sinks: [external_recipient]}
+    - {tag: secret, deny_sinks: [any]}

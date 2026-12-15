@@ -6,9 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/senaa07/warden/firewall/internal/governance"
+	"github.com/senaa07/warden/firewall/internal/values"
 )
 
 // OutputLabel is the label a tool declares for its output (spec 7.2).
@@ -16,6 +20,20 @@ type OutputLabel struct {
 	Integrity       string   `yaml:"integrity"`
 	Confidentiality string   `yaml:"confidentiality"`
 	Readers         []string `yaml:"readers"` // "$user" or a principal/group id
+	// Tags are data tags of the whole output (pii, financial, ...).
+	Tags []string `yaml:"tags"`
+	// Fields labels parts of a structured (JSON) output by path, e.g. "salary" or "[*].salary".
+	Fields map[string]FieldLabel `yaml:"fields"`
+}
+
+// FieldLabel is the label of one output field. Unset attributes inherit the output's default
+// label; a field marked Forbidden is removed from the output and replaced by <field_name/>.
+type FieldLabel struct {
+	Confidentiality string   `yaml:"confidentiality"`
+	Integrity       string   `yaml:"integrity"`
+	Readers         []string `yaml:"readers"`
+	Tags            []string `yaml:"tags"`
+	Forbidden       bool     `yaml:"forbidden"`
 }
 
 // SinkAnnotation marks one tool parameter as a sink.
@@ -86,7 +104,11 @@ func (r *Registry) CheckAnnotations(ctx context.Context) error {
 	seen := map[string]bool{}
 	for _, a := range r.anns {
 		for tool, t := range a.Tools {
-			for _, id := range t.Output.Readers {
+			ids := slices.Clone(t.Output.Readers)
+			for _, f := range t.Output.Fields {
+				ids = append(ids, f.Readers...)
+			}
+			for _, id := range ids {
 				if id == readerUser || id == readerPublic || seen[id] {
 					continue
 				}
@@ -121,10 +143,52 @@ func (a *ServerAnnotation) validate() error {
 		if err := validateReaders(a.Server+"."+name, t.Output.Readers); err != nil {
 			return err
 		}
+		if err := validateOutputFields(a.Server+"."+name, t.Output); err != nil {
+			return err
+		}
 		for _, s := range t.Sinks {
 			if s.Param == "" || !sinkKinds[s.Kind] || (s.RequiresIntegrity != "" && !integrity[s.RequiresIntegrity]) {
 				return fmt.Errorf("annotations %s.%s: bad sink %q", a.Server, name, s.Param)
 			}
+		}
+	}
+	return nil
+}
+
+func validateTags(where string, tags []string) error {
+	for _, t := range tags {
+		if !values.ValidTag(t) {
+			return fmt.Errorf("annotations %s: bad tag %q (lowercase letters, digits, _ and -)", where, t)
+		}
+	}
+	return nil
+}
+
+func validateOutputFields(where string, o OutputLabel) error {
+	if err := validateTags(where, o.Tags); err != nil {
+		return err
+	}
+	for path, f := range o.Fields {
+		w := where + ".output.fields[" + path + "]"
+		if _, err := governance.ParsePath(path); err != nil {
+			return fmt.Errorf("annotations %s: %w", w, err)
+		}
+		if f.Confidentiality != "" && !confLevels[f.Confidentiality] {
+			return fmt.Errorf("annotations %s: bad confidentiality %q", w, f.Confidentiality)
+		}
+		if f.Integrity != "" && !integrity[f.Integrity] {
+			return fmt.Errorf("annotations %s: bad integrity %q", w, f.Integrity)
+		}
+		if len(f.Readers) > 0 {
+			if err := validateReaders(w, f.Readers); err != nil {
+				return err
+			}
+		}
+		if err := validateTags(w, f.Tags); err != nil {
+			return err
+		}
+		if f.Forbidden && (f.Confidentiality != "" || f.Integrity != "" || len(f.Readers) > 0 || len(f.Tags) > 0) {
+			return fmt.Errorf("annotations %s: a forbidden field takes no other attributes", w)
 		}
 	}
 	return nil

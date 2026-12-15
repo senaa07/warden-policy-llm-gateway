@@ -133,6 +133,19 @@ func (p *Pipeline) decide(ctx context.Context, req Request, token string) (Outco
 			return p.persist(ctx, c, d), c
 		}
 	}
+	// Tag redactions are prepared here (a failure denies the call, audited) and applied only if the
+	// final decision turns out to be an allow.
+	if c.Decision.Effect != policy.EffectDeny {
+		if err := p.applyRedactions(ctx, c); err != nil {
+			code := CodeValueUnavailable
+			if c.Executor == "external" {
+				code = CodeTagRedactionUnsupported
+			}
+			d := deny(code, err)
+			d.Stage = "S6"
+			return p.persist(ctx, c, d), c
+		}
+	}
 	return p.persist(ctx, c, nil), c
 }
 

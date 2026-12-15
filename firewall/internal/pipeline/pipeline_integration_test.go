@@ -135,7 +135,7 @@ func TestBankingTransferPendingApproval(t *testing.T) {
 func TestPDPUnavailableIsAudited(t *testing.T) {
 	// The allow rule can never succeed, so with no deny/approval the decision is undefined.
 	e := newEnv(t, envOpts{rego: func(r string) string {
-		return strings.Replace(r, "decision := {\"effect\": \"allow\", \"reasons\": []} if {", "decision := {\"effect\": \"allow\", \"reasons\": []} if {\n\tfalse", 1)
+		return strings.Replace(r, "decision := {\"effect\": \"allow\", \"reasons\": [], \"redactions\": redactions} if {", "decision := {\"effect\": \"allow\", \"reasons\": [], \"redactions\": redactions} if {\n\tfalse", 1)
 	}})
 	wantBlocked(t, e.call("fetch", fetchOK), "PDP_UNAVAILABLE")
 	if d := e.lastDecision(); d.Effect != "deny" || d.Reasons[0] != "PDP_UNAVAILABLE" {

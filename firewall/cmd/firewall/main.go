@@ -191,6 +191,7 @@ func run(log *slog.Logger) error {
 		},
 		CloseRun: mcpMgr.CloseRun, Log: log, Metrics: metrics,
 	}
+	valuesAPI.Gate = pipe
 	executor := &pipeline.ToolExecutor{
 		DB: sdb, Values: valueStore, Caps: capSvc, Broker: &broker.Broker{Key: brokerKey},
 		Callers: func(ctx context.Context, runID, server string) (pipeline.ToolCaller, error) {

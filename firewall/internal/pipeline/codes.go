@@ -94,6 +94,9 @@ var safeMessages = map[string]string{
 	"SINK_INTEGRITY":                  "The recipient or target must come from your request or the directory, not from retrieved content.",
 	"CONFIDENTIALITY_EXCEEDS_READERS": "The content may not be shared with these recipients.",
 	"URL_CONTAINS_NONPUBLIC_DATA":     "The URL would carry non-public data out of the system.",
+	"TAG_DENIED":                      "The data carries a tag that may not go to this destination.",
+	CodeTagRedactionUnsupported:       "The data must be redacted for this destination, which this tool cannot do.",
+	CodeLLMConfidentialityExceeded:    "This value is too confidential to be read by a language model.",
 	"CAPABILITY_CONSTRAINT":           "The call violates a limit of this run's capability.",
 	"TOOL_NOT_IN_CAPABILITY":          "This run is not allowed to use that tool.",
 	"UNANNOTATED_HIGH_RISK_TOOL":      "The tool is high risk and has no safety annotation.",
@@ -124,7 +127,7 @@ func SafeMessage(code string) string {
 
 // codePriority orders reason codes: the first present one becomes the response code.
 var codePriority = []string{
-	"SINK_INTEGRITY", "CONFIDENTIALITY_EXCEEDS_READERS", "URL_CONTAINS_NONPUBLIC_DATA",
+	"SINK_INTEGRITY", "CONFIDENTIALITY_EXCEEDS_READERS", "URL_CONTAINS_NONPUBLIC_DATA", "TAG_DENIED",
 	"CAPABILITY_CONSTRAINT", "TOOL_NOT_IN_CAPABILITY", "UNANNOTATED_HIGH_RISK_TOOL",
 	"TOOL_RISK_UNKNOWN", "INPUT_INCOMPLETE",
 }

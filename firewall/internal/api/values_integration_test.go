@@ -29,7 +29,7 @@ func TestValuesEndpoints(t *testing.T) {
 	}
 	run, otherRun := testenv.Run(t, db), testenv.Run(t, db)
 	var logs bytes.Buffer
-	v := &Values{Store: s, Log: newTestLogger(&logs)}
+	v := &Values{Store: s, Gate: stubGate{}, Log: newTestLogger(&logs)}
 	mux := http.NewServeMux()
 	caller := "api"
 	v.Register(mux, func(h http.Handler) http.Handler {
@@ -114,7 +114,15 @@ func TestValuesEndpoints(t *testing.T) {
 		t.Fatalf("get missing: %d", rec.Code)
 	}
 
-	rec = do("GET", "/v1/values/"+m.ID+"/content", nil)
+	for _, q := range []string{"", "?purpose=", "?purpose=render"} {
+		if rec := do("GET", "/v1/values/"+m.ID+"/content"+q, nil); rec.Code != 400 || code(rec) != "PURPOSE_REQUIRED" {
+			t.Fatalf("content purpose %q: %d %s", q, rec.Code, rec.Body)
+		}
+	}
+	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=extract", nil); rec.Code != 403 || code(rec) != "LLM_CONFIDENTIALITY_EXCEEDED" || strings.Contains(rec.Body.String(), "2026-12-20") {
+		t.Fatalf("gate refusal: %d %s", rec.Code, rec.Body)
+	}
+	rec = do("GET", "/v1/values/"+m.ID+"/content?purpose=answer", nil)
 	if rec.Code != 200 || rec.Body.String() != "2026-12-20" {
 		t.Fatalf("content: %d %s", rec.Code, rec.Body)
 	}
@@ -135,9 +143,19 @@ func TestValuesEndpoints(t *testing.T) {
 	if rec := do("POST", "/v1/values/derive", good); rec.Code != 403 {
 		t.Fatalf("non-api derive: %d", rec.Code)
 	}
-	if rec := do("GET", "/v1/values/"+m.ID+"/content", nil); rec.Code != 403 {
+	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=answer", nil); rec.Code != 403 {
 		t.Fatalf("non-api content: %d", rec.Code)
 	}
 }
 
 func newTestLogger(w io.Writer) *slog.Logger { return slog.New(slog.NewJSONHandler(w, nil)) }
+
+// stubGate refuses every extract read, like a bundle whose local cap is below the value.
+type stubGate struct{}
+
+func (stubGate) CheckContentUse(_ context.Context, _, purpose string) (string, error) {
+	if purpose == "extract" {
+		return "LLM_CONFIDENTIALITY_EXCEEDED", nil
+	}
+	return "", nil
+}

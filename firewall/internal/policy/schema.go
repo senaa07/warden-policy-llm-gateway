@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+
+	"github.com/senaa07/warden/firewall/internal/values"
 )
 
 var riskTiers = []string{"low", "medium", "high", "critical"}
@@ -119,8 +121,104 @@ func validateData(d map[string]any) error {
 			}
 		}
 	}
+	if v, ok := d["data_rules"]; ok {
+		errs = append(errs, validateDataRules(v)...)
+	}
 	return errors.Join(errs...)
 }
+
+var (
+	confLevels = []string{"public", "internal", "confidential", "restricted"}
+	// tagTargets are the places a tag rule can name. Redaction and approval are only enforceable on
+	// tool-call sinks; the LLM targets can only be denied.
+	tagTargets      = []string{"external_recipient", "url", "cloud_llm", "local_llm", "any"}
+	tagSinkTargets  = []string{"external_recipient", "url", "any"}
+	tagRuleKeyKinds = map[string][]string{"deny_sinks": tagTargets, "redact_sinks": tagSinkTargets, "approval_sinks": tagSinkTargets}
+)
+
+// validateDataRules checks data_rules (tag rules and LLM confidentiality caps). Anything the
+// firewall would not enforce is rejected rather than silently ignored.
+func validateDataRules(v any) []error {
+	var errs []error
+	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf("policy: bundle: "+format, a...)) }
+	m, ok := v.(map[string]any)
+	if !ok {
+		return []error{errors.New("policy: bundle: data_rules must be a map")}
+	}
+	for k, val := range m {
+		switch k {
+		case "cloud_llm_max_confidentiality":
+			if s, ok := val.(string); !ok || !contains(confLevels, s) {
+				add("data_rules.%s must be one of %v", k, confLevels)
+			}
+		case "llm_max_confidentiality":
+			caps, ok := val.(map[string]any)
+			if !ok {
+				add("data_rules.llm_max_confidentiality must be a map with cloud and local")
+				continue
+			}
+			for ck, cv := range caps {
+				if ck != "cloud" && ck != "local" {
+					add("data_rules.llm_max_confidentiality: unknown key %q", ck)
+				} else if s, ok := cv.(string); !ok || !contains(confLevels, s) {
+					add("data_rules.llm_max_confidentiality.%s must be one of %v", ck, confLevels)
+				}
+			}
+			for _, need := range []string{"cloud", "local"} {
+				if _, present := caps[need]; !present {
+					add("data_rules.llm_max_confidentiality.%s is required", need)
+				}
+			}
+		case "tags":
+			rules, ok := val.([]any)
+			if !ok {
+				add("data_rules.tags must be a list")
+				continue
+			}
+			seen := map[string]bool{}
+			for i, raw := range rules {
+				rm, ok := raw.(map[string]any)
+				if !ok {
+					add("data_rules.tags[%d] must be a map", i)
+					continue
+				}
+				tag, _ := rm["tag"].(string)
+				switch {
+				case !validTag(tag):
+					add("data_rules.tags[%d].tag must be lowercase letters, digits, _ or -", i)
+				case seen[tag]:
+					add("data_rules.tags: duplicate rule for tag %q", tag)
+				}
+				seen[tag] = true
+				for rk, rv := range rm {
+					allowed, known := tagRuleKeyKinds[rk]
+					if rk == "tag" {
+						continue
+					}
+					if !known {
+						add("data_rules.tags[%d]: unknown key %q", i, rk)
+						continue
+					}
+					l, ok := stringList(rv)
+					if !ok {
+						add("data_rules.tags[%d].%s must be a list of sinks", i, rk)
+						continue
+					}
+					for _, t := range l {
+						if !contains(allowed, t) {
+							add("data_rules.tags[%d].%s: %q is not one of %v", i, rk, t, allowed)
+						}
+					}
+				}
+			}
+		default:
+			add("data_rules: unknown key %q", k)
+		}
+	}
+	return errs
+}
+
+func validTag(t string) bool { return values.ValidTag(t) }
 
 func stringList(v any) ([]string, bool) {
 	l, ok := v.([]any)

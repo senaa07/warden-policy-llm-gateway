@@ -52,7 +52,7 @@ func TestSpec11WithRealBundle(t *testing.T) {
 	}
 	in := spec11Input()
 	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}}
-	in["args"].(map[string]any)["body"] = map[string]any{"label": map[string]any{"integrity": "trusted", "confidentiality": "internal"}}
+	in["args"].(map[string]any)["body"] = map[string]any{"label": map[string]any{"integrity": "trusted", "confidentiality": "internal", "tags": []string{}}}
 	d = decide(t, e, in)
 	if d.Effect != EffectRequireApproval || len(d.Reasons) != 1 || d.Reasons[0] != "UNTRUSTED_IN_SINK:to" {
 		t.Fatalf("got %+v", d)
@@ -63,7 +63,7 @@ func TestBundleTierIsAuthoritative(t *testing.T) {
 	e := NewEngine(mustCompile(t))
 	in := spec11Input()
 	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}}
-	in["args"].(map[string]any)["body"] = map[string]any{"label": map[string]any{"integrity": "trusted", "confidentiality": "internal"}}
+	in["args"].(map[string]any)["body"] = map[string]any{"label": map[string]any{"integrity": "trusted", "confidentiality": "internal", "tags": []string{}}}
 	in["tool"].(map[string]any)["risk"] = "low" // the registry cannot lower the bundle's tier
 	d := decide(t, e, in)
 	if d.Effect != EffectRequireApproval {

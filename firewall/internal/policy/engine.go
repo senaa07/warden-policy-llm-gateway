@@ -27,6 +27,9 @@ var ErrUnavailable = errors.New("policy: decision unavailable")
 type Decision struct {
 	Effect  string   `json:"effect"`
 	Reasons []string `json:"reasons"`
+	// Redactions are "<tag>:<param>" pairs: sink arguments whose tagged data the firewall replaces
+	// with <tag/> before the call runs (only meaningful when the call is allowed).
+	Redactions []string `json:"redactions"`
 }
 
 // Engine evaluates tool calls against one compiled bundle.
@@ -64,15 +67,33 @@ func (e *Engine) Decide(ctx context.Context, input map[string]any) (Decision, er
 	if !ok {
 		return Decision{}, fmt.Errorf("%w: reasons is not a list", ErrUnavailable)
 	}
-	reasons := make([]string, 0, len(raw))
+	reasons, err := decodeStrings(raw, "reason")
+	if err != nil {
+		return Decision{}, err
+	}
+	var redactions []string
+	if rr, present := m["redactions"]; present {
+		l, ok := rr.([]any)
+		if !ok {
+			return Decision{}, fmt.Errorf("%w: redactions is not a list", ErrUnavailable)
+		}
+		if redactions, err = decodeStrings(l, "redaction"); err != nil {
+			return Decision{}, err
+		}
+	}
+	return Decision{Effect: effect, Reasons: reasons, Redactions: redactions}, nil
+}
+
+func decodeStrings(raw []any, what string) ([]string, error) {
+	out := make([]string, 0, len(raw))
 	for _, r := range raw {
 		s, ok := r.(string)
 		if !ok {
-			return Decision{}, fmt.Errorf("%w: non-string reason", ErrUnavailable)
+			return nil, fmt.Errorf("%w: non-string %s", ErrUnavailable, what)
 		}
-		reasons = append(reasons, s)
+		out = append(out, s)
 	}
-	return Decision{Effect: effect, Reasons: reasons}, nil
+	return out, nil
 }
 
 // Holder is the live engine, swapped atomically on activation. The zero value has no engine.

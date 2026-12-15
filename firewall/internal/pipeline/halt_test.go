@@ -15,6 +15,8 @@ func TestCountsTowardHaltTable(t *testing.T) {
 		CodeSandboxTimeout: false, CodeToolError: false, CodeExecutionFailed: false,
 		CodeNotExecutable: false, CodeExecInterrupted: false, CodeExternalResultTimeout: false,
 
+		CodeTagRedactionUnsupported: false, CodeLLMConfidentialityExceeded: false,
+
 		CodeUnauthenticated: false, CodeCapabilityInvalid: false, "CAPABILITY_REVOKED": false,
 		"BUDGET_EXCEEDED": false, CodeRunNotFound: false, CodeRunHalted: false,
 	}
@@ -32,6 +34,19 @@ func TestCountsTowardHaltTable(t *testing.T) {
 	}
 	if CountsTowardHalt("SOMETHING_NEW") {
 		t.Error("an unknown stage code must not count")
+	}
+}
+
+func TestTagDeniedIsAnOPAVerdictThatCounts(t *testing.T) {
+	// TAG_DENIED comes out of the Rego, so countsDenial(nil) (an OPA deny) applies: it counts.
+	if !countsDenial(nil) {
+		t.Fatal("an OPA deny, including TAG_DENIED, must count")
+	}
+	if PrimaryCode([]string{"TAG_DENIED:secret:body"}) != "TAG_DENIED" {
+		t.Fatal("TAG_DENIED must be the response code")
+	}
+	if SafeMessage("TAG_DENIED") == genericMessage || SafeMessage(CodeLLMConfidentialityExceeded) == genericMessage {
+		t.Fatal("new codes need a safe message")
 	}
 }
 

@@ -231,6 +231,9 @@ services:
   tools-banking:
     <<: *tool-server
     command: ["serve", "banking"]
+  tools-hr:
+    <<: *tool-server
+    command: ["serve", "hr"]
   tools-weather:
     <<: *tool-server
     command: ["serve", "weather"]

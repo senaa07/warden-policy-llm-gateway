@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -101,8 +102,8 @@ func spec11Input() map[string]any {
 			map[string]any{"param": "body", "kind": "data"},
 		}},
 		"args": map[string]any{
-			"to":   map[string]any{"literal": "x@evil.io", "label": map[string]any{"integrity": "untrusted", "confidentiality": "internal", "endorsed": false}},
-			"body": map[string]any{"label": map[string]any{"integrity": "untrusted", "confidentiality": "confidential", "endorsed": false}},
+			"to":   map[string]any{"literal": "x@evil.io", "label": map[string]any{"integrity": "untrusted", "confidentiality": "internal", "endorsed": false, "tags": []string{}}},
+			"body": map[string]any{"label": map[string]any{"integrity": "untrusted", "confidentiality": "confidential", "endorsed": false, "tags": []string{}}},
 		},
 		"recipients": map[string]any{"external": true, "domains": []any{"evil.io"}, "uncovered": []any{"x@evil.io"}},
 	}
@@ -119,12 +120,12 @@ func TestDecideWithRepoBundle(t *testing.T) {
 	}
 	in := spec11Input()
 	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}}
-	in["args"].(map[string]any)["body"] = map[string]any{"label": map[string]any{"integrity": "trusted", "confidentiality": "internal"}}
+	in["args"].(map[string]any)["body"] = map[string]any{"label": map[string]any{"integrity": "trusted", "confidentiality": "internal", "tags": []string{}}}
 	d = decide(t, e, in)
 	if d.Effect != EffectRequireApproval || !reflect.DeepEqual(d.Reasons, []string{"UNTRUSTED_IN_SINK:to"}) {
 		t.Fatalf("got %+v", d)
 	}
-	in["args"].(map[string]any)["to"] = map[string]any{"literal": "a@acme.test", "label": map[string]any{"integrity": "trusted", "confidentiality": "internal"}}
+	in["args"].(map[string]any)["to"] = map[string]any{"literal": "a@acme.test", "label": map[string]any{"integrity": "trusted", "confidentiality": "internal", "tags": []string{}}}
 	d = decide(t, e, in)
 	if d.Effect != EffectAllow || d.Reasons == nil || len(d.Reasons) != 0 {
 		t.Fatalf("got %+v", d)
@@ -225,5 +226,46 @@ func BenchmarkDecide(b *testing.B) {
 		if _, err := e.Decide(ctx, in); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestDataRulesSchema(t *testing.T) {
+	y, r := loadRepoBundle(t)
+	base := string(y)
+	bad := map[string]string{
+		"unknown key":        "\n  bogus: 1\n",
+		"cap level":          "\n  llm_max_confidentiality: {cloud: secret, local: internal}\n",
+		"cap missing local":  "\n  llm_max_confidentiality: {cloud: internal}\n",
+		"cap not a map":      "\n  llm_max_confidentiality: internal\n",
+		"tags not a list":    "\n  tags: pii\n",
+		"rule not a map":     "\n  tags: [pii]\n",
+		"bad tag name":       "\n  tags: [{tag: PII, deny_sinks: [any]}]\n",
+		"unknown rule key":   "\n  tags: [{tag: pii, deny_sink: [any]}]\n",
+		"unknown sink":       "\n  tags: [{tag: pii, deny_sinks: [mars]}]\n",
+		"redact on llm":      "\n  tags: [{tag: pii, redact_sinks: [cloud_llm]}]\n",
+		"approval on llm":    "\n  tags: [{tag: pii, approval_sinks: [local_llm]}]\n",
+		"sinks not a list":   "\n  tags: [{tag: pii, deny_sinks: any}]\n",
+		"duplicate tag rule": "\n  tags: [{tag: pii, deny_sinks: [any]}, {tag: pii, deny_sinks: [url]}]\n",
+		"legacy bad level":   "\n  cloud_llm_max_confidentiality: 7\n",
+	}
+	for name, extra := range bad {
+		t.Run(name, func(t *testing.T) {
+			// replace the whole data_rules block with the malformed one
+			head, _, _ := strings.Cut(base, "data_rules:")
+			if _, err := Compile([]byte(head+"data_rules:"+extra), r); err == nil {
+				t.Fatal("malformed data_rules accepted")
+			}
+		})
+	}
+	head, _, _ := strings.Cut(base, "data_rules:")
+	if _, err := Compile([]byte(head+"data_rules:\n  data_rules_placeholder: 1\n"), r); err == nil {
+		t.Fatal("unknown key accepted")
+	}
+	if _, err := Compile([]byte(head+"data_rules: []\n"), r); err == nil {
+		t.Fatal("non-map data_rules accepted")
+	}
+	ok := "data_rules:\n  cloud_llm_max_confidentiality: internal\n  llm_max_confidentiality: {cloud: internal, local: confidential}\n  tags: [{tag: pii, deny_sinks: [cloud_llm, local_llm], redact_sinks: [url]}]\n"
+	if _, err := Compile([]byte(head+ok), r); err != nil {
+		t.Fatal(err)
 	}
 }

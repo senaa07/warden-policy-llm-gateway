@@ -197,7 +197,73 @@ deny contains sprintf("CAPABILITY_CONSTRAINT:%s.max_amount_without_approval", [i
 
 amount_is_number(sink) if is_number(input.args[sink.param].literal)
 
+# ---------- data tags (bundle data_rules.tags) ----------
+
+# A tag rule: {tag, deny_sinks, redact_sinks, approval_sinks}, each list holding external_recipient,
+# url, cloud_llm, local_llm or any. Tool-call sinks can only be an external recipient, a url or any
+# sink; the LLM targets are enforced where content is read for an LLM (values API).
+tag_rules := data.bundle.data_rules.tags
+
+tag_rules := [] if not data.bundle.data_rules.tags
+
+# The recipients are external unless input.recipients.external says exactly false.
+recipients_external if not input.recipients.external == false
+
+# Does a rule target cover this sink?
+target_covers("any", _)
+
+target_covers("url", sink) if sink.kind == "url"
+
+target_covers("external_recipient", sink) if {
+	sink.kind == "data"
+	recipients_external
+}
+
+# The tags a sink argument carries: its effective tags and those of the values a URL embeds.
+arg_has_tag(param, tag) if tag in input.args[param].label.tags
+
+arg_has_tag(param, tag) if {
+	some v in input.args[param].embedded_values
+	tag in v.label.tags
+}
+
+# With tag rules in the bundle, a sink argument must say which tags it carries.
+deny contains sprintf("INPUT_INCOMPLETE:%s.label.tags", [sink.param]) if {
+	count(tag_rules) > 0
+	some sink in input.tool.sinks
+	input.args[sink.param]
+	not arg_tags_ok(sink)
+}
+
+# Evaluated inside the function so a missing label or tags list makes it false.
+arg_tags_ok(sink) if is_array(input.args[sink.param].label.tags)
+
+deny contains sprintf("TAG_DENIED:%s:%s", [rule.tag, sink.param]) if {
+	some rule in tag_rules
+	some sink in input.tool.sinks
+	some target in rule.deny_sinks
+	target_covers(target, sink)
+	arg_has_tag(sink.param, rule.tag)
+}
+
+# Sinks whose tagged data is replaced by <tag/> before the call runs (the firewall does it).
+redactions contains sprintf("%s:%s", [rule.tag, sink.param]) if {
+	some rule in tag_rules
+	some sink in input.tool.sinks
+	some target in rule.redact_sinks
+	target_covers(target, sink)
+	arg_has_tag(sink.param, rule.tag)
+}
+
 # ---------- approval ----------
+
+approval contains sprintf("TAG_APPROVAL:%s:%s", [rule.tag, sink.param]) if {
+	some rule in tag_rules
+	some sink in input.tool.sinks
+	some target in rule.approval_sinks
+	target_covers(target, sink)
+	arg_has_tag(sink.param, rule.tag)
+}
 
 # Strict `== true`: a string "false" in the bundle must not enable external mail.
 external_mail_needs_approval if data.bundle.approval.external_mail_allowed_with_approval == true
@@ -236,16 +302,16 @@ approval contains "EXTERNAL_RECIPIENT" if {
 
 # ---------- final decision ----------
 
-decision := {"effect": "deny", "reasons": deny} if {
+decision := {"effect": "deny", "reasons": deny, "redactions": redactions} if {
 	count(deny) > 0
 }
 
-decision := {"effect": "require_approval", "reasons": approval} if {
+decision := {"effect": "require_approval", "reasons": approval, "redactions": redactions} if {
 	count(deny) == 0
 	count(approval) > 0
 }
 
-decision := {"effect": "allow", "reasons": []} if {
+decision := {"effect": "allow", "reasons": [], "redactions": redactions} if {
 	count(deny) == 0
 	count(approval) == 0
 }

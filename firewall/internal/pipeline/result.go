@@ -35,13 +35,13 @@ type ResultOutcome struct {
 // capability that made the call authorises the post. The row lock makes a second post lose.
 func (x *ToolExecutor) Result(ctx context.Context, toolCallID, token, content string, isError bool) (ResultOutcome, error) {
 	var runID, agent, user, runStatus, executor, status, tool string
-	var refs []byte
+	var refs, bundle []byte
 	err := x.DB.Pool.QueryRow(ctx, `
-		SELECT tc.run_id, r.agent_id, r.user_id, r.status::text, tc.executor, tc.status, td.tool_name, tc.args_refs
+		SELECT tc.run_id, r.agent_id, r.user_id, r.status::text, r.policy_bundle_sha, tc.executor, tc.status, td.tool_name, tc.args_refs
 		FROM tool_calls tc JOIN runs r ON r.id = tc.run_id
 		JOIN tool_definitions td ON td.id = tc.tool_definition_id
 		WHERE tc.id = $1`, toolCallID).
-		Scan(&runID, &agent, &user, &runStatus, &executor, &status, &tool, &refs)
+		Scan(&runID, &agent, &user, &runStatus, &bundle, &executor, &status, &tool, &refs)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ResultOutcome{}, resErr(404, "NOT_FOUND", "tool call not found")
 	}
@@ -103,10 +103,8 @@ func (x *ToolExecutor) Result(ctx context.Context, toolCallID, token, content st
 			return resErr(409, "CONFLICT", "call already has a result")
 		}
 		var err error
-		id, err = x.Values.Put(ctx, tx, values.NewValue{
-			RunID: runID, ProducerKind: "tool_output", ProducerRef: tool + "#" + toolCallID,
-			Label: label, ValueType: "text", Content: []byte(content), Parents: parents,
-		})
+		oc := outCtx{RunID: runID, ToolCallID: toolCallID, Tool: tool, User: user, BundleSHA: bundle}
+		id, err = x.putOutput(ctx, tx, oc, label, "text", []byte(content), parents, !isError)
 		if err != nil {
 			return err
 		}

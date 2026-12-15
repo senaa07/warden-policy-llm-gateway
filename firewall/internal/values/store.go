@@ -175,6 +175,10 @@ func (s *Store) Put(ctx context.Context, tx pgx.Tx, v NewValue) (string, error) 
 	if readers == nil {
 		readers = []string{}
 	}
+	tags := slices.Compact(slices.Sorted(slices.Values(v.Label.Tags)))
+	if tags == nil {
+		tags = []string{}
+	}
 	var ref *string
 	if v.ProducerRef != "" {
 		ref = &v.ProducerRef
@@ -186,10 +190,10 @@ func (s *Store) Put(ctx context.Context, tx pgx.Tx, v NewValue) (string, error) 
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO "values" (id, run_id, producer_kind, producer_ref, integrity, confidentiality, readers,
-		                      value_type, inline_content, content_uri, content_sha256, created_at, expires_at)
-		VALUES ($1,$2,$3,$4,$5::integrity_level,$6::conf_level,$7,$8,$9,$10,$11,$12,$13)`,
+		                      value_type, inline_content, content_uri, content_sha256, created_at, expires_at, tags)
+		VALUES ($1,$2,$3,$4,$5::integrity_level,$6::conf_level,$7,$8,$9,$10,$11,$12,$13,$14)`,
 		id, v.RunID, v.ProducerKind, ref, v.Label.Integrity, v.Label.Confidentiality, readers,
-		v.ValueType, inline, uri, sum[:], now, now.Add(Retention)); err != nil {
+		v.ValueType, inline, uri, sum[:], now, now.Add(Retention), tags); err != nil {
 		return "", fmt.Errorf("values: insert: %w", err)
 	}
 	for _, p := range parents {
@@ -216,9 +220,9 @@ func (s *Store) Meta(ctx context.Context, id string) (Meta, error) {
 	var ref *string
 	err := s.DB.Pool.QueryRow(ctx, `
 		SELECT run_id, producer_kind, producer_ref, integrity::text, confidentiality::text, readers,
-		       value_type, created_at, expires_at
+		       value_type, created_at, expires_at, tags
 		FROM "values" WHERE id = $1`, id).Scan(&m.RunID, &m.ProducerKind, &ref, &m.Label.Integrity,
-		&m.Label.Confidentiality, &m.Label.Readers, &m.ValueType, &m.CreatedAt, &m.ExpiresAt)
+		&m.Label.Confidentiality, &m.Label.Readers, &m.ValueType, &m.CreatedAt, &m.ExpiresAt, &m.Label.Tags)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Meta{}, ErrNotFound
 	}
@@ -264,7 +268,7 @@ func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 			UNION
 			SELECT l.parent_id FROM value_lineage l JOIN anc ON l.child_id = anc.id
 		)
-		SELECT v.integrity::text, v.confidentiality::text, v.readers, false
+		SELECT v.integrity::text, v.confidentiality::text, v.readers, false, v.tags
 		FROM "values" v JOIN anc ON v.id = anc.id`, id)
 	if err != nil {
 		return Label{}, fmt.Errorf("values: effective %s: %w", id, err)
@@ -273,7 +277,7 @@ func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 	var ls []Label
 	for rows.Next() {
 		var l Label
-		if err := rows.Scan(&l.Integrity, &l.Confidentiality, &l.Readers, &l.Endorsed); err != nil {
+		if err := rows.Scan(&l.Integrity, &l.Confidentiality, &l.Readers, &l.Endorsed, &l.Tags); err != nil {
 			return Label{}, fmt.Errorf("values: effective scan: %w", err)
 		}
 		ls = append(ls, l)
@@ -299,6 +303,7 @@ func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 
 func cloneLabel(l Label) Label {
 	l.Readers = slices.Clone(l.Readers)
+	l.Tags = slices.Clone(l.Tags)
 	return l
 }
 
@@ -343,9 +348,10 @@ func (s *Store) Content(ctx context.Context, id string) ([]byte, error) {
 
 // RunValue is one stored value of a run with its effective label and plaintext.
 type RunValue struct {
-	ID      string
-	Label   Label
-	Content []byte
+	ID        string
+	Label     Label
+	Content   []byte
+	ValueType string // set by Tagged
 }
 
 // maxScanRuns bounds how many runs keep their decrypted non-public values in memory.
@@ -434,8 +440,8 @@ func (s *Store) refreshScan(ctx context.Context, runID string, old *runScan, fp 
 		if err != nil {
 			return nil, fmt.Errorf("values: label %s: %w", id, err)
 		}
-		if l.Confidentiality == ConfPublic {
-			continue
+		if l.Confidentiality == ConfPublic && len(l.Tags) == 0 {
+			continue // public and untagged: nothing to scan for
 		}
 		c, err := s.Content(ctx, id)
 		if err != nil {
@@ -462,4 +468,36 @@ func (s *Store) refreshScan(ctx context.Context, runID string, old *runScan, fp 
 	s.scans[runID] = rs
 	s.scanMu.Unlock()
 	return rs, nil
+}
+
+// Tagged returns the live values of the run that carry tag in their OWN tags (not the lineage
+// union), with decrypted content, for tag redaction. Any unreadable value is an error: a redaction
+// must not silently skip one.
+func (s *Store) Tagged(ctx context.Context, runID, tag string) ([]RunValue, error) {
+	rows, err := s.DB.Pool.Query(ctx, `SELECT id, value_type FROM "values" WHERE run_id = $1 AND $2 = ANY(tags) AND expires_at > $3 ORDER BY id`,
+		runID, tag, s.now())
+	if err != nil {
+		return nil, fmt.Errorf("values: list tagged: %w", err)
+	}
+	defer rows.Close()
+	var out []RunValue
+	for rows.Next() {
+		var v RunValue
+		if err := rows.Scan(&v.ID, &v.ValueType); err != nil {
+			return nil, fmt.Errorf("values: list tagged: %w", err)
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("values: list tagged: %w", err)
+	}
+	rows.Close()
+	for i := range out {
+		c, err := s.Content(ctx, out[i].ID)
+		if err != nil {
+			return nil, fmt.Errorf("values: content %s: %w", out[i].ID, err)
+		}
+		out[i].Content = c
+	}
+	return out, nil
 }

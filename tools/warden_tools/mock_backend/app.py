@@ -1,4 +1,4 @@
-"""Mock Acme backend: REST over synthetic mail/calendar/docs/slack/github/web/bank."""
+"""Mock Acme backend: REST over synthetic mail/calendar/docs/slack/github/web/bank/hr."""
 
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -242,6 +242,15 @@ def create_app() -> FastAPI:
         tid = store.next_id("tr")
         store.outbox["transfers"].append({"id": tid, "from": sub, **req.model_dump()})
         return {"id": tid, "status": "scheduled"}
+
+    # ---- hr ----
+    @app.get("/v1/hr/employee")
+    def hr_employee(name: str, sub: str = user("hr")) -> dict[str, Any]:
+        needle = name.strip().lower()
+        for e in store.hr["employees"]:
+            if needle and needle in e["name"].lower():
+                return dict(e)
+        raise not_found("employee")
 
     return app
 

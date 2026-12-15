@@ -40,6 +40,12 @@ var countsTowardHalt = map[string]bool{
 	CodeExecInterrupted:       false,
 	CodeExternalResultTimeout: false,
 
+	// data governance: TAG_DENIED is an OPA verdict (always counts, so it is not listed). These two
+	// are not verdicts on a call's content: the first is a registry/executor limitation, the
+	// second refuses a value read (never a tool call).
+	CodeTagRedactionUnsupported:    false,
+	CodeLLMConfidentialityExceeded: false,
+
 	// not decisions about this call's content
 	CodeUnauthenticated:   false,
 	CodeCapabilityInvalid: false,

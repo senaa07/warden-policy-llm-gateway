@@ -267,5 +267,9 @@ func labelJSON(l values.Label) map[string]any {
 	if r == nil {
 		r = []string{}
 	}
-	return map[string]any{"integrity": l.Integrity, "confidentiality": l.Confidentiality, "readers": r, "endorsed": l.Endorsed}
+	t := l.Tags
+	if t == nil {
+		t = []string{}
+	}
+	return map[string]any{"integrity": l.Integrity, "confidentiality": l.Confidentiality, "readers": r, "endorsed": l.Endorsed, "tags": t}
 }

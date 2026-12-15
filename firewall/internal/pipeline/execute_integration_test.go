@@ -45,9 +45,13 @@ type execEnv struct {
 	ext  atomic.Bool // the registered executor of the test server is external
 }
 
-func newExecEnv(t *testing.T, timeout time.Duration, withEmail bool) *execEnv {
+func newExecEnv(t *testing.T, timeout time.Duration, withEmail bool, editYAML ...func(string) string) *execEnv {
 	t.Helper()
-	e := newEnv(t, envOpts{noExecSet: true})
+	o := envOpts{noExecSet: true}
+	if len(editYAML) > 0 {
+		o.editYAML = editYAML[0]
+	}
+	e := newEnv(t, o)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)

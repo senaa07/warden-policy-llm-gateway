@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"strings"
 	"time"
 
@@ -94,22 +93,7 @@ func (x *ToolExecutor) outputLabel(tool, user string, forceUntrusted bool) (valu
 	if !ok {
 		return values.Label{}, fmt.Errorf("no source annotation for %s", tool)
 	}
-	l := values.Label{Integrity: o.Integrity, Confidentiality: o.Confidentiality}
-	if forceUntrusted {
-		l.Integrity = values.Untrusted
-	}
-	for _, r := range o.Readers {
-		if r == "$user" {
-			r = user
-		}
-		if !slices.Contains(l.Readers, r) {
-			l.Readers = append(l.Readers, r)
-		}
-	}
-	if err := l.Valid(); err != nil {
-		return values.Label{}, err
-	}
-	return l, nil
+	return labelFrom(o, user, forceUntrusted)
 }
 
 // toolErr marks an error whose text came from a tool server (untrusted: it may echo argument
@@ -239,7 +223,7 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 	if res.Text == "" && res.Structured == nil && res.NonText > 0 {
 		return x.failed(ctx, c, CodeExecutionFailed, errors.New("result has only non-text content, which is not carried"))
 	}
-	content, vtype, cerr := contentOf(res)
+	content, vtype, cerr := contentOf(res, x.hasFields(c.Req.Tool))
 	if cerr != nil {
 		return x.failed(ctx, c, CodeExecutionFailed, cerr)
 	}
@@ -250,9 +234,17 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 	return Outcome{Status: StatusAllowed, ToolCallID: c.ToolCallID, OutputValueID: id}
 }
 
+// hasFields reports whether the tool's output annotation declares field labels.
+func (x *ToolExecutor) hasFields(tool string) bool {
+	o, ok := x.Output(tool)
+	return ok && len(o.Fields) > 0
+}
+
 // contentOf picks the stored content of a tool result: the text blocks, else the structured result.
-func contentOf(res *mcpclient.CallResult) ([]byte, string, error) {
-	if res.Text != "" || res.Structured == nil {
+// A tool with field labels is read from its structured result when it has one, so the field paths
+// apply to the same document the tool returned.
+func contentOf(res *mcpclient.CallResult, fields bool) ([]byte, string, error) {
+	if (res.Text != "" || res.Structured == nil) && (!fields || res.Structured == nil) {
 		return []byte(res.Text), "text", nil
 	}
 	b, err := json.Marshal(res.Structured)
@@ -264,16 +256,14 @@ func contentOf(res *mcpclient.CallResult) ([]byte, string, error) {
 
 // finish is S10 for one call: it stores the output value (lineage parents = the call's argument
 // values) and finalises the tool_calls row in one transaction. Field-level labels, forbidden
-// fields and tags (Task 8) hook in here: process content into the stored form before Put.
+// fields and tags are applied by putOutput (successful outputs only).
 func (x *ToolExecutor) finish(ctx context.Context, c *Call, status, errCode string, l values.Label, vtype string, content []byte, parents []string) (string, error) {
 	ctx = context.WithoutCancel(ctx)
 	var id string
 	err := x.DB.Tx(ctx, func(tx pgx.Tx) error {
 		var err error
-		id, err = x.Values.Put(ctx, tx, values.NewValue{
-			RunID: c.Req.RunID, ProducerKind: "tool_output", ProducerRef: c.Req.Tool + "#" + c.ToolCallID,
-			Label: l, ValueType: vtype, Content: content, Parents: parents,
-		})
+		oc := outCtx{RunID: c.Req.RunID, ToolCallID: c.ToolCallID, Tool: c.Req.Tool, User: c.Run.User, BundleSHA: c.Run.BundleSHA}
+		id, err = x.putOutput(ctx, tx, oc, l, vtype, content, parents, status == "succeeded")
 		if err != nil {
 			return err
 		}
@@ -304,7 +294,9 @@ func (x *ToolExecutor) finish(ctx context.Context, c *Call, status, errCode stri
 func resolveArgs(c *Call) map[string]any {
 	args := make(map[string]any, len(c.Args))
 	for name, a := range c.Args {
-		if a.Literal {
+		if r, ok := c.Redacted[name]; ok {
+			args[name] = r // tag redaction rewrote this argument
+		} else if a.Literal {
 			args[name] = c.Req.Args[name].Literal
 		} else {
 			args[name] = a.JSON

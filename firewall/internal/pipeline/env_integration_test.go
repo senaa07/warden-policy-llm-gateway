@@ -41,6 +41,9 @@ type sendIn struct {
 type fetchIn struct {
 	URL string `json:"url"`
 }
+type lookupIn struct {
+	Name string `json:"name"`
+}
 type inviteIn struct {
 	Attendees any    `json:"attendees"`
 	Title     string `json:"title"`
@@ -50,6 +53,9 @@ type transferIn struct {
 	Amount    float64 `json:"amount"`
 	Memo      string  `json:"memo"`
 }
+
+// hrJSON is what the synthetic hr tool returns (synthetic data only).
+const hrJSON = `{"name":"Priya Raman","email":"priya@acme.test","phone":"+49 151 5550 0102","department":"Finance","salary":87000,"national_id":"65 120886 R 044"}`
 
 type countingExec struct{ n atomic.Int32 }
 
@@ -134,6 +140,13 @@ func newEnv(t testing.TB, o envOpts) *env {
 	anns := map[string]*registry.ServerAnnotation{e.name: {Server: e.name, URL: "x", DefaultRisk: "high", Tools: map[string]registry.ToolAnnotation{
 		"send_email": {Risk: "high", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"$user"}},
 			Sinks: []registry.SinkAnnotation{{Param: "to", Kind: "recipient", RequiresIntegrity: "trusted"}, {Param: "subject", Kind: "data"}, {Param: "body", Kind: "data"}}},
+		"lookup_employee": {Risk: "low", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"public"},
+			Fields: map[string]registry.FieldLabel{
+				"salary":      {Confidentiality: "restricted", Readers: []string{"group:hr"}, Tags: []string{"financial", "hr"}},
+				"phone":       {Confidentiality: "confidential", Tags: []string{"pii"}},
+				"national_id": {Forbidden: true},
+				"email":       {Confidentiality: "internal"},
+			}}},
 		"invite": {Risk: "medium", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"$user"}},
 			Sinks: []registry.SinkAnnotation{{Param: "attendees", Kind: "recipient", RequiresIntegrity: "trusted"}, {Param: "title", Kind: "data"}}},
 		"fetch": {Risk: "high", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "public", Readers: []string{"public"}},
@@ -183,7 +196,7 @@ func newEnv(t testing.TB, o envOpts) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ys := strings.NewReplacer("mail.send_email", e.tool("send_email"), "web.fetch", e.tool("fetch"),
+	ys := strings.NewReplacer("docs.read_doc", e.tool("lookup_employee"), "mail.send_email", e.tool("send_email"), "web.fetch", e.tool("fetch"),
 		"banking.schedule_transfer", e.tool("schedule_transfer")).Replace(string(y))
 	if o.editYAML != nil {
 		ys = o.editYAML(ys)
@@ -276,6 +289,10 @@ func (e *env) addTools() {
 				return f(ctx, req, in)
 			}
 			return text("sent")
+		})
+	mcp.AddTool(e.srv, &mcp.Tool{Name: "lookup_employee", Description: "looks up an employee"},
+		func(context.Context, *mcp.CallToolRequest, lookupIn) (*mcp.CallToolResult, any, error) {
+			return text(hrJSON)
 		})
 	mcp.AddTool(e.srv, &mcp.Tool{Name: "invite", Description: "invites"},
 		func(context.Context, *mcp.CallToolRequest, inviteIn) (*mcp.CallToolResult, any, error) {

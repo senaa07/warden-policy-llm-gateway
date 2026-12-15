@@ -164,8 +164,13 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 			c.ToolCallID = id
 		}
 		var err error
+		auditEffect, auditReasons := effect, reasons
+		if effect == policy.EffectAllow && len(c.RedactedReasons) > 0 {
+			// The call runs with tagged data replaced by <tag/>: the decision says so.
+			auditEffect, auditReasons = "allow_redacted", append(slices.Clone(reasons), c.RedactedReasons...)
+		}
 		decisionID, err = audit.Append(ctx, tx, audit.Decision{
-			RunID: c.Req.RunID, ToolCallID: c.ToolCallID, Stage: stage, Effect: effect, Reasons: reasons,
+			RunID: c.Req.RunID, ToolCallID: c.ToolCallID, Stage: stage, Effect: auditEffect, Reasons: auditReasons,
 			BundleSHA: c.Run.BundleSHA, InputSHA256: digest, InputRedacted: redacted,
 			LatencyMicros: int(c.Latency / time.Microsecond),
 		})
