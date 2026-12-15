@@ -5,3 +5,9 @@ __pycache__/
 *.pyc
 /bin/
 .DS_Store
+.ruff_cache/
+.mypy_cache/
+coverage.out
+.pytest_cache/
+.env.local
+gateway-keys.local

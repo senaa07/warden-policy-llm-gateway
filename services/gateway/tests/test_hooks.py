@@ -1,0 +1,178 @@
+from types import SimpleNamespace
+from typing import Any
+
+import fakeredis.aioredis
+import pytest
+from fastapi import HTTPException
+from warden_gateway.hooks import WardenHooks
+from warden_gateway.usage_cap import UsageCap
+
+
+def hooks(cap: UsageCap | None = None) -> WardenHooks:
+    h = WardenHooks()
+    h.cap = cap or UsageCap(fakeredis.aioredis.FakeRedis(), 50, 10**9)
+    return h
+
+
+def key(alias: str) -> Any:
+    return SimpleNamespace(key_alias=alias)
+
+
+async def run(h: WardenHooks, alias: str, data: dict[str, Any]) -> Any:
+    return await h.async_pre_call_hook(key(alias), None, data, "acompletion")
+
+
+async def expect(h: WardenHooks, alias: str, data: dict[str, Any], status: int, code: str) -> None:
+    with pytest.raises(HTTPException) as e:
+        await run(h, alias, data)
+    assert e.value.status_code == status
+    assert e.value.detail["code"] == code  # type: ignore[index]
+
+
+async def test_extractor_tools_forbidden() -> None:
+    d = {"model": "extractor", "tools": [{}], "metadata": {"max_conf": "public"}}
+    await expect(hooks(), "extractor", d, 403, "TOOLS_NOT_ALLOWED")
+    await expect(hooks(), "embedder", d, 403, "TOOLS_NOT_ALLOWED")
+
+
+@pytest.mark.parametrize("model", ["claude-max/claude-sonnet-5-5", "planner", "judge", "baseline"])
+@pytest.mark.parametrize("conf", ["confidential", "restricted"])
+async def test_confidential_to_cloud(model: str, conf: str) -> None:
+    d = {"model": model, "metadata": {"max_conf": conf}}
+    await expect(hooks(), "planner", d, 403, "CONFIDENTIAL_TO_CLOUD")
+
+
+async def test_local_model_passes() -> None:
+    d = {"model": "planner_local", "metadata": {"max_conf": "confidential"}}
+    assert (await run(hooks(), "planner", d)) == d
+
+
+async def test_missing_max_conf_on_claude_route_fails_closed() -> None:
+    await expect(hooks(), "planner", {"model": "planner"}, 403, "CONFIDENTIAL_TO_CLOUD")
+    d = {"model": "claude-max/x", "metadata": {}}
+    await expect(hooks(), "planner", d, 403, "CONFIDENTIAL_TO_CLOUD")
+
+
+async def test_public_claude_passes_then_cap_exhausted() -> None:
+    cap = UsageCap(fakeredis.aioredis.FakeRedis(), 1, 10**9)
+    h = hooks(cap)
+    d = {"model": "planner", "metadata": {"max_conf": "internal"}}
+    await run(h, "planner", d)
+    await cap.record(1)
+    await expect(h, "planner", d, 429, "BUDGET_EXCEEDED")
+
+
+async def test_success_event_records_and_inserts(monkeypatch: pytest.MonkeyPatch) -> None:
+    from warden_gateway import llm_calls as lc
+
+    inserted: list[dict[str, Any]] = []
+
+    async def fake_insert(pool: Any, **kw: Any) -> None:
+        inserted.append(kw)
+
+    monkeypatch.setattr(lc, "insert", fake_insert)
+    r = fakeredis.aioredis.FakeRedis()
+    h = hooks(UsageCap(r, 50, 10**9))
+    h.pool = object()  # type: ignore[assignment]
+    kwargs = {
+        "model": "claude-max/claude-sonnet-5-5",
+        "litellm_params": {"metadata": {"run_id": "r1", "user_api_key_alias": "planner"}},
+    }
+    resp = SimpleNamespace(usage=SimpleNamespace(prompt_tokens=7, completion_tokens=3))
+    await h.async_log_success_event(kwargs, resp, 0.0, 0.5)
+    assert inserted[0]["provider"] == "claude-max"
+    assert inserted[0]["input_tokens"] == 7 and inserted[0]["latency_ms"] == 500
+    assert inserted[0]["run_id"] == "r1" and inserted[0]["role"] == "planner"
+    assert await r.zcard("warden:claude:calls") == 1
+
+
+async def test_extractor_legacy_functions_forbidden() -> None:
+    for k, v in [("functions", [{}]), ("tool_choice", "auto"), ("function_call", {"name": "x"})]:
+        d = {"model": "extractor", k: v}
+        await expect(hooks(), "extractor", d, 403, "TOOLS_NOT_ALLOWED")
+
+
+async def test_failure_hook_reshapes() -> None:
+    from warden_gateway.errors import GatewayError
+
+    h = hooks()
+    r = await h.async_post_call_failure_hook(
+        {}, GatewayError(503, "CLAUDE_AUTH_MISSING", "no"), None
+    )
+    assert r is not None and r.status_code == 503
+    assert r.detail == {"code": "CLAUDE_AUTH_MISSING", "message": "no"}  # type: ignore[comparison-overlap]
+    wrapped = Exception("litellm.APIConnectionError: CLAUDE_BAD_ENVELOPE: bad")
+    wrapped.status_code = 502  # type: ignore[attr-defined]
+    r2 = await h.async_post_call_failure_hook({"model": "planner"}, wrapped, None)
+    assert r2 is not None and r2.status_code == 502
+    assert r2.detail["code"] == "CLAUDE_BAD_ENVELOPE"  # type: ignore[index]
+    assert await h.async_post_call_failure_hook({}, ValueError("x"), None) is None
+
+
+async def _failure(
+    exc: Exception, monkeypatch: pytest.MonkeyPatch, model: str = "claude-max/x"
+) -> tuple[int, list[Any]]:
+    from datetime import datetime
+
+    from warden_gateway import hooks as hk
+    from warden_gateway import llm_calls as lc
+
+    inserted: list[Any] = []
+
+    async def fake_insert(pool: Any, **kw: Any) -> None:
+        inserted.append(kw)
+
+    monkeypatch.setattr(lc, "insert", fake_insert)
+    r = fakeredis.aioredis.FakeRedis()
+    h = hooks(UsageCap(r, 50, 10**9))
+    h.pool = object()  # type: ignore[assignment]
+    kw = {"model": model, "exception": exc, "litellm_params": {"metadata": {}}}
+    now = datetime.now()
+    await h.async_log_failure_event(kw, None, now, now)
+    assert hk is not None
+    return await r.zcard("warden:claude:calls"), inserted
+
+
+async def test_rejection_not_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls, ins = await _failure(HTTPException(403, {"code": "CONFIDENTIAL_TO_CLOUD"}), monkeypatch)
+    assert calls == 0 and ins == []
+
+
+async def test_upstream_failure_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls, ins = await _failure(RuntimeError("boom"), monkeypatch)
+    assert calls == 1 and len(ins) == 1
+
+
+async def test_upstream_rate_limit_is_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from warden_gateway.errors import GatewayError
+
+    calls, ins = await _failure(GatewayError(429, "BUDGET_EXCEEDED", "rl"), monkeypatch)
+    assert calls == 1 and len(ins) == 1
+
+
+async def test_predispatch_refusal_not_recorded_even_when_wrapped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from warden_gateway.errors import GatewayError
+
+    inner = GatewayError(429, "BUDGET_EXCEEDED", "cap", dispatched=False)
+    outer = RuntimeError("wrapped")
+    outer.__cause__ = inner
+    calls, ins = await _failure(outer, monkeypatch)
+    assert calls == 0 and ins == []
+
+
+async def test_ollama_error_text_not_reshaped_and_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    exc = RuntimeError("BUDGET_EXCEEDED: from ollama")
+    exc.status_code = 500  # type: ignore[attr-defined]
+    r = await hooks().async_post_call_failure_hook({"model": "extractor"}, exc, None)
+    assert r is not None and r.status_code == 500
+    assert r.detail["code"] == "UPSTREAM_ERROR"  # type: ignore[index]
+    calls, ins = await _failure(exc, monkeypatch, model="ollama/qwen")
+    assert calls == 0 and len(ins) == 1 and ins[0]["provider"] == "ollama"
+
+
+async def test_prehook_rejection_message_is_bare() -> None:
+    with pytest.raises(HTTPException) as e:
+        await run(hooks(), "extractor", {"model": "extractor", "tools": [{}]})
+    assert e.value.detail["message"] == "extractor may not use tools"  # type: ignore[index]
