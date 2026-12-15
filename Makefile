@@ -4,13 +4,19 @@ export DOCKER_CONTEXT := colima
 # bootstrap-gateway: LITELLM_KEY_*) comes last. Later file wins.
 COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-file .env) \
 	$(if $(wildcard .env.local),--env-file .env.local)
+OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
-test:
+test: opa-test
 	uv run pytest -m "not integration"
 	cd firewall && go test ./...
+
+# Rego unit tests; fails below 90% coverage (CI runs the same with the setup-opa action).
+opa-test:
+	$(OPA) test policies
+	$(OPA) test policies --coverage --threshold 90 >/dev/null
 
 # Needs the compose Postgres (migrated) and Redis; override with WARDEN_TEST_DATABASE_URL / WARDEN_TEST_REDIS_URL.
 test-integration:
@@ -25,6 +31,8 @@ lint:
 	uv run mypy eval/agentdojo
 	for d in services/*/; do uv run mypy $$d || exit 1; done
 	cd firewall && go vet ./... && $(GOLANGCI_LINT) run
+	$(OPA) fmt --fail policies >/dev/null
+	$(OPA) check --strict policies
 
 fmt:
 	uv run ruff check --fix .

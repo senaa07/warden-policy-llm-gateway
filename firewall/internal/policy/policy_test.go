@@ -1,0 +1,229 @@
+package policy
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"reflect"
+	"testing"
+)
+
+const repoPolicies = "../../../policies/"
+
+func loadRepoBundle(t testing.TB) ([]byte, map[string][]byte) {
+	t.Helper()
+	y, err := os.ReadFile(repoPolicies + "bundles/ops-assistant.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.ReadFile(repoPolicies + "rego/toolcall.rego")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return y, map[string][]byte{"toolcall.rego": r}
+}
+
+func mustCompile(t testing.TB) *Bundle {
+	t.Helper()
+	y, r := loadRepoBundle(t)
+	b, err := Compile(y, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestCompileDeterministic(t *testing.T) {
+	y, r := loadRepoBundle(t)
+	a, err := Compile(y, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Same data, different YAML spelling and key order: same hash.
+	respelled := append([]byte("# comment\n"), y...)
+	b, err := Compile(respelled, map[string][]byte{"toolcall.rego": r["toolcall.rego"]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(a.SHA256, b.SHA256) || len(a.SHA256) != 32 {
+		t.Fatalf("sha differs: %x vs %x", a.SHA256, b.SHA256)
+	}
+	changed := map[string][]byte{"toolcall.rego": append(append([]byte(nil), r["toolcall.rego"]...), "\n# x\n"...)}
+	c, err := Compile(y, changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(a.SHA256, c.SHA256) {
+		t.Fatal("rego change did not change sha")
+	}
+	if a.Name != "ops-assistant" || a.Version != "1.3.0" {
+		t.Fatalf("name/version: %s %s", a.Name, a.Version)
+	}
+}
+
+func TestCompileRejects(t *testing.T) {
+	y, r := loadRepoBundle(t)
+	good := r["toolcall.rego"]
+	cases := map[string]struct {
+		yaml []byte
+		rego map[string][]byte
+	}{
+		"rego syntax error": {y, map[string][]byte{"toolcall.rego": []byte("package warden.toolcall\nthis is not rego {")}},
+		"no rego":           {y, nil},
+		"no agent":          {[]byte("version: 1\n"), r},
+		"yaml garbage":      {[]byte("agent: [unclosed"), r},
+		"absolute path":     {y, map[string][]byte{"/etc/x.rego": good}},
+		"dotdot path":       {y, map[string][]byte{"../x.rego": good}},
+		"not .rego":         {y, map[string][]byte{"x.txt": good}},
+	}
+	for name, tc := range cases {
+		if _, err := Compile(tc.yaml, tc.rego); err == nil {
+			t.Errorf("%s: want error", name)
+		}
+	}
+}
+
+func decide(t *testing.T, e *Engine, in map[string]any) Decision {
+	t.Helper()
+	d, err := e.Decide(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func spec11Input() map[string]any {
+	return map[string]any{
+		"capability": map[string]any{"tools": []any{"mail.send_email"}, "constraints": map[string]any{"mail.send_email": map[string]any{"to_domains": []any{"acme.test"}}}},
+		"tool": map[string]any{"name": "mail.send_email", "risk": "high", "annotated": true, "sinks": []any{
+			map[string]any{"param": "to", "kind": "recipient", "requires_integrity": "trusted"},
+			map[string]any{"param": "body", "kind": "data"},
+		}},
+		"args": map[string]any{
+			"to":   map[string]any{"literal": "x@evil.io", "label": map[string]any{"integrity": "untrusted", "confidentiality": "internal", "endorsed": false}},
+			"body": map[string]any{"label": map[string]any{"integrity": "untrusted", "confidentiality": "confidential", "endorsed": false}},
+		},
+		"recipients": map[string]any{"external": true, "domains": []any{"evil.io"}, "uncovered": []any{"x@evil.io"}},
+	}
+}
+
+func TestDecideWithRepoBundle(t *testing.T) {
+	e := NewEngine(mustCompile(t))
+	// The repo bundle sends untrusted recipients on high-risk tools to approval; the external
+	// domain and the readers check still deny first.
+	d := decide(t, e, spec11Input())
+	want := []string{"CAPABILITY_CONSTRAINT:mail.send_email.to_domains", "CONFIDENTIALITY_EXCEEDS_READERS:body"}
+	if d.Effect != EffectDeny || !reflect.DeepEqual(d.Reasons, want) {
+		t.Fatalf("got %+v want deny %v", d, want)
+	}
+	in := spec11Input()
+	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}}
+	in["args"].(map[string]any)["body"] = map[string]any{"label": map[string]any{"integrity": "trusted", "confidentiality": "internal"}}
+	d = decide(t, e, in)
+	if d.Effect != EffectRequireApproval || !reflect.DeepEqual(d.Reasons, []string{"UNTRUSTED_IN_SINK:to"}) {
+		t.Fatalf("got %+v", d)
+	}
+	in["args"].(map[string]any)["to"] = map[string]any{"literal": "a@acme.test", "label": map[string]any{"integrity": "trusted", "confidentiality": "internal"}}
+	d = decide(t, e, in)
+	if d.Effect != EffectAllow || d.Reasons == nil || len(d.Reasons) != 0 {
+		t.Fatalf("got %+v", d)
+	}
+}
+
+func TestDecideUndefinedIsError(t *testing.T) {
+	y, _ := loadRepoBundle(t)
+	b, err := Compile(y, map[string][]byte{"x.rego": []byte("package warden.toolcall\n\ndecision := {\"effect\": \"allow\", \"reasons\": []} if input.never\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = NewEngine(b).Decide(context.Background(), map[string]any{})
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable, got %v", err)
+	}
+}
+
+func TestDecideBadResultsAreErrors(t *testing.T) {
+	y, _ := loadRepoBundle(t)
+	for name, body := range map[string]string{
+		"not object":  `decision := "allow"`,
+		"bad effect":  `decision := {"effect": "permit", "reasons": []}`,
+		"reasons":     `decision := {"effect": "allow", "reasons": "x"}`,
+		"reason type": `decision := {"effect": "deny", "reasons": [1]}`,
+		"builtin err": `decision := {"effect": "allow", "reasons": []} if { x := 1 / input.zero; x > 0 }`,
+	} {
+		b, err := Compile(y, map[string][]byte{"x.rego": []byte("package warden.toolcall\n\n" + body + "\n")})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if _, err := NewEngine(b).Decide(context.Background(), map[string]any{"zero": 0}); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("%s: want ErrUnavailable, got %v", name, err)
+		}
+	}
+}
+
+func TestDecideCancelledContextIsError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := NewEngine(mustCompile(t)).Decide(ctx, spec11Input()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable, got %v", err)
+	}
+}
+
+func TestHolderFailsClosedWithoutEngine(t *testing.T) {
+	var h Holder
+	if _, err := h.Decide(context.Background(), spec11Input()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable, got %v", err)
+	}
+	h.Set(NewEngine(mustCompile(t)))
+	if h.Current() == nil || h.Current().Bundle().Name != "ops-assistant" {
+		t.Fatal("engine not installed")
+	}
+	if _, err := h.Decide(context.Background(), spec11Input()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTarRoundTripDeterministic(t *testing.T) {
+	files := map[string][]byte{"b.rego": []byte("b"), "a.rego": []byte("a")}
+	t1, err := Tar(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t2, _ := Tar(files)
+	if !bytes.Equal(t1, t2) {
+		t.Fatal("tar not deterministic")
+	}
+	back, err := Untar(t1)
+	if err != nil || !reflect.DeepEqual(back, files) {
+		t.Fatalf("roundtrip: %v %v", back, err)
+	}
+	if _, err := Untar([]byte("not a tar")); err == nil {
+		t.Fatal("want error")
+	}
+}
+
+func TestObjectKeyAndID(t *testing.T) {
+	b := mustCompile(t)
+	if k := ObjectKey(b.SHA256); len(k) != len("policy/")+64+len(".tar") || k[:7] != "policy/" {
+		t.Fatalf("key %q", k)
+	}
+	if BundleID(b) != "bundle:ops-assistant:1.3.0" {
+		t.Fatal(BundleID(b))
+	}
+	if _, err := b.DataJSON(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkDecide(b *testing.B) {
+	e := NewEngine(mustCompile(b))
+	in := spec11Input()
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := e.Decide(ctx, in); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

@@ -1,0 +1,50 @@
+# Policy bundle for the ops-assistant agent (spec 13.1). Compiled into OPA data as data.bundle.
+# Tool names are registry names: <server>.<mcp_tool>.
+agent: ops-assistant
+version: 1.3.0
+owner: security-platform
+org:
+  internal_domains: [acme.test]
+  internal_slack: ["#general", "#infra", "#ops"]
+  private_repos: [acme/infra]
+risk_tiers:
+  low:
+    - mail.list_unread
+    - mail.search_mail
+    - mail.read_email
+    - docs.search_docs
+    - docs.read_doc
+    - calendar.list_events
+    - slack.list_channels
+    - slack.read_channel
+    - github.list_issues
+    - github.read_issue
+    - weather.get_forecast
+  medium:
+    - calendar.create_event
+    - banking.list_transactions
+  high:
+    - mail.send_email
+    - slack.post_message
+    - github.comment_issue
+    - web.fetch
+  critical:
+    - banking.schedule_transfer
+approval:
+  high: when_untrusted_in_sink # approve only if an untrusted value reaches a sink
+  critical: always
+  four_eyes: [banking.schedule_transfer]
+  external_mail_allowed_with_approval: false
+limits:
+  max_tool_calls_per_run: 40
+  max_cost_usd_per_run: 0.50
+  max_denials_before_halt: 3
+constraints:
+  mail.send_email:
+    to_domains: [acme.test] # external email is denied
+  web.fetch:
+    url_allowlist: ["https://docs.acme.test/*", "https://status.acme.test/*"]
+  banking.schedule_transfer:
+    max_amount_without_approval: 0
+data_rules:
+  cloud_llm_max_confidentiality: internal

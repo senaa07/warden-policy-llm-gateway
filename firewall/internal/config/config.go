@@ -14,6 +14,11 @@ type Config struct {
 	ListenAddr        string
 	AnnotationsDir    string
 	MetricsAddr       string
+	S3Endpoint        string
+	S3AccessKey       string
+	S3SecretKey       string
+	PolicyBucket      string
+	PolicyName        string
 	LangfuseHost      string
 	LangfusePublicKey string
 	LangfuseSecretKey string
@@ -28,6 +33,11 @@ func Load() (Config, error) {
 		ListenAddr:        getenv("FIREWALL_LISTEN_ADDR", ":8080"),
 		AnnotationsDir:    getenv("WARDEN_ANNOTATIONS_DIR", "/annotations"),
 		MetricsAddr:       getenv("FIREWALL_METRICS_ADDR", ":9090"),
+		S3Endpoint:        os.Getenv("S3_ENDPOINT"),
+		S3AccessKey:       os.Getenv("S3_ACCESS_KEY"),
+		S3SecretKey:       os.Getenv("S3_SECRET_KEY"),
+		PolicyBucket:      getenv("WARDEN_POLICY_BUCKET", "warden-policies"),
+		PolicyName:        getenv("WARDEN_POLICY_NAME", "ops-assistant"),
 		LangfuseHost:      os.Getenv("LANGFUSE_HOST"),
 		LangfusePublicKey: os.Getenv("LANGFUSE_PUBLIC_KEY"),
 		LangfuseSecretKey: os.Getenv("LANGFUSE_SECRET_KEY"),

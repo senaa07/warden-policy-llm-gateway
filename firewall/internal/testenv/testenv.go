@@ -13,6 +13,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/senaa07/warden/firewall/internal/objstore"
 	"github.com/senaa07/warden/firewall/internal/store"
 )
 
@@ -56,4 +57,24 @@ func Redis(t *testing.T) *redis.Client {
 		t.Fatalf("test redis unreachable (set WARDEN_TEST_REDIS_URL): %v", err)
 	}
 	return rdb
+}
+
+// S3 opens the compose object store (SeaweedFS S3) on the warden-policies bucket.
+// Override with WARDEN_TEST_S3_ENDPOINT / WARDEN_TEST_S3_ACCESS_KEY / WARDEN_TEST_S3_SECRET_KEY.
+func S3(t *testing.T) *objstore.S3 {
+	t.Helper()
+	s, err := objstore.NewS3(
+		getenv("WARDEN_TEST_S3_ENDPOINT", "http://127.0.0.1:8333"),
+		getenv("WARDEN_TEST_S3_ACCESS_KEY", "warden-dev-access"),
+		getenv("WARDEN_TEST_S3_SECRET_KEY", "warden-dev-secret-key"), //nolint:gosec // G101: dev-only env.example default
+		"warden-policies")
+	if err != nil {
+		t.Fatalf("test s3 config: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := s.EnsureBucket(ctx); err != nil {
+		t.Fatalf("test s3 unreachable (set WARDEN_TEST_S3_ENDPOINT): %v", err)
+	}
+	return s
 }

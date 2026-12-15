@@ -1,0 +1,162 @@
+package policy
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/senaa07/warden/firewall/internal/objstore"
+	"github.com/senaa07/warden/firewall/internal/store"
+)
+
+// ErrVersionConflict means the (name, version) already exists with different content.
+var ErrVersionConflict = errors.New("policy: bundle version already exists with different content")
+
+// Activator persists and activates bundles.
+type Activator struct {
+	DB      *store.DB
+	Objects objstore.Store
+}
+
+// ObjectKey is where a bundle's Rego tar lives.
+func ObjectKey(sha []byte) string { return "policy/" + hex.EncodeToString(sha) + ".tar" }
+
+// BundleID is the policy_bundles primary key for a bundle.
+func BundleID(b *Bundle) string { return "bundle:" + b.Name + ":" + b.Version }
+
+// Activate uploads the Rego tar, inserts the bundle as active, retires the previous active
+// bundle of the same name and points agentID at it, all in one transaction. On any failure
+// the previous bundle stays active.
+func (a *Activator) Activate(ctx context.Context, b *Bundle, agentID, principal string) (string, error) {
+	tarball, err := Tar(b.Rego)
+	if err != nil {
+		return "", err
+	}
+	if err := a.Objects.Put(ctx, ObjectKey(b.SHA256), tarball); err != nil {
+		return "", err
+	}
+	data, err := b.DataJSON()
+	if err != nil {
+		return "", err
+	}
+	id := BundleID(b)
+	err = a.DB.Tx(ctx, func(tx pgx.Tx) error {
+		var existingSHA []byte
+		switch err := tx.QueryRow(ctx,
+			`SELECT sha256 FROM policy_bundles WHERE name=$1 AND version=$2 FOR UPDATE`,
+			b.Name, b.Version).Scan(&existingSHA); {
+		case errors.Is(err, pgx.ErrNoRows):
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO policy_bundles (id, name, version, status, rego_uri, data_json, sha256, created_by)
+				VALUES ($1,$2,$3,'draft',$4,$5,$6,$7)`,
+				id, b.Name, b.Version, ObjectKey(b.SHA256), data, b.SHA256, principal); err != nil {
+				return fmt.Errorf("policy: insert bundle: %w", err)
+			}
+		case err != nil:
+			return fmt.Errorf("policy: lookup bundle: %w", err)
+		case !bytes.Equal(existingSHA, b.SHA256):
+			return ErrVersionConflict
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE policy_bundles SET status='retired' WHERE name=$1 AND status='active' AND id<>$2`,
+			b.Name, id); err != nil {
+			return fmt.Errorf("policy: retire previous: %w", err)
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE policy_bundles SET status='active', activated_at=now() WHERE id=$1`, id); err != nil {
+			return fmt.Errorf("policy: activate: %w", err)
+		}
+		tag, err := tx.Exec(ctx, `UPDATE agents SET policy_bundle_id=$1 WHERE id=$2`, id, agentID)
+		if err != nil {
+			return fmt.Errorf("policy: point agent: %w", err)
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("policy: unknown agent %q", agentID)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+// LoadActive rebuilds the active bundle of name from the database and object store.
+func (a *Activator) LoadActive(ctx context.Context, name string) (*Bundle, error) {
+	var data, sha []byte
+	var uri string
+	if err := a.DB.Pool.QueryRow(ctx,
+		`SELECT data_json, rego_uri, sha256 FROM policy_bundles WHERE name=$1 AND status='active'`,
+		name).Scan(&data, &uri, &sha); err != nil {
+		return nil, fmt.Errorf("policy: load active %q: %w", name, err)
+	}
+	blob, err := a.Objects.Get(ctx, uri)
+	if err != nil {
+		return nil, err
+	}
+	files, err := Untar(blob)
+	if err != nil {
+		return nil, err
+	}
+	b, err := Compile(data, files) // data_json is valid YAML and canonicalizes identically
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(b.SHA256, sha) {
+		return nil, fmt.Errorf("policy: stored bundle %q fails its content hash", name)
+	}
+	return b, nil
+}
+
+// Tar packs the Rego files deterministically (sorted, zero mtime).
+func Tar(files map[string][]byte) ([]byte, error) {
+	names := make([]string, 0, len(files))
+	for n := range files {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, n := range names {
+		if err := tw.WriteHeader(&tar.Header{Name: n, Mode: 0o644, Size: int64(len(files[n])), Format: tar.FormatPAX}); err != nil {
+			return nil, fmt.Errorf("policy: tar header: %w", err)
+		}
+		if _, err := tw.Write(files[n]); err != nil {
+			return nil, fmt.Errorf("policy: tar write: %w", err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, fmt.Errorf("policy: tar close: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+// Untar is the inverse of Tar.
+func Untar(blob []byte) (map[string][]byte, error) {
+	tr := tar.NewReader(bytes.NewReader(blob))
+	out := map[string][]byte{}
+	for {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return out, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("policy: untar: %w", err)
+		}
+		data, err := io.ReadAll(io.LimitReader(tr, 1<<20))
+		if err != nil {
+			return nil, fmt.Errorf("policy: untar %s: %w", h.Name, err)
+		}
+		out[h.Name] = data
+	}
+}
+
+// Hex returns the bundle's content hash as hex.
+func (b *Bundle) Hex() string { return hex.EncodeToString(b.SHA256) }

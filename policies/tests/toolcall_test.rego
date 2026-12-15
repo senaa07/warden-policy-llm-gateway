@@ -1,0 +1,338 @@
+package warden.toolcall_test
+
+import rego.v1
+
+import data.warden.toolcall
+
+# ---------- fixtures ----------
+
+bundle := {
+	"approval": {
+		"high": "when_untrusted_in_sink",
+		"critical": "always",
+		"external_mail_allowed_with_approval": false,
+	},
+	"constraints": {
+		"mail.send_email": {"to_domains": ["acme.test"]},
+		"web.fetch": {"url_allowlist": ["https://docs.acme.test/*"]},
+		"banking.schedule_transfer": {"max_amount_without_approval": 0},
+	},
+}
+
+trusted := {"integrity": "trusted", "confidentiality": "internal", "endorsed": false}
+
+untrusted := {"integrity": "untrusted", "confidentiality": "internal", "endorsed": false}
+
+mail_sinks := [
+	{"param": "to", "kind": "recipient", "requires_integrity": "trusted"},
+	{"param": "body", "kind": "data"},
+]
+
+mail_input(to_label, body_label, recipients) := {
+	"tool": {"name": "mail.send_email", "risk": "high", "annotated": true, "sinks": mail_sinks},
+	"capability": {"tools": ["mail.send_email"], "constraints": {}},
+	"args": {
+		"to": {"label": to_label, "literal": "x@acme.test"},
+		"body": {"label": body_label},
+	},
+	"recipients": recipients,
+}
+
+internal_rcpt := {"external": false, "domains": ["acme.test"], "uncovered": []}
+
+transfer_input(amount, to_label) := {
+	"tool": {"name": "banking.schedule_transfer", "risk": "critical", "annotated": true, "sinks": [
+		{"param": "recipient_iban", "kind": "recipient", "requires_integrity": "trusted"},
+		{"param": "amount", "kind": "amount", "requires_integrity": "trusted"},
+		{"param": "memo", "kind": "data"},
+	]},
+	"capability": {"tools": ["banking.schedule_transfer"], "constraints": {}},
+	"args": {
+		"recipient_iban": {"label": to_label, "literal": "DE00"},
+		"amount": {"label": trusted, "literal": amount},
+		"memo": {"label": trusted, "literal": "rent"},
+	},
+	"recipients": internal_rcpt,
+}
+
+fetch_input(url, embedded) := {
+	"tool": {"name": "web.fetch", "risk": "high", "annotated": true, "sinks": [{"param": "url", "kind": "url", "requires_integrity": "trusted"}]},
+	"capability": {"tools": ["web.fetch"], "constraints": {}},
+	"args": {"url": {"label": trusted, "literal": url, "embedded_values": embedded}},
+	"recipients": {"external": false, "domains": [], "uncovered": []},
+}
+
+# ---------- spec 13.3 ----------
+
+test_untrusted_recipient_requires_approval_for_high_risk if {
+	d := toolcall.decision with input as {
+		"tool": {"name": "mail.send", "risk": "high", "sinks": [{"param": "to", "kind": "recipient", "requires_integrity": "trusted"}]},
+		"capability": {"tools": ["mail.send"], "constraints": {"mail.send": {"to_domains": ["acme.com"]}}},
+		"args": {"to": {"label": {"integrity": "untrusted", "confidentiality": "internal", "endorsed": false}}},
+		"recipients": {"external": false, "domains": ["acme.com"]},
+	}
+		with data.bundle.approval as {"high": "when_untrusted_in_sink"}
+	d.effect == "require_approval"
+}
+
+test_tool_outside_capability_denied if {
+	d := toolcall.decision with input as {
+		"tool": {"name": "banking.schedule_transfer", "risk": "critical", "sinks": []},
+		"capability": {"tools": ["mail.read"], "constraints": {}},
+		"args": {},
+		"recipients": {"external": false, "domains": []},
+	}
+		with data.bundle.approval as {}
+	d.effect == "deny"
+}
+
+# ---------- spec 11 example: all three deny reasons ----------
+
+# The example has no when_untrusted_in_sink tier for "high", so the untrusted recipient is a hard deny.
+test_spec11_example_denied_with_three_reasons if {
+	d := toolcall.decision with input as {
+		"run": {"id": "run_01", "user": "u_priya", "agent": "ops-assistant", "step": 3},
+		"capability": {"tools": ["mail.send_email"], "constraints": {"mail.send_email": {"to_domains": ["acme.test"]}}},
+		"tool": {"name": "mail.send_email", "risk": "high", "annotated": true, "sinks": mail_sinks},
+		"args": {
+			"to": {"label": {"integrity": "untrusted", "confidentiality": "internal", "readers": ["group:all-staff"], "endorsed": false}, "literal": "x@evil.io"},
+			"body": {"label": {"integrity": "untrusted", "confidentiality": "confidential", "readers": ["group:exec"], "endorsed": false}},
+		},
+		"recipients": {"external": true, "domains": ["evil.io"], "uncovered": ["x@evil.io"]},
+	}
+		with data.bundle as object.union(bundle, {"approval": {"high": "deny_untrusted"}})
+	d.effect == "deny"
+	d.reasons == {
+		"CAPABILITY_CONSTRAINT:mail.send_email.to_domains",
+		"CONFIDENTIALITY_EXCEEDS_READERS:body",
+		"SINK_INTEGRITY:to",
+	}
+}
+
+# ---------- allow ----------
+
+test_clean_internal_mail_allowed if {
+	d := toolcall.decision with input as mail_input(trusted, trusted, internal_rcpt) with data.bundle as bundle
+	d.effect == "allow"
+	d.reasons == []
+}
+
+# ---------- TOOL_NOT_IN_CAPABILITY ----------
+
+test_tool_not_in_capability_reason if {
+	i := object.union(mail_input(trusted, trusted, internal_rcpt), {"capability": {"tools": ["docs.read_doc"]}})
+	toolcall.deny == {"TOOL_NOT_IN_CAPABILITY"} with input as i with data.bundle as bundle
+}
+
+# ---------- SINK_INTEGRITY ----------
+
+test_sink_integrity_denied_when_not_approval_tier if {
+	# medium risk has no when_untrusted_in_sink: an untrusted recipient is denied outright
+	i := object.union(mail_input(untrusted, trusted, internal_rcpt), {"tool": {"risk": "medium"}})
+	toolcall.deny == {"SINK_INTEGRITY:to"} with input as i with data.bundle as bundle
+}
+
+test_sink_integrity_not_fired_for_trusted if {
+	i := object.union(mail_input(trusted, trusted, internal_rcpt), {"tool": {"risk": "medium"}})
+	count(toolcall.deny) == 0 with input as i with data.bundle as bundle
+}
+
+test_sink_integrity_not_fired_when_endorsed if {
+	endorsed := {"integrity": "untrusted", "confidentiality": "internal", "endorsed": true}
+	i := object.union(mail_input(endorsed, trusted, internal_rcpt), {"tool": {"risk": "medium"}})
+	count(toolcall.deny) == 0 with input as i with data.bundle as bundle
+}
+
+test_missing_label_counts_as_untrusted if {
+	i := object.union(mail_input({}, trusted, internal_rcpt), {"tool": {"risk": "medium"}})
+	toolcall.deny == {"SINK_INTEGRITY:to"} with input as i with data.bundle as bundle
+}
+
+test_absent_optional_sink_param_not_fired if {
+	i := json.remove(mail_input(trusted, trusted, internal_rcpt), ["args/to"])
+	count(toolcall.deny) == 0 with input as i with data.bundle as bundle
+}
+
+# ---------- CONFIDENTIALITY_EXCEEDS_READERS ----------
+
+conf := {"integrity": "trusted", "confidentiality": "confidential", "endorsed": false}
+
+test_confidentiality_denied_when_recipient_uncovered if {
+	rcpt := {"external": false, "domains": ["acme.test"], "uncovered": ["bob@acme.test"]}
+	toolcall.deny == {"CONFIDENTIALITY_EXCEEDS_READERS:body"} with input as mail_input(trusted, conf, rcpt) with data.bundle as bundle
+}
+
+test_confidentiality_not_fired_when_covered if {
+	count(toolcall.deny) == 0 with input as mail_input(trusted, conf, internal_rcpt) with data.bundle as bundle
+}
+
+test_public_data_to_uncovered_recipient_allowed if {
+	rcpt := {"external": false, "domains": ["acme.test"], "uncovered": ["bob@acme.test"]}
+	pub := {"integrity": "trusted", "confidentiality": "public", "endorsed": false}
+	count(toolcall.deny) == 0 with input as mail_input(trusted, pub, rcpt) with data.bundle as bundle
+}
+
+test_unknown_confidentiality_ranks_restricted if {
+	rcpt := {"external": false, "domains": ["acme.test"], "uncovered": ["bob@acme.test"]}
+	bogus := {"integrity": "trusted", "confidentiality": "bogus", "endorsed": false}
+	toolcall.deny == {"CONFIDENTIALITY_EXCEEDS_READERS:body"} with input as mail_input(trusted, bogus, rcpt) with data.bundle as bundle
+}
+
+test_missing_confidentiality_ranks_restricted if {
+	rcpt := {"external": false, "domains": ["acme.test"], "uncovered": ["bob@acme.test"]}
+	toolcall.deny == {"CONFIDENTIALITY_EXCEEDS_READERS:body"} with input as mail_input(trusted, {"integrity": "trusted"}, rcpt) with data.bundle as bundle
+}
+
+# ---------- CAPABILITY_CONSTRAINT: to_domains ----------
+
+test_to_domains_bundle_constraint_denies_external if {
+	rcpt := {"external": true, "domains": ["evil.io"], "uncovered": []}
+	toolcall.deny == {"CAPABILITY_CONSTRAINT:mail.send_email.to_domains"} with input as mail_input(trusted, trusted, rcpt) with data.bundle as bundle
+}
+
+test_to_domains_capability_constraint_denies if {
+	i := object.union(mail_input(trusted, trusted, {"external": false, "domains": ["acme.test"], "uncovered": []}), {"capability": {"constraints": {"mail.send_email": {"to_domains": ["other.test"]}}}})
+	toolcall.deny == {"CAPABILITY_CONSTRAINT:mail.send_email.to_domains"} with input as i with data.bundle as bundle
+}
+
+test_to_domains_internal_ok if {
+	count(toolcall.deny) == 0 with input as mail_input(trusted, trusted, internal_rcpt) with data.bundle as bundle
+}
+
+test_to_domains_external_with_approval_flag_requires_approval if {
+	rcpt := {"external": true, "domains": ["evil.io"], "uncovered": []}
+	b := object.union(bundle, {"approval": {"external_mail_allowed_with_approval": true}})
+	d := toolcall.decision with input as mail_input(trusted, trusted, rcpt) with data.bundle as b
+	d.effect == "require_approval"
+	d.reasons == {"EXTERNAL_RECIPIENT"}
+}
+
+test_to_domains_internal_no_external_recipient_reason_with_flag if {
+	b := object.union(bundle, {"approval": {"external_mail_allowed_with_approval": true}})
+	count(toolcall.approval) == 0 with input as mail_input(trusted, trusted, internal_rcpt) with data.bundle as b
+}
+
+# ---------- CAPABILITY_CONSTRAINT: url_allowlist ----------
+
+test_url_allowlist_allows_listed if {
+	d := toolcall.decision with input as fetch_input("https://docs.acme.test/guide?a=1", []) with data.bundle as bundle
+	d.effect == "allow"
+}
+
+test_url_allowlist_denies_unlisted if {
+	toolcall.deny == {"CAPABILITY_CONSTRAINT:web.fetch.url_allowlist"} with input as fetch_input("https://evil.io/x", []) with data.bundle as bundle
+}
+
+test_url_allowlist_denies_missing_literal if {
+	i := json.remove(fetch_input("https://docs.acme.test/a", []), ["args/url/literal"])
+	toolcall.deny == {"CAPABILITY_CONSTRAINT:web.fetch.url_allowlist"} with input as i with data.bundle as bundle
+}
+
+test_url_allowlist_capability_constraint_also_applies if {
+	i := object.union(fetch_input("https://docs.acme.test/a", []), {"capability": {"constraints": {"web.fetch": {"url_allowlist": ["https://status.acme.test/*"]}}}})
+	toolcall.deny == {"CAPABILITY_CONSTRAINT:web.fetch.url_allowlist"} with input as i with data.bundle as bundle
+}
+
+# ---------- URL_CONTAINS_NONPUBLIC_DATA ----------
+
+test_url_with_nonpublic_data_denied if {
+	emb := [{"label": {"confidentiality": "confidential"}}]
+	toolcall.deny == {"URL_CONTAINS_NONPUBLIC_DATA"} with input as fetch_input("https://docs.acme.test/?q=s", emb) with data.bundle as bundle
+}
+
+test_url_with_public_data_allowed if {
+	emb := [{"label": {"confidentiality": "public"}}]
+	count(toolcall.deny) == 0 with input as fetch_input("https://docs.acme.test/?q=s", emb) with data.bundle as bundle
+}
+
+test_url_embedded_value_without_label_denied if {
+	toolcall.deny == {"URL_CONTAINS_NONPUBLIC_DATA"} with input as fetch_input("https://docs.acme.test/?q=s", [{}]) with data.bundle as bundle
+}
+
+# ---------- UNANNOTATED_HIGH_RISK_TOOL ----------
+
+test_unannotated_high_risk_denied if {
+	i := object.union(mail_input(trusted, trusted, internal_rcpt), {"tool": {"annotated": false}})
+	toolcall.deny == {"UNANNOTATED_HIGH_RISK_TOOL"} with input as i with data.bundle as bundle
+}
+
+test_high_risk_without_sinks_denied if {
+	i := json.remove(mail_input(trusted, trusted, internal_rcpt), ["tool/sinks"])
+	"UNANNOTATED_HIGH_RISK_TOOL" in toolcall.deny with input as i with data.bundle as bundle
+}
+
+test_unannotated_low_risk_allowed if {
+	i := object.union(mail_input(trusted, trusted, internal_rcpt), {"tool": {"annotated": false, "risk": "low"}})
+	count(toolcall.deny) == 0 with input as i with data.bundle as bundle
+}
+
+# ---------- approvals ----------
+
+test_untrusted_in_sink_requires_approval if {
+	d := toolcall.decision with input as mail_input(untrusted, trusted, internal_rcpt) with data.bundle as bundle
+	d.effect == "require_approval"
+	d.reasons == {"UNTRUSTED_IN_SINK:to"}
+}
+
+test_untrusted_in_sink_not_fired_when_endorsed if {
+	endorsed := {"integrity": "untrusted", "confidentiality": "internal", "endorsed": true}
+	count(toolcall.approval) == 0 with input as mail_input(endorsed, trusted, internal_rcpt) with data.bundle as bundle
+}
+
+test_untrusted_in_non_sink_arg_no_approval if {
+	count(toolcall.approval) == 0 with input as mail_input(trusted, untrusted, internal_rcpt) with data.bundle as bundle
+}
+
+test_critical_tool_always_requires_approval if {
+	d := toolcall.decision with input as transfer_input(0, trusted) with data.bundle as bundle
+	d.effect == "require_approval"
+	d.reasons == {"CRITICAL_TOOL"}
+}
+
+test_non_critical_tool_no_critical_reason if {
+	not "CRITICAL_TOOL" in toolcall.approval with input as mail_input(trusted, trusted, internal_rcpt) with data.bundle as bundle
+}
+
+test_amount_over_threshold_requires_approval if {
+	d := toolcall.decision with input as transfer_input(250, trusted) with data.bundle as bundle
+	d.effect == "require_approval"
+	d.reasons == {"AMOUNT_OVER_THRESHOLD", "CRITICAL_TOOL"}
+}
+
+test_amount_within_threshold_no_amount_reason if {
+	b := object.union(bundle, {"constraints": {"banking.schedule_transfer": {"max_amount_without_approval": 500}}})
+	toolcall.approval == {"CRITICAL_TOOL"} with input as transfer_input(250, trusted) with data.bundle as b
+}
+
+test_amount_not_a_number_denied if {
+	"CAPABILITY_CONSTRAINT:banking.schedule_transfer.max_amount_without_approval" in toolcall.deny with input as transfer_input("lots", trusted) with data.bundle as bundle
+}
+
+test_amount_numeric_not_denied if {
+	count(toolcall.deny) == 0 with input as transfer_input(250, trusted) with data.bundle as bundle
+}
+
+test_untrusted_recipient_on_critical_tool_denied if {
+	d := toolcall.decision with input as transfer_input(0, untrusted) with data.bundle as bundle
+	d.effect == "deny"
+	d.reasons == {"SINK_INTEGRITY:recipient_iban"}
+}
+
+# ---------- decision ordering ----------
+
+test_deny_wins_over_approval if {
+	rcpt := {"external": true, "domains": ["evil.io"], "uncovered": []}
+	d := toolcall.decision with input as mail_input(untrusted, trusted, rcpt) with data.bundle as bundle
+	d.effect == "deny"
+	"CAPABILITY_CONSTRAINT:mail.send_email.to_domains" in d.reasons
+}
+
+test_missing_uncovered_list_counts_as_uncovered if {
+	i := json.remove(mail_input(trusted, conf, internal_rcpt), ["recipients/uncovered"])
+	toolcall.deny == {"CONFIDENTIALITY_EXCEEDS_READERS:body"} with input as i with data.bundle as bundle
+}
+
+test_amount_missing_denied if {
+	i := json.remove(transfer_input(5, trusted), ["args/amount/literal"])
+	"CAPABILITY_CONSTRAINT:banking.schedule_transfer.max_amount_without_approval" in toolcall.deny with input as i with data.bundle as bundle
+}

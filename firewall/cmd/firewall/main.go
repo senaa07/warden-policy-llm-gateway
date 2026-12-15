@@ -26,6 +26,8 @@ import (
 	"github.com/senaa07/warden/firewall/internal/health"
 	"github.com/senaa07/warden/firewall/internal/httpx"
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
+	"github.com/senaa07/warden/firewall/internal/objstore"
+	"github.com/senaa07/warden/firewall/internal/policy"
 	"github.com/senaa07/warden/firewall/internal/registry"
 	"github.com/senaa07/warden/firewall/internal/store"
 	"github.com/senaa07/warden/firewall/internal/telemetry"
@@ -130,9 +132,23 @@ func run(log *slog.Logger) error {
 		log.Warn("annotation readers not verified", "err", err)
 	}
 	toolsAdmin := &api.ToolsAdmin{Reg: toolReg, DB: sdb}
+	livePolicy := &policy.Holder{}
+	objects, err := objstore.NewS3(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.PolicyBucket)
+	if err != nil {
+		return fmt.Errorf("object store: %w", err)
+	}
+	activator := &policy.Activator{DB: sdb, Objects: objects}
+	// Fail closed: with no engine loaded Holder.Decide errors, which becomes PDP_UNAVAILABLE.
+	if b, err := activator.LoadActive(ctx, cfg.PolicyName); err != nil {
+		log.Warn("no active policy bundle loaded", "name", cfg.PolicyName, "err", err)
+	} else {
+		livePolicy.Set(policy.NewEngine(b))
+		log.Info("policy bundle loaded", "name", b.Name, "version", b.Version, "sha256", b.Hex())
+	}
+	policyAdmin := &api.PolicyAdmin{Admin: toolsAdmin, Act: activator, Live: livePolicy, LiveName: cfg.PolicyName}
 	api := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           telemetry.Middleware(routes(withPins(health.NewChecker(db, rdb), toolReg), verifier, toolsAdmin)),
+		Handler:           telemetry.Middleware(routes(withPins(health.NewChecker(db, rdb), toolReg), verifier, toolsAdmin, policyAdmin)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	metrics := &http.Server{
@@ -160,7 +176,7 @@ func run(log *slog.Logger) error {
 	return g.Wait()
 }
 
-func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin) http.Handler {
+func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol *api.PolicyAdmin) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", health.Healthz)
 	mux.HandleFunc("GET /readyz", checker.Readyz)
@@ -168,6 +184,7 @@ func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin) http
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"caller": auth.Caller(r.Context())})
 	})))
 	tools.Register(mux, v.Middleware)
+	pol.Register(mux, v.Middleware)
 	return mux
 }
 
