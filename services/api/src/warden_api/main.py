@@ -20,7 +20,7 @@ def create_app(
     check_postgres: Check | None = None,
     check_redis: Check | None = None,
 ) -> FastAPI:
-    settings = CommonSettings()
+    settings = CommonSettings.from_env()
     firewall = FirewallClient(
         firewall_url or os.environ.get("FIREWALL_URL", "http://firewall:8080"),
         secret if secret is not None else settings.service_secret.get_secret_value(),

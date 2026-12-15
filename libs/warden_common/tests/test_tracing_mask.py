@@ -25,3 +25,8 @@ def test_secret_strings() -> None:
     assert mask_value(jwt_like) == "[secret]"
     assert mask_value("hello") == "hello"
     assert mask_value(5) == 5
+
+
+def test_embedded_secrets() -> None:
+    assert mask_value("Authorization: Bearer abc.def.ghi") == "Authorization: [secret]"
+    assert mask_value("key is sk-ant-abc123 ok") == "key is [secret] ok"

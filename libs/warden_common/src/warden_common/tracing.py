@@ -10,7 +10,7 @@ from warden_common.settings import CommonSettings
 
 _MASKED_LEVELS = {"confidential", "restricted"}
 _SECRET_RE = re.compile(
-    r"^(sk-\S+|Bearer\s+\S+|eyJ[\w-]+\.[\w-]+\.[\w-]+)$",
+    r"Bearer\s+\S+|\bsk-[\w-]+|\beyJ[\w-]+\.[\w-]+\.[\w-]+",
 )
 
 
@@ -25,15 +25,15 @@ def mask_value(data: Any, **_: Any) -> Any:
         return [mask_value(v) for v in data]
     if isinstance(data, tuple):
         return tuple(mask_value(v) for v in data)
-    if isinstance(data, str) and _SECRET_RE.match(data.strip()):
-        return "[secret]"
+    if isinstance(data, str):
+        return _SECRET_RE.sub("[secret]", data)
     return data
 
 
 @lru_cache(maxsize=1)
 def get_langfuse() -> Langfuse:
     """Singleton client. With no keys set the client is disabled and every call is a no-op."""
-    s = CommonSettings()
+    s = CommonSettings.from_env()
     if not (s.langfuse_public_key and s.langfuse_secret_key):
         return Langfuse(tracing_enabled=False, mask=mask_value)
     return Langfuse(
