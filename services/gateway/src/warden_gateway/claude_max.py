@@ -25,7 +25,8 @@ from claude_agent_sdk import (
     ClaudeSDKError,
     ResultMessage,
     TextBlock,
-    ToolUseBlock,
+    ThinkingBlock,
+    UserMessage,
     query,
 )
 from litellm import ModelResponse
@@ -34,6 +35,7 @@ from litellm.types.utils import Choices, Message, Usage
 
 from .envelope import EnvelopeError, ParsedReply, parse_envelope, render_tools_prompt
 from .errors import GatewayError
+from .usage_cap import UsageCap
 
 TIMEOUT_S = 120
 _BUILTINS = [
@@ -94,10 +96,12 @@ async def _run_once(prompt: str, options: ClaudeAgentOptions) -> tuple[str, int,
                     if msg.error:
                         raise GatewayError(502, "CLAUDE_UPSTREAM_ERROR", msg.error)
                     for b in msg.content:
-                        if isinstance(b, ToolUseBlock):
-                            raise GatewayError(502, "CLAUDE_TOOL_USE_FORBIDDEN")
                         if isinstance(b, TextBlock):
                             text.append(b.text)
+                        elif not isinstance(b, ThinkingBlock):  # allowlist: tool/server/result
+                            raise GatewayError(502, "CLAUDE_TOOL_USE_FORBIDDEN")
+                elif isinstance(msg, UserMessage):  # tool results flowing back => tools ran
+                    raise GatewayError(502, "CLAUDE_TOOL_USE_FORBIDDEN")
                 elif isinstance(msg, ResultMessage):
                     u = msg.usage or {}
                     inp = int(u.get("input_tokens", 0))
@@ -115,6 +119,17 @@ async def _run_once(prompt: str, options: ClaudeAgentOptions) -> tuple[str, int,
 
 
 class ClaudeMaxLLM(CustomLLM):
+    def __init__(self, cap: UsageCap | None = None) -> None:
+        super().__init__()
+        self._cap = cap
+
+    def _usage_cap(self) -> UsageCap:
+        if self._cap is None:
+            from .hooks import proxy_hooks
+
+            self._cap = proxy_hooks.cap_or_default()
+        return self._cap
+
     async def acompletion(  # type: ignore[override]
         self,
         model: str,
@@ -125,6 +140,11 @@ class ClaudeMaxLLM(CustomLLM):
     ) -> ModelResponse:
         if not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
             raise GatewayError(503, "CLAUDE_AUTH_MISSING", "CLAUDE_CODE_OAUTH_TOKEN not set")
+        # defense in depth: re-check even if the route was not recognised by the pre-call hook
+        meta = (_.get("litellm_params") or {}).get("metadata") or {}
+        if (meta.get("max_conf") or "restricted") not in ("public", "internal"):
+            raise GatewayError(403, "CONFIDENTIAL_TO_CLOUD", "data may not be sent to Claude")
+        await self._usage_cap().check()
         model_id = model.removeprefix("claude-max/")
         tools: list[dict[str, Any]] = list(optional_params.get("tools") or [])
         system, prompt = _render(messages)

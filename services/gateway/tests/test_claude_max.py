@@ -2,7 +2,14 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
-from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
+from claude_agent_sdk import (
+    AssistantMessage,
+    ResultMessage,
+    ServerToolUseBlock,
+    TextBlock,
+    ToolUseBlock,
+    UserMessage,
+)
 from litellm import ModelResponse
 from warden_gateway import claude_max
 from warden_gateway.errors import GatewayError
@@ -53,13 +60,30 @@ def token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "t")
 
 
-async def call(tools: list[dict[str, Any]] | None = None) -> ModelResponse:
+class FakeCap:
+    def __init__(self, exhausted: bool = False) -> None:
+        self.exhausted = exhausted
+        self.checks = 0
+
+    async def check(self) -> None:
+        self.checks += 1
+        if self.exhausted:
+            raise GatewayError(429, "BUDGET_EXCEEDED")
+
+
+async def call(
+    tools: list[dict[str, Any]] | None = None,
+    meta: dict[str, Any] | None = None,
+    cap: Any = None,
+) -> ModelResponse:
     opt: dict[str, Any] = {"tools": tools} if tools else {}
-    r = await claude_max.ClaudeMaxLLM().acompletion(
+    llm = claude_max.ClaudeMaxLLM(cap=cap or FakeCap())  # type: ignore[arg-type]
+    r = await llm.acompletion(
         model="claude-max/claude-sonnet-5-5",
         messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
         model_response=ModelResponse(),
         optional_params=opt,
+        litellm_params={"metadata": meta if meta is not None else {"max_conf": "public"}},
     )
     assert isinstance(r, ModelResponse)
     return r
@@ -148,3 +172,67 @@ async def test_options_disable_every_tool(monkeypatch: pytest.MonkeyPatch) -> No
     assert o.max_turns == 1
     assert o.can_use_tool is None and not o.hooks
     assert o.cwd and str(o.cwd) not in ("", ".")
+
+
+async def test_server_tool_use_block_forbidden(monkeypatch: pytest.MonkeyPatch) -> None:
+    blk = ServerToolUseBlock(id="1", name="web_search", input={})
+    monkeypatch.setattr(claude_max, "query", Fake([assistant(TextBlock(text="x"), blk)]))
+    with pytest.raises(GatewayError) as e:
+        await call()
+    assert e.value.code == "CLAUDE_TOOL_USE_FORBIDDEN"
+
+
+async def test_user_message_forbidden(monkeypatch: pytest.MonkeyPatch) -> None:
+    msgs = [assistant(TextBlock(text="x")), UserMessage(content="tool result"), result()]
+    monkeypatch.setattr(claude_max, "query", Fake(msgs))
+    with pytest.raises(GatewayError) as e:
+        await call()
+    assert e.value.code == "CLAUDE_TOOL_USE_FORBIDDEN"
+
+
+@pytest.mark.parametrize("meta", [{}, {"max_conf": "confidential"}, {"max_conf": "restricted"}])
+async def test_provider_refuses_confidential_even_if_hook_missed(
+    monkeypatch: pytest.MonkeyPatch, meta: dict[str, Any]
+) -> None:
+    fake = Fake()
+    monkeypatch.setattr(claude_max, "query", fake)
+    with pytest.raises(GatewayError) as e:
+        await call(meta=meta)
+    assert (e.value.status, e.value.code) == (403, "CONFIDENTIAL_TO_CLOUD")
+    assert fake.options == []
+
+
+async def test_provider_checks_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = Fake()
+    monkeypatch.setattr(claude_max, "query", fake)
+    with pytest.raises(GatewayError) as e:
+        await call(cap=FakeCap(exhausted=True))
+    assert e.value.code == "BUDGET_EXCEEDED" and fake.options == []
+
+
+async def test_status_code_propagates_through_litellm(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+
+    monkeypatch.setattr(claude_max, "query", Fake())
+    monkeypatch.setattr(claude_max.claude_max_llm, "_cap", FakeCap())
+    monkeypatch.setattr(
+        litellm,
+        "custom_provider_map",
+        [{"provider": "claude-max", "custom_handler": claude_max.claude_max_llm}],
+    )
+    msgs = [{"role": "user", "content": "hi"}]
+    kw: dict[str, Any] = {"model": "claude-max/claude-sonnet-5-5", "messages": msgs}
+    kw["metadata"] = {"max_conf": "public"}
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN")
+    with pytest.raises(Exception) as e:
+        await litellm.acompletion(**kw)
+    assert getattr(e.value, "status_code", None) == 503
+    assert "CLAUDE_AUTH_MISSING" in str(e.value)
+
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "t")
+    bad = [assistant(TextBlock(text="nope")), result()]
+    monkeypatch.setattr(claude_max, "query", Fake(bad, bad))
+    with pytest.raises(Exception) as e2:
+        await litellm.acompletion(**kw, tools=TOOLS)
+    assert getattr(e2.value, "status_code", None) == 502
+    assert "CLAUDE_BAD_ENVELOPE" in str(e2.value)

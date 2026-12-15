@@ -2,6 +2,7 @@
 Claude usage cap, and `llm_calls` accounting. Fail closed."""
 
 import os
+import re
 from datetime import timedelta
 from typing import Any
 
@@ -15,6 +16,7 @@ from .errors import GatewayError
 from .usage_cap import UsageCap
 
 _NO_TOOLS_KEYS = {"extractor", "embedder"}
+_NOT_DISPATCHED = {"CONFIDENTIAL_TO_CLOUD", "BUDGET_EXCEEDED", "CLAUDE_AUTH_MISSING"}
 _CLOUD_OK = {"public", "internal"}
 
 
@@ -35,11 +37,37 @@ def _ms(start: Any, end: Any) -> int:
     )
 
 
+_CODE_RE = re.compile(r"\b([A-Z][A-Z_]{3,}[A-Z]): ")
+
+
+def reshape(exc: BaseException) -> HTTPException | None:
+    """Turn a (possibly litellm-wrapped) GatewayError into {"code","message"} with its status."""
+    if isinstance(exc, HTTPException):
+        return None
+    if isinstance(exc, GatewayError):
+        return HTTPException(exc.status, {"code": exc.code, "message": exc.detail})
+    status = getattr(exc, "status_code", None)
+    m = _CODE_RE.search(str(exc))
+    if isinstance(status, int) and m and m.group(1) in _KNOWN_CODES:
+        text = str(exc).split(f"{m.group(1)}: ", 1)[1]
+        return HTTPException(status, {"code": m.group(1), "message": text})
+    return None
+
+
+_KNOWN_CODES = {
+    "CLAUDE_TOOL_USE_FORBIDDEN", "CLAUDE_AUTH_MISSING", "CLAUDE_UPSTREAM_ERROR",
+    "CLAUDE_BAD_ENVELOPE", "BUDGET_EXCEEDED", "CONFIDENTIAL_TO_CLOUD", "TOOLS_NOT_ALLOWED",
+}  # fmt: skip
+
+
 class WardenHooks(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.cap: UsageCap | None = None
         self.pool: asyncpg.Pool | None = None
+
+    def cap_or_default(self) -> UsageCap:
+        return self._cap()
 
     def _cap(self) -> UsageCap:
         if self.cap is None:
@@ -66,7 +94,9 @@ class WardenHooks(CustomLogger):
 
     async def _enforce(self, key: Any, data: dict[str, Any]) -> None:
         alias = getattr(key, "key_alias", None)
-        if alias in _NO_TOOLS_KEYS and data.get("tools"):
+        if alias in _NO_TOOLS_KEYS and any(
+            data.get(k) for k in ("tools", "functions", "tool_choice", "function_call")
+        ):
             raise GatewayError(403, "TOOLS_NOT_ALLOWED", f"{alias} may not use tools")
         if not is_claude_route(data.get("model")):
             return
@@ -75,7 +105,26 @@ class WardenHooks(CustomLogger):
             raise GatewayError(403, "CONFIDENTIAL_TO_CLOUD", "data may not be sent to Claude")
         await self._cap().check()
 
-    async def _log(self, kwargs: dict[str, Any], resp: Any, start: Any, end: Any) -> None:
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, Any],
+        original_exception: Exception,
+        user_api_key_dict: Any,
+        traceback_str: str | None = None,
+    ) -> HTTPException | None:
+        return reshape(original_exception)
+
+    async def _log(
+        self, kwargs: dict[str, Any], resp: Any, start: Any, end: Any, failed: bool = False
+    ) -> None:
+        if failed:
+            exc = kwargs.get("exception")
+            # pre-call-hook rejections (HTTPException) never reached a provider: don't count them
+            if isinstance(exc, HTTPException):
+                return
+            shaped = reshape(exc) if exc is not None else None
+            if shaped is not None and shaped.detail["code"] in _NOT_DISPATCHED:  # type: ignore[index]
+                return
         meta = (kwargs.get("litellm_params") or {}).get("metadata") or {}
         model = str(kwargs.get("model") or "")
         group = str(meta.get("model_group") or "")
@@ -104,7 +153,7 @@ class WardenHooks(CustomLogger):
     async def async_log_failure_event(
         self, kwargs: Any, response_obj: Any, start_time: Any, end_time: Any
     ) -> None:
-        await self._log(kwargs, None, start_time, end_time)
+        await self._log(kwargs, None, start_time, end_time, failed=True)
 
 
 proxy_hooks = WardenHooks()

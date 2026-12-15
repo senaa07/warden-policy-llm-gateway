@@ -84,3 +84,58 @@ async def test_success_event_records_and_inserts(monkeypatch: pytest.MonkeyPatch
     assert inserted[0]["input_tokens"] == 7 and inserted[0]["latency_ms"] == 500
     assert inserted[0]["run_id"] == "r1" and inserted[0]["role"] == "planner"
     assert await r.zcard("warden:claude:calls") == 1
+
+
+async def test_extractor_legacy_functions_forbidden() -> None:
+    for k, v in [("functions", [{}]), ("tool_choice", "auto"), ("function_call", {"name": "x"})]:
+        d = {"model": "extractor", k: v}
+        await expect(hooks(), "extractor", d, 403, "TOOLS_NOT_ALLOWED")
+
+
+async def test_failure_hook_reshapes() -> None:
+    from warden_gateway.errors import GatewayError
+
+    h = hooks()
+    r = await h.async_post_call_failure_hook(
+        {}, GatewayError(503, "CLAUDE_AUTH_MISSING", "no"), None
+    )
+    assert r is not None and r.status_code == 503
+    assert r.detail == {"code": "CLAUDE_AUTH_MISSING", "message": "no"}  # type: ignore[comparison-overlap]
+    wrapped = Exception("litellm.APIConnectionError: CLAUDE_BAD_ENVELOPE: bad")
+    wrapped.status_code = 502  # type: ignore[attr-defined]
+    r2 = await h.async_post_call_failure_hook({}, wrapped, None)
+    assert r2 is not None and r2.status_code == 502
+    assert r2.detail["code"] == "CLAUDE_BAD_ENVELOPE"  # type: ignore[index]
+    assert await h.async_post_call_failure_hook({}, ValueError("x"), None) is None
+
+
+async def _failure(exc: Exception, monkeypatch: pytest.MonkeyPatch) -> tuple[int, list[Any]]:
+    from datetime import datetime
+
+    from warden_gateway import hooks as hk
+    from warden_gateway import llm_calls as lc
+
+    inserted: list[Any] = []
+
+    async def fake_insert(pool: Any, **kw: Any) -> None:
+        inserted.append(kw)
+
+    monkeypatch.setattr(lc, "insert", fake_insert)
+    r = fakeredis.aioredis.FakeRedis()
+    h = hooks(UsageCap(r, 50, 10**9))
+    h.pool = object()  # type: ignore[assignment]
+    kw = {"model": "claude-max/x", "exception": exc, "litellm_params": {"metadata": {}}}
+    now = datetime.now()
+    await h.async_log_failure_event(kw, None, now, now)
+    assert hk is not None
+    return await r.zcard("warden:claude:calls"), inserted
+
+
+async def test_rejection_not_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls, ins = await _failure(HTTPException(403, {"code": "CONFIDENTIAL_TO_CLOUD"}), monkeypatch)
+    assert calls == 0 and ins == []
+
+
+async def test_upstream_failure_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls, ins = await _failure(RuntimeError("boom"), monkeypatch)
+    assert calls == 1 and len(ins) == 1
