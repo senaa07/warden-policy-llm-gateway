@@ -40,11 +40,12 @@ var countsTowardHalt = map[string]bool{
 	CodeExecInterrupted:       false,
 	CodeExternalResultTimeout: false,
 
-	// data governance: TAG_DENIED is an OPA verdict (always counts, so it is not listed). These two
-	// are not verdicts on a call's content: the first is a registry/executor limitation, the
-	// second refuses a value read (never a tool call).
-	CodeTagRedactionUnsupported:    false,
-	CodeTagRedactionFailed:         false, // classification pending a user decision, like the line above
+	// data governance: TAG_DENIED is an OPA verdict (always counts, so it is not listed). A removal
+	// the policy requires but the firewall cannot perform is a policy outcome too (user decision), so
+	// repeated attempts to push tagged data out halt the run. Refusing a value read for an LLM is
+	// not a tool-call decision (never counts).
+	CodeTagRedactionUnsupported:    true,
+	CodeTagRedactionFailed:         true,
 	CodeLLMConfidentialityExceeded: false,
 
 	// not decisions about this call's content

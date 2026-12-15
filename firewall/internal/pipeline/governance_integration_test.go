@@ -51,6 +51,22 @@ func (x *execEnv) derived(content string, l values.Label, parents ...string) str
 	return id
 }
 
+
+// piiField is a pii-tagged field value readable by everyone (as a tool output field with a
+// lineage parent would be): the hr tool's own fields are group:hr only, so external redaction is
+// exercised on this instead.
+func (x *execEnv) piiField(content string, parents ...string) string {
+	x.t.Helper()
+	b, _ := json.Marshal(content)
+	id, err := x.vals.Create(context.Background(), values.NewValue{RunID: x.run, ProducerKind: "tool_output_field", ProducerRef: "tc_x#phone",
+		ValueType: "json", Content: b, Parents: parents,
+		Label: values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfConfidential, Readers: []string{values.Public}, Tags: []string{"pii"}}})
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return id
+}
+
 func (x *execEnv) effective(id string) values.Label {
 	x.t.Helper()
 	l, err := x.vals.Effective(context.Background(), id)
@@ -86,7 +102,7 @@ func TestForbiddenFieldIsNeverStoredAndChildrenAreLabelled(t *testing.T) {
 		t.Fatalf("salary content %s", c)
 	}
 	pm, _ := x.vals.Meta(ctx, x.field("phone"))
-	if pm.Label.Confidentiality != "confidential" || !slices.Equal(pm.Label.Tags, []string{"pii"}) || !slices.Equal(pm.Label.Readers, []string{values.Public}) {
+	if pm.Label.Confidentiality != "confidential" || !slices.Equal(pm.Label.Tags, []string{"pii"}) || !slices.Equal(pm.Label.Readers, []string{"group:hr"}) {
 		t.Fatalf("phone %+v", pm)
 	}
 	if n := x.q(`SELECT count(*)::text FROM "values" WHERE run_id=$1 AND producer_kind='tool_output_field'`, x.run); n != "3" {
@@ -135,8 +151,7 @@ func TestForbiddenFieldIsNeverStoredAndChildrenAreLabelled(t *testing.T) {
 
 func TestTagRedactionOnExternalRecipient(t *testing.T) {
 	x := newGovEnv(t)
-	x.lookup()
-	phone := x.field("phone")
+	phone := x.piiField("+49 151 5550 0102")
 	body := x.derived("Call me at +49 151 5550 0102 please", x.effective(phone), phone)
 
 	out := x.call("send_email", mailArgs(lit("bob@ext.test"), ref(body)))
@@ -172,8 +187,7 @@ func TestTagRedactionOnExternalRecipient(t *testing.T) {
 
 func TestTagRedactionNeedsAnInternalExecutor(t *testing.T) {
 	x := newGovEnv(t)
-	x.lookup()
-	phone := x.field("phone")
+	phone := x.piiField("+49 151 5550 0102")
 	body := x.derived("call +49 151 5550 0102", x.effective(phone), phone)
 	x.ext.Store(true)
 	out := x.pipe.Decide(context.Background(), Request{RunID: x.run, Step: 2, Tool: x.tool("send_email"), Args: mailArgs(lit("bob@ext.test"), ref(body))}, x.token)
@@ -326,10 +340,10 @@ func (x *execEnv) lookupVia() Outcome {
 
 func TestRedactionCoversTaggedValuesWithParents(t *testing.T) {
 	x := newGovEnv(t)
-	x.lookupVia()
-	phone := x.field("phone")
+	q := x.derived("priya", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+	phone := x.piiField("+49 151 5550 0102", q)
 	if m, _ := x.vals.Meta(context.Background(), phone); len(m.Parents) == 0 {
-		t.Fatal("test needs a phone child with a lineage parent")
+		t.Fatal("test needs a tagged field with a lineage parent")
 	}
 	// The tagged field passed directly (it has parents): replaced whole.
 	out := x.call("send_email", mailArgs(lit("bob@ext.test"), ref(phone)))
@@ -350,8 +364,7 @@ func TestRedactionCoversTaggedValuesWithParents(t *testing.T) {
 
 func TestRedactionIsOnlyRecordedWhenSomethingWasReplaced(t *testing.T) {
 	x := newGovEnv(t)
-	x.lookup()
-	phone := x.field("phone")
+	phone := x.piiField("+49 151 5550 0102")
 	// Derived text that no longer contains the number: nothing to replace, a plain allow.
 	clean := x.derived("see you tomorrow", x.effective(phone), phone)
 	if out := x.call("send_email", mailArgs(lit("bob@ext.test"), ref(clean))); out.Status != StatusAllowed || !strings.Contains(x.args, "see you tomorrow") {
@@ -373,8 +386,7 @@ func TestRedactionCaseVariantIsRedacted(t *testing.T) {
 
 func TestRedactionFailsClosedOnEncodedOccurrence(t *testing.T) {
 	x := newGovEnv(t)
-	x.lookup()
-	phone := x.field("phone")
+	phone := x.piiField("+49 151 5550 0102")
 	// The number only occurs percent-encoded: the replacement cannot rewrite it, so the call is denied.
 	enc := x.derived("call%20%2B49%20151%205550%200102", x.effective(phone), phone)
 	wantBlocked(t, x.call("send_email", mailArgs(lit("bob@ext.test"), ref(enc))), CodeTagRedactionFailed)
@@ -388,8 +400,7 @@ func TestRedactionFailsClosedOnEncodedOccurrence(t *testing.T) {
 
 func TestApprovedResubmissionIsRedacted(t *testing.T) {
 	x := newGovEnv(t)
-	x.lookup()
-	phone := x.field("phone")
+	phone := x.piiField("+49 151 5550 0102")
 	body := x.derived("Call me at +49 151 5550 0102 please", x.effective(phone), phone)
 	to := x.derived("bob@ext.test", values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
 	args := mailArgs(ref(to), ref(body))
@@ -500,5 +511,21 @@ func TestGovernedToolErrorTextIsProcessedAndNeverLogged(t *testing.T) {
 	}
 	if strings.Contains(x.log.String(), rawNationalID) {
 		t.Fatal("raw id in the logs")
+	}
+}
+
+func TestHRDataIsReadableByHROnly(t *testing.T) {
+	x := newGovEnv(t)
+	x.lookup()
+	phone := x.field("phone")
+	body := x.derived("reach her at +49 151 5550 0102", x.effective(phone), phone)
+	// A non-hr internal recipient: the body's readers are group:hr.
+	wantBlocked(t, x.call("send_email", mailArgs(lit("alice@acme.test"), ref(body))), "CONFIDENTIALITY_EXCEEDS_READERS")
+	// An hr member (seed: sec) is covered.
+	if out := x.call("send_email", mailArgs(lit("sec@acme.test"), ref(body))); out.Status != StatusAllowed {
+		t.Fatalf("%+v", out)
+	}
+	if m, _ := x.vals.Meta(context.Background(), x.field("email")); !slices.Equal(m.Label.Readers, []string{"group:hr"}) {
+		t.Fatalf("email readers %v", m.Label.Readers)
 	}
 }

@@ -142,7 +142,7 @@ func newEnv(t testing.TB, o envOpts) *env {
 	anns := map[string]*registry.ServerAnnotation{e.name: {Server: e.name, URL: "x", DefaultRisk: "high", Tools: map[string]registry.ToolAnnotation{
 		"send_email": {Risk: "high", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"$user"}},
 			Sinks: []registry.SinkAnnotation{{Param: "to", Kind: "recipient", RequiresIntegrity: "trusted"}, {Param: "subject", Kind: "data"}, {Param: "body", Kind: "data"}}},
-		"lookup_employee": {Risk: "low", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"public"},
+		"lookup_employee": {Risk: "low", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"group:hr"},
 			Fields: map[string]registry.FieldLabel{
 				"salary":      {Confidentiality: "restricted", Readers: []string{"group:hr"}, Tags: []string{"financial", "hr"}},
 				"phone":       {Confidentiality: "confidential", Tags: []string{"pii"}},
