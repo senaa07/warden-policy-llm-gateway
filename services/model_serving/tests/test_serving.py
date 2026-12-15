@@ -1,3 +1,4 @@
+import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
@@ -165,3 +166,44 @@ async def test_db_down_at_startup_serves_503(monkeypatch: pytest.MonkeyPatch) ->
     assert r.status_code == 503
     assert r.json()["code"] == "REGISTRY_UNAVAILABLE"
     assert time.monotonic() - t0 < 8
+
+
+async def test_metrics_after_chat_no_text(client: httpx.AsyncClient) -> None:
+    reply = {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 5}}
+    with respx.mock:
+        respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=reply)
+        body = {"model": "llama3.1:latest", "messages": [{"role": "user", "content": "SECRET-X"}]}
+        await client.post("/v1/chat/completions", json=body, headers=AUTH)
+    r = await client.get("/metrics")
+    assert r.status_code == 200
+    assert (
+        'warden_model_requests_total{code="200",endpoint="chat",'
+        'model="llama3.1:latest@abc"} 1.0' in r.text
+    )
+    assert "warden_model_completion_tokens_per_second_count" in r.text
+    assert "SECRET-X" not in r.text
+
+
+async def test_busy_http_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MODEL_SERVING_QUEUE_MAX", "0")
+    reg = await make_registry("llama3.1:latest")
+    app = create_app(ollama_url=OLLAMA, token="test-token", registry=reg)
+    gate = asyncio.Event()
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        await gate.wait()
+        return httpx.Response(200, json={"choices": []})
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://svc"
+    ) as c:
+        with respx.mock:
+            respx.post(f"{OLLAMA}/v1/chat/completions").mock(side_effect=slow)
+            first = asyncio.create_task(c.post("/v1/chat/completions", json=CHAT, headers=AUTH))
+            await asyncio.sleep(0.05)
+            r = await c.post("/v1/chat/completions", json=CHAT, headers=AUTH)
+            gate.set()
+            await first
+    assert r.status_code == 503
+    assert r.json()["code"] == "MODEL_BUSY"
+    assert r.headers["retry-after"] == "1"

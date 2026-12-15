@@ -6,6 +6,7 @@ from typing import Any
 
 from warden_common.errors import WardenError
 
+from warden_model_serving.metrics import Metrics
 from warden_model_serving.ollama import OllamaClient
 from warden_model_serving.registry import Registry, RegistryUnavailable
 from warden_model_serving.tags import normalize_tag
@@ -36,8 +37,23 @@ def _loaded(ps: list[dict[str, Any]]) -> set[str]:
     return out
 
 
+def _update_gauges(registry: Registry, ps: list[dict[str, Any]], metrics: Metrics) -> None:
+    sizes: dict[str, int] = {}
+    for p in ps:
+        name = p.get("model") or p.get("name")
+        size = p.get("size")
+        if isinstance(name, str) and name and isinstance(size, int):
+            sizes[normalize_tag(name)] = size
+    for m in registry.approved():
+        metrics.loaded.labels(m.id).set(1 if m.model_tag in sizes else 0)
+        metrics.memory.labels(m.id).set(sizes.get(m.model_tag, 0))
+
+
 async def refresh_once(
-    registry: Registry, ollama: OllamaClient, required_roles: set[str]
+    registry: Registry,
+    ollama: OllamaClient,
+    required_roles: set[str],
+    metrics: Metrics | None = None,
 ) -> ReadyState:
     await registry.reload()
     errors = await registry.retry_pending()
@@ -58,7 +74,8 @@ async def refresh_once(
         raise RegistryUnavailable("quarantine could not be persisted")
     if drifted:
         await registry.reload()
-    loaded = _loaded(await ollama.ps())
+    ps = await ollama.ps()
+    loaded = _loaded(ps)
     warmed = False
     for m in registry.approved():
         if m.model_tag not in loaded and WARM_ROLES & set(m.roles):
@@ -70,7 +87,10 @@ async def refresh_once(
                 code = e.code if isinstance(e, WardenError) else "TIMEOUT"
                 log.warning("warm-up failed for %s: %s", m.model_tag, code)
     if warmed:
-        loaded = _loaded(await ollama.ps())
+        ps = await ollama.ps()
+        loaded = _loaded(ps)
+    if metrics:
+        _update_gauges(registry, ps, metrics)
     reasons: list[str] = []
     for role in sorted(required_roles):
         candidates = [m for m in registry.approved() if role in m.roles]
@@ -93,10 +113,13 @@ def _error_state(e: Exception) -> ReadyState:
 
 
 async def refresh_safely(
-    registry: Registry, ollama: OllamaClient, required_roles: set[str]
+    registry: Registry,
+    ollama: OllamaClient,
+    required_roles: set[str],
+    metrics: Metrics | None = None,
 ) -> ReadyState:
     try:
-        return await refresh_once(registry, ollama, required_roles)
+        return await refresh_once(registry, ollama, required_roles, metrics)
     except Exception as e:  # the loop must never die; never log request/prompt text
         log.exception("refresh failed: %s", type(e).__name__)
         return _error_state(e)
@@ -110,6 +133,7 @@ async def run_refresh_loop(
     stop: asyncio.Event,
     on_state: Callable[[ReadyState], None],
     run_first: bool = True,
+    metrics: Metrics | None = None,
 ) -> None:
     first = run_first
     while not stop.is_set():
@@ -121,4 +145,4 @@ async def run_refresh_loop(
             if stop.is_set():
                 return
         first = False
-        on_state(await refresh_safely(registry, ollama, required_roles))
+        on_state(await refresh_safely(registry, ollama, required_roles, metrics))

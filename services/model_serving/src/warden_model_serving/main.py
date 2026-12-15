@@ -3,18 +3,38 @@ import contextlib
 import hmac
 import logging
 import os
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
-from fastapi import Body, Depends, FastAPI, Header
+from fastapi import Body, Depends, FastAPI, Header, Request, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from pydantic import ValidationError
+from starlette.responses import JSONResponse
 from warden_common.errors import Unauthenticated, WardenError, install_error_handlers
+from warden_common.tracing import get_langfuse
 
+from warden_model_serving.limiter import ModelBusy, ModelLimiter
+from warden_model_serving.metrics import Metrics
 from warden_model_serving.ollama import OllamaClient
 from warden_model_serving.refresh import ReadyState, refresh_safely, run_refresh_loop
-from warden_model_serving.registry import Registry, from_url
+from warden_model_serving.registry import Registry, ServedModel, from_url
 
 log = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def _span(name: str) -> Iterator[Any]:
+    """Langfuse span, or None when tracing is unconfigured (this service has no service secret,
+    so CommonSettings may be invalid; that is not an error here)."""
+    try:
+        client = get_langfuse()
+    except ValidationError:
+        yield None
+        return
+    with client.start_as_current_observation(name=name) as span:
+        yield span
 
 
 def create_app(
@@ -41,6 +61,12 @@ def create_app(
         for r in os.environ.get("MODEL_SERVING_REQUIRED_ROLES", "extractor,embedder").split(",")
         if r.strip()
     }
+    metrics = Metrics()
+    limiter = ModelLimiter(
+        int(os.environ.get("MODEL_SERVING_QUEUE_MAX", "16")),
+        float(os.environ.get("MODEL_SERVING_QUEUE_TIMEOUT_S", "30")),
+        metrics,
+    )
     interval_s = float(os.environ.get("MODEL_SERVING_REFRESH_S", "60"))
 
     @asynccontextmanager
@@ -59,10 +85,10 @@ def create_app(
             app.state.ready_state = s
 
         # One refresh before serving; its failure never blocks startup (loop keeps retrying).
-        record(await refresh_safely(reg_, ollama, required_roles))
+        record(await refresh_safely(reg_, ollama, required_roles, metrics))
         stop = asyncio.Event()
         task = asyncio.create_task(
-            run_refresh_loop(reg_, ollama, required_roles, interval_s, stop, record, False)
+            run_refresh_loop(reg_, ollama, required_roles, interval_s, stop, record, False, metrics)
         )
         try:
             yield
@@ -86,12 +112,71 @@ def create_app(
 
     install_error_handlers(app)
 
-    def _gate(body: dict[str, Any]) -> dict[str, Any]:
+    @app.exception_handler(ModelBusy)
+    async def busy(_: Request, exc: Exception) -> JSONResponse:
+        assert isinstance(exc, ModelBusy)
+        return JSONResponse(
+            {"code": exc.code, "message": exc.message},
+            status_code=exc.status,
+            headers={"Retry-After": "1"},
+        )
+
+    def _gate(body: dict[str, Any]) -> tuple[ServedModel, dict[str, Any]]:
         tag = body.get("model")
         if not isinstance(tag, str):
             raise WardenError("MODEL_NOT_APPROVED", "model is not approved", 403)
         model = reg().resolve(tag)
-        return {**body, "model": model.model_tag}
+        return model, {**body, "model": model.model_tag}
+
+    async def _serve(
+        endpoint: str,
+        body: dict[str, Any],
+        call: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        model, upstream = _gate(body)  # unapproved/quarantined: no metrics, no Ollama call
+        code = 200
+        usage: dict[str, Any] = {}
+        queue_s = 0.0
+        t0 = time.monotonic()
+        with _span(f"model-serving:{endpoint}") as span:
+            try:
+                async with limiter.slot(model) as queue_s:
+                    metrics.queue_wait.labels(model.id).observe(queue_s)
+                    t_run = time.monotonic()
+                    result = await call(upstream)
+                    run_s = time.monotonic() - t_run
+                u = result.get("usage")
+                usage = u if isinstance(u, dict) else {}
+                ct = usage.get("completion_tokens")
+                if endpoint == "chat" and isinstance(ct, int) and ct > 0 and run_s > 0:
+                    metrics.tps.labels(model.id).observe(ct / run_s)
+                return result
+            except WardenError as e:
+                code = e.status
+                raise
+            except BaseException:
+                code = 500
+                raise
+            finally:
+                dur = time.monotonic() - t0
+                metrics.requests.labels(model.id, endpoint, str(code)).inc()
+                metrics.seconds.labels(model.id, endpoint).observe(dur)
+                if span is not None:  # metadata only, never prompt/completion text
+                    span.update(
+                        metadata={
+                            "model_id": model.id,
+                            "digest": model.pinned_digest,
+                            "queue_ms": round(queue_s * 1000),
+                            "latency_ms": round(dur * 1000),
+                            "prompt_tokens": usage.get("prompt_tokens"),
+                            "completion_tokens": usage.get("completion_tokens"),
+                            "code": code,
+                        }
+                    )
+
+    @app.get("/metrics")
+    async def prom() -> Response:
+        return Response(generate_latest(metrics.registry), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -110,11 +195,11 @@ def create_app(
     async def chat(body: Annotated[dict[str, Any], Body()]) -> dict[str, Any]:
         if body.get("stream"):
             raise WardenError("STREAMING_NOT_SUPPORTED", "streaming is not supported in M0", 400)
-        return await ollama.chat(_gate(body))
+        return await _serve("chat", body, ollama.chat)
 
     @app.post("/v1/embeddings", dependencies=[Depends(require_token)])
     async def embeddings(body: Annotated[dict[str, Any], Body()]) -> dict[str, Any]:
-        return await ollama.embeddings(_gate(body))
+        return await _serve("embeddings", body, ollama.embeddings)
 
     return app
 
