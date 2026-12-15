@@ -41,6 +41,7 @@ These are my proposals where the spec leaves a choice. The user confirms or chan
 3. A caller tries to smuggle a label (`{"literal": ..., "label": ...}`, a derive body with `integrity: trusted`, a `$v` ref from another run) → rejected or ignored; the effective label is computed only from lineage.
 4. Two concurrent decisions in the same run produce a gap-free `chain_seq` and a chain that `warden audit verify` accepts; editing any byte of any row (via a superuser bypassing the trigger) makes verify report that exact row.
 5. A revoked capability (`warden agents revoke`) makes the very next call in every live run of that agent fail at S1 (≤ 1 s), and an approval decided by the run's own user is refused when the tool is in `four_eyes`.
+6. A tool output with a forbidden field (`national_id`) never stores, returns, logs or traces the raw value anywhere — not in `values`, `policy_decisions.input_redacted`, approval `shown_provenance`, error messages or OTel spans (Task 8 test).
 
 ## File map
 
@@ -178,7 +179,26 @@ These are my proposals where the spec leaves a choice. The user confirms or chan
 - [ ] **Steps 2–4:** run (FAIL), implement, `go test ./...`, `make lint` (PASS).
 - [ ] **Step 5: Commit** `feat(firewall): pending approvals with four-eyes, timeout and endorsement`
 
-### Task 8: `warden` CLI, rug-pull suite, wiring and docs
+### Task 8: Data governance — field-level labels, forbidden fields, tags, LLM caps
+
+User decisions: field-level labels with forbidden-field removal, data tags with tag rules, a per-LLM confidentiality cap, and redaction that writes a typed placeholder such as `<name/>` or `<phone/>` in place of the data. Content-based PII detection (Presidio / patterns) is **deferred to M7**; in M2, tags come only from annotations and lineage.
+
+**Files:**
+- Create: `firewall/internal/governance/*.go` (+ tests), `tools/warden_tools/servers/hr.py` + `tools/annotations/hr.yaml` + seed `hr.json` (+ compose service `tools-hr`), `db/migrations/20261217000002_m2_tags.sql` (`values.tags TEXT[] NOT NULL DEFAULT '{}'`)
+- Modify: `firewall/internal/values/` (labels gain `Tags`; join = union of tags), `firewall/internal/pipeline/` (S5 input carries tags; S10 field processing), `policies/rego/toolcall.rego` + tests, `policies/bundles/ops-assistant.yaml`, `services/gateway/…` hook only if needed for the local cap
+
+**Interfaces:**
+- New mock tool `hr.lookup_employee(name)` → `{name, email, phone, department, salary, national_id}` for the seeded users (synthetic data only); `tools/annotations/hr.yaml` declares `output.fields`: `salary` → `restricted`, readers `[group:hr]`, tags `[financial, hr]`; `phone` → `confidential`, tags `[pii]`; `national_id` → `forbidden: true`; `email`, `name`, `department` → `internal`.
+- Annotation `output.fields: {<json path>: {confidentiality?, readers?, integrity?, tags?, forbidden?}}`, paths like `salary` or `[*].salary`.
+- S10 for structured (JSON) outputs: (1) each forbidden field is replaced by the placeholder `<field_name/>` (e.g. `<national_id/>`), and the decision row records `allow_redacted` with reason `FIELD_FORBIDDEN:<path>`; the raw value is never stored. (2) Each labelled field is also stored as its own child value (`producer_kind=tool_output_field`, `producer_ref=<call_id>#<path>`) with its own label and tags. (3) The whole-output value's label = join(default, every labelled field present) — conservative: a blob that contains salary is `restricted`. M3 lets a plan reference a single field value (`{"ref": "v…", "field": "<path>"}`) so a less sensitive field can be used alone.
+- Tag rules in the bundle: `data_rules.tags: [{tag, deny_sinks: [external_recipient|url|cloud_llm|local_llm|any], redact_sinks: [...], approval_sinks: [...]}]`. Rego codes `TAG_DENIED:<tag>:<param>`, approval `TAG_APPROVAL:<tag>:<param>`. A redact rule makes the firewall replace every occurrence of the tagged value's content inside that argument with `<tag/>` (reusing the Task 5 Aho–Corasick scan) and record `allow_redacted` with `TAG_REDACTED:<tag>:<param>`; the call then runs with the redacted argument.
+- LLM caps: bundle `data_rules.llm_max_confidentiality: {cloud: internal, local: confidential}`. Content reads for LLM use go through `GET /v1/values/{id}/content?purpose=extract|answer`: `extract` is denied (`LLM_CONFIDENTIALITY_EXCEEDED`) when the value's confidentiality is above the `local` cap or a tag rule denies `local_llm`. `answer` is the user-facing render (no LLM). The existing gateway `CONFIDENTIAL_TO_CLOUD` guard stays as the cloud fence.
+- `ops-assistant.yaml` gets example rules: `pii` → redact on `external_recipient` and `url`, deny `cloud_llm`; `financial` → approval on `external_recipient`; `secret` → deny `any`.
+- [ ] **Step 1: Failing tests.** `hr.lookup_employee` output stored with `national_id` replaced by `<national_id/>` and no raw ID anywhere in `values` (decrypt and check); the decision row is `allow_redacted`/`FIELD_FORBIDDEN:national_id`; the salary child value is `restricted` with readers `[group:hr]` and tags `[financial, hr]`; the whole blob is `restricted`; `mail.send_email` to an external address with a body derived from the phone value → the body arrives at the tool with `<pii/>` in place of the number, decision `allow_redacted`; the same body to an internal recipient → unchanged; a `secret`-tagged value in any sink → `TAG_DENIED`; extract-purpose read of a `restricted` value → `LLM_CONFIDENTIALITY_EXCEEDED`; tag union through two levels of lineage; Rego tests for every new rule (coverage stays ≥ 90%).
+- [ ] **Steps 2–4:** run (FAIL), implement, `go test ./...`, `opa test policies --coverage`, `uv run pytest tools -q`, `make lint` (PASS).
+- [ ] **Step 5: Commit** `feat(firewall): field-level labels, forbidden fields, data tags and LLM caps`
+
+### Task 9: `warden` CLI, rug-pull suite, wiring and docs
 
 **Files:**
 - Create: `firewall/cmd/warden/*.go` (+ tests), `firewall/test/rugpull_test.go`, `scripts/demo_rugpull.sh`, `docs/adr/0025-firewall-core.md` (+ index)
@@ -187,7 +207,7 @@ These are my proposals where the spec leaves a choice. The user confirms or chan
 **Interfaces:**
 - CLI (service token `cli`, `--as <principal>`): `warden tools sync|list|approve <id>`, `warden policy test`, `warden policy activate <bundle.yaml>`, `warden agents revoke <id>`, `warden approvals list|decide <id> approve|reject [--comment]`, `warden audit verify [--run ID]` (exit 1 + first broken link), `warden audit anchor [--day]`.
 - `custom:rugpull` (spec 21.1, 100%): (a) changed before the run's first call; (b) changed mid-run with `list_changed`; (c) mid-run without notification; (d) input-schema-only change; (e) a new never-approved tool appears → not callable (`TOOL_UNKNOWN` until approved); (f) after quarantine, sync + approve version 2 → callable again in a new run. Each asserts the code, the `security_events` row, the halt, and that the server never received the call.
-- ADR-0025: firewall on `toolnet`; proposals 1–6 as confirmed; firewall writes `runs.status`/`denials_count`; `image_digest` placeholder until M4; C0 direct-path bypass (user decision); dev keys in `env.example`; overhead measured in M6.
+- ADR-0025: firewall on `toolnet`; proposals 1–6 as confirmed; data governance (field labels, forbidden fields with `<field/>` placeholders, tags + tag rules, LLM caps; content-based PII detection deferred to M7 and will reuse the same `<name/>`/`<phone/>` placeholder redaction); firewall writes `runs.status`/`denials_count`; `image_digest` placeholder until M4; C0 direct-path bypass (user decision); dev keys in `env.example`; overhead measured in M6.
 - [ ] **Step 1: Failing tests.** CLI parsing and exit codes; the six rug-pull cases; the weather toggle changes the live description.
 - [ ] **Steps 2–4:** run (FAIL), implement, `go test ./...`, `uv run pytest -q`, `opa test policies --coverage`, `make lint` (PASS). Controller live check (not CI): `make up`, `warden tools sync`, approve all, `warden policy activate policies/bundles/ops-assistant.yaml`, `make demo-rugpull` shows quarantine + halt.
 - [ ] **Step 5: Commit** `feat(firewall): warden CLI, rug-pull suite and M2 docs`

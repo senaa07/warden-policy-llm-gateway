@@ -75,7 +75,7 @@
 - Create: `services/api/src/warden_api/plan/{__init__,schema.json,validate.py}`, `services/api/tests/test_plan_validate.py`
 
 **Interfaces:**
-- Schema = design 7.3 ops: `call` (tool, args of `{literal}`/`{ref}`, `out`), `extract` (`from[]`, `schema`, `instruction`, `out`), `for_each` (`over`, `as`, `body[]`, `max` ≤ 20), `if_enum` (`value`, `cases{}`), `answer` (`parts[]`).
+- Schema = design 7.3 ops: `call` (tool, args of `{literal}`/`{ref}`/`{ref, field}` — `field` selects a field value split out by M2 Task 8, e.g. `{"ref": "$emp", "field": "email"}`, `out`), `extract` (`from[]`, `schema`, `instruction`, `out`), `for_each` (`over`, `as`, `body[]`, `max` ≤ 20), `if_enum` (`value`, `cases{}`), `answer` (`parts[]`).
 - `validate(plan: dict, catalog: Catalog, capability_tools: set[str], max_steps: int = 20) -> list[ValidationError]` with codes: `SCHEMA`, `UNKNOWN_TOOL`, `TOOL_NOT_IN_CAPABILITY`, `ARGS_INVALID` (against the pinned input schema), `REF_UNDEFINED`, `TOO_MANY_STEPS` (after `for_each` expansion bound), `IF_ENUM_NOT_ENUM` (the value must come from an `extract` with an `enum` schema), `DUPLICATE_OUT`.
 - [ ] **Step 1: Failing tests.** One valid plan per op; each error code triggered by a minimal plan; nested `for_each` 20×2 → `TOO_MANY_STEPS`; a ref used inside a `for_each` body to its loop variable is valid, outside it is `REF_UNDEFINED`.
 - [ ] **Steps 2–4:** run (FAIL), implement, `uv run pytest services/api -q`, `make lint` (PASS).
