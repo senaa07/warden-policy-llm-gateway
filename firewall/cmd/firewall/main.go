@@ -123,15 +123,16 @@ func run(log *slog.Logger) error {
 	}
 	sdb := store.Wrap(db)
 	toolReg := registry.New(sdb, rdb, mcpclient.NewManager(mcpclient.HTTPTransport(registry.URLs(anns))), anns, log)
-	// Fail closed: with an empty cache no tool is approved, so every call is denied until it loads.
-	if err := toolReg.LoadPins(ctx); err != nil {
-		log.Warn("registry pin cache not loaded; all tools denied until it is", "err", err)
+	// Fail closed: with an empty cache no tool is approved, so every call is denied; /readyz
+	// stays failing until the first load succeeds (Run retries with backoff).
+	go toolReg.Run(ctx)
+	if err := toolReg.CheckAnnotations(ctx); err != nil {
+		log.Warn("annotation readers not verified", "err", err)
 	}
-	go toolReg.Listen(ctx)
 	toolsAdmin := &api.ToolsAdmin{Reg: toolReg, DB: sdb}
 	api := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           telemetry.Middleware(routes(health.NewChecker(db, rdb), verifier, toolsAdmin)),
+		Handler:           telemetry.Middleware(routes(withPins(health.NewChecker(db, rdb), toolReg), verifier, toolsAdmin)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	metrics := &http.Server{
@@ -174,4 +175,9 @@ func metricsMux(reg *prometheus.Registry) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 	return mux
+}
+
+func withPins(c health.Checker, r *registry.Registry) health.Checker {
+	c.Pins = r
+	return c
 }

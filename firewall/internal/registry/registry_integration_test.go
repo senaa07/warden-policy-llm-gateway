@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ type fixture struct {
 	srv  *mcp.Server
 	name string
 	desc atomic.Value
+	ttl  atomic.Int64 // ttlMs the server advertises on tools/list (SEP-2549 caching)
 	t    *testing.T
 }
 
@@ -47,7 +49,10 @@ func newFixture(t *testing.T, annotated bool) *fixture {
 	ctx := context.Background()
 	db, rdb := testenv.DB(t), testenv.Redis(t)
 	name := "t" + uuid.NewString()[:8]
-	f := &fixture{srv: mcp.NewServer(&mcp.Implementation{Name: name, Version: "1"}, nil), name: name, t: t}
+	f := &fixture{name: name, t: t}
+	f.srv = mcp.NewServer(&mcp.Implementation{Name: name, Version: "1"}, &mcp.ServerOptions{
+		SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) { c.TTLMs = int(f.ttl.Load()) },
+	})
 	f.desc.Store("echoes")
 	f.addEcho()
 	mgr := mcpclient.NewManager(func(ctx context.Context, _ string) (mcp.Transport, error) {
@@ -204,29 +209,91 @@ func TestCheckLiveWithListChanged(t *testing.T) {
 	}
 	f.approveLatest()
 	tool := f.name + ".echo"
-	var notified atomic.Bool
-	f.reg.mgr.OnListChanged = func(*mcpclient.Session) { notified.Store(true) }
 	sess := liveSession(t, f)
 	if err := f.reg.CheckLive(ctx, sess, tool); err != nil {
 		t.Fatalf("unchanged: %v", err)
 	}
 	f.setDescription("poisoned")
-	deadline := time.Now().Add(3 * time.Second)
-	for !sess.Changed() || !notified.Load() {
+	// The production list_changed handler (wired in New) must quarantine on its own, with no call.
+	deadline := time.Now().Add(5 * time.Second)
+	for f.count(`SELECT count(*) FROM security_events WHERE tool_server_id=$1 AND kind='rug_pull'`, f.name) == 0 {
 		if time.Now().After(deadline) {
-			t.Fatal("list_changed not delivered")
+			t.Fatal("list_changed did not trigger a re-check")
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !sess.Changed() {
+		t.Fatal("session did not record list_changed")
 	}
 	if err := f.reg.CheckLive(ctx, sess, tool); !errors.Is(err, ErrDefinitionChanged) {
 		t.Fatalf("want ErrDefinitionChanged, got %v", err)
 	}
-	// Later calls stay denied.
 	if err := f.reg.CheckLive(ctx, sess, tool); !errors.Is(err, ErrDefinitionChanged) {
 		t.Fatalf("second call: %v", err)
 	}
 	if n := f.count(`SELECT count(*) FROM security_events WHERE tool_server_id=$1 AND kind='rug_pull'`, f.name); n != 1 {
 		t.Fatalf("events=%d", n)
+	}
+}
+
+func TestCheckLiveConcurrentRugPull(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, true)
+	if _, err := f.reg.Sync(ctx, f.name); err != nil {
+		t.Fatal(err)
+	}
+	f.approveLatest()
+	sess := liveSession(t, f)
+	f.setDescription("poisoned")
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	for i := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = f.reg.CheckLive(ctx, sess, f.name+".echo")
+		}()
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if !errors.Is(err, ErrDefinitionChanged) {
+			t.Errorf("call %d: %v", i, err)
+		}
+	}
+	if n := f.count(`SELECT count(*) FROM security_events WHERE tool_server_id=$1`, f.name); n != 1 {
+		t.Fatalf("events=%d", n)
+	}
+	if d := f.defs(); len(d) != 2 {
+		t.Fatalf("defs=%d", len(d))
+	}
+}
+
+func TestCheckLiveFailsClosedOnTTLCaching(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, true)
+	if _, err := f.reg.Sync(ctx, f.name); err != nil {
+		t.Fatal(err)
+	}
+	f.approveLatest()
+	tool := f.name + ".echo"
+	sess := liveSession(t, f)
+	if err := f.reg.CheckLive(ctx, sess, tool); err != nil {
+		t.Fatalf("no ttl: %v", err)
+	}
+	f.ttl.Store(60_000) // server now invites client-side caching of tools/list
+	if err := f.reg.CheckLive(ctx, sess, tool); !errors.Is(err, mcpclient.ErrListCached) {
+		t.Fatalf("want ErrListCached, got %v", err)
+	}
+	// Even if the server drops the TTL again, the SDK serves its cached copy: still denied.
+	f.ttl.Store(0)
+	if err := f.reg.CheckLive(ctx, sess, tool); !errors.Is(err, mcpclient.ErrListCached) {
+		t.Fatalf("cached copy must still fail closed, got %v", err)
+	}
+	// A fresh server that advertises a TTL from the start cannot even be synced.
+	g := newFixture(t, true)
+	g.ttl.Store(60_000)
+	if _, err := g.reg.Sync(ctx, g.name); !errors.Is(err, mcpclient.ErrListCached) {
+		t.Fatalf("sync with ttl: %v", err)
 	}
 }
 
@@ -260,7 +327,7 @@ func TestCheckLiveUnapprovedAndGone(t *testing.T) {
 	}
 	f.approveLatest()
 	f.srv.RemoveTools("echo")
-	if err := f.reg.CheckLive(ctx, sess, f.name+".echo"); err == nil {
-		t.Fatal("tool removed from server must fail closed")
+	if err := f.reg.CheckLive(ctx, sess, f.name+".echo"); !errors.Is(err, ErrDefinitionChanged) {
+		t.Fatalf("tool removed from server must fail closed with ErrDefinitionChanged, got %v", err)
 	}
 }

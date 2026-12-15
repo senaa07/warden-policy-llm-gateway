@@ -7,13 +7,14 @@ ON CONFLICT DO NOTHING;
 -- Admin identity (plan proposal 3): X-Warden-Principal must carry attributes.roles containing
 -- admin (registry, policy, kill switch) or approver (approvals).
 UPDATE principals SET attributes = attributes || '{"roles": ["admin", "approver"]}'::jsonb WHERE id = 'sec';
-UPDATE principals SET attributes = attributes || '{"roles": ["approver"]}'::jsonb WHERE id = 'priya';
+-- design 7.8: priya is an employee (no privileged role, so she cannot approve her own calls); alice approves.
+UPDATE principals SET attributes = attributes || '{"roles": ["approver"]}'::jsonb WHERE id = 'alice';
 
 CREATE INDEX IF NOT EXISTS tool_definition_observations_tool_idx
     ON tool_definition_observations (server_id, tool_name, observed_at);
 
 -- migrate:down
 DROP INDEX IF EXISTS tool_definition_observations_tool_idx;
-UPDATE principals SET attributes = attributes - 'roles' WHERE id IN ('sec', 'priya');
+UPDATE principals SET attributes = attributes - 'roles' WHERE id IN ('sec', 'alice');
 DELETE FROM sandbox_profiles WHERE id = 'tool-default'
   AND NOT EXISTS (SELECT 1 FROM tool_servers WHERE sandbox_profile_id = 'tool-default');

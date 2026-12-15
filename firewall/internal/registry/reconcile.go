@@ -74,12 +74,17 @@ func (r *Registry) ensureServer(ctx context.Context, tx pgx.Tx, server string) e
 
 func (r *Registry) reconcileTool(ctx context.Context, tx pgx.Tx, server string, d mcpclient.ToolDef, always bool) (result, error) {
 	name := server + "." + d.Name
-	hash := DefinitionHash(d.Name, d.Description, d.InputSchema, d.OutputSchema)
-	if hash == nil {
-		return 0, fmt.Errorf("registry: cannot hash %s", name)
+	hash, err := DefinitionHash(d.Name, d.Description, d.InputSchema, d.OutputSchema)
+	if err != nil {
+		return 0, err
+	}
+	// Serialize concurrent reconciles of the same tool: FOR UPDATE on the latest row alone would
+	// not see a version inserted while this transaction waited.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, server+"/"+name); err != nil {
+		return 0, fmt.Errorf("registry: lock %s: %w", name, err)
 	}
 	var cur latestRow
-	err := tx.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		SELECT id, version, status::text, definition_sha256 FROM tool_definitions
 		WHERE server_id=$1 AND tool_name=$2 ORDER BY version DESC LIMIT 1 FOR UPDATE`, server, name).
 		Scan(&cur.id, &cur.version, &cur.status, &cur.hash)
@@ -106,14 +111,11 @@ func (r *Registry) reconcileTool(ctx context.Context, tx pgx.Tx, server string, 
 	res := resInserted
 	if exists {
 		version = cur.version + 1
-		newStatus := "retired" // superseded pending/quarantined/retired row
+		newStatus := "retired" // superseded pending_review row
 		if cur.status == "approved" {
 			newStatus, res = "quarantined", resQuarantined
 		}
-		if cur.status == "pending_review" {
-			newStatus = "retired"
-		}
-		if cur.status != "quarantined" && cur.status != "retired" {
+		if cur.status == "approved" || cur.status == "pending_review" {
 			if _, err := tx.Exec(ctx, `UPDATE tool_definitions SET status=$2 WHERE id=$1`, cur.id, newStatus); err != nil {
 				return 0, fmt.Errorf("registry: supersede %s: %w", name, err)
 			}

@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,11 +46,34 @@ func HTTPTransport(urls map[string]string) TransportFunc {
 	}
 }
 
+// ErrListCached is returned when a server's tools/list result carries a positive ttlMs. The
+// SDK would then serve later tools/list calls from its client-side cache, which would defeat
+// the per-call re-list that rug-pull detection relies on, so such servers fail closed.
+var ErrListCached = errors.New("TOOL_LIST_CACHEABLE: server advertises a tools/list TTL; live re-list cannot be guaranteed")
+
 // Session is a connected MCP client session to one tool server.
 type Session struct {
 	server  string
 	cs      *mcp.ClientSession
 	changed atomic.Bool
+	onDead  func(*Session) // set by Manager for tracked sessions; evicts on transport failure
+}
+
+// isTransportErr reports whether err means the connection is unusable (as opposed to a
+// protocol-level or tool-level error, or the caller's own cancellation).
+func isTransportErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var ne net.Error
+	return errors.Is(err, mcp.ErrConnectionClosed) || errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) || errors.As(err, &ne)
+}
+
+func (s *Session) noteErr(err error) {
+	if isTransportErr(err) && s.onDead != nil {
+		s.onDead(s)
+	}
 }
 
 // Server returns the tool server name.
@@ -71,7 +96,11 @@ func (s *Session) ListTools(ctx context.Context) ([]ToolDef, error) {
 	for {
 		res, err := s.cs.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
 		if err != nil {
+			s.noteErr(err)
 			return nil, fmt.Errorf("mcpclient: tools/list %s: %w", s.server, err)
+		}
+		if res.GetTTLMs() > 0 {
+			return nil, fmt.Errorf("mcpclient: tools/list %s: %w", s.server, ErrListCached)
 		}
 		for _, t := range res.Tools {
 			d, err := toDef(t)
@@ -109,6 +138,7 @@ func (s *Session) CallTool(ctx context.Context, name string, args, meta map[stri
 	}
 	res, err := s.cs.CallTool(ctx, params)
 	if err != nil {
+		s.noteErr(err)
 		return nil, fmt.Errorf("mcpclient: tools/call %s.%s: %w", s.server, name, err)
 	}
 	var texts []string
@@ -122,21 +152,30 @@ func (s *Session) CallTool(ctx context.Context, name string, args, meta map[stri
 
 type key struct{ runID, server string }
 
+// entry is one tracked (run, server) session; ready closes when connecting finished.
+type entry struct {
+	ready chan struct{}
+	s     *Session
+	err   error
+}
+
 // Manager opens and caches sessions per (run, server).
 type Manager struct {
 	transport TransportFunc
-	// OnListChanged, if set, is called (in its own goroutine) when a session receives
-	// notifications/tools/list_changed.
-	OnListChanged func(*Session)
+	onChanged atomic.Pointer[func(*Session)]
 
 	mu       sync.Mutex
-	sessions map[key]*Session
+	sessions map[key]*entry
 }
 
 // NewManager returns a Manager that connects through transport.
 func NewManager(transport TransportFunc) *Manager {
-	return &Manager{transport: transport, sessions: map[key]*Session{}}
+	return &Manager{transport: transport, sessions: map[key]*entry{}}
 }
+
+// SetOnListChanged sets the callback run (in its own goroutine) when any session receives
+// notifications/tools/list_changed. It is safe to call while sessions are open.
+func (m *Manager) SetOnListChanged(f func(*Session)) { m.onChanged.Store(&f) }
 
 // Open connects a new session that the Manager does not track; the caller closes it.
 func (m *Manager) Open(ctx context.Context, server string) (*Session, error) {
@@ -148,8 +187,8 @@ func (m *Manager) Open(ctx context.Context, server string) (*Session, error) {
 	client := mcp.NewClient(&mcp.Implementation{Name: "warden-firewall", Version: "m2"}, &mcp.ClientOptions{
 		ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) {
 			s.changed.Store(true)
-			if h := m.OnListChanged; h != nil {
-				go h(s)
+			if h := m.onChanged.Load(); h != nil && *h != nil {
+				go (*h)(s)
 			}
 		},
 	})
@@ -161,37 +200,74 @@ func (m *Manager) Open(ctx context.Context, server string) (*Session, error) {
 	return s, nil
 }
 
-// Get returns the run's session to server, connecting on first use.
+// Get returns the run's session to server, connecting on first use. Connecting happens
+// outside the Manager lock, so one stalled server never blocks other runs or servers.
 func (m *Manager) Get(ctx context.Context, runID, server string) (*Session, error) {
 	if runID == "" {
 		return nil, errors.New("mcpclient: empty run id")
 	}
 	k := key{runID, server}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if s, ok := m.sessions[k]; ok {
-		return s, nil
+	if e, ok := m.sessions[k]; ok {
+		m.mu.Unlock()
+		select {
+		case <-e.ready:
+			return e.s, e.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
+	e := &entry{ready: make(chan struct{})}
+	m.sessions[k] = e
+	m.mu.Unlock()
+
 	s, err := m.Open(ctx, server)
-	if err != nil {
-		return nil, err
+	m.mu.Lock()
+	if err == nil {
+		s.onDead = func(dead *Session) { m.evict(k, dead) }
+		if m.sessions[k] != e { // CloseRun ran while connecting
+			err = errors.New("mcpclient: run closed while connecting")
+			_ = s.Close()
+			s = nil
+		}
 	}
-	m.sessions[k] = s
-	return s, nil
+	e.s, e.err = s, err
+	if err != nil && m.sessions[k] == e {
+		delete(m.sessions, k)
+	}
+	m.mu.Unlock()
+	close(e.ready)
+	return s, err
+}
+
+// evict drops and closes a session whose transport failed, so the next Get reconnects.
+func (m *Manager) evict(k key, dead *Session) {
+	m.mu.Lock()
+	if e, ok := m.sessions[k]; ok && e.s == dead {
+		delete(m.sessions, k)
+	}
+	m.mu.Unlock()
+	_ = dead.Close()
 }
 
 // CloseRun closes every session the run opened.
 func (m *Manager) CloseRun(runID string) {
 	m.mu.Lock()
-	var closing []*Session
-	for k, s := range m.sessions {
+	var closing []*entry
+	for k, e := range m.sessions {
 		if k.runID == runID {
-			closing = append(closing, s)
+			closing = append(closing, e)
 			delete(m.sessions, k)
 		}
 	}
 	m.mu.Unlock()
-	for _, s := range closing {
-		_ = s.Close()
+	for _, e := range closing {
+		select {
+		case <-e.ready:
+			if e.s != nil {
+				_ = e.s.Close()
+			}
+		default: // still connecting: Get closes it when it finds itself evicted
+		}
 	}
 }

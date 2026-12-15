@@ -3,7 +3,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -109,6 +108,5 @@ func (a *ToolsAdmin) list(w http.ResponseWriter, r *http.Request) {
 	if defs == nil {
 		defs = []*registry.Definition{}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"tools": defs})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"tools": defs})
 }

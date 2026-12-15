@@ -18,4 +18,5 @@ tools:
     output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
     sinks:
       - {param: to, kind: recipient, requires_integrity: trusted}
+      - {param: subject, kind: data}
       - {param: body, kind: data}

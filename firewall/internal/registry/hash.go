@@ -2,13 +2,15 @@ package registry
 
 import (
 	"encoding/json"
+	"fmt"
 
 	"github.com/senaa07/warden/firewall/internal/canon"
 )
 
 // DefinitionHash is sha256(JCS({name, description, inputSchema, outputSchema})) (design 6.5).
-// An absent output schema hashes as null.
-func DefinitionHash(name, description string, inputSchema, outputSchema json.RawMessage) []byte {
+// An absent schema hashes as null. A definition that cannot be canonicalized is an error:
+// it must never be silently treated as matching (or not matching) a pin.
+func DefinitionHash(name, description string, inputSchema, outputSchema json.RawMessage) ([]byte, error) {
 	if len(outputSchema) == 0 {
 		outputSchema = json.RawMessage("null")
 	}
@@ -20,8 +22,7 @@ func DefinitionHash(name, description string, inputSchema, outputSchema json.Raw
 		"inputSchema": inputSchema, "outputSchema": outputSchema,
 	})
 	if err != nil {
-		// Unreachable for valid RawMessage input; an unhashable definition must never match a pin.
-		return nil
+		return nil, fmt.Errorf("registry: hash definition %q: %w", name, err)
 	}
-	return canon.SHA256(b)
+	return canon.SHA256(b), nil
 }

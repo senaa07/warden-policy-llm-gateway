@@ -4,4 +4,4 @@ default_risk: high
 tools:
   get_forecast:
     risk: low
-    output: {integrity: untrusted, confidentiality: public, readers: ["$user"]}
+    output: {integrity: untrusted, confidentiality: public, readers: ["public"]}

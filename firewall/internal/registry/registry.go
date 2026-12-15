@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -76,6 +78,7 @@ type Registry struct {
 	anns map[string]*ServerAnnotation
 	log  *slog.Logger
 
+	loaded      atomic.Bool
 	mu          sync.RWMutex
 	pins        map[string]*Definition // tool_name -> approved row
 	quarantined map[string]bool        // tool_name has a quarantined row
@@ -83,8 +86,40 @@ type Registry struct {
 
 // New builds a Registry. Call LoadPins before use.
 func New(db *store.DB, rdb *redis.Client, mgr *mcpclient.Manager, anns map[string]*ServerAnnotation, log *slog.Logger) *Registry {
-	return &Registry{db: db, rdb: rdb, mgr: mgr, anns: anns, log: log,
+	r := &Registry{db: db, rdb: rdb, mgr: mgr, anns: anns, log: log,
 		pins: map[string]*Definition{}, quarantined: map[string]bool{}}
+	if mgr != nil {
+		// A list_changed notification re-checks the whole server immediately (quarantine and
+		// rug_pull event happen even if no call follows).
+		mgr.SetOnListChanged(func(s *mcpclient.Session) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := r.CheckServer(ctx, s); err != nil {
+				r.log.Error("registry list_changed re-check", "server", s.Server(), "err", err)
+			}
+		})
+	}
+	return r
+}
+
+// Ready reports whether the pin cache has been loaded at least once (/readyz input).
+func (r *Registry) Ready() bool { return r.loaded.Load() }
+
+// Run loads the pin cache with retry until it succeeds, then follows Channel until ctx ends.
+func (r *Registry) Run(ctx context.Context) {
+	for delay := 500 * time.Millisecond; ; delay = min(delay*2, 10*time.Second) {
+		err := r.LoadPins(ctx)
+		if err == nil {
+			break
+		}
+		r.log.Warn("registry pin cache not loaded; all tools denied until it is", "err", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
+	r.Listen(ctx)
 }
 
 // Annotations returns the loaded annotations.
@@ -136,6 +171,7 @@ func (r *Registry) LoadPins(ctx context.Context) error {
 	r.mu.Lock()
 	r.pins, r.quarantined = pins, quar
 	r.mu.Unlock()
+	r.loaded.Store(true)
 	return nil
 }
 
@@ -204,6 +240,9 @@ func (r *Registry) Sync(ctx context.Context, server string) (SyncReport, error) 
 	if _, ok := r.anns[server]; !ok {
 		return SyncReport{}, fmt.Errorf("registry: server %q has no annotations", server)
 	}
+	if err := r.CheckAnnotations(ctx); err != nil {
+		return SyncReport{}, err
+	}
 	sess, err := r.mgr.Open(ctx, server)
 	if err != nil {
 		return SyncReport{}, err
@@ -221,38 +260,55 @@ func (r *Registry) Sync(ctx context.Context, server string) (SyncReport, error) 
 // recorded (observation, quarantine, rug_pull event) before returning. Fails closed.
 func (r *Registry) CheckLive(ctx context.Context, sess Lister, toolName string) error {
 	server := sess.Server()
-	defs, err := sess.ListTools(ctx)
+	defs, err := sess.ListTools(ctx) // always a real round-trip; the client errors on TTL caching
 	if err != nil {
 		return fmt.Errorf("registry: live tools/list: %w", err)
 	}
-	pin, approved := r.Pinned(toolName)
 	var live *mcpclient.ToolDef
 	for i := range defs {
 		if server+"."+defs[i].Name == toolName {
 			live = &defs[i]
 		}
 	}
+	var liveHash []byte
+	if live != nil {
+		if liveHash, err = DefinitionHash(live.Name, live.Description, live.InputSchema, live.OutputSchema); err != nil {
+			return err
+		}
+	}
+	matchesPin := func() bool {
+		pin, ok := r.Pinned(toolName)
+		return ok && liveHash != nil && bytes.Equal(liveHash, pin.Hash)
+	}
 	// Fast path: live definition equals the cached pin; nothing to write.
-	if approved && live != nil &&
-		bytes.Equal(DefinitionHash(live.Name, live.Description, live.InputSchema, live.OutputSchema), pin.Hash) {
+	if matchesPin() {
 		return nil
 	}
 	if _, err := r.reconcile(ctx, server, defs, false); err != nil {
 		return err
 	}
-	pin, approved = r.Pinned(toolName)
+	_, approved := r.Pinned(toolName)
 	r.mu.RLock()
 	wasQuarantined := r.quarantined[toolName]
 	r.mu.RUnlock()
 	switch {
-	case approved && live != nil &&
-		bytes.Equal(DefinitionHash(live.Name, live.Description, live.InputSchema, live.OutputSchema), pin.Hash):
+	case matchesPin():
 		return nil
 	case approved, wasQuarantined:
 		return ErrDefinitionChanged
 	default:
 		return ErrNotApproved
 	}
+}
+
+// CheckServer re-lists the session's server and reconciles every tool (list_changed handler).
+func (r *Registry) CheckServer(ctx context.Context, sess Lister) error {
+	defs, err := sess.ListTools(ctx)
+	if err != nil {
+		return fmt.Errorf("registry: live tools/list: %w", err)
+	}
+	_, err = r.reconcile(ctx, sess.Server(), defs, false)
+	return err
 }
 
 // Approve moves a pending_review definition to approved.

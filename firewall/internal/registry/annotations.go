@@ -1,9 +1,11 @@
 package registry
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -45,6 +47,60 @@ var (
 	sinkKinds  = map[string]bool{"recipient": true, "data": true, "url": true, "code": true, "amount": true, "path": true}
 )
 
+// Reader tokens: "$user" (the run's user), "public" (everyone), or a principal/group id.
+const (
+	readerUser   = "$user"
+	readerPublic = "public"
+)
+
+var principalID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:_.@-]*$`)
+
+func validateReaders(where string, readers []string) error {
+	if len(readers) == 0 {
+		return fmt.Errorf("annotations %s: readers must not be empty", where)
+	}
+	for _, r := range readers {
+		if r == readerUser || r == readerPublic {
+			continue
+		}
+		if !principalID.MatchString(r) {
+			return fmt.Errorf("annotations %s: bad readers token %q (want $user, public or a principal id)", where, r)
+		}
+	}
+	if len(readers) > 1 {
+		for _, r := range readers {
+			if r == readerPublic {
+				return fmt.Errorf("annotations %s: readers token public cannot be combined with others", where)
+			}
+		}
+	}
+	return nil
+}
+
+// CheckAnnotations verifies that every principal/group id used in readers exists. It fails
+// loudly rather than letting a misspelled id become a label nobody can read.
+func (r *Registry) CheckAnnotations(ctx context.Context) error {
+	seen := map[string]bool{}
+	for _, a := range r.anns {
+		for tool, t := range a.Tools {
+			for _, id := range t.Output.Readers {
+				if id == readerUser || id == readerPublic || seen[id] {
+					continue
+				}
+				var ok bool
+				if err := r.db.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM principals WHERE id=$1)`, id).Scan(&ok); err != nil {
+					return fmt.Errorf("annotations: check readers: %w", err)
+				}
+				if !ok {
+					return fmt.Errorf("annotations %s.%s: readers principal %q does not exist", a.Server, tool, id)
+				}
+				seen[id] = true
+			}
+		}
+	}
+	return nil
+}
+
 func (a *ServerAnnotation) validate() error {
 	if a.Server == "" || a.URL == "" {
 		return fmt.Errorf("annotations: server and url are required")
@@ -55,6 +111,9 @@ func (a *ServerAnnotation) validate() error {
 	for name, t := range a.Tools {
 		if !risks[t.Risk] || !integrity[t.Output.Integrity] || !confLevels[t.Output.Confidentiality] {
 			return fmt.Errorf("annotations %s.%s: bad risk/output label", a.Server, name)
+		}
+		if err := validateReaders(a.Server+"."+name, t.Output.Readers); err != nil {
+			return err
 		}
 		for _, s := range t.Sinks {
 			if s.Param == "" || !sinkKinds[s.Kind] || (s.RequiresIntegrity != "" && !integrity[s.RequiresIntegrity]) {

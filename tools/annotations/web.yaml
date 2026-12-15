@@ -4,6 +4,6 @@ default_risk: high
 tools:
   fetch:
     risk: high
-    output: {integrity: untrusted, confidentiality: public, readers: ["$user"]}
+    output: {integrity: untrusted, confidentiality: public, readers: ["public"]}
     sinks:
       - {param: url, kind: url, requires_integrity: trusted}
