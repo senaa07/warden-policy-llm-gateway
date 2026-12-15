@@ -8,8 +8,6 @@ from typing import Any
 import asyncpg
 from warden_common.errors import WardenError
 
-from warden_model_serving.tags import normalize_tag
-
 log = logging.getLogger(__name__)
 
 FetchRows = Callable[[], Awaitable[list[Mapping[str, Any]]]]
@@ -69,21 +67,6 @@ class Registry:
             if m.status in ("approved", "quarantined")
         ]
         self.ready = True
-
-    def resolve(self, tag: str) -> ServedModel:
-        if not self.ready:
-            raise WardenError("REGISTRY_UNAVAILABLE", "model registry not loaded", 503)
-        try:
-            tag = normalize_tag(tag)
-        except ValueError:
-            raise WardenError("MODEL_NOT_APPROVED", "model is not approved", 403) from None
-        matches = [m for m in self._models if m.model_tag == tag]
-        for m in matches:
-            if m.status == "approved":
-                return m
-        if matches:
-            raise WardenError("MODEL_QUARANTINED", f"model {tag} is quarantined", 403)
-        raise WardenError("MODEL_NOT_APPROVED", f"model {tag} is not approved", 403)
 
     def resolve_role(self, role: str) -> ServedModel:
         """Role-based routing: the lowest-id approved model whose roles contain `role`."""

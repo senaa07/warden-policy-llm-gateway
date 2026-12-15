@@ -212,6 +212,30 @@ async def test_metrics_after_chat_no_text(client: httpx.AsyncClient) -> None:
     assert "SECRET-X" not in r.text
 
 
+async def test_disconnected_client_skips_ollama_call(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def gone(self: Any) -> bool:
+        return True
+
+    monkeypatch.setattr("starlette.requests.Request.is_disconnected", gone)
+    with respx.mock:
+        route = respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json={"choices": []})
+        r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
+    assert not route.called
+    assert r.status_code == 499
+    m = await client.get("/metrics")
+    assert 'code="499",endpoint="chat"' in m.text
+
+
+async def test_ollama_rejection_does_not_echo_body(client: httpx.AsyncClient) -> None:
+    with respx.mock:
+        respx.post(f"{OLLAMA}/v1/chat/completions").respond(400, text="SECRET-UPSTREAM-BODY")
+        r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
+    assert r.status_code == 400
+    assert r.json() == {"code": "OLLAMA_REJECTED", "message": "ollama rejected the request (400)"}
+
+
 async def test_busy_http_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MODEL_SERVING_QUEUE_MAX", "0")
     reg = await make_registry("llama3.1:latest")

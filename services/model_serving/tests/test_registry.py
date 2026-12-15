@@ -49,18 +49,18 @@ def test_registry_id() -> None:
 
 
 async def test_resolve_states() -> None:
-    reg, _ = make([row("a:latest"), row("q:latest", "quarantined")])
+    reg, _ = make([row("a:latest"), role_row("q:latest", ["judge"], "quarantined")])
     with pytest.raises(WardenError) as e:
-        reg.resolve("a")
+        reg.resolve_role("embedder")
     assert (e.value.code, e.value.status) == ("REGISTRY_UNAVAILABLE", 503)
     await reg.reload()
     assert reg.ready
-    assert reg.resolve("a").model_tag == "a:latest"
+    assert reg.resolve_role("embedder").model_tag == "a:latest"
     with pytest.raises(WardenError) as e:
-        reg.resolve("nope")
+        reg.resolve_role("extractor")
     assert (e.value.code, e.value.status) == ("MODEL_NOT_APPROVED", 403)
     with pytest.raises(WardenError) as e:
-        reg.resolve("q")
+        reg.resolve_role("judge")
     assert (e.value.code, e.value.status) == ("MODEL_QUARANTINED", 403)
 
 
@@ -69,7 +69,7 @@ async def test_resolve_prefers_approved() -> None:
         [row("a:latest", "quarantined", "sha256:old"), row("a:latest", "approved", "sha256:new")]
     )
     await reg.reload()
-    assert reg.resolve("a").pinned_digest == "sha256:new"
+    assert reg.resolve_role("embedder").pinned_digest == "sha256:new"
 
 
 async def test_reload_failure_keeps_snapshot() -> None:
@@ -81,17 +81,17 @@ async def test_reload_failure_keeps_snapshot() -> None:
     with pytest.raises(RegistryUnavailable):
         await reg.reload()
     assert reg.ready
-    assert reg.resolve("a").model_tag == "a:latest"
+    assert reg.resolve_role("embedder").model_tag == "a:latest"
 
 
 async def test_quarantine_writes_and_flips_snapshot() -> None:
     reg, written = make([row("a:latest")])
     await reg.reload()
-    m = reg.resolve("a")
+    m = reg.resolve_role("embedder")
     await reg.quarantine(m, "sha256:evil")
     assert written == [(m, "sha256:evil")]
     with pytest.raises(WardenError) as e:
-        reg.resolve("a")
+        reg.resolve_role("embedder")
     assert e.value.code == "MODEL_QUARANTINED"
 
 

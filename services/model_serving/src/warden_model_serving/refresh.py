@@ -55,8 +55,12 @@ async def refresh_once(
     required_roles: set[str],
     metrics: Metrics | None = None,
 ) -> ReadyState:
-    await registry.reload()
-    errors = await registry.retry_pending()
+    errors: list[Exception] = []
+    try:
+        await registry.reload()
+    except RegistryUnavailable as e:  # still pin-check the current snapshot, then report it
+        errors.append(e)
+    errors += await registry.retry_pending()
     pulled = await ollama.tags()
     drifted = False
     for m in registry.approved():
@@ -71,7 +75,7 @@ async def refresh_once(
                 errors.append(e)
             drifted = True
     if errors:
-        raise RegistryUnavailable("quarantine could not be persisted")
+        raise RegistryUnavailable("registry unavailable or quarantine could not be persisted")
     if drifted:
         await registry.reload()
     ps = await ollama.ps()

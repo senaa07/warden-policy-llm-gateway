@@ -127,6 +127,7 @@ def create_app(
         return model, role, {**body, "model": model.model_tag}
 
     async def _serve(
+        request: Request,
         endpoint: str,
         body: dict[str, Any],
         call: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
@@ -142,6 +143,8 @@ def create_app(
             try:
                 async with limiter.slot(model) as queue_s:
                     metrics.queue_wait.labels(model.id).observe(queue_s)
+                    if await request.is_disconnected():  # gone while queued: skip the call
+                        raise WardenError("CLIENT_DISCONNECTED", "client disconnected", 499)
                     t_run = time.monotonic()
                     result = await call(upstream)
                     run_s = time.monotonic() - t_run
@@ -196,14 +199,16 @@ def create_app(
         return {"status": "ready", "loaded": sorted(state.loaded)}
 
     @app.post("/v1/chat/completions", dependencies=[Depends(require_token)])
-    async def chat(body: Annotated[dict[str, Any], Body()]) -> dict[str, Any]:
+    async def chat(request: Request, body: Annotated[dict[str, Any], Body()]) -> dict[str, Any]:
         if body.get("stream"):
             raise WardenError("STREAMING_NOT_SUPPORTED", "streaming is not supported in M0", 400)
-        return await _serve("chat", body, ollama.chat)
+        return await _serve(request, "chat", body, ollama.chat)
 
     @app.post("/v1/embeddings", dependencies=[Depends(require_token)])
-    async def embeddings(body: Annotated[dict[str, Any], Body()]) -> dict[str, Any]:
-        return await _serve("embeddings", body, ollama.embeddings)
+    async def embeddings(
+        request: Request, body: Annotated[dict[str, Any], Body()]
+    ) -> dict[str, Any]:
+        return await _serve(request, "embeddings", body, ollama.embeddings)
 
     return app
 

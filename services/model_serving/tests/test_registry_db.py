@@ -39,7 +39,7 @@ async def test_reload_and_quarantine(pool: asyncpg.Pool) -> None:
     try:
         reg = from_pool(pool)
         await reg.reload()
-        m = reg.resolve(tag)
+        m = next(x for x in reg.approved() if x.id == mid)
         assert m.id == mid
         await reg.quarantine(m, "sha256:def456")
         status = await pool.fetchval("SELECT status::text FROM served_models WHERE id = $1", mid)

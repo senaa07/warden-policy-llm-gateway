@@ -111,7 +111,7 @@ def test_register_benchmark_approve_list_quarantine(
     async def events(c: asyncpg.Connection) -> int:
         return int(
             await c.fetchval(
-                "SELECT count(*) FROM security_events WHERE kind='model_drift'"
+                "SELECT count(*) FROM security_events WHERE kind='model_quarantine'"
                 " AND severity='medium' AND details->>'model_id' = $1",
                 mid,
             )
@@ -176,3 +176,33 @@ def test_failed_suite_not_masked_by_later_passing_suite(
         )
         _bench(url, mid, "extractor", "extraction_v1", passed=True)  # fresh pass supersedes
         assert cli.main(["approve", tag, "--by", "sec"], db) == 0
+
+
+def test_approve_role_conflict_refused_then_replace(url: str, tag: str) -> None:
+    db = cli.PgDb(url)
+    other = f"cli-{uuid.uuid4().hex[:8]}:latest"
+    try:
+        with respx.mock() as m:
+            first = _ollama(m, tag, "1")
+            assert cli.main(["register", tag, "--roles", "extractor"], db) == 0
+            _pass(url, first, "extractor")
+            assert cli.main(["approve", tag, "--by", "sec"], db) == 0
+        with respx.mock() as m:
+            second = _ollama(m, other, "2")
+            assert cli.main(["register", other, "--roles", "extractor"], db) == 0
+            _pass(url, second, "extractor")
+            assert cli.main(["approve", other, "--by", "sec"], db) == 2  # tag holds extractor
+            assert _status(url, second)["status"] == "candidate"
+            assert cli.main(["approve", other, "--by", "sec", "--replace"], db) == 0
+        assert _status(url, second)["status"] == "approved"
+        old = _status(url, first)
+        assert old["status"] == "retired" and list(old["roles"]) == []
+    finally:
+
+        async def clean(c: asyncpg.Connection) -> None:
+            await c.execute(
+                "DELETE FROM model_benchmarks WHERE served_model_id LIKE $1", other + "%"
+            )
+            await c.execute("DELETE FROM served_models WHERE model_tag = $1", other)
+
+        run(url, clean)

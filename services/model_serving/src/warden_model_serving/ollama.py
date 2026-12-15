@@ -30,7 +30,9 @@ class OllamaClient:
         if r.status_code >= 500:
             raise WardenError("OLLAMA_ERROR", f"ollama returned {r.status_code}", 502)
         if r.status_code >= 400:
-            raise WardenError("OLLAMA_REJECTED", r.text[:500], r.status_code)
+            raise WardenError(
+                "OLLAMA_REJECTED", f"ollama rejected the request ({r.status_code})", r.status_code
+            )
         try:
             out: dict[str, Any] = r.json()
         except ValueError as e:

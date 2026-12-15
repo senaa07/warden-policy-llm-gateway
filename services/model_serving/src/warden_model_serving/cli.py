@@ -62,7 +62,10 @@ class Db(Protocol):
     def upsert_candidate(self, row: dict[str, Any]) -> str: ...
     def rows_for_tag(self, tag: str) -> list[dict[str, Any]]: ...
     def latest_suite_passes(self, model_id: str, role: str) -> dict[str, bool]: ...
-    def approve(self, model_id: str, tag: str, by: str, roles: list[str]) -> None: ...
+    def role_holders(self, tag: str, roles: list[str]) -> list[dict[str, Any]]: ...
+    def approve(
+        self, model_id: str, tag: str, by: str, roles: list[str], replace: bool = False
+    ) -> None: ...
     def quarantine(self, tag: str, reason: str) -> list[str]: ...
     def list_rows(self) -> list[dict[str, Any]]: ...
     def insert_benchmarks(
@@ -162,9 +165,35 @@ class PgDb:
     def latest_suite_passes(self, model_id: str, role: str) -> dict[str, bool]:
         return self._run(lambda c: _suite_passes(c, model_id, role))
 
-    def approve(self, model_id: str, tag: str, by: str, roles: list[str]) -> None:
+    def role_holders(self, tag: str, roles: list[str]) -> list[dict[str, Any]]:
+        """Approved rows of OTHER tags that already serve any of `roles`."""
+
+        async def fn(c: asyncpg.Connection) -> list[dict[str, Any]]:
+            rs = await c.fetch(
+                "SELECT id, roles FROM served_models WHERE status = 'approved'"
+                " AND model_tag <> $1 AND roles && $2::text[] ORDER BY id",
+                tag, roles,
+            )  # fmt: skip
+            return [dict(r) for r in rs]
+
+        return self._run(fn)
+
+    def approve(
+        self, model_id: str, tag: str, by: str, roles: list[str], replace: bool = False
+    ) -> None:
         async def fn(c: asyncpg.Connection) -> None:
             async with c.transaction():
+                if replace:
+                    # Same transaction: take the roles off the other approved rows; a row left
+                    # without roles is retired.
+                    await c.execute(
+                        "UPDATE served_models SET roles = ARRAY("
+                        " SELECT r FROM unnest(roles) r WHERE r <> ALL($2::text[])),"
+                        " status = CASE WHEN roles <@ $2::text[] THEN 'retired'::model_status"
+                        " ELSE status END"
+                        " WHERE status = 'approved' AND model_tag <> $1 AND roles && $2::text[]",
+                        tag, roles,
+                    )  # fmt: skip
                 await c.execute(
                     "UPDATE served_models SET status = 'retired'"
                     " WHERE model_tag = $1 AND status = 'approved' AND id <> $2",
@@ -193,7 +222,7 @@ class PgDb:
                     details = {"model_id": mid, "model_tag": tag, "reason": reason, "by": "cli"}
                     await c.execute(
                         "INSERT INTO security_events (kind, severity, details)"
-                        " VALUES ('model_drift', 'medium', $1::jsonb)",
+                        " VALUES ('model_quarantine', 'medium', $1::jsonb)",
                         json.dumps(details),
                     )
                 return ids
@@ -338,8 +367,9 @@ def cmd_approve(args: argparse.Namespace, ollama: str, db: Db) -> int:
     row = next((r for r in db.rows_for_tag(tag) if r["id"] == mid), None)
     if row is None:
         raise Refusal(f"{mid} is not registered (run `warden-models register {tag}`)")
-    # Approving a quarantined row (same digest) is intended re-approval: the benchmark gate
-    # below must pass fresh for every requested role.
+    # Approving a quarantined row (same digest) is intended re-approval. The weights are
+    # identical (same digest), so existing passing benchmark rows are accepted; the gate below
+    # still requires every suite of every requested role to have a passing latest row.
     roles = [x.strip() for x in args.roles.split(",")] if args.roles else list(row["roles"])
     extra = [x for x in roles if x not in row["roles"]]
     if extra:
@@ -353,7 +383,16 @@ def cmd_approve(args: argparse.Namespace, ollama: str, db: Db) -> int:
                 f"refused: embedder {mid} has embedding_dim {row['embedding_dim']},"
                 f" need {EMBEDDING_DIM}"
             )
-    db.approve(mid, tag, args.by, roles)
+    holders = db.role_holders(tag, roles)
+    if holders and not args.replace:
+        held = "; ".join(
+            f"{h['id']} ({','.join(sorted(set(h['roles']) & set(roles)))})" for h in holders
+        )
+        raise Refusal(
+            f"refused: role already approved on another model: {held}."
+            " Re-run with --replace to take the role over."
+        )
+    db.approve(mid, tag, args.by, roles, replace=args.replace)
     print(f"approved {mid} for {','.join(roles)} by {args.by}")
     return 0
 
@@ -468,6 +507,7 @@ def _parser() -> argparse.ArgumentParser:
     a.add_argument("tag")
     a.add_argument("--by", required=True)
     a.add_argument("--roles", default="")
+    a.add_argument("--replace", action="store_true", help="take roles over from other models")
     q = sub.add_parser("quarantine")
     q.add_argument("tag")
     q.add_argument("--reason", default="manual quarantine")

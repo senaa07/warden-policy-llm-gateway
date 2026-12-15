@@ -24,6 +24,7 @@ class FakeDb:
         self.bench = bench or {}
         self.writes: list[tuple[str, Any]] = []
         self.results: list[Any] = []
+        self.holders: list[dict[str, Any]] = []
 
     def upsert_candidate(self, row: dict[str, Any]) -> str:
         self.writes.append(("upsert", row))
@@ -35,8 +36,13 @@ class FakeDb:
     def latest_suite_passes(self, model_id: str, role: str) -> dict[str, bool]:
         return self.bench.get(role, {})
 
-    def approve(self, model_id: str, tag: str, by: str, roles: list[str]) -> None:
-        self.writes.append(("approve", (model_id, by, roles)))
+    def role_holders(self, tag: str, roles: list[str]) -> list[dict[str, Any]]:
+        return [h for h in self.holders if set(h["roles"]) & set(roles)]
+
+    def approve(
+        self, model_id: str, tag: str, by: str, roles: list[str], replace: bool = False
+    ) -> None:
+        self.writes.append(("approve", (model_id, by, roles) + ((replace,) if replace else ())))
 
     def quarantine(self, tag: str, reason: str) -> list[str]:
         self.writes.append(("quarantine", tag))
@@ -110,6 +116,26 @@ def test_approve_ok(respx_mock: respx.MockRouter) -> None:
     db = FakeDb(rows=[_row(768, ["embedder"])], bench=EMB_OK)
     assert cli.main(["approve", "nomic-embed-text", "--by", "sec"], db) == 0
     assert db.writes == [("approve", (MID, "sec", ["embedder"]))]
+
+
+def test_approve_refused_when_role_held_by_other_model(
+    respx_mock: respx.MockRouter, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _tags(respx_mock)
+    db = FakeDb(rows=[_row(768, ["embedder"])], bench=EMB_OK)
+    db.holders = [{"id": "other:latest@bbb", "roles": ["embedder"]}]
+    assert cli.main(["approve", "nomic-embed-text", "--by", "sec"], db) == 2
+    err = capsys.readouterr().err
+    assert "other:latest@bbb" in err and "--replace" in err
+    assert db.writes == []
+
+
+def test_approve_replace_passes_flag(respx_mock: respx.MockRouter) -> None:
+    _tags(respx_mock)
+    db = FakeDb(rows=[_row(768, ["embedder"])], bench=EMB_OK)
+    db.holders = [{"id": "other:latest@bbb", "roles": ["embedder"]}]
+    assert cli.main(["approve", "nomic-embed-text", "--by", "sec", "--replace"], db) == 0
+    assert db.writes == [("approve", (MID, "sec", ["embedder"], True))]
 
 
 class _Stream(httpx.SyncByteStream):
