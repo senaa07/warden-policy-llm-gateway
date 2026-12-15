@@ -23,8 +23,15 @@ const (
 	// TTL is how long a capability token lives.
 	TTL = 15 * time.Minute
 
-	// RevokedSet is the Redis set of revoked jtis.
+	// RevokedSet is the Redis set of revoked jtis. Members are never expired (a Redis set cannot
+	// expire members); tokens live 15 minutes, so a periodic cleanup of old jtis is a later,
+	// optional job.
 	RevokedSet = "warden:revoked_jti"
+
+	// RevokedAgents is the Redis set of agents hit by the kill switch. Verify denies every token
+	// of a member, so the kill switch does not depend on enumerating the agent's tokens. A future
+	// "unsuspend" operation must SREM the agent here.
+	RevokedAgents = "warden:revoked_agent"
 
 	callsTTL = 24 * time.Hour
 )
@@ -129,8 +136,13 @@ func newJTI() (string, error) {
 	return "cap_" + u.String(), nil
 }
 
-// Verify is S1: signature, expiry, run binding, revocation, then the per-run call budget. It
-// increments the run's call counter, so call it exactly once per tool call.
+// ErrRedis marks failures talking to Redis (revocation state), as opposed to Postgres.
+var ErrRedis = errors.New("capability: redis unavailable")
+
+// Verify is S1: signature, expiry, run binding, revocation (jti and agent), then the per-run
+// call budget. It increments the run's call counter, so call it exactly once per tool call.
+// Every attempt that passes revocation counts against max_tool_calls, including calls a later
+// stage (S2-S6) denies: the budget limits attempts, not successes (design 6.2).
 func (s *Service) Verify(ctx context.Context, token, runID string) (Claims, error) {
 	var c Claims
 	_, err := jwt.ParseWithClaims(token, &c,
@@ -148,11 +160,13 @@ func (s *Service) Verify(ctx context.Context, token, runID string) (Claims, erro
 	if c.ID == "" || c.MaxToolCalls <= 0 {
 		return Claims{}, &Error{Code: CodeInvalid, Err: errors.New("token lacks jti or call limit")}
 	}
-	revoked, err := s.Redis.SIsMember(ctx, RevokedSet, c.ID).Result()
-	if err != nil {
+	pipe0 := s.Redis.Pipeline()
+	jtiRevoked := pipe0.SIsMember(ctx, RevokedSet, c.ID)
+	agentRevoked := pipe0.SIsMember(ctx, RevokedAgents, c.AgentID)
+	if _, err := pipe0.Exec(ctx); err != nil {
 		return Claims{}, &Error{Code: CodeRevokedUnknown, Err: err}
 	}
-	if revoked {
+	if jtiRevoked.Val() || agentRevoked.Val() {
 		return Claims{}, &Error{Code: CodeRevoked}
 	}
 	key := "warden:run:" + runID + ":calls"
@@ -179,7 +193,15 @@ func (s *Service) Revoke(ctx context.Context, jtis []string) error {
 		members[i] = j
 	}
 	if err := s.Redis.SAdd(ctx, RevokedSet, members...).Err(); err != nil {
-		return fmt.Errorf("capability: revoke in redis: %w", err)
+		return fmt.Errorf("%w: revoke jtis: %w", ErrRedis, err)
+	}
+	return nil
+}
+
+// RevokeAgentKey adds the agent to the revoked-agent set (kill switch, S1 checks it).
+func (s *Service) RevokeAgentKey(ctx context.Context, agentID string) error {
+	if err := s.Redis.SAdd(ctx, RevokedAgents, agentID).Err(); err != nil {
+		return fmt.Errorf("%w: revoke agent: %w", ErrRedis, err)
 	}
 	return nil
 }

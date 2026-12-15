@@ -3,10 +3,7 @@ package config
 
 import (
 	"errors"
-	"fmt"
 	"os"
-
-	"github.com/senaa07/warden/firewall/internal/capability"
 )
 
 // Config is the firewall's runtime configuration.
@@ -55,8 +52,8 @@ func Load() (Config, error) {
 	if c.ValueKey == "" {
 		errs = append(errs, errors.New("WARDEN_VALUE_KEY is required"))
 	}
-	if _, err := capability.ParseKey(c.CapabilityKey); err != nil {
-		errs = append(errs, fmt.Errorf("WARDEN_CAPABILITY_SIGNING_KEY: %w", err))
+	if c.CapabilityKey == "" {
+		errs = append(errs, errors.New("WARDEN_CAPABILITY_SIGNING_KEY is required"))
 	}
 	if c.DatabaseURL == "" {
 		errs = append(errs, errors.New("WARDEN_DATABASE_URL is required"))

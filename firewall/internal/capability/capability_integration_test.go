@@ -4,9 +4,12 @@ package capability
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/senaa07/warden/firewall/internal/testenv"
@@ -32,6 +35,7 @@ func mint(t *testing.T, s *Service, run string, maxCalls int) (string, Claims) {
 	t.Cleanup(func() {
 		s.Redis.Del(context.Background(), "warden:run:"+run+":calls")
 		s.Redis.SRem(context.Background(), RevokedSet, c.ID)
+		s.Redis.SRem(context.Background(), RevokedAgents, "agent:x")
 	})
 	return tok, c
 }
@@ -97,4 +101,44 @@ func TestVerifyRedisDown(t *testing.T) {
 	t.Cleanup(func() { _ = s.Redis.Close() })
 	_, err := s.Verify(context.Background(), tok, "run_capDown")
 	wantCode(t, err, CodeRevokedUnknown)
+}
+
+func TestVerifyRejectsForgedAlgorithmsAndKeys(t *testing.T) {
+	s := newService(t)
+	ctx := context.Background()
+	claims := Claims{RunID: "run_forge", AgentID: "agent:x", UserID: "user:x", MaxToolCalls: 5,
+		RegisteredClaims: jwt.RegisteredClaims{ID: "cap_forged", ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute))}}
+	pub := s.Key.Public().(ed25519.PublicKey)
+	_, other, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	none, err := jwt.NewWithClaims(jwt.SigningMethodNone, claims).SignedString(jwt.UnsafeAllowNoneSignatureType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(pub))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongKey, err := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims).SignedString(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tok := range map[string]string{"alg none": none, "hs256 with public key": hs, "other ed25519 key": wrongKey} {
+		if _, err := s.Verify(ctx, tok, "run_forge"); CodeOf(err) != CodeInvalid {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestVerifyAgentKillSwitchKey(t *testing.T) {
+	s := newService(t)
+	ctx := context.Background()
+	tok, _ := mint(t, s, "run_capAgent", 5)
+	if err := s.RevokeAgentKey(ctx, "agent:x"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.Verify(ctx, tok, "run_capAgent")
+	wantCode(t, err, CodeRevoked)
 }

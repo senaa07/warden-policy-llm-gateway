@@ -24,10 +24,8 @@ func TestLoad(t *testing.T) {
 	if c.ListenAddr != ":8080" || c.MetricsAddr != ":9090" {
 		t.Fatalf("defaults wrong: %+v", c)
 	}
-	for _, bad := range []string{"", "not base64!", "c2hvcnQ="} {
-		t.Setenv("WARDEN_CAPABILITY_SIGNING_KEY", bad)
-		if _, err := Load(); err == nil {
-			t.Fatalf("want error for capability key %q", bad)
-		}
+	t.Setenv("WARDEN_CAPABILITY_SIGNING_KEY", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("want error for missing WARDEN_CAPABILITY_SIGNING_KEY")
 	}
 }

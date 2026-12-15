@@ -85,6 +85,10 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	capKey, err := capability.ParseKey(cfg.CapabilityKey)
+	if err != nil {
+		return fmt.Errorf("WARDEN_CAPABILITY_SIGNING_KEY: %w", err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
@@ -144,10 +148,6 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	valuesAPI := &api.Values{Store: valueStore, Log: log}
-	capKey, err := capability.ParseKey(cfg.CapabilityKey)
-	if err != nil {
-		return err
-	}
 	runsAPI := &api.RunsAPI{
 		Admin: toolsAdmin, Log: log,
 		Runs: &capability.Runs{Service: &capability.Service{Key: capKey, Redis: rdb}, DB: sdb, Values: valueStore, Sessions: mcpMgr},

@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/senaa07/warden/firewall/internal/auth"
@@ -53,21 +55,28 @@ func newRunsEnv(t *testing.T) *runsEnv {
 	}{
 		{`INSERT INTO policy_bundles (id, name, version, status, rego_uri, data_json, sha256, created_by) VALUES ($1,$2,'1','draft','x',$3,$4,'sec')`, []any{"bundle:" + run, run, data, sha}},
 		{`UPDATE runs SET policy_bundle_sha=$2 WHERE id=$1`, []any{run, sha}},
+		{`UPDATE agents SET policy_bundle_id=$2 WHERE id=$1`, []any{agent, "bundle:" + run}},
 	} {
 		if _, err := db.Pool.Exec(ctx, q.sql, q.args...); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Cleanup(func() {
-		for _, q := range []string{
-			`DELETE FROM security_events WHERE details->>'agent_id'='` + agent + `'`,
-			`DELETE FROM capability_tokens WHERE run_id='` + run + `'`,
-			`DELETE FROM policy_bundles WHERE id='bundle:` + run + `'`,
+		for _, q := range []struct {
+			sql string
+			arg string
+		}{
+			{`DELETE FROM security_events WHERE details->>'agent_id'=$1`, agent},
+			{`DELETE FROM capability_tokens WHERE run_id=$1`, run},
+			{`UPDATE agents SET policy_bundle_id='bundle:none' WHERE id=$1`, agent},
+			{`DELETE FROM policy_bundles WHERE id='bundle:'||$1::text`, run},
 		} {
-			if _, err := db.Pool.Exec(context.Background(), q); err != nil {
+			if _, err := db.Pool.Exec(context.Background(), q.sql, q.arg); err != nil {
 				t.Errorf("cleanup: %v", err)
 			}
 		}
+		rdb.SRem(context.Background(), capability.RevokedAgents, agent)
+		rdb.Del(context.Background(), "warden:run:"+run+":calls")
 	})
 	vs, err := values.New(db, testenv.S3Bucket(t, "warden-values"), "AfoYs3g1gdlE9xbodCKGLEmPZtly18xlSFkEhtnyD4M=")
 	if err != nil {
@@ -275,5 +284,58 @@ func TestRunEnd(t *testing.T) {
 	}
 	if !slices.Contains(e.closed.runs, e.run) {
 		t.Fatal("MCP sessions not closed")
+	}
+}
+
+func TestRunStartBundleChanged(t *testing.T) {
+	e := newRunsEnv(t)
+	ctx := context.Background()
+	// Point the agent at a different (newly activated) bundle: the run's pinned sha no longer matches.
+	if _, err := e.db.Pool.Exec(ctx, `UPDATE agents SET policy_bundle_id='bundle:none' WHERE id=$1`, e.agent); err != nil {
+		t.Fatal(err)
+	}
+	rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "q"})
+	if rec.Code != 409 || errCode(rec) != "BUNDLE_CHANGED" {
+		t.Fatalf("start: %d %s", rec.Code, rec.Body)
+	}
+	if n := e.tokenRows(t, ""); n != 0 {
+		t.Fatalf("%d token rows", n)
+	}
+}
+
+// Start and the kill switch racing never leave a token that is live in the database or passes S1
+// once the revoke call has returned.
+func TestStartRevokeRace(t *testing.T) {
+	for i := 0; i < 8; i++ {
+		e := newRunsEnv(t)
+		ctx := context.Background()
+		var started capability.StartResult
+		var startErr, revokeErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			started, startErr = e.rt.Start(ctx, e.run, e.agent, e.user, "q")
+		}()
+		go func() {
+			defer wg.Done()
+			_, revokeErr = e.rt.RevokeAgent(ctx, e.agent, "sec")
+		}()
+		wg.Wait()
+		if revokeErr != nil {
+			t.Fatalf("revoke: %v", revokeErr)
+		}
+		if startErr != nil {
+			if !errors.Is(startErr, capability.ErrAgentSuspended) {
+				t.Fatalf("start: %v", startErr)
+			}
+			continue
+		}
+		if _, err := e.rt.Verify(ctx, started.Capability, e.run); capability.CodeOf(err) != capability.CodeRevoked {
+			t.Fatalf("iteration %d: token passes S1 after revoke: %v", i, err)
+		}
+		if n := e.tokenRows(t, "AND revoked_at IS NULL"); n != 0 {
+			t.Fatalf("iteration %d: %d live token rows after revoke", i, n)
+		}
 	}
 }

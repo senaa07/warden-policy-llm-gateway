@@ -51,7 +51,7 @@ func (a *RunsAPI) requireAPI(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // fail maps a lifecycle error to an HTTP response. Unknown errors are 503 AUDIT_UNAVAILABLE
-// (every unexpected failure here is a Postgres or Redis one) and never reveal internals.
+// (every other failure here is a Postgres one) and never reveal internals.
 func (a *RunsAPI) fail(w http.ResponseWriter, op string, err error) {
 	switch {
 	case errors.Is(err, capability.ErrRunNotFound):
@@ -66,6 +66,11 @@ func (a *RunsAPI) fail(w http.ResponseWriter, op string, err error) {
 		httpx.WriteError(w, http.StatusConflict, "RUN_NOT_RUNNING", "run is not running")
 	case errors.Is(err, capability.ErrAlreadyStarted):
 		httpx.WriteError(w, http.StatusConflict, "RUN_ALREADY_STARTED", "run already started")
+	case errors.Is(err, capability.ErrBundleChanged):
+		httpx.WriteError(w, http.StatusConflict, "BUNDLE_CHANGED", "the agent's active policy bundle changed since this run was created; create a new run")
+	case errors.Is(err, capability.ErrRedis):
+		a.logger().Error("run lifecycle redis failure", "op", op, "err", err)
+		httpx.WriteError(w, http.StatusServiceUnavailable, "STATE_UNAVAILABLE", "revocation state unavailable; retry")
 	case errors.Is(err, capability.ErrNoPolicy):
 		a.logger().Error("run start: bundle unusable", "err", err)
 		httpx.WriteError(w, http.StatusConflict, "NO_POLICY_BUNDLE", "run's policy bundle defines no tools or limits")
