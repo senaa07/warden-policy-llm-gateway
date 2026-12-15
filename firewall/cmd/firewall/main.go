@@ -24,6 +24,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/config"
 	"github.com/senaa07/warden/firewall/internal/health"
 	"github.com/senaa07/warden/firewall/internal/httpx"
+	"github.com/senaa07/warden/firewall/internal/telemetry"
 	"github.com/senaa07/warden/firewall/internal/version"
 )
 
@@ -79,6 +80,18 @@ func run(log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
+	shutdownTelemetry, err := telemetry.Setup(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("telemetry: %w", err)
+	}
+	defer func() {
+		flushCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := shutdownTelemetry(flushCtx); err != nil {
+			log.Warn("telemetry shutdown", "err", err)
+		}
+	}()
+
 	// pgxpool and go-redis connect lazily, so startup does not depend on them
 	// being up; /readyz reports their state.
 	db, err := pgxpool.New(ctx, cfg.DatabaseURL)
@@ -103,7 +116,7 @@ func run(log *slog.Logger) error {
 	verifier := auth.Verifier{Secret: []byte(cfg.ServiceSecret), Audience: serviceName}
 	api := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           routes(health.NewChecker(db, rdb), verifier),
+		Handler:           telemetry.Middleware(routes(health.NewChecker(db, rdb), verifier)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	metrics := &http.Server{

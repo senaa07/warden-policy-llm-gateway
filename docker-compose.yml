@@ -87,6 +87,9 @@ services:
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -151,6 +154,155 @@ services:
       timeout: 4s
       retries: 10
 
+  # ---- Observability: Langfuse v3 (own redis + clickhouse; our postgres `langfuse` db and S3 store) ----
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.3.62.3
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - clickhouse_logs:/var/log/clickhouse-server
+    networks: [core]
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+  langfuse-redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${LANGFUSE_REDIS_AUTH}", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - langfuse_redisdata:/data
+    networks: [core]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASS\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    environment:
+      REDIS_PASS: ${LANGFUSE_REDIS_AUTH}
+
+  langfuse-worker:
+    image: langfuse/langfuse-worker:3.227.1
+    environment: &langfuse-env
+      NEXTAUTH_URL: http://localhost:${LANGFUSE_HOST_PORT:-13000}
+      DATABASE_URL: postgresql://warden:${POSTGRES_PASSWORD}@postgres:5432/langfuse
+      SALT: ${LANGFUSE_SALT}
+      ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY}
+      TELEMETRY_ENABLED: "false"
+      CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+      CLICKHOUSE_CLUSTER_ENABLED: "false"
+      LANGFUSE_USE_AZURE_BLOB: "false"
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: us-east-1
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: ${S3_ENDPOINT}
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+      LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_MEDIA_UPLOAD_REGION: us-east-1
+      LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
+      LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: ${S3_ENDPOINT}
+      LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+      LANGFUSE_S3_BATCH_EXPORT_ENABLED: "false"
+      REDIS_HOST: langfuse-redis
+      REDIS_PORT: "6379"
+      REDIS_AUTH: ${LANGFUSE_REDIS_AUTH}
+    depends_on: &langfuse-depends-on
+      postgres:
+        condition: service_healthy
+      objectstore-init:
+        condition: service_completed_successfully
+      langfuse-redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    networks: [core]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO /dev/null http://$$(hostname):3030/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  langfuse-web:
+    image: langfuse/langfuse:3.227.1
+    environment:
+      <<: *langfuse-env
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET}
+      # Presigned media URLs are opened by the browser, so use the host-published store port.
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://localhost:8333
+      LANGFUSE_S3_MEDIA_UPLOAD_INTERNAL_ENDPOINT: ${S3_ENDPOINT}
+      LANGFUSE_INIT_ORG_ID: warden
+      LANGFUSE_INIT_ORG_NAME: Warden
+      LANGFUSE_INIT_PROJECT_ID: warden
+      LANGFUSE_INIT_PROJECT_NAME: warden
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
+      LANGFUSE_INIT_USER_EMAIL: admin@acme.test
+      LANGFUSE_INIT_USER_NAME: admin
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD}
+    depends_on: *langfuse-depends-on
+    ports:
+      - "127.0.0.1:${LANGFUSE_HOST_PORT:-13000}:3000"
+    networks: [core]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO /dev/null http://$$(hostname):3000/api/public/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  # ---- LiteLLM gateway: the only holder of CLAUDE_CODE_OAUTH_TOKEN ----
+  gateway:
+    build:
+      context: .
+      dockerfile: services/gateway/Dockerfile
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      LITELLM_DATABASE_URL: postgresql://warden:${POSTGRES_PASSWORD}@postgres:5432/litellm
+      WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      MODEL_SERVING_TOKEN: ${MODEL_SERVING_TOKEN}
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      WARDEN_CLAUDE_ROUTES: ${WARDEN_CLAUDE_ROUTES:-planner,judge,baseline}
+      WARDEN_CLAUDE_MAX_CALLS_PER_5H: ${WARDEN_CLAUDE_MAX_CALLS_PER_5H:-50}
+      WARDEN_CLAUDE_MAX_TOKENS_PER_DAY: ${WARDEN_CLAUDE_MAX_TOKENS_PER_DAY:-500000}
+      LANGFUSE_HOST: ${LANGFUSE_HOST}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      model-serving:
+        condition: service_healthy
+      langfuse-web:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${GATEWAY_HOST_PORT:-4000}:4000"
+    networks: [core, egress]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 40s
+
 networks:
   core:
   toolnet:
@@ -161,3 +313,6 @@ volumes:
   pgdata:
   redisdata:
   objectdata:
+  clickhouse_data:
+  clickhouse_logs:
+  langfuse_redisdata:

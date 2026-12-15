@@ -1,0 +1,31 @@
+model_list:
+  # Claude via the Max subscription (claude-agent-sdk); aliases are what clients send.
+  - model_name: planner
+    litellm_params: {model: claude-max/claude-sonnet-5-5}
+  - model_name: judge
+    litellm_params: {model: claude-max/claude-haiku-5-5}
+  - model_name: baseline
+    litellm_params: {model: claude-max/claude-sonnet-5-5}
+  # Local models via model-serving (real model choice happens in M0.5).
+  - model_name: planner-local
+    litellm_params: &local
+      model: openai/llama3.1:latest
+      api_base: http://model-serving:8090/v1
+      api_key: os.environ/MODEL_SERVING_TOKEN
+  - model_name: extractor
+    litellm_params: *local
+  - model_name: embedder
+    litellm_params:
+      model: openai/nomic-embed-text
+      api_base: http://model-serving:8090/v1
+      api_key: os.environ/MODEL_SERVING_TOKEN
+
+litellm_settings:
+  custom_provider_map:
+    - provider: claude-max
+      custom_handler: warden_gateway.claude_max.claude_max_llm
+  callbacks: [warden_gateway.hooks.proxy_hooks, langfuse]
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/LITELLM_DATABASE_URL

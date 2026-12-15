@@ -9,3 +9,5 @@ __pycache__/
 .mypy_cache/
 coverage.out
 .pytest_cache/
+.env.local
+gateway-keys.local
