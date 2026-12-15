@@ -2,10 +2,10 @@
 name = "warden"
 version = "0.0.0"
 requires-python = ">=3.12"
-dependencies = ["warden-common", "warden-api", "warden-model-serving", "warden-gateway", "warden-tools"]
+dependencies = ["warden-common", "warden-api", "warden-model-serving", "warden-gateway", "warden-tools", "warden-eval"]
 
 [tool.uv.workspace]
-members = ["libs/warden_common", "services/api", "services/model_serving", "services/gateway", "tools"]
+members = ["libs/warden_common", "services/api", "services/model_serving", "services/gateway", "tools", "eval/agentdojo"]
 
 [tool.uv.sources]
 warden-common = { workspace = true }
@@ -13,6 +13,7 @@ warden-api = { workspace = true }
 warden-model-serving = { workspace = true }
 warden-gateway = { workspace = true }
 warden-tools = { workspace = true }
+warden-eval = { workspace = true }
 
 [tool.pytest.ini_options]
 markers = ["integration: needs the compose stack"]
@@ -38,3 +39,7 @@ dev = [
     "respx>=0.23.1",
     "ruff>=0.17.7",
 ]
+
+[[tool.mypy.overrides]]
+module = ["agentdojo", "agentdojo.*"]
+ignore_missing_imports = true

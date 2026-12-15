@@ -6,7 +6,7 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 	$(if $(wildcard .env.local),--env-file .env.local)
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: demo-a1 apply-keys test lint fmt env check-runtime up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test:
 	uv run pytest -m "not integration"
@@ -18,6 +18,7 @@ lint:
 	# one run per package: each tests/conftest.py would otherwise be a duplicate module "conftest"
 	uv run mypy libs
 	uv run mypy tools
+	uv run mypy eval/agentdojo
 	for d in services/*/; do uv run mypy $$d || exit 1; done
 	cd firewall && go vet ./... && $(GOLANGCI_LINT) run
 
@@ -77,3 +78,6 @@ demo-a1:
 	uv run python scripts/demo_a1.py
 	@echo "--- mock-backend outbox ---"
 	@$(COMPOSE) exec -T mock-backend $(BACKEND_REQ) outbox GET
+
+eval-c0:
+	uv run warden-eval agentdojo --config C0 $(ARGS)
