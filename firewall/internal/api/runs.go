@@ -1,0 +1,135 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+
+	"github.com/senaa07/warden/firewall/internal/auth"
+	"github.com/senaa07/warden/firewall/internal/capability"
+	"github.com/senaa07/warden/firewall/internal/httpx"
+)
+
+const maxStartBody = 64 << 10 // the query must stay under values.InlineMax
+
+// RunsAPI serves run start/end and the kill switch.
+type RunsAPI struct {
+	Admin *ToolsAdmin // reused for the admin-role check
+	Runs  *capability.Runs
+	Log   *slog.Logger
+}
+
+// Register mounts the routes on mux, wrapped by auth (service-token middleware).
+func (a *RunsAPI) Register(mux *http.ServeMux, auth func(http.Handler) http.Handler) {
+	mux.Handle("POST /v1/runs/{run_id}/start", auth(http.HandlerFunc(a.start)))
+	mux.Handle("POST /v1/runs/{run_id}/end", auth(http.HandlerFunc(a.end)))
+	mux.Handle("POST /admin/agents/{id}/revoke", auth(http.HandlerFunc(a.revoke)))
+}
+
+func (a *RunsAPI) logger() *slog.Logger {
+	if a.Log != nil {
+		return a.Log
+	}
+	return slog.Default()
+}
+
+type startRequest struct {
+	AgentID string `json:"agent_id"`
+	UserID  string `json:"user_id"`
+	Query   string `json:"query"`
+}
+
+func (a *RunsAPI) requireAPI(w http.ResponseWriter, r *http.Request) bool {
+	if caller := auth.Caller(r.Context()); caller != "api" {
+		a.logger().Warn("run route denied", "caller", caller, "path", r.URL.Path)
+		httpx.WriteError(w, http.StatusForbidden, "FORBIDDEN", "only the api service may start or end runs")
+		return false
+	}
+	return true
+}
+
+// fail maps a lifecycle error to an HTTP response. Unknown errors are 503 AUDIT_UNAVAILABLE
+// (every unexpected failure here is a Postgres or Redis one) and never reveal internals.
+func (a *RunsAPI) fail(w http.ResponseWriter, op string, err error) {
+	switch {
+	case errors.Is(err, capability.ErrRunNotFound):
+		httpx.WriteError(w, http.StatusNotFound, "RUN_NOT_FOUND", "run not found")
+	case errors.Is(err, capability.ErrAgentNotFound):
+		httpx.WriteError(w, http.StatusNotFound, "AGENT_NOT_FOUND", "agent not found")
+	case errors.Is(err, capability.ErrRunMismatch):
+		httpx.WriteError(w, http.StatusConflict, "RUN_MISMATCH", "run does not belong to this agent and user")
+	case errors.Is(err, capability.ErrAgentSuspended):
+		httpx.WriteError(w, http.StatusForbidden, "AGENT_SUSPENDED", "agent is suspended")
+	case errors.Is(err, capability.ErrRunNotRunning):
+		httpx.WriteError(w, http.StatusConflict, "RUN_NOT_RUNNING", "run is not running")
+	case errors.Is(err, capability.ErrAlreadyStarted):
+		httpx.WriteError(w, http.StatusConflict, "RUN_ALREADY_STARTED", "run already started")
+	case errors.Is(err, capability.ErrNoPolicy):
+		a.logger().Error("run start: bundle unusable", "err", err)
+		httpx.WriteError(w, http.StatusConflict, "NO_POLICY_BUNDLE", "run's policy bundle defines no tools or limits")
+	case errors.Is(err, capability.ErrInvalidArgument):
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "agent_id, user_id and query are required")
+	default:
+		a.logger().Error("run lifecycle failure", "op", op, "err", err)
+		httpx.WriteError(w, http.StatusServiceUnavailable, "AUDIT_UNAVAILABLE", "state store unavailable")
+	}
+}
+
+func (a *RunsAPI) start(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAPI(w, r) {
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxStartBody))
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "request body too large")
+			return
+		}
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "request body unreadable")
+		return
+	}
+	var req startRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "body must be {agent_id, user_id, query}")
+		return
+	}
+	res, err := a.Runs.Start(r.Context(), r.PathValue("run_id"), req.AgentID, req.UserID, req.Query)
+	if err != nil {
+		a.fail(w, "start", err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, res)
+}
+
+func (a *RunsAPI) end(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAPI(w, r) {
+		return
+	}
+	if err := a.Runs.End(r.Context(), r.PathValue("run_id")); err != nil {
+		a.fail(w, "end", err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ended"})
+}
+
+func (a *RunsAPI) revoke(w http.ResponseWriter, r *http.Request) {
+	if caller := auth.Caller(r.Context()); caller != "cli" && caller != "api" {
+		a.logger().Warn("kill switch denied", "caller", caller)
+		httpx.WriteError(w, http.StatusForbidden, "FORBIDDEN", "only the cli or api service may use the kill switch")
+		return
+	}
+	principal := a.Admin.requireAdmin(w, r)
+	if principal == "" {
+		return
+	}
+	res, err := a.Runs.RevokeAgent(r.Context(), r.PathValue("id"), principal)
+	if err != nil {
+		a.fail(w, "revoke", err)
+		return
+	}
+	a.logger().Warn("kill switch activated", "agent_id", r.PathValue("id"), "principal", principal, "revoked_jtis", res.RevokedJTIs)
+	httpx.WriteJSON(w, http.StatusOK, res)
+}

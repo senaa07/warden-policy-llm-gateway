@@ -1,0 +1,185 @@
+// Package capability mints and verifies per-run capability tokens (spec 7.4, FR-02) and
+// implements run end and the kill switch (spec 12.3).
+//
+// Revocation lives in the Redis set warden:revoked_jti and is checked on every call with no
+// cache: a Redis failure denies (CAPABILITY_REVOKED_UNKNOWN), it never allows.
+package capability
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strconv"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
+)
+
+const (
+	// TTL is how long a capability token lives.
+	TTL = 15 * time.Minute
+
+	// RevokedSet is the Redis set of revoked jtis.
+	RevokedSet = "warden:revoked_jti"
+
+	callsTTL = 24 * time.Hour
+)
+
+// Error codes returned by Verify.
+const (
+	CodeInvalid        = "CAPABILITY_INVALID"
+	CodeRevoked        = "CAPABILITY_REVOKED"
+	CodeRevokedUnknown = "CAPABILITY_REVOKED_UNKNOWN"
+	CodeBudgetExceeded = "BUDGET_EXCEEDED"
+)
+
+// Error is a Verify failure carrying a policy decision reason code.
+type Error struct {
+	Code string
+	Err  error
+}
+
+func (e *Error) Error() string {
+	if e.Err == nil {
+		return e.Code
+	}
+	return e.Code + ": " + e.Err.Error()
+}
+
+func (e *Error) Unwrap() error { return e.Err }
+
+// CodeOf returns the Error code in err's chain, or "".
+func CodeOf(err error) string {
+	var ce *Error
+	if errors.As(err, &ce) {
+		return ce.Code
+	}
+	return ""
+}
+
+// Claims are the capability token claims (spec 7.4). exp, jti come from RegisteredClaims.
+type Claims struct {
+	RunID        string         `json:"run_id"`
+	AgentID      string         `json:"agent_id"`
+	UserID       string         `json:"user_id"`
+	Tools        []string       `json:"tools"`
+	Constraints  map[string]any `json:"constraints"`
+	MaxToolCalls int            `json:"max_tool_calls"`
+	MaxCostUSD   float64        `json:"max_cost_usd"`
+	BundleSHA    string         `json:"bundle_sha"`
+	jwt.RegisteredClaims
+}
+
+// ParseKey decodes WARDEN_CAPABILITY_SIGNING_KEY: base64 of a raw 32-byte Ed25519 seed.
+func ParseKey(b64 string) (ed25519.PrivateKey, error) {
+	seed, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return nil, fmt.Errorf("capability signing key: not base64: %w", err)
+	}
+	if len(seed) != ed25519.SeedSize {
+		return nil, fmt.Errorf("capability signing key: want %d-byte Ed25519 seed, got %d bytes", ed25519.SeedSize, len(seed))
+	}
+	return ed25519.NewKeyFromSeed(seed), nil
+}
+
+// Service signs and verifies capability tokens against Redis revocation state.
+type Service struct {
+	Key   ed25519.PrivateKey
+	Redis *redis.Client
+	// Now is the clock; nil means time.Now.
+	Now func() time.Time
+}
+
+func (s *Service) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+// Mint signs claims with a fresh jti and the standard 15 minute expiry, and returns the token.
+func (s *Service) Mint(c Claims) (string, Claims, error) {
+	jti, err := newJTI()
+	if err != nil {
+		return "", Claims{}, err
+	}
+	now := s.now()
+	c.RegisteredClaims = jwt.RegisteredClaims{
+		ID:        jti,
+		IssuedAt:  jwt.NewNumericDate(now),
+		ExpiresAt: jwt.NewNumericDate(now.Add(TTL)),
+	}
+	tok, err := jwt.NewWithClaims(jwt.SigningMethodEdDSA, c).SignedString(s.Key)
+	if err != nil {
+		return "", Claims{}, fmt.Errorf("capability: sign: %w", err)
+	}
+	return tok, c, nil
+}
+
+func newJTI() (string, error) {
+	// uuid.NewRandom reads crypto/rand; failing closed beats a predictable jti.
+	u, err := uuid.NewRandom()
+	if err != nil {
+		return "", fmt.Errorf("capability: jti: %w", err)
+	}
+	return "cap_" + u.String(), nil
+}
+
+// Verify is S1: signature, expiry, run binding, revocation, then the per-run call budget. It
+// increments the run's call counter, so call it exactly once per tool call.
+func (s *Service) Verify(ctx context.Context, token, runID string) (Claims, error) {
+	var c Claims
+	_, err := jwt.ParseWithClaims(token, &c,
+		func(*jwt.Token) (any, error) { return s.Key.Public(), nil },
+		jwt.WithValidMethods([]string{"EdDSA"}),
+		jwt.WithExpirationRequired(),
+		jwt.WithTimeFunc(s.now),
+	)
+	if err != nil {
+		return Claims{}, &Error{Code: CodeInvalid, Err: err}
+	}
+	if c.RunID == "" || c.RunID != runID {
+		return Claims{}, &Error{Code: CodeInvalid, Err: errors.New("token is not bound to this run")}
+	}
+	if c.ID == "" || c.MaxToolCalls <= 0 {
+		return Claims{}, &Error{Code: CodeInvalid, Err: errors.New("token lacks jti or call limit")}
+	}
+	revoked, err := s.Redis.SIsMember(ctx, RevokedSet, c.ID).Result()
+	if err != nil {
+		return Claims{}, &Error{Code: CodeRevokedUnknown, Err: err}
+	}
+	if revoked {
+		return Claims{}, &Error{Code: CodeRevoked}
+	}
+	key := "warden:run:" + runID + ":calls"
+	pipe := s.Redis.TxPipeline()
+	incr := pipe.Incr(ctx, key)
+	pipe.Expire(ctx, key, callsTTL)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return Claims{}, &Error{Code: CodeRevokedUnknown, Err: err}
+	}
+	if n := incr.Val(); n > int64(c.MaxToolCalls) {
+		return Claims{}, &Error{Code: CodeBudgetExceeded, Err: errors.New("tool call " + strconv.FormatInt(n, 10) + " exceeds limit " + strconv.Itoa(c.MaxToolCalls))}
+	}
+	return c, nil
+}
+
+// Revoke adds jtis to the Redis revocation set. Callers do this before updating Postgres so the
+// kill takes effect immediately and a Postgres failure still leaves the tokens dead.
+func (s *Service) Revoke(ctx context.Context, jtis []string) error {
+	if len(jtis) == 0 {
+		return nil
+	}
+	members := make([]any, len(jtis))
+	for i, j := range jtis {
+		members[i] = j
+	}
+	if err := s.Redis.SAdd(ctx, RevokedSet, members...).Err(); err != nil {
+		return fmt.Errorf("capability: revoke in redis: %w", err)
+	}
+	return nil
+}

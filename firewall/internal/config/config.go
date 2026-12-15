@@ -3,7 +3,10 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
+
+	"github.com/senaa07/warden/firewall/internal/capability"
 )
 
 // Config is the firewall's runtime configuration.
@@ -19,6 +22,7 @@ type Config struct {
 	S3SecretKey       string
 	ValuesBucket      string
 	ValueKey          string
+	CapabilityKey     string
 	PolicyBucket      string
 	PolicyName        string
 	LangfuseHost      string
@@ -40,6 +44,7 @@ func Load() (Config, error) {
 		S3SecretKey:       os.Getenv("S3_SECRET_KEY"),
 		ValuesBucket:      getenv("WARDEN_VALUES_BUCKET", "warden-values"),
 		ValueKey:          os.Getenv("WARDEN_VALUE_KEY"),
+		CapabilityKey:     os.Getenv("WARDEN_CAPABILITY_SIGNING_KEY"),
 		PolicyBucket:      getenv("WARDEN_POLICY_BUCKET", "warden-policies"),
 		PolicyName:        getenv("WARDEN_POLICY_NAME", "ops-assistant"),
 		LangfuseHost:      os.Getenv("LANGFUSE_HOST"),
@@ -49,6 +54,9 @@ func Load() (Config, error) {
 	var errs []error
 	if c.ValueKey == "" {
 		errs = append(errs, errors.New("WARDEN_VALUE_KEY is required"))
+	}
+	if _, err := capability.ParseKey(c.CapabilityKey); err != nil {
+		errs = append(errs, fmt.Errorf("WARDEN_CAPABILITY_SIGNING_KEY: %w", err))
 	}
 	if c.DatabaseURL == "" {
 		errs = append(errs, errors.New("WARDEN_DATABASE_URL is required"))

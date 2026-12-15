@@ -22,6 +22,7 @@ import (
 
 	"github.com/senaa07/warden/firewall/internal/api"
 	"github.com/senaa07/warden/firewall/internal/auth"
+	"github.com/senaa07/warden/firewall/internal/capability"
 	"github.com/senaa07/warden/firewall/internal/config"
 	"github.com/senaa07/warden/firewall/internal/health"
 	"github.com/senaa07/warden/firewall/internal/httpx"
@@ -125,7 +126,8 @@ func run(log *slog.Logger) error {
 		return fmt.Errorf("annotations: %w", err)
 	}
 	sdb := store.Wrap(db)
-	toolReg := registry.New(sdb, rdb, mcpclient.NewManager(mcpclient.HTTPTransport(registry.URLs(anns))), anns, log)
+	mcpMgr := mcpclient.NewManager(mcpclient.HTTPTransport(registry.URLs(anns)))
+	toolReg := registry.New(sdb, rdb, mcpMgr, anns, log)
 	// Fail closed: with an empty cache no tool is approved, so every call is denied; /readyz
 	// stays failing until the first load succeeds (Run retries with backoff).
 	go toolReg.Run(ctx)
@@ -142,6 +144,14 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	valuesAPI := &api.Values{Store: valueStore, Log: log}
+	capKey, err := capability.ParseKey(cfg.CapabilityKey)
+	if err != nil {
+		return err
+	}
+	runsAPI := &api.RunsAPI{
+		Admin: toolsAdmin, Log: log,
+		Runs: &capability.Runs{Service: &capability.Service{Key: capKey, Redis: rdb}, DB: sdb, Values: valueStore, Sessions: mcpMgr},
+	}
 	livePolicy := &policy.Holder{}
 	objects, err := objstore.NewS3(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.PolicyBucket)
 	if err != nil {
@@ -154,7 +164,7 @@ func run(log *slog.Logger) error {
 	policyAdmin := &api.PolicyAdmin{Admin: toolsAdmin, Act: activator, Live: livePolicy, LiveName: cfg.PolicyName, Log: log}
 	api := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           telemetry.Middleware(routes(withPolicy(withPins(health.NewChecker(db, rdb), toolReg), livePolicy), verifier, toolsAdmin, policyAdmin, valuesAPI)),
+		Handler:           telemetry.Middleware(routes(withPolicy(withPins(health.NewChecker(db, rdb), toolReg), livePolicy), verifier, toolsAdmin, policyAdmin, valuesAPI, runsAPI)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	metrics := &http.Server{
@@ -182,7 +192,7 @@ func run(log *slog.Logger) error {
 	return g.Wait()
 }
 
-func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol *api.PolicyAdmin, vals *api.Values) http.Handler {
+func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol *api.PolicyAdmin, vals *api.Values, runs *api.RunsAPI) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", health.Healthz)
 	mux.HandleFunc("GET /readyz", checker.Readyz)
@@ -192,6 +202,7 @@ func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol 
 	tools.Register(mux, v.Middleware)
 	pol.Register(mux, v.Middleware)
 	vals.Register(mux, v.Middleware)
+	runs.Register(mux, v.Middleware)
 	return mux
 }
 
