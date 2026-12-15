@@ -118,6 +118,12 @@ services:
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       FIREWALL_URL: http://firewall:8080
+      # C0 baseline agent (M1): LLM via the gateway, tools called directly on toolnet.
+      GATEWAY_URL: http://gateway:4000
+      LITELLM_KEY_BASELINE: ${LITELLM_KEY_BASELINE:-}  # from .env.local (make bootstrap-gateway)
+      LITELLM_KEY_PLANNER_LOCAL: ${LITELLM_KEY_PLANNER_LOCAL:-}
+      TOOLS_DEV_SIGNING_KEY: ${TOOLS_DEV_SIGNING_KEY}
+      TOOLS_URL_TEMPLATE: http://tools-{name}:8200/mcp
       LANGFUSE_HOST: ${LANGFUSE_HOST:-}
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
@@ -132,7 +138,7 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
-    networks: [core]
+    networks: [core, toolnet]  # temporary: the firewall fronts tools from M2
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
       interval: 5s
@@ -164,6 +170,60 @@ services:
       interval: 5s
       timeout: 4s
       retries: 10
+
+  # ---- Fake Acme world: toolnet only (internal), so nothing here can reach the real internet ----
+  mock-backend:
+    build:
+      context: .
+      dockerfile: tools/Dockerfile
+    environment:
+      TOOLS_VERIFY_KEY: ${TOOLS_VERIFY_KEY}
+    networks: [toolnet]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8100/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+
+  # MCP tool servers: toolnet only; they reach the fake world solely through mock-backend.
+  tools-mail: &tool-server
+    build:
+      context: .
+      dockerfile: tools/Dockerfile
+    command: ["serve", "mail"]
+    depends_on:
+      mock-backend:
+        condition: service_healthy
+    networks: [toolnet]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8200/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+  tools-calendar:
+    <<: *tool-server
+    command: ["serve", "calendar"]
+  tools-docs:
+    <<: *tool-server
+    command: ["serve", "docs"]
+  tools-slack:
+    <<: *tool-server
+    command: ["serve", "slack"]
+  tools-github:
+    <<: *tool-server
+    command: ["serve", "github"]
+  tools-web:
+    <<: *tool-server
+    command: ["serve", "web"]
+  tools-banking:
+    <<: *tool-server
+    command: ["serve", "banking"]
+  tools-weather:
+    <<: *tool-server
+    command: ["serve", "weather"]
+    depends_on: {}  # canned data, no backend
+    environment:
+      WEATHER_RUGPULL: ${WEATHER_RUGPULL:-0}
 
   # ---- Observability: Langfuse v3 (own redis + clickhouse; our postgres `langfuse` db and S3 store) ----
   clickhouse:

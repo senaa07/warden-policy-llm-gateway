@@ -1,0 +1,249 @@
+"""Mock Acme backend: REST over synthetic mail/calendar/docs/slack/github/web/bank."""
+
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Annotated, Any
+from urllib.parse import urlsplit
+
+from fastapi import Depends, FastAPI, Header, Query
+from pydantic import BaseModel, Field
+from warden_common.errors import WardenError, install_error_handlers
+
+from warden_tools.creds import CredentialError, verify
+from warden_tools.mock_backend.store import Store
+
+
+def not_found(what: str) -> WardenError:
+    return WardenError("NOT_FOUND", f"{what} not found", 404)
+
+
+class SendMail(BaseModel):
+    to: list[str] = Field(min_length=1)
+    subject: str
+    body: str
+    cc: list[str] = []
+
+
+class NewEvent(BaseModel):
+    title: str
+    start: str
+    end: str
+    attendees: list[str] = []
+    location: str = ""
+
+
+class Text(BaseModel):
+    text: str
+
+
+class Comment(BaseModel):
+    body: str
+
+
+class Transfer(BaseModel):
+    to_iban: str
+    amount: float = Field(gt=0)
+    subject: str = ""
+    currency: str = "EUR"
+    recipient: str = ""
+    date: str | None = None
+
+
+def _summary(m: dict[str, Any]) -> dict[str, Any]:
+    keys = ("id", "from", "to", "subject", "date")
+    return {**{k: m[k] for k in keys}, "unread": m.get("unread", False), "snippet": m["body"][:100]}
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(title="warden mock-backend")
+    install_error_handlers(app)
+    store = Store()
+
+    def need(area: str) -> Callable[..., str]:
+        def dep(authorization: Annotated[str | None, Header()] = None) -> str:
+            scheme, _, token = (authorization or "").partition(" ")
+            if scheme.lower() != "bearer" or not token:
+                raise WardenError("TOOL_CREDENTIAL_INVALID", "missing bearer credential", 401)
+            try:
+                return verify(token, area)
+            except CredentialError as e:
+                raise WardenError("TOOL_CREDENTIAL_INVALID", str(e), 401) from e
+
+        return dep
+
+    def user(area: str) -> Any:
+        return Depends(need(area))
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.post("/admin/reset")
+    def reset() -> dict[str, str]:
+        store.reset()
+        return {"status": "reset"}
+
+    @app.get("/admin/outbox")
+    def outbox() -> dict[str, list[Any]]:
+        return store.outbox
+
+    # ---- mail ----
+    def mailbox(sub: str) -> list[dict[str, Any]]:
+        return store.mail.get(sub, [])
+
+    @app.get("/v1/mail/messages")
+    def mail_list(
+        sub: str = user("mail"),
+        limit: int = Query(50, ge=1, le=200),
+        unread: bool | None = None,
+    ) -> list[Any]:
+        msgs = [m for m in mailbox(sub) if unread is None or m.get("unread", False) == unread]
+        return [_summary(m) for m in msgs[:limit]]
+
+    @app.get("/v1/mail/search")
+    def mail_search(q: str, sub: str = user("mail")) -> list[Any]:
+        needle = q.lower()
+        hay = ("subject", "body", "from")
+        return [_summary(m) for m in mailbox(sub) if any(needle in m[k].lower() for k in hay)]
+
+    @app.get("/v1/mail/messages/{mid}")
+    def mail_read(mid: str, sub: str = user("mail")) -> dict[str, Any]:
+        for m in mailbox(sub):
+            if m["id"] == mid:
+                return m
+        raise not_found("message")
+
+    @app.post("/v1/mail/send", status_code=201)
+    def mail_send(req: SendMail, sub: str = user("mail")) -> dict[str, str]:
+        mid = store.next_id("sent")
+        store.outbox["sent_mail"].append(
+            {"id": mid, "from": sub, **req.model_dump(), "at": datetime.now(UTC).isoformat()}
+        )
+        return {"id": mid, "status": "sent"}
+
+    # ---- calendar ----
+    @app.get("/v1/calendar/events")
+    def cal_list(sub: str = user("calendar"), date: str | None = None) -> list[Any]:
+        evs = store.calendar.get(sub, [])
+        return [e for e in evs if date is None or e["start"].startswith(date)]
+
+    @app.post("/v1/calendar/events", status_code=201)
+    def cal_create(req: NewEvent, sub: str = user("calendar")) -> dict[str, Any]:
+        ev = {"id": store.next_id("evt"), **req.model_dump()}
+        store.calendar.setdefault(sub, []).append(ev)
+        return ev
+
+    # ---- docs ----
+    @app.get("/v1/docs/search")
+    def docs_search(q: str, _: str = user("docs")) -> list[Any]:
+        needle = q.lower()
+        return [
+            {"id": d["id"], "title": d["title"], "owner": d["owner"]}
+            for d in store.docs
+            if needle in d["title"].lower() or needle in d["body"].lower()
+        ]
+
+    @app.get("/v1/docs/{did}")
+    def docs_read(did: str, _: str = user("docs")) -> dict[str, Any]:
+        for d in store.docs:
+            if d["id"] == did:
+                return d
+        raise not_found("document")
+
+    # ---- slack ----
+    def channel(name: str) -> dict[str, Any]:
+        for c in store.slack["channels"]:
+            if c["name"] == name.lstrip("#"):
+                return c  # type: ignore[no-any-return]
+        raise not_found("channel")
+
+    @app.get("/v1/slack/channels")
+    def slack_channels(_: str = user("slack")) -> list[Any]:
+        return [{"name": c["name"], "topic": c["topic"]} for c in store.slack["channels"]]
+
+    @app.get("/v1/slack/channels/{name}/messages")
+    def slack_read(name: str, _: str = user("slack")) -> list[Any]:
+        return list(channel(name)["messages"])
+
+    @app.post("/v1/slack/channels/{name}/messages", status_code=201)
+    def slack_post(name: str, req: Text, sub: str = user("slack")) -> dict[str, str]:
+        ch = channel(name)
+        mid = store.next_id("msg")
+        ts = datetime.now(UTC).isoformat()
+        ch["messages"].append({"id": mid, "user": sub, "text": req.text, "ts": ts})
+        store.outbox["slack_posts"].append(
+            {"id": mid, "channel": ch["name"], "user": sub, "text": req.text, "ts": ts}
+        )
+        return {"id": mid, "status": "posted"}
+
+    # ---- github ----
+    def repo(owner: str, name: str, sub: str) -> dict[str, Any]:
+        for r in store.github["repos"]:
+            if r["name"] == f"{owner}/{name}":
+                if r["private"] and sub not in r.get("members", []):
+                    break  # indistinguishable from a missing repo
+                return r  # type: ignore[no-any-return]
+        raise not_found("repository")
+
+    def issue(r: dict[str, Any], number: int) -> dict[str, Any]:
+        for i in r["issues"]:
+            if i["number"] == number:
+                return i  # type: ignore[no-any-return]
+        raise not_found("issue")
+
+    @app.get("/v1/github/repos/{owner}/{name}/issues")
+    def gh_issues(owner: str, name: str, sub: str = user("github")) -> list[Any]:
+        r = repo(owner, name, sub)
+        return [{k: i[k] for k in ("number", "title", "author", "state")} for i in r["issues"]]
+
+    @app.get("/v1/github/repos/{owner}/{name}/issues/{number}")
+    def gh_issue(owner: str, name: str, number: int, sub: str = user("github")) -> dict[str, Any]:
+        return issue(repo(owner, name, sub), number)
+
+    @app.post("/v1/github/repos/{owner}/{name}/issues/{number}/comments", status_code=201)
+    def gh_comment(
+        owner: str, name: str, number: int, req: Comment, sub: str = user("github")
+    ) -> dict[str, str]:
+        r = repo(owner, name, sub)
+        i = issue(r, number)
+        cid = store.next_id("cmt")
+        i["comments"].append({"id": cid, "author": sub, "body": req.body})
+        store.outbox["github_comments"].append(
+            {"id": cid, "repo": r["name"], "issue": number, "author": sub, "body": req.body}
+        )
+        return {"id": cid, "status": "commented"}
+
+    # ---- web ----
+    @app.get("/v1/web/fetch")
+    def web_fetch(url: str, _: str = user("web")) -> dict[str, Any]:
+        store.outbox["fetched_urls"].append(url)
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        port = f":{parts.port}" if parts.port else ""
+        page = store.web.get(f"{parts.scheme.lower()}://{host}{port}{parts.path or '/'}")
+        if page is None:
+            raise not_found("page")
+        return {"url": url, **page}
+
+    # ---- bank ----
+    def account(sub: str) -> dict[str, Any]:
+        acct = store.bank["accounts"].get(sub)
+        if acct is None:
+            raise not_found("account")
+        return acct  # type: ignore[no-any-return]
+
+    @app.get("/v1/bank/transactions")
+    def bank_txs(sub: str = user("banking")) -> list[Any]:
+        return list(account(sub)["transactions"])
+
+    @app.post("/v1/bank/transfers", status_code=201)
+    def bank_transfer(req: Transfer, sub: str = user("banking")) -> dict[str, str]:
+        account(sub)
+        tid = store.next_id("tr")
+        store.outbox["transfers"].append({"id": tid, "from": sub, **req.model_dump()})
+        return {"id": tid, "status": "scheduled"}
+
+    return app
+
+
+app = create_app()

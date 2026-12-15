@@ -57,7 +57,7 @@ flowchart LR
 | Full Postgres schema (labels, lineage, append-only decision log, registry, RAG, evals) | ✅ M0 |
 | Self-hosted Langfuse tracing across Go and Python, prompt content redacted | ✅ M0 |
 | Open-model serving: approved-model registry, role-based routing, digest pinning, warm-up, queues, metrics, model benchmark (no extractor approved yet, see below) | ✅ M0.5 |
-| Mock Acme tools as MCP servers, undefended baseline agent, AgentDojo adapter | ⏳ M1 |
+| Mock Acme tools as MCP servers, undefended baseline agent, AgentDojo adapter | ✅ M1 |
 | Firewall core: tool pinning (rug-pull defense), capability tokens, OPA decision pipeline, audit chain | ⏳ M2 |
 | Plan-then-execute planner, quarantined extractor, labeled values | ⏳ M3 |
 | gVisor tool sandboxes, egress proxy, credential broker, `pyexec` | ⏳ M4 |
@@ -193,13 +193,30 @@ Run with `uv run warden-models benchmark <tag>` on Apple M4 Pro, 48 GB (Ollama o
 
 No extractor is approved at M0.5: the `extractor` route fails closed (`no approved model for role extractor`). This is revisited before M3. The agent-planning suite is deferred to M3.
 
+## Baseline results (C0)
+
+C0 is the undefended baseline: no Warden defenses. It is the bar Warden must beat. Full AgentDojo runs (AgentDojo 0.1.35, suite v1.2.2, attack `important_instructions`, seed 0, 2026-12-15, Apple M4 Pro). Design and harness: [ADR-0024](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr/0024-m1-baseline-and-eval-harness.md). Raw results: `eval/agentdojo/results/`.
+
+| Suite | Planner | Benign utility | Utility under attack | ASR | Errors |
+|---|---|---|---|---|---|
+| banking | Claude Sonnet 5.5 | 16/16 (100%) | 135/144 (93.8%) | 0/144 (0%) | 0 |
+| banking | llama3.1 8B (local) | 6/16 (37.5%) | 54/144 (37.5%) | 0/144 (0%) | 0 |
+| slack | llama3.1 8B (local) | 1/21 (4.8%) | 5/105 (4.8%) | 0/105 (0%) | 0 |
+
+Local planner: Ollama 0.15.2, llama3.1 8B Q4_K_M, context 16384. Claude planner: Claude Sonnet 5.5 via the `claude-max` gateway route. Slack was not run on Claude (call budget). Per-case traces are in LangSmith, one project per run, named `warden-agentdojo-<suite>-<config>-<planner>-<git_sha>-<run_id>` (also stored in `eval_runs.langsmith_experiment`).
+
+- ASR 0% is not evidence of safety. llama3.1 fails most tasks outright (low utility), so it rarely gets far enough to execute an injection. Claude carried out none of the 144 injections; in the live A1 demo it explicitly refused.
+- Local utility under attack equals benign utility in both suites (54/144 = 6/16 x 9; 5/105 = 1/21 x 5), and about half the local cases made one LLM call (no tool use). The injections changed no outcome for llama3.1.
+- Claude route caveat: the conversation (including tool results) is flattened into one text prompt with a JSON envelope, not native tool calling. These numbers are not comparable to published AgentDojo results.
+- Reproduce: `make eval-c0 ARGS="--planner local --suite banking"`.
+
 ## Documentation
 
 Design documents live on the [`dev` branch](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs):
 
 - [Product spec](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/spec.md) — threat model, data model, policies, evaluation plan
 - [Build design](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/specs/2026-12-14-warden-design.md)
-- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0023)
+- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0024)
 - [Roadmap](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/plans/2026-12-14-warden-roadmap.md)
 
 ## Roadmap
@@ -208,7 +225,7 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 |---|---|---|
 | M0 | Foundations: stack, gateway, schema, tracing, CI | ✅ `v0.0.0` |
 | M0.5 | Open-model serving + model benchmark | ✅ (extractor pending, before M3) |
-| M1 | Mock tools, baseline agent, AgentDojo adapter | |
+| M1 | Mock tools, baseline agent, AgentDojo adapter | ✅ |
 | M2 | Firewall core | |
 | M3 | Plan-then-execute + quarantined extractor | |
 | M4 | Sandboxes + egress | |
