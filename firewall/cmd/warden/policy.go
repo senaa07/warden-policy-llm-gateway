@@ -44,13 +44,13 @@ func (a *app) policyTest(args []string) error {
 		switch {
 		case r.Error != nil:
 			failed++
-			fmt.Fprintf(a.out, "ERROR %s: %v\n", r.Name, r.Error)
+			a.outf("ERROR %s: %v\n", r.Name, r.Error)
 		case r.Fail:
 			failed++
-			fmt.Fprintf(a.out, "FAIL  %s\n", r.Name)
+			a.outf("FAIL  %s\n", r.Name)
 		}
 	}
-	fmt.Fprintf(a.out, "%d tests, %d failed\n", len(results), failed)
+	a.outf("%d tests, %d failed\n", len(results), failed)
 	if len(results) == 0 {
 		return &failure{fmt.Sprintf("no tests found under %s", dir)}
 	}
@@ -119,7 +119,7 @@ func (a *app) policyActivate(args []string) error {
 		names = append(names, n)
 	}
 	sort.Strings(names)
-	fmt.Fprintf(a.out, "activated %s %s (%s)\n  rego: %s\n  sha256: %s\n", head.Agent, head.Version, resp.BundleID, strings.Join(names, ", "), resp.SHA256)
+	a.outf("activated %s %s (%s)\n  rego: %s\n  sha256: %s\n", head.Agent, head.Version, resp.BundleID, strings.Join(names, ", "), resp.SHA256)
 	return nil
 }
 

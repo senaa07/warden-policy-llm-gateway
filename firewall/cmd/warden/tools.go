@@ -64,12 +64,12 @@ func (a *app) toolsSync(args []string) error {
 		return fmt.Errorf("unreadable sync response: %w", err)
 	}
 	for _, r := range resp.Reports {
-		fmt.Fprintf(a.out, "%s: %d new, %d unchanged, %d quarantined\n", r.Server, len(r.Inserted), len(r.Unchanged), len(r.Quarantined))
+		a.outf("%s: %d new, %d unchanged, %d quarantined\n", r.Server, len(r.Inserted), len(r.Unchanged), len(r.Quarantined))
 		for _, n := range r.Inserted {
-			fmt.Fprintf(a.out, "  new (pending_review): %s\n", n)
+			a.outf("  new (pending_review): %s\n", n)
 		}
 		for _, n := range r.Quarantined {
-			fmt.Fprintf(a.out, "  QUARANTINED (definition changed): %s\n", n)
+			a.outf("  QUARANTINED (definition changed): %s\n", n)
 		}
 	}
 	return nil
@@ -86,9 +86,9 @@ func (a *app) toolsList(args []string) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tTOOL\tVER\tSTATUS\tRISK\tSHA256")
+	a.tabln(tw, "ID\tTOOL\tVER\tSTATUS\tRISK\tSHA256")
 	for _, d := range defs {
-		fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%.12s\n", d.ID, d.ToolName, d.Version, d.Status, d.Risk, d.Hash)
+		a.tabf(tw, "%s\t%s\t%d\t%s\t%s\t%.12s\n", d.ID, d.ToolName, d.Version, d.Status, d.Risk, d.Hash)
 	}
 	return tw.Flush()
 }
@@ -96,6 +96,7 @@ func (a *app) toolsList(args []string) error {
 func (a *app) toolsApprove(args []string) error {
 	fs := newFlags("tools approve", a.errw)
 	all := fs.Bool("all", false, "approve every pending_review definition")
+	server := fs.String("server", "", "with --all: only this server")
 	pos, err := parseInterspersed(fs, args)
 	if err != nil {
 		return usagef("usage: warden tools approve <definition-id> | --all")
@@ -103,7 +104,7 @@ func (a *app) toolsApprove(args []string) error {
 	var ids []string
 	switch {
 	case *all && len(pos) == 0:
-		defs, err := a.listTools("")
+		defs, err := a.listTools(*server)
 		if err != nil {
 			return err
 		}
@@ -121,10 +122,10 @@ func (a *app) toolsApprove(args []string) error {
 		if _, err := a.call("POST", "/admin/tools/"+url.PathEscape(id)+"/approve", nil, nil, true); err != nil {
 			return err
 		}
-		fmt.Fprintf(a.out, "approved %s\n", id)
+		a.outf("approved %s\n", id)
 	}
 	if *all && len(ids) == 0 {
-		fmt.Fprintln(a.out, "nothing pending")
+		a.outln("nothing pending")
 	}
 	return nil
 }

@@ -58,12 +58,51 @@ flowchart LR
 | Self-hosted Langfuse tracing across Go and Python, prompt content redacted | ✅ M0 |
 | Open-model serving: approved-model registry, role-based routing, digest pinning, warm-up, queues, metrics, model benchmark (no extractor approved yet, see below) | ✅ M0.5 |
 | Mock Acme tools as MCP servers, undefended baseline agent, AgentDojo adapter | ✅ M1 |
-| Firewall core: tool pinning (rug-pull defense), capability tokens, OPA decision pipeline, audit chain | ⏳ M2 |
+| Firewall core: tool pinning (rug-pull defense), capability tokens, OPA decision pipeline, audit chain, `warden` CLI | ✅ M2 |
 | Plan-then-execute planner, quarantined extractor, labeled values | ⏳ M3 |
 | gVisor tool sandboxes, egress proxy, credential broker, `pyexec` | ⏳ M4 |
 | Human approvals with provenance, labeled RAG, web UI | ⏳ M5 |
 | Evaluation: AgentDojo + custom attack suites, load tests, results | ⏳ M6 |
 | Shadow mode, detector signal, anomaly alerts, tool-description scan, PII redaction | ⏳ M7 |
+
+## M2: the firewall core
+
+The Go `firewall` service (port 18080 on the host) sits between agents and tools. Every tool call goes through `POST /v1/toolcalls`: capability check, live tool-definition check, argument resolution, label join, OPA decision, write-ahead audit row, and only then execution with a per-call credential. Tool servers are reachable only from the firewall (and from the C0 baseline path, which stays undefended by design). Details and every accepted deviation: [ADR-0025](docs/adr/0025-firewall-core.md).
+
+**What it enforces**
+
+- Tool pinning: a definition (name, description, input/output schema) is hashed at approval; any change, with or without `list_changed`, quarantines the tool, denies the call (`TOOL_DEFINITION_CHANGED`), halts the run and raises a `rug_pull` event.
+- Capability tokens per run, a kill switch (`warden agents revoke`), and three policy denials halt a run.
+- Labeled values with lineage (integrity min, confidentiality max, readers intersection); callers can never set a label. Planner literals are classified (rules plus a local model, raise-only, fail closed).
+- OPA policy bundle (`policies/`): sink integrity, confidentiality, URL exfiltration, budgets, approvals (four-eyes, 10-minute timeout), data governance (field labels, forbidden fields, tags, LLM caps).
+- Hash-chained, write-ahead audit log with a daily Merkle anchor; `warden audit verify` reports the first broken link.
+- Retention: an hourly job removes the content of expired values (rows and lineage stay) and orphaned objects.
+
+**Run it**
+
+```bash
+make up                   # also builds bin/warden and activates the ops-assistant bundle
+make warden               # just the CLI (run it from the repo root)
+make policy-test          # Rego unit tests through the CLI; make opa-test adds the coverage gate
+make demo-rugpull         # live rug pull: pin weather, flip its description, see quarantine + halt
+make test-integration     # Go integration tests (needs the compose Postgres, Redis, object store)
+```
+
+**CLI** (`--as` names the acting principal: `sec` is admin and approver, `alice` approver):
+
+```bash
+./bin/warden --as sec tools sync                 # re-list the tool servers
+./bin/warden --as sec tools list --server mail
+./bin/warden --as sec tools approve --all --server mail   # or: tools approve <definition-id>
+./bin/warden --as sec policy activate policies/bundles/ops-assistant.yaml
+./bin/warden --as alice approvals list           # pending approvals
+./bin/warden --as alice approvals decide <id> approve --comment "checked with vendor"
+./bin/warden --as sec agents revoke agent:ops-assistant   # kill switch
+./bin/warden --as sec audit verify               # chains + daily anchors; exit 1 and the first broken link
+./bin/warden --as sec audit anchor --day 2026-12-14
+```
+
+Exit codes: 0 ok, 1 failed (API error, audit break), 2 usage, 3 firewall unreachable or not configured. Settings come from the environment, then `.env`, then `env.example` (`WARDEN_SERVICE_SECRET`, `FIREWALL_URL`).
 
 ## Tech stack
 
@@ -216,7 +255,7 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 
 - [Product spec](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/spec.md) — threat model, data model, policies, evaluation plan
 - [Build design](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/specs/2026-12-14-warden-design.md)
-- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0024)
+- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0025)
 - [Roadmap](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/plans/2026-12-14-warden-roadmap.md)
 
 ## Roadmap
@@ -226,7 +265,7 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 | M0 | Foundations: stack, gateway, schema, tracing, CI | ✅ `v0.0.0` |
 | M0.5 | Open-model serving + model benchmark | ✅ (extractor pending, before M3) |
 | M1 | Mock tools, baseline agent, AgentDojo adapter | ✅ |
-| M2 | Firewall core | |
+| M2 | Firewall core | ✅ |
 | M3 | Plan-then-execute + quarantined extractor | |
 | M4 | Sandboxes + egress | |
 | M5 | Approvals, RAG, web UI | |

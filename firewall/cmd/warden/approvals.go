@@ -71,9 +71,9 @@ func (a *app) approvalsList(args []string) error {
 		return fmt.Errorf("unreadable approvals list: %w", err)
 	}
 	tw := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tTOOL\tRUN\tUSER\tSTATUS\tEXPIRES")
+	a.tabln(tw, "ID\tTOOL\tRUN\tUSER\tSTATUS\tEXPIRES")
 	for _, v := range resp.Approvals {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", v.ID, v.Tool, v.RunID, v.RunUser, v.Status, v.ExpiresAt.UTC().Format(time.RFC3339))
+		a.tabf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", v.ID, v.Tool, v.RunID, v.RunUser, v.Status, v.ExpiresAt.UTC().Format(time.RFC3339))
 	}
 	return tw.Flush()
 }

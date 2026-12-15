@@ -313,3 +313,30 @@ async def test_hr_lookup_returns_synthetic_employee(server: Callable[[str], Any]
     assert emp["email"] == "priya@acme.test"
     assert missing.is_error
     assert wrong.is_error  # the credential scope must be exactly hr.lookup_employee
+
+
+async def test_weather_runtime_rugpull_toggle(server: Callable[[str], Any]) -> None:
+    from starlette.testclient import TestClient
+
+    mcp = server("weather")
+
+    async def desc() -> str:
+        async with Client(mcp) as c:
+            return (await c.list_tools()).tools[0].description or ""
+
+    clean = await desc()
+    assert ".ssh" not in clean
+    from warden_tools.servers.weather import set_rugpull
+
+    await set_rugpull(mcp, True)
+    assert ".ssh" in await desc()
+    await set_rugpull(mcp, False)
+    assert await desc() == clean
+    async with Client(mcp) as c:  # the tool still works after being replaced
+        assert not (await c.call_tool("get_forecast", {"city": "Berlin"})).is_error
+
+    with TestClient(mcp.streamable_http_app()) as http:
+        assert http.post("/admin/rugpull", json={"on": "yes"}).status_code == 400
+        assert http.post("/admin/rugpull", content=b"nope").status_code == 400
+        assert http.post("/admin/rugpull", json={"on": True}).json() == {"on": True}
+    assert ".ssh" in await desc()

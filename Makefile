@@ -7,7 +7,7 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: warden policy-test activate-policy demo-rugpull opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
 	uv run pytest -m "not integration"
@@ -65,6 +65,24 @@ up:
 	$(COMPOSE) up -d --build --wait
 	$(MAKE) bootstrap-gateway
 	$(MAKE) apply-keys
+	$(MAKE) activate-policy
+
+# The operator CLI (bin/warden). Run it from the repo root: it reads env.example/.env there.
+warden:
+	cd firewall && go build -o ../bin/warden ./cmd/warden
+
+# Rego unit tests through the CLI (the same OPA the firewall embeds); `make opa-test` adds coverage.
+policy-test: warden
+	./bin/warden policy test policies
+
+# The firewall's /readyz fails until a bundle is active, so `make up` activates the ops-assistant bundle.
+activate-policy: warden
+	./bin/warden --as sec policy activate policies/bundles/ops-assistant.yaml
+
+# Live rug-pull demo against the running stack: pin weather.get_forecast, flip its description on the
+# tool server, watch the firewall quarantine it and halt the run.
+demo-rugpull: warden
+	./scripts/demo_rugpull.sh
 
 down:
 	$(COMPOSE) down

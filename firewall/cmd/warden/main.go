@@ -28,7 +28,7 @@ const usage = `usage: warden [--url URL] [--as PRINCIPAL] <command> [args]
   tools sync [--server NAME]            re-list the tool servers and record changes
   tools list [--server NAME]            list tool definitions
   tools approve <definition-id>         pin a pending_review definition
-  tools approve --all                   pin every pending_review definition
+  tools approve --all [--server NAME]  pin every pending_review definition
   policy test [DIR]                     run the Rego unit tests (default: policies)
   policy activate <bundle.yaml> [--rego-dir DIR]
                                         upload and activate a policy bundle
@@ -56,19 +56,20 @@ type app struct {
 	url       string
 	principal string
 	now       func() time.Time
+	werr      error // first failed write to out/errw: a command that could not print did not succeed
 }
 
 func run(args []string, out, errw io.Writer, env func(string) string, client *http.Client) int {
 	url, principal, rest, err := globalFlags(args)
 	if err != nil {
-		fmt.Fprintln(errw, "warden:", err)
-		return exitUsage
-	}
-	if len(rest) == 0 || rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help" {
-		fmt.Fprint(errw, usage)
+		_, _ = fmt.Fprintln(errw, "warden:", err) // nothing more can be done if stderr is gone
 		return exitUsage
 	}
 	a := &app{out: out, errw: errw, env: env, http: client, now: time.Now}
+	if len(rest) == 0 || rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help" {
+		a.errf("%s", usage)
+		return exitUsage
+	}
 	a.url = strings.TrimRight(firstNonEmpty(url, env("FIREWALL_URL"), "http://127.0.0.1:"+firstNonEmpty(env("FIREWALL_HOST_PORT"), "18080")), "/")
 	a.principal = firstNonEmpty(principal, env("WARDEN_PRINCIPAL"))
 
@@ -90,10 +91,15 @@ func run(args []string, out, errw io.Writer, env func(string) string, client *ht
 	case "audit":
 		cerr = a.audit(cmd, sub)
 	default:
-		fmt.Fprintf(errw, "warden: unknown command %q\n\n%s", group, usage)
+		a.errf("warden: unknown command %q\n\n%s", group, usage)
 		return exitUsage
 	}
-	return a.exitFor(cerr)
+	code := a.exitFor(cerr)
+	if code == exitOK && a.werr != nil {
+		_, _ = fmt.Fprintln(errw, "warden: writing output:", a.werr) // stderr: best effort
+		return exitFailed
+	}
+	return code
 }
 
 // exitFor maps a command error to the exit code and prints it.
@@ -105,18 +111,18 @@ func (a *app) exitFor(err error) int {
 	case err == nil:
 		return exitOK
 	case errors.As(err, &u):
-		fmt.Fprintln(a.errw, "warden:", u.msg)
+		a.errln("warden:", u.msg)
 		return exitUsage
 	case errors.As(err, &c):
-		fmt.Fprintln(a.errw, "warden:", c.msg)
+		a.errln("warden:", c.msg)
 		return exitConfig
 	case errors.As(err, &f):
 		if f.msg != "" {
-			fmt.Fprintln(a.errw, "warden:", f.msg)
+			a.errln("warden:", f.msg)
 		}
 		return exitFailed
 	default:
-		fmt.Fprintln(a.errw, "warden:", err)
+		a.errln("warden:", err)
 		return exitFailed
 	}
 }
@@ -177,4 +183,40 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func (a *app) note(err error) {
+	if err != nil && a.werr == nil {
+		a.werr = err
+	}
+}
+
+func (a *app) outf(format string, args ...any) {
+	_, err := fmt.Fprintf(a.out, format, args...)
+	a.note(err)
+}
+
+func (a *app) outln(args ...any) {
+	_, err := fmt.Fprintln(a.out, args...)
+	a.note(err)
+}
+
+func (a *app) errf(format string, args ...any) {
+	_, err := fmt.Fprintf(a.errw, format, args...)
+	a.note(err)
+}
+
+func (a *app) errln(args ...any) {
+	_, err := fmt.Fprintln(a.errw, args...)
+	a.note(err)
+}
+
+func (a *app) tabf(w io.Writer, format string, args ...any) {
+	_, err := fmt.Fprintf(w, format, args...)
+	a.note(err)
+}
+
+func (a *app) tabln(w io.Writer, args ...any) {
+	_, err := fmt.Fprintln(w, args...)
+	a.note(err)
 }

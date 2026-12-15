@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"net/url"
 )
 
@@ -16,7 +15,7 @@ func (a *app) agents(cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(a.out, "agent %s suspended; every live capability revoked\n", args[0])
+	a.outf("agent %s suspended; every live capability revoked\n", args[0])
 	a.printJSON(raw)
 	return nil
 }

@@ -57,18 +57,18 @@ func (a *app) auditVerify(args []string) error {
 	switch {
 	case resp.OK:
 		if *runID != "" {
-			fmt.Fprintf(a.out, "audit chain of %s intact\n", *runID)
+			a.outf("audit chain of %s intact\n", *runID)
 		} else {
-			fmt.Fprintln(a.out, "audit log intact: every run chain and every daily anchor verified")
+			a.outln("audit log intact: every run chain and every daily anchor verified")
 		}
 		return nil
 	case resp.Break != nil:
 		b := resp.Break
-		fmt.Fprintf(a.out, "audit chain BROKEN at run %s, chain_seq %d: %s\n  expected %s\n  stored   %s\n", b.RunID, b.ChainSeq, b.Reason, b.Expected, b.Stored)
+		a.outf("audit chain BROKEN at run %s, chain_seq %d: %s\n  expected %s\n  stored   %s\n", b.RunID, b.ChainSeq, b.Reason, b.Expected, b.Stored)
 		return &failure{}
 	case resp.AnchorBreak != nil:
 		b := resp.AnchorBreak
-		fmt.Fprintf(a.out, "audit anchor BROKEN for day %s: %s\n  expected %s\n  stored   %s\n", b.Day, b.Reason, b.Expected, b.Stored)
+		a.outf("audit anchor BROKEN for day %s: %s\n  expected %s\n  stored   %s\n", b.Day, b.Reason, b.Expected, b.Stored)
 		return &failure{}
 	}
 	return &failure{"verify answered neither ok nor a break; treating it as a failure"}
@@ -95,6 +95,6 @@ func (a *app) auditAnchor(args []string) error {
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return fmt.Errorf("unreadable anchor response: %w", err)
 	}
-	fmt.Fprintf(a.out, "anchored %s: %d run chain heads\n", resp.Day, resp.Runs)
+	a.outf("anchored %s: %d run chain heads\n", resp.Day, resp.Runs)
 	return nil
 }

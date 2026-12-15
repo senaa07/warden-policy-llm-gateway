@@ -60,6 +60,8 @@ jobs:
       # Pinned like the Makefile (no global install); Go auto-downloads the toolchain it needs.
       - run: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run
       - run: go test -race ./...
+      - name: warden CLI runs the Rego unit tests
+        run: go run ./cmd/warden policy test ../policies
 
   integration:
     runs-on: ubuntu-latest

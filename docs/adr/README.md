@@ -26,3 +26,4 @@
 | [0022](0022-gateway-error-envelope.md) | Gateway error envelope | Accepted |
 | [0023](0023-model-serving-metrics-and-approval.md) | Model serving: metrics, approval, role-based routing | Accepted |
 | [0024](0024-m1-baseline-and-eval-harness.md) | M1 baseline and eval harness | Accepted |
+| [0025](0025-firewall-core.md) | M2 firewall core: decisions and accepted deviations | Accepted |
