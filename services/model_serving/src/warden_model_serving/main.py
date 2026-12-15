@@ -150,6 +150,17 @@ def create_app(
                     run_s = time.monotonic() - t_run
                 u = result.get("usage")
                 usage = u if isinstance(u, dict) else {}
+                pt = usage.get("prompt_tokens")
+                if endpoint == "chat" and isinstance(pt, int):
+                    # Ollama silently truncates over-long prompts to its loaded context window:
+                    # prompt_tokens == context_length means the model never saw the whole prompt.
+                    ctx = await ollama.context_length(model.model_tag)
+                    if ctx is not None and pt >= ctx:
+                        raise WardenError(
+                            "PROMPT_TRUNCATED",
+                            f"prompt exceeds the model context window ({ctx} tokens)",
+                            422,
+                        )
                 ct = usage.get("completion_tokens")
                 if endpoint == "chat" and isinstance(ct, int) and ct > 0 and run_s > 0:
                     metrics.tps.labels(model.id).observe(ct / run_s)

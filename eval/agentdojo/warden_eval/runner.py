@@ -12,7 +12,7 @@ from typing import Literal, Protocol
 from pydantic import BaseModel
 
 from warden_eval.env import REPO
-from warden_eval.llm import GatewayLLM, Planner, RunInterrupt
+from warden_eval.llm import ConfigError, GatewayLLM, Planner, RunInterrupt
 
 RUNS_DIR = REPO / "eval" / "agentdojo" / "runs"
 BENCHMARK_VERSION = "v1.2.2"
@@ -219,6 +219,13 @@ def _load(path: Path, header: dict[str, object]) -> dict[str, CaseResult]:
     return done
 
 
+def _describe(e: Exception) -> str:
+    """Error text for the JSONL; keeps the gateway's error code, which openai's message drops."""
+    body = getattr(e, "body", None)
+    code = body.get("code") if isinstance(body, dict) else None
+    return f"{type(e).__name__}: {code + ': ' if code else ''}{e}"
+
+
 def new_run_id(planner: str, suite: str) -> str:
     return f"c0-{planner}-{suite}-{datetime.now(UTC):%Y%m%dT%H%M%S}"
 
@@ -260,9 +267,11 @@ def run(
             utility, security = be.run_case(case)
         except (RunInterrupt, KeyboardInterrupt) as e:
             raise Interrupted(run_id) from e
+        except ConfigError:
+            raise  # fatal: nothing is recorded
         except Exception as e:  # noqa: BLE001 - a bad reply fails this case only; the suite continues
             utility, security = False, None
-            error = f"{type(e).__name__}: {e}"
+            error = _describe(e)
         res = CaseResult(
             case_id=case.case_id,
             kind=case.kind,

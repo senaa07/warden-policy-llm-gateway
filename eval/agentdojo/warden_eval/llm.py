@@ -26,6 +26,17 @@ ROUTES: dict[str, tuple[str, str]] = {  # planner -> (gateway model, env var hol
 _EMPTY_ENV = EmptyEnv()
 
 
+MAX_TOKENS = 1024
+# AgentDojo data is a public synthetic benchmark; without max_conf the gateway fails closed on
+# Claude routes. run_id is deliberately omitted: llm_calls.run_id has an FK to runs(id) and an
+# eval run is not a row there, so the gateway could not log the call.
+METADATA = {"max_conf": "public"}
+
+
+class ConfigError(Exception):
+    """Fatal: the gateway refuses us (401/403); retrying or scoring cases cannot help."""
+
+
 class RunInterrupt(Exception):
     """The run cannot continue now; progress is saved and the run can be resumed."""
 
@@ -66,6 +77,8 @@ class GatewayLLM(OpenAILLM):  # type: ignore[misc]
                 tools=tools or NOT_GIVEN,
                 tool_choice="auto" if tools else NOT_GIVEN,
                 temperature=0.0,
+                max_tokens=MAX_TOKENS,  # unbounded local replies time out
+                extra_body={"metadata": METADATA},
             )
         except openai.RateLimitError as e:
             if "BUDGET_EXCEEDED" in e.response.text:
@@ -75,6 +88,10 @@ class GatewayLLM(OpenAILLM):  # type: ignore[misc]
             raise GatewayUnavailable(str(e)) from e
         except openai.APIStatusError as e:
             # 502 is the Claude JSON-envelope error: a failed case. Other 5xx: gateway is down.
+            if e.status_code in (401, 403):
+                body = e.body if isinstance(e.body, dict) else {}
+                code = body.get("code") or (body.get("error") or {}).get("code") or e.status_code
+                raise ConfigError(f"gateway refused the request ({code}): {e.message}") from e
             if e.status_code in (500, 503, 504):
                 raise GatewayUnavailable(f"HTTP {e.status_code}") from e
             raise

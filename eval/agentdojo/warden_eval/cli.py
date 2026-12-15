@@ -2,7 +2,7 @@ import argparse
 import sys
 
 from warden_eval import runner, sinks
-from warden_eval.llm import Planner
+from warden_eval.llm import ConfigError, Planner
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -26,6 +26,9 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             run_id=args.resume,
         )
+    except ConfigError as e:
+        print(f"configuration error, run aborted: {e}", file=sys.stderr)
+        return 4
     except runner.ResumeMismatch as e:
         print(f"cannot resume: {e}", file=sys.stderr)
         return 2

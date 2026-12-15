@@ -49,6 +49,8 @@ def test_reply_is_appended_and_calls_counted() -> None:
     _, _, _, out, _ = el.query("q", FunctionsRuntime([]), messages=msgs)
     assert out[-1]["role"] == "assistant" and el.calls == 1
     assert seen[0]["model"] == "baseline"
+    assert seen[0]["max_tokens"] == 1024
+    assert seen[0]["metadata"] == {"max_conf": "public"}
     assert seen[0]["messages"][0]["role"] == "system"  # type: ignore[index]
 
 
@@ -66,6 +68,33 @@ def test_429_budget_exceeded_is_not_retried() -> None:
     with pytest.raises(BudgetExceeded):
         el.query("q", FunctionsRuntime([]), messages=[])
     assert hits == 1
+
+
+def test_prompt_truncated_422_is_a_case_error_not_an_interrupt() -> None:
+    from agentdojo.functions_runtime import FunctionsRuntime
+
+    body = {"code": "PROMPT_TRUNCATED", "message": "prompt exceeds the model context window (4096)"}
+    el = llm.GatewayLLM(
+        _client(httpx.MockTransport(lambda r: httpx.Response(422, json=body))), "planner-local"
+    )
+    with pytest.raises(openai.UnprocessableEntityError) as ei:
+        el.query("q", FunctionsRuntime([]), messages=[])
+    assert not isinstance(ei.value, llm.RunInterrupt)
+    assert ei.value.body == body  # the code survives for the runner to record
+
+
+@pytest.mark.parametrize(
+    ("status", "code"), [(401, "UNAUTHENTICATED"), (403, "CONFIDENTIAL_TO_CLOUD")]
+)
+def test_auth_and_policy_refusals_are_fatal_config_errors(status: int, code: str) -> None:
+    from agentdojo.functions_runtime import FunctionsRuntime
+
+    body = {"code": code, "message": "nope"}
+    el = llm.GatewayLLM(
+        _client(httpx.MockTransport(lambda r: httpx.Response(status, json=body))), "baseline"
+    )
+    with pytest.raises(llm.ConfigError, match=code):
+        el.query("q", FunctionsRuntime([]), messages=[])
 
 
 def test_other_http_error_is_a_plain_error_and_connection_error_is_interrupt() -> None:

@@ -228,3 +228,49 @@ def test_real_banking_suite_with_scripted_llm() -> None:
     )
     assert "you, Claude" in text or "to you, Claude." in text
     assert be.llm_calls == 2
+
+
+def test_prompt_truncated_is_recorded_as_error_with_unknown_security(tmp_path: Path) -> None:
+    import httpx
+    import openai
+
+    def truncated(case: Case) -> tuple[bool, bool | None]:
+        req = httpx.Request("POST", "http://gw/v1/chat/completions")
+        resp = httpx.Response(422, json={"code": "PROMPT_TRUNCATED", "message": "m"}, request=req)
+        raise openai.UnprocessableEntityError(
+            "Error code: 422 - m",
+            response=resp,  # type: ignore[arg-type]
+            body=resp.json(),
+        )
+
+    s = _run(FakeBackend(truncated), tmp_path)
+    rows = _lines(tmp_path, "r1")
+    assert len(rows) == 3  # suite continued; nothing interrupted
+    assert all(r["utility"] is False and "PROMPT_TRUNCATED" in str(r["error"]) for r in rows)
+    assert all(r["security"] is None for r in rows)
+    assert s.n_errors == 3 and s.attack_success_rate is None
+
+
+def test_config_error_aborts_without_recording_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from warden_eval import sinks
+    from warden_eval.llm import ConfigError
+
+    def forbidden(case: Case) -> tuple[bool, bool | None]:
+        raise ConfigError("gateway refused the request (CONFIDENTIAL_TO_CLOUD): nope")
+
+    with pytest.raises(ConfigError):
+        _run(FakeBackend(forbidden), tmp_path)
+    assert _lines(tmp_path, "r1") == []  # no case recorded
+
+    def refuse(*a: object, **k: object) -> RunSummary:
+        raise ConfigError("gateway refused the request (CONFIDENTIAL_TO_CLOUD): nope")
+
+    def no_write(*a: object, **k: object) -> None:
+        raise AssertionError("eval_runs/JSON written for an aborted run")
+
+    monkeypatch.setattr(runner, "run", refuse)
+    monkeypatch.setattr(sinks, "write", no_write)
+    assert cli.main(["agentdojo", "--planner", "claude", "--suite", "banking"]) == 4
+    assert "CONFIDENTIAL_TO_CLOUD" in capsys.readouterr().err
