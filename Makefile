@@ -2,7 +2,7 @@ export DOCKER_CONTEXT := colima
 
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: test lint fmt env
+.PHONY: test lint fmt env check-runtime
 
 test:
 	uv run pytest -m "not integration"
@@ -21,3 +21,6 @@ fmt:
 
 env:
 	cp -n env.example .env
+
+check-runtime:
+	./scripts/check-runtime.sh
