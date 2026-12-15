@@ -10,3 +10,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/warden_common"]
+
+[dependency-groups]
+dev = [
+    "asyncpg>=0.32.0",
+    "asyncpg-stubs>=0.32.0",
+]

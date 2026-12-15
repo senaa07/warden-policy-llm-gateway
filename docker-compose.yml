@@ -65,6 +65,19 @@ services:
     networks: [core]
     restart: "no"
 
+  migrate:
+    image: ghcr.io/amacneil/dbmate:2.39.0
+    command: ["--wait", "up"]
+    environment:
+      DATABASE_URL: ${WARDEN_DATABASE_URL}
+    volumes:
+      - ./db:/db:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [core]
+    restart: "no"
+
 networks:
   core:
   toolnet:
