@@ -597,3 +597,23 @@ func TestBreakerHalfOpenAllowsOneTrial(t *testing.T) {
 		t.Fatal("a successful trial closes the breaker")
 	}
 }
+
+func TestTagsFirstSchemaAndAnswerOrder(t *testing.T) {
+	rf := string(responseFormat)
+	ti, ci, ri := strings.Index(rf, `"tags":{`), strings.Index(rf, `"confidentiality":{`), strings.Index(rf, `"reason":{`)
+	if ti >= ci || ci >= ri {
+		t.Fatal("schema properties must be tags, confidentiality, reason")
+	}
+	var v map[string]any
+	if err := json.Unmarshal(responseFormat, &v); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]any{"response_format": responseFormat})
+	if !strings.Contains(string(body), `"required":["tags","confidentiality","reason"]`) {
+		t.Fatalf("the request must keep the order: %s", body)
+	}
+	b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": `{"tags":["pii"],"confidentiality":"confidential","reason":"x"}`}}}})
+	if a, err := parseAnswer(b); err != nil || a.Confidentiality != "confidential" || len(a.Tags) != 1 {
+		t.Fatalf("%+v %v", a, err)
+	}
+}

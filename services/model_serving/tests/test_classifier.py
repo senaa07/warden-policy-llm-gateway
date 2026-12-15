@@ -226,3 +226,13 @@ def test_registry_routes_the_classifier_role() -> None:
     from warden_model_serving.registry import ROLES
 
     assert "classifier" in ROLES
+
+
+def test_schema_is_tags_first_and_equal_to_the_firewall() -> None:
+    go = (REPO / "firewall" / "internal" / "literals" / "llm.go").read_text()
+    m = re.search(r"var responseFormat = json.RawMessage\(`(.*?)`\)", go, re.DOTALL)
+    assert m is not None
+    schema = json.loads(m.group(1))["json_schema"]["schema"]
+    assert list(schema["properties"]) == ["tags", "confidentiality", "reason"]
+    assert schema == classifier.SCHEMA
+    assert list(classifier.SCHEMA["properties"]) == ["tags", "confidentiality", "reason"]
