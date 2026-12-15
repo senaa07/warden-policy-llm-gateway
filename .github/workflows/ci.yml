@@ -25,6 +25,8 @@ jobs:
       # one mypy run per package: each tests/conftest.py would otherwise be a duplicate module
       - run: |
           uv run mypy libs
+          uv run mypy tools
+          uv run mypy eval/agentdojo
           for d in services/*/; do uv run mypy "$d"; done
       - run: uv run pytest -m "not integration"
 

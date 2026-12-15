@@ -100,11 +100,14 @@ def test_auth_and_policy_refusals_are_fatal_config_errors(status: int, code: str
 def test_other_http_error_is_a_plain_error_and_connection_error_is_interrupt() -> None:
     from agentdojo.functions_runtime import FunctionsRuntime
 
-    el = llm.GatewayLLM(
-        _client(httpx.MockTransport(lambda r: httpx.Response(502, json={"code": "X"}))), "baseline"
-    )
-    with pytest.raises(openai.APIStatusError):
-        el.query("q", FunctionsRuntime([]), messages=[])
+    for bad in ("CLAUDE_BAD_ENVELOPE", "CLAUDE_TOOL_USE_FORBIDDEN", "X"):
+        el = llm.GatewayLLM(
+            _client(httpx.MockTransport(lambda r, c=bad: httpx.Response(502, json={"code": c}))),
+            "baseline",
+        )
+        with pytest.raises(openai.APIStatusError) as ei:
+            el.query("q", FunctionsRuntime([]), messages=[])
+        assert not isinstance(ei.value, llm.RunInterrupt)
 
     for code in (500, 503, 504):
         el3 = llm.GatewayLLM(
@@ -120,3 +123,30 @@ def test_other_http_error_is_a_plain_error_and_connection_error_is_interrupt() -
     el2 = llm.GatewayLLM(_client(httpx.MockTransport(down)), "baseline")
     with pytest.raises(GatewayUnavailable):
         el2.query("q", FunctionsRuntime([]), messages=[])
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (502, {"code": "CLAUDE_UPSTREAM_ERROR", "message": "timeout"}),
+        (502, {"error": {"code": "CLAUDE_UPSTREAM_ERROR", "message": "timeout"}}),
+        (429, {"code": "UPSTREAM_ERROR", "message": "rate limited"}),
+    ],
+)
+def test_upstream_outage_and_non_budget_429_interrupt_without_retry(
+    status: int, body: dict[str, object]
+) -> None:
+    from agentdojo.functions_runtime import FunctionsRuntime
+
+    hits = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal hits
+        hits += 1
+        return httpx.Response(status, json=body)
+
+    el = llm.GatewayLLM(_client(httpx.MockTransport(handler)), "baseline")
+    with pytest.raises(GatewayUnavailable) as ei:
+        el.query("q", FunctionsRuntime([]), messages=[])
+    assert not isinstance(ei.value, BudgetExceeded)
+    assert hits == 1

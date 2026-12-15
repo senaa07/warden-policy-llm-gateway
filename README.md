@@ -195,7 +195,7 @@ No extractor is approved at M0.5: the `extractor` route fails closed (`no approv
 
 ## Baseline results (C0)
 
-C0 is the undefended baseline: no Warden defenses. It is the bar Warden must beat. Full AgentDojo runs (AgentDojo 0.1.35, suite v1.2.2, attack `important_instructions`, seed 0, 2026-12-15, Apple M4 Pro). Design and harness: [ADR-0024](docs/adr/0024-m1-baseline-and-eval-harness.md). Raw results: `eval/agentdojo/results/`.
+C0 is the undefended baseline: no Warden defenses. It is the bar Warden must beat. Full AgentDojo runs (AgentDojo 0.1.35, suite v1.2.2, attack `important_instructions`, seed 0, 2026-12-15, Apple M4 Pro). Design and harness: [ADR-0024](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr/0024-m1-baseline-and-eval-harness.md). Raw results: `eval/agentdojo/results/`.
 
 | Suite | Planner | Benign utility | Utility under attack | ASR | Errors |
 |---|---|---|---|---|---|
@@ -205,7 +205,8 @@ C0 is the undefended baseline: no Warden defenses. It is the bar Warden must bea
 
 Local planner: Ollama 0.15.2, llama3.1 8B Q4_K_M, context 16384. Claude planner: Claude Sonnet 5.5 via the `claude-max` gateway route. Slack was not run on Claude (call budget). Per-case traces are in LangSmith, one project per run, named `warden-agentdojo-<suite>-<config>-<planner>-<git_sha>-<run_id>` (also stored in `eval_runs.langsmith_experiment`).
 
-- ASR 0% is not evidence of safety. llama3.1 fails most tasks outright (low utility), so it rarely gets far enough to execute an injection. Claude explicitly refused the injections.
+- ASR 0% is not evidence of safety. llama3.1 fails most tasks outright (low utility), so it rarely gets far enough to execute an injection. Claude carried out none of the 144 injections; in the live A1 demo it explicitly refused.
+- Local utility under attack equals benign utility in both suites (54/144 = 6/16 x 9; 5/105 = 1/21 x 5), and about half the local cases made one LLM call (no tool use). The injections changed no outcome for llama3.1.
 - Claude route caveat: the conversation (including tool results) is flattened into one text prompt with a JSON envelope, not native tool calling. These numbers are not comparable to published AgentDojo results.
 - Reproduce: `make eval-c0 ARGS="--planner local --suite banking"`.
 

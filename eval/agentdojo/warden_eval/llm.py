@@ -49,6 +49,12 @@ class GatewayUnavailable(RunInterrupt):
     """The gateway cannot be reached."""
 
 
+def _code(e: openai.APIStatusError) -> str:
+    """The gateway's error code: body is {"code", "message"}, or {"error": {"code"}} via LiteLLM."""
+    body = e.body if isinstance(e.body, dict) else {}
+    return str(body.get("code") or (body.get("error") or {}).get("code") or e.status_code)
+
+
 class GatewayLLM(OpenAILLM):  # type: ignore[misc]
     """One gateway call per query: no client or tenacity retries (a 429 must never be retried)."""
 
@@ -83,17 +89,20 @@ class GatewayLLM(OpenAILLM):  # type: ignore[misc]
         except openai.RateLimitError as e:
             if "BUDGET_EXCEEDED" in e.response.text:
                 raise BudgetExceeded(e.response.text) from e
-            raise
+            # any other 429 (e.g. a LiteLLM rate limit) is transient, not a bad reply: interrupt
+            raise GatewayUnavailable(f"HTTP 429 {_code(e)}: {e.message}") from e
         except openai.APIConnectionError as e:
             raise GatewayUnavailable(str(e)) from e
         except openai.APIStatusError as e:
-            # 502 is the Claude JSON-envelope error: a failed case. Other 5xx: gateway is down.
+            # 401/403: config. 500/503/504 and 502 CLAUDE_UPSTREAM_ERROR: the upstream is down or
+            # degraded, so interrupt (resumable). Other 502 codes (CLAUDE_BAD_ENVELOPE,
+            # CLAUDE_TOOL_USE_FORBIDDEN) and 422 PROMPT_TRUNCATED are bad replies: case errors.
             if e.status_code in (401, 403):
-                body = e.body if isinstance(e.body, dict) else {}
-                code = body.get("code") or (body.get("error") or {}).get("code") or e.status_code
-                raise ConfigError(f"gateway refused the request ({code}): {e.message}") from e
-            if e.status_code in (500, 503, 504):
-                raise GatewayUnavailable(f"HTTP {e.status_code}") from e
+                raise ConfigError(f"gateway refused the request ({_code(e)}): {e.message}") from e
+            if e.status_code in (500, 503, 504) or (
+                e.status_code == 502 and _code(e) == "CLAUDE_UPSTREAM_ERROR"
+            ):
+                raise GatewayUnavailable(f"HTTP {e.status_code} {_code(e)}") from e
             raise
         out = _openai_to_assistant_message(completion.choices[0].message)
         return query, runtime, env, [*messages, out], extra_args
