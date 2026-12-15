@@ -61,3 +61,12 @@ func TestHealthz(t *testing.T) {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
 	}
 }
+
+func TestReadyzNilRedisClient(t *testing.T) {
+	rec := httptest.NewRecorder()
+	c := Checker{DB: fakeDB{}, Redis: redisClient{nil}}
+	c.Readyz(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "REDIS_UNAVAILABLE") {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
+	}
+}

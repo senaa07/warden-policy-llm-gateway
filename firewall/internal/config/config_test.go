@@ -10,6 +10,11 @@ func TestLoad(t *testing.T) {
 	}
 	t.Setenv("WARDEN_DATABASE_URL", "postgres://x")
 	t.Setenv("WARDEN_SERVICE_SECRET", "s")
+	t.Setenv("REDIS_URL", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("want error for missing REDIS_URL")
+	}
+	t.Setenv("REDIS_URL", "redis://r:6379/0")
 	c, err := Load()
 	if err != nil {
 		t.Fatal(err)

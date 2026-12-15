@@ -34,6 +34,9 @@ func Load() (Config, error) {
 	if c.DatabaseURL == "" {
 		errs = append(errs, errors.New("WARDEN_DATABASE_URL is required"))
 	}
+	if c.RedisURL == "" {
+		errs = append(errs, errors.New("REDIS_URL is required"))
+	}
 	if c.ServiceSecret == "" {
 		errs = append(errs, errors.New("WARDEN_SERVICE_SECRET is required"))
 	}

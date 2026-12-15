@@ -3,6 +3,7 @@ package health
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -46,7 +47,12 @@ func (p pgDB) SchemaOK(ctx context.Context) error {
 
 type redisClient struct{ c *redis.Client }
 
-func (r redisClient) Ping(ctx context.Context) error { return r.c.Ping(ctx).Err() }
+func (r redisClient) Ping(ctx context.Context) error {
+	if r.c == nil {
+		return errors.New("redis client not configured")
+	}
+	return r.c.Ping(ctx).Err()
+}
 
 // Healthz reports liveness; it never touches dependencies.
 func Healthz(w http.ResponseWriter, _ *http.Request) {
