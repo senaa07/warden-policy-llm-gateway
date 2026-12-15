@@ -65,24 +65,19 @@ func (p *Pipeline) applyRedactions(ctx context.Context, c *Call) error {
 }
 
 func (p *Pipeline) redactArg(ctx context.Context, c *Call, a *argInfo, cur any, tag string) (any, bool, error) {
-	if a.ValueID != "" {
-		m, err := p.Values.Meta(ctx, a.ValueID)
-		if err != nil {
-			return nil, false, fmt.Errorf("redaction meta: %w", err)
-		}
-		if slices.Contains(m.Label.Tags, tag) && (m.ProducerKind == "tool_output" || m.ProducerKind == "tool_output_field") {
-			return governance.Placeholder(tag), true, nil // the argument is itself the tagged data
-		}
+	// An argument whose value carries the tag itself (its own tags or any ancestor's, whatever
+	// produced it: a tool, an extractor, a composition) is the tagged data: it becomes "<tag/>" whole.
+	if a.ValueID != "" && slices.Contains(a.Label.Tags, tag) {
+		return governance.Placeholder(tag), true, nil
 	}
+	// Otherwise the argument only embeds other tagged values' content (a URL, a planner literal):
+	// replace that content, then check what the S5 embedded-value detector would still see.
 	tagged, err := p.Values.Tagged(ctx, c.Req.RunID, tag)
 	if err != nil {
 		return nil, false, err
 	}
 	var secrets []string
 	for _, v := range tagged {
-		if v.ID == a.ValueID {
-			continue // a derived argument is rewritten, not replaced by its own tag
-		}
 		if s := secretText(v.ValueType, v.Content); s != "" {
 			secrets = append(secrets, s)
 		}
@@ -111,10 +106,27 @@ func (p *Pipeline) redactArg(ctx context.Context, c *Call, a *argInfo, cur any, 
 		}
 	}
 	out, changed := governance.RedactAny(cur, present, tag)
-	if governance.Residual(out, secrets, tag) {
+	if governance.Residual(out, secrets, tag) || p.embedsTagged(out, secrets, tag) {
 		return nil, false, errRedactionFailed
 	}
 	return out, changed, nil
+}
+
+// embedsTagged runs the S5 embedded-value detector (the same windows, normalisation and matcher)
+// over the redacted argument against the tagged contents: true means tagged content is still
+// detectable in it.
+func (p *Pipeline) embedsTagged(redacted any, secrets []string, tag string) bool {
+	var texts []string
+	collectStrings(redacted, &texts)
+	for i, t := range texts {
+		texts[i] = strings.ReplaceAll(t, governance.Placeholder(tag), "")
+	}
+	pats := embeddedWindows(texts)
+	if len(pats) == 0 {
+		return false
+	}
+	m := newMatcher(pats)
+	return slices.ContainsFunc(secrets, func(s string) bool { return sharesWindow(m, s) })
 }
 
 // secretText is the text a tagged value's content takes inside other text: a JSON string is its
@@ -138,7 +150,8 @@ func collectStrings(v any, out *[]string) {
 			collectStrings(e, out)
 		}
 	case map[string]any:
-		for _, e := range t {
+		for k, e := range t {
+			*out = append(*out, k)
 			collectStrings(e, out)
 		}
 	}

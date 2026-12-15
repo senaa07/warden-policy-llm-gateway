@@ -1,6 +1,7 @@
 package governance
 
 import (
+	"fmt"
 	"net/url"
 	"slices"
 	"strings"
@@ -58,8 +59,8 @@ func Redact(s string, secrets []string, tag string) (string, bool) {
 	return b.String(), true
 }
 
-// RedactAny applies Redact to every string leaf of a decoded JSON value and reports whether
-// anything changed.
+// RedactAny applies Redact to every string leaf and every object key of a decoded JSON value and
+// reports whether anything changed.
 func RedactAny(v any, secrets []string, tag string) (any, bool) {
 	switch t := v.(type) {
 	case string:
@@ -76,10 +77,22 @@ func RedactAny(v any, secrets []string, tag string) (any, bool) {
 	case map[string]any:
 		changed := false
 		out := make(map[string]any, len(t))
-		for k, e := range t {
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			nk, kc := Redact(k, secrets, tag) // data-keyed maps carry data in their keys too
+			for i := 2; ; i++ {
+				if _, taken := out[nk]; !taken {
+					break
+				}
+				nk = fmt.Sprintf("%s#%d", nk, i) // two keys collapsed to the same placeholder
+			}
 			var c bool
-			out[k], c = RedactAny(e, secrets, tag)
-			changed = changed || c
+			out[nk], c = RedactAny(t[k], secrets, tag)
+			changed = changed || c || kc
 		}
 		return out, changed
 	}
@@ -115,7 +128,8 @@ func Residual(v any, secrets []string, tag string) bool {
 				collect(e)
 			}
 		case map[string]any:
-			for _, e := range t {
+			for k, e := range t {
+				texts = append(texts, strings.ReplaceAll(k, Placeholder(tag), ""))
 				collect(e)
 			}
 		}

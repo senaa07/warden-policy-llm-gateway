@@ -224,9 +224,31 @@ func (p *Pipeline) analyseRecipients(ctx context.Context, c *Call, org orgData) 
 // base64 and other re-encodings are a documented residual risk). Aho-Corasick over every
 // minEmbedded-byte window of the texts, scanned across each stored value.
 func (p *Pipeline) embeddedValues(ctx context.Context, runID string, texts []string) ([]any, error) {
+	out := []any{}
+	pats := embeddedWindows(texts)
+	if len(pats) == 0 {
+		return out, nil
+	}
+	m := newMatcher(pats)
+	vals, err := p.Values.NonPublic(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range vals {
+		if sharesWindow(m, string(v.Content)) {
+			out = append(out, map[string]any{"value_id": v.ID, "label": labelJSON(v.Label)})
+		}
+	}
+	return out, nil
+}
+
+// embeddedWindows is the pattern set of the embedded-value detector: every minEmbedded-byte window
+// of each text, the text itself and up to three rounds of percent-decoding (double encoding), all
+// lowercased. Tag redaction's residue check uses the same function, so what S5 can detect is
+// exactly what redaction must remove.
+func embeddedWindows(texts []string) []string {
 	windows := map[string]bool{}
 	for _, t := range texts {
-		// The text, then up to three rounds of percent-decoding (double encoding), all lowercased.
 		cands := []string{strings.ToLower(t)}
 		for cur, i := t, 0; i < 3; i++ {
 			u, err := url.QueryUnescape(cur)
@@ -241,25 +263,16 @@ func (p *Pipeline) embeddedValues(ctx context.Context, runID string, texts []str
 			}
 		}
 	}
-	out := []any{}
-	if len(windows) == 0 {
-		return out, nil
-	}
 	pats := make([]string, 0, len(windows))
 	for w := range windows {
 		pats = append(pats, w)
 	}
-	m := newMatcher(pats)
-	vals, err := p.Values.NonPublic(ctx, runID)
-	if err != nil {
-		return nil, err
-	}
-	for _, v := range vals {
-		if len(m.find(strings.ToLower(string(v.Content)))) > 0 {
-			out = append(out, map[string]any{"value_id": v.ID, "label": labelJSON(v.Label)})
-		}
-	}
-	return out, nil
+	return pats
+}
+
+// sharesWindow reports whether content (case-folded) contains any window of the matcher.
+func sharesWindow(m *matcher, content string) bool {
+	return len(m.find(strings.ToLower(content))) > 0
 }
 
 func labelJSON(l values.Label) map[string]any {

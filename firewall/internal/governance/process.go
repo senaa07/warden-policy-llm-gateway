@@ -111,10 +111,10 @@ func Process(content []byte, fields []Field) (Result, error) {
 	}
 	if len(mismatch) > 0 {
 		res.Mismatch = slices.Sorted(maps(mismatch))
-		// The shape is not what the annotation says, so the exact paths cannot be trusted: replace
-		// every key named like a forbidden field, wherever it is.
-		scrub(root, forbiddenNames, "", &forbidden)
 	}
+	// Always replace every key named like a forbidden field, at any depth and in any case, not just
+	// at the declared paths: a nested copy (a manager record, say) must not be stored raw either.
+	scrub(root, forbiddenNames, "", &forbidden)
 	slices.Sort(forbidden)
 	forbidden = slices.Compact(forbidden)
 	if len(forbidden) > maxReasons {

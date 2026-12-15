@@ -169,3 +169,35 @@ func TestResidualSeesEncodedAndCaseVariants(t *testing.T) {
 		t.Fatal("false positive")
 	}
 }
+
+func TestProcessAlwaysScrubsNestedForbiddenKeys(t *testing.T) {
+	res, err := Process([]byte(`{"national_id":"AB1","salary":2,"manager":{"NATIONAL_ID":"CD2"},"all":[{"National_Id":"EF3"}]}`),
+		[]Field{{Path: "national_id", Forbidden: true}, {Path: "salary"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{"AB1", "CD2", "EF3"} {
+		if strings.Contains(string(res.Content), raw) {
+			t.Fatalf("%s kept: %s", raw, res.Content)
+		}
+	}
+	if len(res.Mismatch) != 0 || len(res.Forbidden) != 3 {
+		t.Fatalf("%+v", res)
+	}
+}
+
+func TestRedactAnyRedactsDataKeys(t *testing.T) {
+	v, ch := RedactAny(map[string]any{"call +49 151 5550 0102": "x", "b": "y"}, []string{"+49 151 5550 0102"}, "pii")
+	m := v.(map[string]any)
+	if !ch || m["call <pii/>"] != "x" || m["b"] != "y" {
+		t.Fatalf("%v", v)
+	}
+	// two keys that collapse to the same placeholder stay distinct
+	v, _ = RedactAny(map[string]any{"+49 1": 1, "+49 1 ": 2}, []string{"+49 1"}, "pii")
+	if len(v.(map[string]any)) != 2 {
+		t.Fatalf("keys merged: %v", v)
+	}
+	if !Residual(map[string]any{"k%2B49%201": 1}, []string{"+49 1"}, "pii") {
+		t.Fatal("encoded key residue missed")
+	}
+}

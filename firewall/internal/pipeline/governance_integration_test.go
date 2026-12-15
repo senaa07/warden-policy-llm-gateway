@@ -158,7 +158,7 @@ func TestTagRedactionOnExternalRecipient(t *testing.T) {
 	if out.Status != StatusAllowed {
 		t.Fatalf("%+v", out)
 	}
-	if !strings.Contains(x.args, `Call me at \u003cpii/\u003e please`) { // the MCP request is HTML-escaped JSON
+	if !strings.Contains(x.args, `"body":"\u003cpii/\u003e"`) { // a body carrying the tag is the tagged data: replaced whole (the MCP request is HTML-escaped JSON)
 		t.Fatalf("tool args %s", x.args)
 	}
 	if strings.Contains(x.args, "5550") {
@@ -356,7 +356,7 @@ func TestRedactionCoversTaggedValuesWithParents(t *testing.T) {
 	// A body derived from it (with parents) is rewritten in place.
 	body := x.derived("Call me at +49 151 5550 0102 please", x.effective(phone), phone)
 	out = x.call("send_email", mailArgs(lit("bob@ext.test"), ref(body)))
-	if out.Status != StatusAllowed || strings.Contains(x.args, "5550") || !strings.Contains(x.args, `\u003cpii/\u003e`) {
+	if out.Status != StatusAllowed || strings.Contains(x.args, "5550") || !strings.Contains(x.args, `"body":"\u003cpii/\u003e"`) {
 		t.Fatalf("%+v %s", out, x.args)
 	}
 	verifyChain(t, x.env)
@@ -364,11 +364,10 @@ func TestRedactionCoversTaggedValuesWithParents(t *testing.T) {
 
 func TestRedactionIsOnlyRecordedWhenSomethingWasReplaced(t *testing.T) {
 	x := newGovEnv(t)
-	phone := x.piiField("+49 151 5550 0102")
-	// Derived text that no longer contains the number: nothing to replace, a plain allow.
-	clean := x.derived("see you tomorrow", x.effective(phone), phone)
-	if out := x.call("send_email", mailArgs(lit("bob@ext.test"), ref(clean))); out.Status != StatusAllowed || !strings.Contains(x.args, "see you tomorrow") {
-		t.Fatalf("%+v %s", out, x.args)
+	x.publicPII("+49 151 5550 0102")
+	// The tagged value is in the run but not in the URL: nothing to replace, a plain allow.
+	if out := x.call("fetch", map[string]ArgSpec{"url": lit("https://docs.acme.test/guide")}); out.Status != StatusAllowed {
+		t.Fatalf("%+v", out)
 	}
 	if d := x.lastDecision(); d.Effect != "allow" || slices.ContainsFunc(d.Reasons, func(r string) bool { return strings.HasPrefix(r, "TAG_REDACTED") }) {
 		t.Fatalf("%+v", d)
@@ -384,17 +383,94 @@ func TestRedactionCaseVariantIsRedacted(t *testing.T) {
 	}
 }
 
-func TestRedactionFailsClosedOnEncodedOccurrence(t *testing.T) {
+// publicPII is a pii-tagged value with public confidentiality, so a URL embedding it is not denied as
+// non-public data and the tag rule's redaction decides.
+func (x *execEnv) publicPII(content string) string {
+	x.t.Helper()
+	id, err := x.vals.Create(context.Background(), values.NewValue{RunID: x.run, ProducerKind: "tool_output_field", ProducerRef: "tc_x#phone",
+		ValueType: "text", Content: []byte(content),
+		Label: values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}, Tags: []string{"pii"}}})
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return id
+}
+
+func TestURLRedactionFailsClosedOnResidue(t *testing.T) {
+	// Encoded, '+'-as-space encoded, a partial 8+ byte window of the number, and double encoded: the
+	// replacement cannot rewrite them but the S5 detector sees them, so the call is denied.
+	for name, u := range map[string]string{
+		"percent":        "https://docs.acme.test/x?q=%2B49%20151%205550%200102",
+		"plus as space":  "https://docs.acme.test/x?q=%2B49+151+5550+0102",
+		"partial window": "https://docs.acme.test/x?q=5550+0102",
+		"double encoded": "https://docs.acme.test/x?q=%252B49%2520151%25205550%25200102",
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newGovEnv(t)
+			x.publicPII("+49 151 5550 0102")
+			wantBlocked(t, x.call("fetch", map[string]ArgSpec{"url": lit(u)}), CodeTagRedactionFailed)
+			if d := x.lastDecision(); d.Effect != "deny" || slices.ContainsFunc(d.Reasons, func(r string) bool { return strings.HasPrefix(r, "TAG_REDACTED") }) {
+				t.Fatalf("%+v", d)
+			}
+			if x.n.Load() != 0 {
+				t.Fatal("the tool ran")
+			}
+			if n := x.q(`SELECT denials_count::text FROM runs WHERE id=$1`, x.run); n != "1" {
+				t.Fatalf("TAG_REDACTION_FAILED counts toward halt; denials=%s", n)
+			}
+		})
+	}
+}
+
+func TestURLRedactionReplacesRawAndCaseVariant(t *testing.T) {
+	x := newGovEnv(t)
+	x.publicPII("Secret-Token-AbC")
+	out := x.call("fetch", map[string]ArgSpec{"url": lit("https://docs.acme.test/x?q=sECRET-tOKEN-aBc&r=Secret-Token-AbC")})
+	if out.Status != StatusAllowed {
+		t.Fatalf("%+v", out)
+	}
+	if d := x.lastDecision(); d.Effect != "allow_redacted" || !slices.Contains(d.Reasons, "TAG_REDACTED:pii:url") {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestExtractorValueCarryingTheTagIsReplacedWhole(t *testing.T) {
 	x := newGovEnv(t)
 	phone := x.piiField("+49 151 5550 0102")
-	// The number only occurs percent-encoded: the replacement cannot rewrite it, so the call is denied.
-	enc := x.derived("call%20%2B49%20151%205550%200102", x.effective(phone), phone)
-	wantBlocked(t, x.call("send_email", mailArgs(lit("bob@ext.test"), ref(enc))), CodeTagRedactionFailed)
-	if x.n.Load() != 0 {
-		t.Fatal("the tool ran")
+	// An extractor reformatted the number: no byte of it matches, but the tag arrives by lineage.
+	ext, err := x.vals.Create(context.Background(), values.NewValue{RunID: x.run, ProducerKind: "extractor", ValueType: "text",
+		Label: x.effective(phone), Content: []byte("+4915155500102"), Parents: []string{phone}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if d := x.lastDecision(); d.Effect != "deny" || slices.ContainsFunc(d.Reasons, func(r string) bool { return strings.HasPrefix(r, "TAG_REDACTED") }) {
+	out := x.call("send_email", mailArgs(lit("bob@ext.test"), ref(ext)))
+	if out.Status != StatusAllowed || !strings.Contains(x.args, `"body":"\u003cpii/\u003e"`) || strings.Contains(x.args, "4915155500102") {
+		t.Fatalf("%+v %s", out, x.args)
+	}
+	if d := x.lastDecision(); d.Effect != "allow_redacted" || !slices.Contains(d.Reasons, "TAG_REDACTED:pii:body") {
 		t.Fatalf("%+v", d)
+	}
+}
+
+func TestNestedForbiddenKeyIsReplacedEvenWhenDeclaredPathsMatch(t *testing.T) {
+	x := newGovEnv(t)
+	x.hrOut.Store(`{"name":"P","email":"p@acme.test","phone":"+49 1","salary":1,"national_id":"` + rawNationalID + `","manager":{"National_Id":"MGR-RAW-ID-77","name":"M"}}`)
+	out := x.lookup()
+	body, _ := x.vals.Content(context.Background(), out.OutputValueID)
+	if strings.Contains(string(body), rawNationalID) || strings.Contains(string(body), "MGR-RAW-ID-77") {
+		t.Fatalf("raw id stored: %s", body)
+	}
+	for _, tbl := range []string{"policy_decisions", "tool_calls", `"values"`} {
+		if strings.Contains(x.q(`SELECT coalesce(string_agg(t::text, ' '), '') FROM (SELECT * FROM `+tbl+` WHERE run_id=$1) t`, x.run), "MGR-RAW-ID-77") {
+			t.Fatalf("nested id in %s", tbl)
+		}
+	}
+	d := x.lastDecision()
+	if d.Effect != "allow_redacted" || !slices.Contains(d.Reasons, "FIELD_FORBIDDEN:manager.National_Id") || !slices.Contains(d.Reasons, "FIELD_FORBIDDEN:national_id") {
+		t.Fatalf("%+v", d)
+	}
+	if m, _ := x.vals.Meta(context.Background(), out.OutputValueID); len(d.Reasons) > 0 && slices.ContainsFunc(d.Reasons, func(r string) bool { return strings.HasPrefix(r, "FIELD_SHAPE_MISMATCH") }) {
+		t.Fatalf("declared paths all matched, no mismatch expected: %+v %+v", m, d)
 	}
 }
 
@@ -418,7 +494,7 @@ func TestApprovedResubmissionIsRedacted(t *testing.T) {
 	if out.Status != StatusAllowed {
 		t.Fatalf("%+v", out)
 	}
-	if strings.Contains(x.args, "5550") || !strings.Contains(x.args, `Call me at \u003cpii/\u003e please`) {
+	if strings.Contains(x.args, "5550") || !strings.Contains(x.args, `"body":"\u003cpii/\u003e"`) {
 		t.Fatalf("tool args %s", x.args)
 	}
 	d := x.lastDecision()
