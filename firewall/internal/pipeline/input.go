@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/senaa07/warden/firewall/internal/canon"
-	"github.com/senaa07/warden/firewall/internal/values"
 )
 
 // stageS5 builds the OPA input (spec 11 example + recipients and embedded_values, design 6.2) and
@@ -111,54 +110,79 @@ func normalize(in map[string]any) (map[string]any, error) {
 	return out, nil
 }
 
-// digestAndRedact returns sha256(JCS(input)) and a copy of the input with value contents removed:
-// the "literal" of every referenced value is dropped, and so is the text of a planner literal
-// the classifier labelled above public or tagged (its label, source and reason stay; a public
-// literal's text stays for replay); embedded_values already carry ids and labels only.
-func digestAndRedact(in map[string]any) ([]byte, json.RawMessage, error) {
-	full, err := canon.JCS(in)
-	if err != nil {
-		return nil, nil, err
-	}
+// literalFP fingerprints a planner literal's JSON value (keyed and salted by the run, see
+// values.Store.Fingerprint).
+type literalFP func(v any) (string, error)
+
+// digestAndRedact returns the input digest and a copy of the input with value contents removed.
+// No planner literal text is ever recorded, not even a public one: the audit row keeps the
+// literal's label and classification (source, generated reason) and `literal_fp`, a keyed
+// fingerprint, and the digest is taken over the same input with each literal replaced by that
+// fingerprint, so a reader of the table cannot confirm a guessed literal offline. The text lives
+// only sealed in tool_calls.args_refs (retention applies), from which the decided input is
+// rebuilt for replay. The "literal" of every referenced value is dropped too, and uncovered
+// recipients are redacted; embedded_values already carry ids and labels only.
+func digestAndRedact(in map[string]any, fp literalFP) ([]byte, json.RawMessage, error) {
 	b, err := json.Marshal(in)
 	if err != nil {
 		return nil, nil, err
 	}
-	var cp map[string]any
-	if err := json.Unmarshal(b, &cp); err != nil {
+	var full map[string]any
+	if err := json.Unmarshal(b, &full); err != nil {
 		return nil, nil, err
 	}
-	args, _ := cp["args"].(map[string]any)
+	args, _ := full["args"].(map[string]any)
 	keys := make([]string, 0, len(args))
 	for k := range args {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
+	fps := map[string]string{}
 	for _, k := range keys {
-		if a, ok := args[k].(map[string]any); ok {
-			if _, isRef := a["value_id"]; isRef {
-				delete(a, "literal")
+		a, ok := args[k].(map[string]any)
+		if !ok {
+			continue
+		}
+		if lit, _ := a["planner_literal"].(bool); lit {
+			f, err := fp(a["literal"])
+			if err != nil {
+				return nil, nil, fmt.Errorf("literal fingerprint: %w", err)
 			}
-			if lit, _ := a["planner_literal"].(bool); lit && literalSensitiveJSON(a["label"]) {
-				delete(a, "literal")
-				a["literal_withheld"] = true
-			}
+			fps[k] = f
+			a["literal"] = map[string]any{"fp": f}
+		}
+	}
+	jcs, err := canon.JCS(full)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, k := range keys {
+		a, ok := args[k].(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, isRef := a["value_id"]; isRef {
+			delete(a, "literal")
+		}
+		if f, isLit := fps[k]; isLit {
+			delete(a, "literal")
+			a["literal_fp"], a["literal_withheld"] = f, true
 		}
 	}
 	// Recipients derived from referenced values are content too: keep how many are uncovered,
 	// not who they are (domains stay: the to_domains rule needs them to be replayed).
-	if rec, ok := cp["recipients"].(map[string]any); ok {
+	if rec, ok := full["recipients"].(map[string]any); ok {
 		if u, ok := rec["uncovered"].([]any); ok {
 			for i := range u {
 				u[i] = "[redacted]"
 			}
 		}
 	}
-	red, err := canon.JCS(cp)
+	red, err := canon.JCS(full)
 	if err != nil {
 		return nil, nil, err
 	}
-	return canon.SHA256(full), red, nil
+	return canon.SHA256(jcs), red, nil
 }
 
 // paramOf extracts the "parameter x" suffix errUnparseable errors carry (for the audit reason).
@@ -168,18 +192,4 @@ func paramOf(err error) string {
 		return "unknown"
 	}
 	return p
-}
-
-// literalSensitiveJSON reports whether a serialized label is above public or tagged; a label that
-// cannot be read counts as sensitive.
-func literalSensitiveJSON(v any) bool {
-	l, ok := v.(map[string]any)
-	if !ok {
-		return true
-	}
-	if conf, _ := l["confidentiality"].(string); conf != values.ConfPublic {
-		return true
-	}
-	tags, ok := l["tags"].([]any)
-	return !ok || len(tags) > 0
 }

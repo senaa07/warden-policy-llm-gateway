@@ -78,12 +78,31 @@ type Config struct {
 	Timeout time.Duration
 	HTTP    *http.Client
 	Log     *slog.Logger
+	// ModelID names the approved classifier model (its registry id or tag). It is part of the cache
+	// key, so results of a previous model are not served after the role moves. Optional.
+	ModelID string
+	// BreakerFailures consecutive gateway failures open the circuit breaker for BreakerCooldown:
+	// texts that need the model fall back at once (fail closed). Defaults 5 and 30 s.
+	BreakerFailures int
+	BreakerCooldown time.Duration
+	// Now is a test clock.
+	Now func() time.Time
 }
+
+// Defaults of the circuit breaker.
+const (
+	DefaultBreakerFailures = 5
+	DefaultBreakerCooldown = 30 * time.Second
+)
 
 // Classifier classifies planner literals. It is safe for concurrent use.
 type Classifier struct {
 	cfg   Config
 	cache *lru
+
+	mu        sync.Mutex
+	failures  int
+	openUntil time.Time
 }
 
 // New returns a Classifier.
@@ -94,7 +113,45 @@ func New(cfg Config) *Classifier {
 	if cfg.HTTP == nil {
 		cfg.HTTP = &http.Client{}
 	}
+	if cfg.BreakerFailures <= 0 {
+		cfg.BreakerFailures = DefaultBreakerFailures
+	}
+	if cfg.BreakerCooldown <= 0 {
+		cfg.BreakerCooldown = DefaultBreakerCooldown
+	}
 	return &Classifier{cfg: cfg, cache: newLRU(CacheSize)}
+}
+
+// Budget is the overall time one call may spend classifying all its literals.
+func (c *Classifier) Budget() time.Duration { return c.cfg.Timeout }
+
+func (c *Classifier) now() time.Time {
+	if c.cfg.Now != nil {
+		return c.cfg.Now()
+	}
+	return time.Now()
+}
+
+// breakerOpen reports whether the breaker is open (a cooldown is running).
+func (c *Classifier) breakerOpen() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now().Before(c.openUntil)
+}
+
+// record updates the breaker after a model call. Unconfigured/too-long never reach it. A failure
+// after the cooldown re-opens it at once (the counter is kept at the threshold until a success).
+func (c *Classifier) record(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err == nil {
+		c.failures = 0
+		return
+	}
+	c.failures++
+	if c.failures >= c.cfg.BreakerFailures {
+		c.openUntil = c.now().Add(c.cfg.BreakerCooldown)
+	}
 }
 
 func (c *Classifier) logger() *slog.Logger {
@@ -116,7 +173,7 @@ func (c *Classifier) Classify(ctx context.Context, text string, b Bundle, opts .
 	if err := ctx.Err(); err != nil {
 		return values.Label{}, "", "", fmt.Errorf("classify literal: %w", err)
 	}
-	key := cacheKey(text, b.SHA, o.recipient)
+	key := cacheKey(text, b.SHA, o.recipient, c.cfg.ModelID)
 	if r, ok := c.cache.get(key); ok {
 		return r.label(), SourceCache, r.reason, nil
 	}
@@ -128,10 +185,6 @@ func (c *Classifier) Classify(ctx context.Context, text string, b Bundle, opts .
 		tags = append(tags, h.tags...)
 		names = append(names, h.name)
 	}
-	reason := ""
-	if len(names) > 0 {
-		reason = "rules: " + strings.Join(names, ", ")
-	}
 	src := SourceRules
 	if len(strings.Fields(text)) >= 3 && conf != values.ConfRestricted {
 		ans, err := c.ask(ctx, text)
@@ -140,29 +193,42 @@ func (c *Classifier) Classify(ctx context.Context, text string, b Bundle, opts .
 			conf = maxConf(conf, ans.Confidentiality)
 			tags = append(tags, ans.Tags...)
 			src = SourceLLM
-			reason = joinReason(reason, "llm: "+scrub(ans.Reason, text))
 		case errors.Is(err, context.Canceled) && ctx.Err() != nil:
 			return values.Label{}, "", "", fmt.Errorf("classify literal: %w", ctx.Err())
 		default:
 			// Fail closed: at least internal and tagged unclassified, never cached.
-			c.logger().Warn("literal classifier unavailable; labelling internal+unclassified", "cause", causeOf(err))
+			cause := causeOf(err)
+			c.logger().Warn("literal classifier unavailable; labelling internal+unclassified", "cause", cause)
 			conf = maxConf(conf, values.ConfInternal)
 			tags = append(tags, TagUnclassified)
-			r := result{conf: conf, tags: normTags(tags), reason: joinReason(reason, "fallback: "+causeOf(err))}
+			r := result{conf: conf, tags: normTags(tags), reason: reasonOf(SourceFallback, cause, conf, tags, names)}
 			return r.label(), SourceFallback, r.reason, nil
 		}
 	}
-	if reason == "" {
-		reason = "no sensitive pattern"
-	}
-	r := result{conf: conf, tags: normTags(tags), reason: trunc(reason, reasonRunes)}
+	r := result{conf: conf, tags: normTags(tags), reason: reasonOf(src, "", conf, tags, names)}
 	c.cache.put(key, r)
 	return r.label(), src, r.reason, nil
 }
 
+// reasonOf builds the recorded reason from the result alone: source, cause, level, tags and the
+// ids of the deterministic rules that matched. It never contains the model's own words or any
+// matched text, so it is safe in the immutable audit row.
+func reasonOf(src Source, cause string, conf string, tags []string, rules []string) string {
+	var b strings.Builder
+	b.WriteString(string(src))
+	if cause != "" {
+		b.WriteString(" (" + cause + ")")
+	}
+	b.WriteString(": " + conf + " [" + strings.Join(normTags(tags), ",") + "]")
+	if len(rules) > 0 {
+		b.WriteString(" rules=" + strings.Join(rules, ","))
+	}
+	return trunc(b.String(), reasonRunes)
+}
+
 // Fallback is the label of text that could not be classified at all (no classifier configured).
 func Fallback(cause string) (values.Label, Source, string) {
-	r := result{conf: values.ConfInternal, tags: []string{TagUnclassified}, reason: "fallback: " + cause}
+	r := result{conf: values.ConfInternal, tags: []string{TagUnclassified}, reason: reasonOf(SourceFallback, cause, values.ConfInternal, []string{TagUnclassified}, nil)}
 	return r.label(), SourceFallback, r.reason
 }
 
@@ -200,13 +266,6 @@ func maxConf(a, b string) string {
 	return a
 }
 
-func joinReason(a, b string) string {
-	if a == "" {
-		return trunc(b, reasonRunes)
-	}
-	return trunc(a+"; "+b, reasonRunes)
-}
-
 func trunc(s string, n int) string {
 	if utf8.RuneCountInString(s) <= n {
 		return s
@@ -214,29 +273,13 @@ func trunc(s string, n int) string {
 	return string([]rune(s)[:n])
 }
 
-// scrub keeps the model's reason out of the audit row when it quotes the text: a window of 12
-// bytes of the reason found in the text means the reason repeats the text.
-func scrub(reason, text string) string {
-	reason = strings.TrimSpace(reason)
-	lr, lt := strings.ToLower(reason), strings.ToLower(text)
-	for i := 0; i+12 <= len(lr); i++ {
-		if !utf8.RuneStart(lr[i]) {
-			continue
-		}
-		if strings.Contains(lt, lr[i:i+12]) {
-			return "reason withheld (quotes the text)"
-		}
-	}
-	return reason
-}
-
-func cacheKey(text string, bundleSHA []byte, recipient bool) string {
+func cacheKey(text string, bundleSHA []byte, recipient bool, modelID string) string {
 	h := sha256.Sum256([]byte(text))
 	k := append(h[:], bundleSHA...)
 	if recipient {
 		k = append(k, 'r')
 	}
-	return string(k)
+	return string(k) + "|" + modelID
 }
 
 // lru is a small fixed-size LRU.

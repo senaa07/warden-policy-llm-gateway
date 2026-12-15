@@ -51,7 +51,7 @@ func newGateway(t *testing.T) *gateway {
 func (g *gateway) calls() int { g.mu.Lock(); defer g.mu.Unlock(); return len(g.reqs) }
 
 func (g *gateway) say(conf string, tags []string, reason string) {
-	content, _ := json.Marshal(map[string]any{"confidentiality": conf, "tags": tags, "reason": reason})
+	content, _ := json.Marshal(map[string]any{"confidentiality": conf, "tags": append([]string{}, tags...), "reason": reason})
 	g.raw(string(content))
 }
 
@@ -149,7 +149,7 @@ func TestLLMPublicAndRaise(t *testing.T) {
 	c := g.classifier(time.Second)
 	g.say("public", nil, "scheduling")
 	l, src, reason := classify(t, c, "We will pay on Friday.")
-	if l.Confidentiality != values.ConfPublic || len(l.Tags) != 0 || src != SourceLLM || !strings.Contains(reason, "scheduling") {
+	if l.Confidentiality != values.ConfPublic || len(l.Tags) != 0 || src != SourceLLM || reason != "llm: public []" {
 		t.Fatalf("got %+v %s %q", l, src, reason)
 	}
 	g.say("confidential", []string{"financial"}, "deal at risk")
@@ -371,16 +371,139 @@ func TestLRUEvicts(t *testing.T) {
 	}
 }
 
-func TestReasonNeverQuotesText(t *testing.T) {
+func TestModelReasonIsNeverRecorded(t *testing.T) {
 	g := newGateway(t)
 	c := g.classifier(time.Second)
-	g.say("confidential", nil, "mentions we are about to lose the Acme deal")
-	_, _, reason := classify(t, c, "we are about to lose the Acme deal")
-	if strings.Contains(reason, "Acme") || !strings.Contains(reason, "withheld") {
-		t.Fatalf("reason echoes the text: %q", reason)
+	// the model repeats a short secret from the text; only a generated reason may be recorded
+	g.say("confidential", []string{"hr"}, "contains login hunter2 and PIN 4821")
+	_, _, reason := classify(t, c, "my portal login is hunter2 for now")
+	if strings.Contains(reason, "hunter2") || strings.Contains(reason, "4821") || strings.Contains(reason, "login") {
+		t.Fatalf("model words recorded: %q", reason)
+	}
+	if reason != "llm: confidential [hr]" {
+		t.Fatalf("reason %q", reason)
+	}
+	// rules ids are text-free
+	g.say("internal", nil, "x")
+	_, _, reason = classify(t, c, "our payroll for the whole team is high")
+	if reason != "llm: confidential [financial] rules=term[0]" {
+		t.Fatalf("reason %q", reason)
 	}
 }
 
+func TestBreakerOpensAndFallsBackAtOnce(t *testing.T) {
+	g := newGateway(t)
+	now := time.Now()
+	c := New(Config{URL: g.srv.URL, Key: "k", Timeout: time.Second, BreakerFailures: 2, BreakerCooldown: time.Minute, Now: func() time.Time { return now }})
+	for range 4 { // two texts x two attempts each: two consecutive failures open it
+		g.status(503)
+	}
+	assertFallback(t, c, "see you at the usual place")
+	assertFallback(t, c, "see you at the usual spot")
+	calls := g.calls()
+	l, src, reason := classify(t, c, "a third text needing the model")
+	if src != SourceFallback || !strings.Contains(reason, "breaker_open") || l.Confidentiality != values.ConfInternal || g.calls() != calls {
+		t.Fatalf("breaker did not short-circuit: %s %q calls %d->%d", src, reason, calls, g.calls())
+	}
+	// rules-only texts are unaffected
+	if _, src, _ := classify(t, c, "Friday"); src != SourceRules {
+		t.Fatal("rules must not depend on the breaker")
+	}
+	// after the cooldown one try is allowed; a success closes the breaker
+	now = now.Add(2 * time.Minute)
+	g.say("public", nil, "x")
+	if _, src, _ := classify(t, c, "a fourth text needing the model"); src != SourceLLM {
+		t.Fatalf("breaker stayed open after cooldown: %s", src)
+	}
+	// a failure right after the cooldown re-opens it at once
+	now = now.Add(5 * time.Minute)
+	g.status(503)
+	g.status(503)
+	classify(t, c, "a fifth text needing the model")
+	g.status(503)
+	g.status(503)
+	classify(t, c, "a sixth text needing the model")
+	calls = g.calls()
+	classify(t, c, "a seventh text needing the model")
+	if g.calls() != calls {
+		t.Fatal("breaker should be open again")
+	}
+}
+
+func TestModelIDIsPartOfTheCacheKey(t *testing.T) {
+	g := newGateway(t)
+	a := New(Config{URL: g.srv.URL, Key: "k", ModelID: "llama3.1@aaa"})
+	b := New(Config{URL: g.srv.URL, Key: "k", ModelID: "llama3.1@bbb"})
+	if cacheKey("t", nil, false, a.cfg.ModelID) == cacheKey("t", nil, false, b.cfg.ModelID) {
+		t.Fatal("model id not in the key")
+	}
+}
+
+func TestParseAnswerIsStrict(t *testing.T) {
+	wrap := func(content string) []byte {
+		b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": content}}}})
+		return b
+	}
+	bad := []string{
+		`{"confidentiality":"public","tags":null,"reason":"x"}`,
+		`{"confidentiality":"restricted","tags":[],"reason":"x","confidentiality":"public"}`,
+		`{"confidentiality":"public","tags":[],"reason":"x","extra":1}`,
+		`{"confidentiality":"public","tags":[]}`,
+		`{"confidentiality":"Public","tags":[],"reason":"x"}`,
+		`{"confidentiality":"public","tags":["weather"],"reason":"x"}`,
+		`{"confidentiality":"public","tags":[],"reason":"x"} {}`,
+		`[]`,
+		``,
+	}
+	for _, c := range bad {
+		if _, err := parseAnswer(wrap(c)); err == nil {
+			t.Errorf("accepted %s", c)
+		}
+	}
+	a, err := parseAnswer(wrap(`{"confidentiality":"internal","tags":["pii"],"reason":"quotes hunter2"}`))
+	if err != nil || a.Confidentiality != "internal" || a.Reason != "" {
+		t.Fatalf("%+v %v", a, err)
+	}
+}
+
+func TestTextOfIsDeterministicAndIncludesNumbers(t *testing.T) {
+	a, _ := TextOf([]byte(`{"b":"two","a":["one",4111111111111111]}`))
+	b, _ := TextOf([]byte(`{"a":["one",4111111111111111],"b":"two"}`))
+	if a != b || a != "a\none\n4111111111111111\nb\ntwo" {
+		t.Fatalf("%q %q", a, b)
+	}
+	if _, err := TextOf([]byte(`{"a":1} x`)); err == nil {
+		t.Fatal("trailing data accepted")
+	}
+	// a card number sent as a JSON number reaches the Luhn rule
+	n, _ := TextOf([]byte(`4111111111111111`))
+	if len(detect(n, false)) == 0 {
+		t.Fatal("number literal skipped the rules")
+	}
+}
+
+func TestRedactSpans(t *testing.T) {
+	out, ok := RedactSpans("call me at +49 151 5550 0102 tomorrow", "pii", testBundle, false)
+	if !ok || out != "call me at <pii/> tomorrow" {
+		t.Fatalf("%q %v", out, ok)
+	}
+	if StillTagged(out, "pii", testBundle, false) {
+		t.Fatal("residue after redaction")
+	}
+	out, ok = RedactSpans("mail a@b.test or c@d.test, card 4111 1111 1111 1111", "pii", testBundle, false)
+	if !ok || out != "mail <pii/> or <pii/>, card <pii/>" {
+		t.Fatalf("%q", out)
+	}
+	// a term match tagged financial; other tags are left alone
+	out, ok = RedactSpans("Q3 revenue and a@b.test", "financial", testBundle, false)
+	if !ok || out != "Q3 <financial/> and a@b.test" {
+		t.Fatalf("%q", out)
+	}
+	// nothing detected for the tag: not replaced (the caller replaces the whole literal)
+	if out, ok := RedactSpans("we may lose the deal", "pii", testBundle, false); ok || out != "we may lose the deal" {
+		t.Fatalf("%q %v", out, ok)
+	}
+}
 func TestCanceledContext(t *testing.T) {
 	c := New(Config{})
 	ctx, cancel := context.WithCancel(context.Background())

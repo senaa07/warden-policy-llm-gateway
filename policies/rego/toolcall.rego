@@ -214,6 +214,8 @@ target_covers("any", _)
 
 target_covers("url", sink) if sink.kind == "url"
 
+target_covers("cloud_llm", sink) if sink.kind == "cloud_llm"
+
 target_covers("external_recipient", sink) if {
 	sink.kind == "data"
 	recipients_external
@@ -270,11 +272,14 @@ approval contains sprintf("TAG_APPROVAL:%s:%s", [rule.tag, sink.param]) if {
 # A planner literal (input.args.<p>.planner_literal == true) is text the planner wrote; the firewall
 # classified it (label.confidentiality, label.tags). A sensitive literal (above public, or tagged)
 # headed to an external recipient or a url needs approval, unless a tag rule already denies or
-# redacts every one of its tags for that sink (tag rules win). Sinks of kind cloud_llm do not exist
-# on tool calls; the cloud/local LLM targets are enforced where content is read for an LLM.
+# redacts every one of its tags for that sink (tag rules win). The cloud_llm sink kind is covered too (none is annotated today); the
+# cloud/local LLM targets are also enforced where content is read for an LLM.
 literal_sink(sink) if target_covers("external_recipient", sink)
 
 literal_sink(sink) if target_covers("url", sink)
+
+# No tool annotation has a cloud_llm sink today; a future one is covered the same way.
+literal_sink(sink) if target_covers("cloud_llm", sink)
 
 literal_sensitive(arg) if rank(level_of(arg)) > conf_rank.public
 

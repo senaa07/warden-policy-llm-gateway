@@ -682,3 +682,14 @@ test_literal_planner_literal_string_true_is_not_a_literal if {
 	i := object.union(literal_mail("confidential", [], external_rcpt), {"args": {"body": {"planner_literal": "true"}}})
 	count({r | some r in toolcall.approval; startswith(r, "LITERAL_SENSITIVE")}) == 0 with input as i with data.bundle as tag_bundle
 }
+
+test_sensitive_literal_to_cloud_llm_sink_requires_approval if {
+	i := {
+		"tool": {"name": "llm.ask", "risk": "high", "annotated": true, "sinks": [{"param": "prompt", "kind": "cloud_llm", "requires_integrity": "trusted"}]},
+		"capability": {"tools": ["llm.ask"], "constraints": {}},
+		"args": {"prompt": {"label": literal_label("confidential", ["hr"]), "planner_literal": true, "literal": "text"}},
+		"recipients": {"external": false, "domains": [], "uncovered": []},
+	}
+	d := toolcall.decision with input as i with data.bundle as tag_bundle
+	d.reasons == {"LITERAL_SENSITIVE:prompt:confidential:hr"}
+}

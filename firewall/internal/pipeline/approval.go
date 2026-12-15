@@ -27,7 +27,7 @@ func (p *Pipeline) stageApproval(ctx context.Context, c *Call) *Deny {
 	if err != nil {
 		return deny(CodeApprovalUnavail, err)
 	}
-	digest, err := approvals.ArgsDigest(refs)
+	digest, err := p.approvalDigest(c.Req.RunID, refs)
 	if err != nil {
 		return deny(CodeApprovalUnavail, err)
 	}

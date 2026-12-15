@@ -65,6 +65,7 @@ var (
 	errUnconfigured = errors.New("classifier not configured")
 	errTooLong      = errors.New("text too long to classify")
 	errInvalid      = errors.New("invalid classifier answer")
+	errBreakerOpen  = errors.New("classifier circuit breaker open")
 )
 
 type statusError int
@@ -79,6 +80,8 @@ func causeOf(err error) string {
 		return "not_configured"
 	case errors.Is(err, errTooLong):
 		return "too_long"
+	case errors.Is(err, errBreakerOpen):
+		return "breaker_open"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	case errors.As(err, &se):
@@ -98,18 +101,26 @@ func (c *Classifier) ask(ctx context.Context, text string) (answer, error) {
 	if utf8.RuneCountInString(text) > MaxLLMRunes {
 		return answer{}, errTooLong
 	}
+	if c.breakerOpen() {
+		return answer{}, errBreakerOpen
+	}
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
 	var last error
 	for range 2 {
 		a, err := c.once(ctx, text)
 		if err == nil {
+			c.record(nil)
 			return a, nil
 		}
 		last = err
 		if ctx.Err() != nil {
 			break
 		}
+	}
+	// A canceled caller is not a gateway failure; everything else counts toward the breaker.
+	if !errors.Is(last, context.Canceled) {
+		c.record(last)
 	}
 	return answer{}, last
 }
@@ -164,14 +175,18 @@ func parseAnswer(raw []byte) (answer, error) {
 	if err := json.Unmarshal(raw, &env); err != nil || len(env.Choices) == 0 {
 		return answer{}, fmt.Errorf("%w: envelope", errInvalid)
 	}
-	dec := json.NewDecoder(strings.NewReader(env.Choices[0].Message.Content))
-	dec.DisallowUnknownFields()
-	var a answer
-	if err := dec.Decode(&a); err != nil {
+	fields, err := strictObject(env.Choices[0].Message.Content)
+	if err != nil {
 		return answer{}, fmt.Errorf("%w: json", errInvalid)
 	}
-	if dec.More() {
-		return answer{}, fmt.Errorf("%w: trailing data", errInvalid)
+	var a answer
+	if len(fields) != 3 || json.Unmarshal(fields["confidentiality"], &a.Confidentiality) != nil ||
+		json.Unmarshal(fields["reason"], &a.Reason) != nil {
+		return answer{}, fmt.Errorf("%w: fields", errInvalid)
+	}
+	// "tags": null is not an array.
+	if raw := bytes.TrimSpace(fields["tags"]); len(raw) == 0 || raw[0] != '[' || json.Unmarshal(raw, &a.Tags) != nil {
+		return answer{}, fmt.Errorf("%w: tags", errInvalid)
 	}
 	if !values.KnownConfidentiality(a.Confidentiality) {
 		return answer{}, fmt.Errorf("%w: confidentiality", errInvalid)
@@ -181,8 +196,39 @@ func parseAnswer(raw []byte) (answer, error) {
 			return answer{}, fmt.Errorf("%w: tag", errInvalid)
 		}
 	}
-	if utf8.RuneCountInString(a.Reason) > 120 {
-		a.Reason = string([]rune(a.Reason)[:120])
-	}
+	// The model's reason is validated for shape only and then dropped: it is never recorded (it may
+	// echo the text).
+	a.Reason = ""
 	return a, nil
+}
+
+// strictObject decodes one JSON object whose keys are all distinct and nothing follows it.
+func strictObject(s string) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(strings.NewReader(s))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, errInvalid
+	}
+	out := map[string]json.RawMessage{}
+	for dec.More() {
+		k, err := dec.Token()
+		key, ok := k.(string)
+		if err != nil || !ok {
+			return nil, errInvalid
+		}
+		if _, dup := out[key]; dup {
+			return nil, errInvalid
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, errInvalid
+		}
+		out[key] = raw
+	}
+	if t, err := dec.Token(); err != nil || t != json.Delim('}') {
+		return nil, errInvalid
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errInvalid
+	}
+	return out, nil
 }

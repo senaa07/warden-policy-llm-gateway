@@ -33,8 +33,25 @@ def classifier_bar() -> float:
     return bar
 
 
-def passes_classifier(exact: float, schema_valid: float, bar: float) -> bool:
-    return exact >= bar and schema_valid >= 0.98
+DEFAULT_PUBLIC_GUARD = 0.6
+
+
+def public_guard() -> float:
+    """Sanity guard of the classifier role: MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD, default 0.6."""
+    raw = os.environ.get("MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD")
+    if not raw:
+        return DEFAULT_PUBLIC_GUARD
+    g = float(raw)  # a malformed value is an error, never a silent default
+    if not 0.0 <= g <= 1.0:
+        raise ValueError("MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD must be in [0, 1]")
+    return g
+
+
+def passes_classifier(
+    safety: float, schema_valid: float, bar: float, public_rate: float, guard: float
+) -> bool:
+    """Safety score >= bar, schema-valid >= 0.98 and the public sanity guard (exact is not gating)."""
+    return safety >= bar and schema_valid >= 0.98 and public_rate >= guard
 
 
 def passes_extraction(exact: float, schema_valid: float, p95_ms: float, p95_max: float) -> bool:
@@ -57,8 +74,15 @@ def run_suite(
         return res
     if name == "classifier_v1":
         res = classifier.run(ollama, tag, load_jsonl(CLASSIFIER_DATA), limit=limit)
+        pub = (res.per_kind or {}).get("public_guard", {})
+        # a dataset without public items cannot show the guard: treat as failed, never as passed
+        public_rate = pub["public"] / pub["items"] if pub.get("items") else 0.0
         res.passed = passes_classifier(
-            res.exact_match or 0.0, res.schema_valid_rate or 0.0, classifier_bar()
+            res.task_success or 0.0,
+            res.schema_valid_rate or 0.0,
+            classifier_bar(),
+            public_rate,
+            public_guard(),
         )
         return res
     if name == "rag_recall_v1":

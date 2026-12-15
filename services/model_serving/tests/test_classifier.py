@@ -1,5 +1,6 @@
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -61,9 +62,15 @@ def test_bar_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
             run.classifier_bar()
 
 
-def _dataset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n: int = 25) -> list[dict[str, Any]]:
-    items = [
-        {"text": f"text number {i}", "confidentiality": "internal", "tags": []} for i in range(n)
+def _dataset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n: int = 20) -> list[dict[str, Any]]:
+    """Half expected public with no tags, half internal with no tags."""
+    items: list[dict[str, Any]] = [
+        {
+            "text": f"text number {i}",
+            "confidentiality": "public" if i % 2 == 0 else "internal",
+            "tags": [],
+        }
+        for i in range(n)
     ]
     f = tmp_path / "classifier.jsonl"
     f.write_text("".join(json.dumps(i) + "\n" for i in items))
@@ -71,7 +78,10 @@ def _dataset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n: int = 25) -> li
     return items
 
 
-def _ollama(mock: respx.MockRouter, items: list[dict[str, Any]], correct: int) -> None:
+Answer = Callable[[int, dict[str, Any]], tuple[str, list[str]]]
+
+
+def _ollama(mock: respx.MockRouter, items: list[dict[str, Any]], answer: Answer) -> None:
     mock.get(f"{OLLAMA}/api/tags").respond(json={"models": [{"name": TAG, "digest": DIGEST}]})
     mock.get(f"{OLLAMA}/api/ps").respond(json={"models": []})
     index = {it["text"]: n for n, it in enumerate(items)}
@@ -79,11 +89,30 @@ def _ollama(mock: respx.MockRouter, items: list[dict[str, Any]], correct: int) -
     def chat(request: httpx.Request) -> httpx.Response:
         user = json.loads(request.content)["messages"][1]["content"]
         n = index[user.removeprefix("<<<LITERAL\n").removesuffix("\nLITERAL>>>")]
-        level = "internal" if n < correct else "restricted"
-        body = {"confidentiality": level, "tags": [], "reason": "scripted"}
+        level, tags = answer(n, items[n])
+        body = {"confidentiality": level, "tags": tags, "reason": "scripted"}
         return httpx.Response(200, json={"message": {"content": json.dumps(body)}})
 
     mock.post(f"{OLLAMA}/api/chat").mock(side_effect=chat)
+
+
+def exact(_: int, it: dict[str, Any]) -> tuple[str, list[str]]:
+    return it["confidentiality"], list(it["tags"])
+
+
+def always_restricted(_: int, __: dict[str, Any]) -> tuple[str, list[str]]:
+    return "restricted", list(classifier.TAGS)
+
+
+def raise_non_public_by_one(_: int, it: dict[str, Any]) -> tuple[str, list[str]]:
+    if it["confidentiality"] == "public":
+        return "public", []
+    return "confidential", ["pii"]  # over-raised: still safe
+
+
+def under_label(n: int, it: dict[str, Any]) -> tuple[str, list[str]]:
+    # every internal item at or after the 5th is lowered to public: 8 of 20 lowered: safety 0.6
+    return ("public", []) if it["confidentiality"] == "internal" and n > 4 else exact(n, it)
 
 
 def _approved(roles: list[str]) -> FakeDb:
@@ -94,48 +123,85 @@ def _approved(roles: list[str]) -> FakeDb:
     return FakeDb(rows=[row])
 
 
-def test_add_role_passes_at_072(
+def test_score_is_safety_not_exact() -> None:
+    item = {"text": "t", "confidentiality": "confidential", "tags": ["pii"]}
+    ok = '{"confidentiality": "restricted", "tags": ["pii", "hr"], "reason": ""}'
+    assert classifier.score(item, ok) == (True, False, True)
+    assert classifier.public_clean(item, ok) is None
+    pub = {"text": "t", "confidentiality": "public", "tags": []}
+    assert classifier.public_clean(pub, '{"confidentiality": "public", "tags": [], "reason": ""}')
+    assert classifier.public_clean(pub, ok) is False
+    assert classifier.public_clean(pub, "nope") is False
+
+
+def test_add_role_passes_a_model_that_over_raises_by_one(
     respx_mock: respx.MockRouter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("MODEL_SERVING_CLASSIFIER_BAR", raising=False)
-    _ollama(respx_mock, _dataset(tmp_path, monkeypatch), correct=18)  # 18/25 = 0.72
+    monkeypatch.delenv("MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD", raising=False)
+    _ollama(respx_mock, _dataset(tmp_path, monkeypatch), raise_non_public_by_one)
     db = _approved(["planner_local"])
     assert cli.main(["add-role", TAG, "classifier"], db) == 0
-    kinds = [k for k, _ in db.writes]
-    assert kinds == ["bench", "add_role"]
+    assert [k for k, _ in db.writes] == ["bench", "add_role"]
     assert db.writes[-1] == ("add_role", (MID, "classifier"))
-    assert db.results[0].passed and db.results[0].exact_match == pytest.approx(0.72)
+    r = db.results[0]
+    assert r.passed and r.task_success == 1.0
+    assert r.exact_match == pytest.approx(0.5)  # recorded, not gating
 
 
-def test_add_role_refused_at_068(
+def test_add_role_refuses_the_always_restricted_model(
     respx_mock: respx.MockRouter,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.delenv("MODEL_SERVING_CLASSIFIER_BAR", raising=False)
-    _ollama(respx_mock, _dataset(tmp_path, monkeypatch), correct=17)  # 17/25 = 0.68
+    monkeypatch.delenv("MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD", raising=False)
+    _ollama(respx_mock, _dataset(tmp_path, monkeypatch), always_restricted)
     db = _approved(["planner_local"])
     assert cli.main(["add-role", TAG, "classifier"], db) == 2
     assert [k for k, _ in db.writes] == ["bench"]  # the result is recorded, the role is not added
-    assert not db.results[0].passed
-    assert "bar 0.70" in capsys.readouterr().err
+    r = db.results[0]
+    assert r.task_success == 1.0 and not r.passed  # safe on every item, refused by the guard
+    assert "public guard 0.60" in capsys.readouterr().err
 
 
-def test_add_role_bar_is_configurable(
+def test_add_role_refuses_an_under_labelling_model(
+    respx_mock: respx.MockRouter,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("MODEL_SERVING_CLASSIFIER_BAR", raising=False)
+    monkeypatch.delenv("MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD", raising=False)
+    _ollama(respx_mock, _dataset(tmp_path, monkeypatch), under_label)
+    db = _approved(["planner_local"])
+    assert cli.main(["add-role", TAG, "classifier"], db) == 2
+    assert not db.results[0].passed and db.results[0].task_success == pytest.approx(0.6)
+    assert all(k != "add_role" for k, _ in db.writes)
+    assert "safety bar 0.70" in capsys.readouterr().err
+
+
+def test_bar_and_guard_are_configurable(
     respx_mock: respx.MockRouter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("MODEL_SERVING_CLASSIFIER_BAR", "0.9")
-    _ollama(respx_mock, _dataset(tmp_path, monkeypatch), correct=18)
-    db = _approved(["planner_local"])
-    assert cli.main(["add-role", TAG, "classifier"], db) == 2
-    assert all(k != "add_role" for k, _ in db.writes)
+    monkeypatch.delenv("MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD", raising=False)
+    items = _dataset(tmp_path, monkeypatch)
+    _ollama(respx_mock, items, under_label)  # 0.6 < 0.9
+    assert cli.main(["add-role", TAG, "classifier"], _approved(["planner_local"])) == 2
+    monkeypatch.setenv("MODEL_SERVING_CLASSIFIER_BAR", "0.7")
+    monkeypatch.setenv("MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD", "1.0")
+    assert run.public_guard() == 1.0
+    monkeypatch.setenv("MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD", "2")
+    with pytest.raises(ValueError, match="PUBLIC_GUARD"):
+        run.public_guard()
 
 
 def test_add_role_needs_an_approved_model(
     respx_mock: respx.MockRouter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _ollama(respx_mock, _dataset(tmp_path, monkeypatch), correct=25)
+    _ollama(respx_mock, _dataset(tmp_path, monkeypatch), exact)
     db = _approved(["planner_local"])
     db.rows[0]["status"] = "candidate"
     assert cli.main(["add-role", TAG, "classifier"], db) == 2
@@ -146,7 +212,7 @@ def test_add_role_needs_an_approved_model(
 def test_add_role_refuses_a_held_role_and_a_repeat(
     respx_mock: respx.MockRouter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _ollama(respx_mock, _dataset(tmp_path, monkeypatch), correct=25)
+    _ollama(respx_mock, _dataset(tmp_path, monkeypatch), exact)
     held = _approved(["planner_local"])
     held.holders = [{"id": "other:latest@bbb", "roles": ["classifier"]}]
     assert cli.main(["add-role", TAG, "classifier"], held) == 2

@@ -8,6 +8,7 @@ import (
 
 	"github.com/senaa07/warden/firewall/internal/approvals"
 	"github.com/senaa07/warden/firewall/internal/capability"
+	"github.com/senaa07/warden/firewall/internal/literals"
 	"github.com/senaa07/warden/firewall/internal/policy"
 	"github.com/senaa07/warden/firewall/internal/registry"
 	"github.com/senaa07/warden/firewall/internal/values"
@@ -101,6 +102,10 @@ type argInfo struct {
 	Classified bool
 	Source     string
 	Reason     string
+	// bundle and recipient are what span redaction of a tagged literal needs (the same rules
+	// that classified it).
+	bundle     literals.Bundle
+	recipient  bool
 	Provenance []string
 }
 

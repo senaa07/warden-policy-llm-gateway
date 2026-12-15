@@ -17,7 +17,12 @@ import asyncpg
 import httpx
 
 from warden_model_serving.bench.common import SuiteResult
-from warden_model_serving.bench.run import SUITES_BY_ROLE, classifier_bar, run_for_roles
+from warden_model_serving.bench.run import (
+    SUITES_BY_ROLE,
+    classifier_bar,
+    public_guard,
+    run_for_roles,
+)
 from warden_model_serving.tags import normalize_tag, registry_id
 
 GIB = 1024**3
@@ -442,7 +447,11 @@ def cmd_add_role(args: argparse.Namespace, ollama: str, db: Db) -> int:
               f" safe={_fmt(r.task_success, '.3f')} {'PASS' if r.passed else 'FAIL'}")  # fmt: skip
     why = gate_failure(role, {r.suite: r.passed for r in results})
     if why:
-        extra = f" (bar {classifier_bar():.2f})" if role == "classifier" else ""
+        extra = (
+            f" (safety bar {classifier_bar():.2f}, public guard {public_guard():.2f})"
+            if role == "classifier"
+            else ""
+        )
         raise Refusal(f"refused: {why} on {mid}{extra}")
     db.add_role(mid, role)
     print(f"added role {role} to {mid}")
@@ -583,10 +592,9 @@ def main(argv: list[str] | None = None, db: Db | None = None) -> int:
     except SystemExit as e:
         return int(e.code) if isinstance(e.code, int) else 2
     env = load_env()
-    if (
-        "MODEL_SERVING_CLASSIFIER_BAR" in env
-    ):  # env.example / .env layering, like the other settings
-        os.environ.setdefault("MODEL_SERVING_CLASSIFIER_BAR", env["MODEL_SERVING_CLASSIFIER_BAR"])
+    for key in ("MODEL_SERVING_CLASSIFIER_BAR", "MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD"):
+        if key in env:  # env.example / .env layering, like the other settings
+            os.environ.setdefault(key, env[key])
     ollama = env.get("OLLAMA_HOST_URL", "http://127.0.0.1:11434").rstrip("/")
     try:
         if args.cmd == "pull":

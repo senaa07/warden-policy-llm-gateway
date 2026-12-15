@@ -4,9 +4,13 @@ package pipeline
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Task 8b: planner literals are classified (rules, then the scripted local model, raise-only).
@@ -43,12 +47,22 @@ func TestPublicLiteralToExternalIsAllowed(t *testing.T) {
 	if d.Effect != "allow" || len(d.Reasons) != 0 {
 		t.Fatalf("%+v", d)
 	}
-	// the public text may stay in the audit row; the classification is recorded
-	if !strings.Contains(d.Redacted, `"source": "llm"`) || !strings.Contains(d.Redacted, friday) {
+	// no planner text in the audit row, not even a public one: classification and a keyed fingerprint
+	if !strings.Contains(d.Redacted, `"source": "llm"`) || strings.Contains(d.Redacted, "Friday") || !strings.Contains(d.Redacted, "literal_fp") {
 		t.Fatalf("redacted input %s", d.Redacted)
 	}
-	if got := x.q(`SELECT args_refs::text FROM tool_calls WHERE run_id=$1 ORDER BY created_at DESC LIMIT 1`, x.run); !strings.Contains(got, friday) {
-		t.Fatalf("a public literal is stored as is: %s", got)
+	// the fingerprint is not a plain hash of the text
+	plain := sha256.Sum256([]byte(`"` + friday + `"`))
+	if strings.Contains(d.Redacted, hex.EncodeToString(plain[:])) {
+		t.Fatal("fingerprint is an unkeyed hash")
+	}
+	// the text lives only sealed
+	got := x.q(`SELECT args_refs::text FROM tool_calls WHERE run_id=$1 ORDER BY created_at DESC LIMIT 1`, x.run)
+	if strings.Contains(got, "Friday") || !strings.Contains(got, "literal_sealed") {
+		t.Fatalf("a literal is stored sealed: %s", got)
+	}
+	if b, err := x.pipe.LiteralContent(context.Background(), x.lastToolCall(), "body"); err != nil || string(b) != friday {
+		t.Fatalf("sealed text %q %v", b, err)
 	}
 }
 
@@ -98,7 +112,7 @@ func TestLiteralRulesAndTagRules(t *testing.T) {
 		if out := x.sendLit(extTo, friday); out.Status != StatusAllowed {
 			t.Fatalf("%+v", out)
 		}
-		if d := x.lastDecision(); strings.Contains(d.Redacted, `"reason":"rules: email_address`) {
+		if d := x.lastDecision(); strings.Contains(d.Redacted, "email_address") {
 			t.Fatalf("recipient flagged: %s", d.Redacted)
 		}
 	})
@@ -153,20 +167,19 @@ func TestClassificationCacheAndFallbackNotCached(t *testing.T) {
 
 func TestLiteralTextNeverLoggedOrAudited(t *testing.T) {
 	x := newGovEnv(t)
-	x.lit.setScript(func(string) (string, []string, string, int) { return "confidential", nil, "the Acme deal is at risk", 0 })
+	x.lit.setScript(func(string) (string, []string, string, int) {
+		return "confidential", nil, "the Acme deal is at risk", 0
+	})
 	out := x.sendLit(extTo, acmeDeal)
 	x.wantPending(out, "LITERAL_SENSITIVE:body:confidential:")
 	d := x.lastDecision()
-	if strings.Contains(d.Redacted, "Acme") && strings.Contains(d.Redacted, acmeDeal) {
-		t.Fatalf("literal text in the audit row: %s", d.Redacted)
-	}
 	for _, want := range []string{`"literal_withheld": true`, `"source": "llm"`, `"confidentiality": "confidential"`} {
 		if !strings.Contains(d.Redacted, want) {
 			t.Fatalf("audit row lacks %s: %s", want, d.Redacted)
 		}
 	}
-	if strings.Contains(d.Redacted, acmeDeal) {
-		t.Fatalf("audit row holds the text: %s", d.Redacted)
+	if strings.Contains(d.Redacted, "Acme") || strings.Contains(d.Redacted, "at risk") {
+		t.Fatalf("audit row holds the text or the model's words: %s", d.Redacted)
 	}
 	stored := x.q(`SELECT args_refs::text FROM tool_calls WHERE id=$1`, out.ToolCallID)
 	if strings.Contains(stored, "Acme") || !strings.Contains(stored, "literal_sealed") {
@@ -180,7 +193,7 @@ func TestLiteralTextNeverLoggedOrAudited(t *testing.T) {
 		t.Fatalf("log holds the text: %s", x.log.String())
 	}
 	for _, tbl := range []string{"policy_decisions", "tool_calls", "approvals", `"values"`} {
-		if n := x.q(`SELECT count(*)::text FROM `+tbl+` t WHERE t::text LIKE '%Acme deal%'`); n != "0" {
+		if n := x.q(`SELECT count(*)::text FROM ` + tbl + ` t WHERE t::text LIKE '%Acme deal%'`); n != "0" {
 			t.Fatalf("%s holds the literal text", tbl)
 		}
 	}
@@ -200,7 +213,7 @@ func TestApprovalShowsTheSealedLiteralAndTheResubmissionRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(v.ShownProvenance)
-	for _, want := range []string{acmeDeal, "deal at risk", `"confidentiality":"confidential"`} {
+	for _, want := range []string{acmeDeal, `"confidentiality":"confidential"`} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("approver view lacks %q: %s", want, s)
 		}
@@ -242,13 +255,96 @@ func TestSealedLiteralCannotBeMovedToAnotherCall(t *testing.T) {
 	}
 }
 
-func TestLiteralWithNoTextIsPublic(t *testing.T) {
+// argAudit returns the audited arg object of the last decision.
+func (x *execEnv) argAudit(name string) map[string]any {
+	x.t.Helper()
+	var in struct {
+		Args map[string]map[string]any `json:"args"`
+	}
+	if err := json.Unmarshal([]byte(x.lastDecision().Redacted), &in); err != nil {
+		x.t.Fatal(err)
+	}
+	return in.Args[name]
+}
+
+func TestTextlessAndNumberLiteralsSkipTheModel(t *testing.T) {
 	x := newGovEnv(t)
 	before := x.lit.callCount()
-	out := x.call("schedule_transfer", map[string]ArgSpec{"recipient_iban": lit("DE89370400440532013000"), "amount": lit(10), "memo": lit(7)})
-	_ = out // the call itself is judged by other tests; here only the classifier behaviour matters
+	x.call("schedule_transfer", map[string]ArgSpec{"recipient_iban": lit("DE02120300000000202051"), "amount": lit(10), "memo": lit("rent")})
 	if x.lit.callCount() != before {
 		t.Fatal("short or textless literals must not reach the model")
+	}
+	for _, n := range []string{"amount", "memo"} {
+		a := x.argAudit(n)
+		l, _ := a["label"].(map[string]any)
+		cl, _ := a["classification"].(map[string]any)
+		if l["confidentiality"] != "public" || cl["source"] != "rules" {
+			t.Fatalf("%s: %+v", n, a)
+		}
+	}
+	// the IBAN is found by the rules, and the number text goes through them too
+	if l, _ := x.argAudit("recipient_iban")["label"].(map[string]any); l["confidentiality"] != "confidential" {
+		t.Fatalf("iban label %+v", l)
+	}
+	y := newGovEnv(t)
+	y.call("schedule_transfer", map[string]ArgSpec{"recipient_iban": lit("DE02120300000000202051"), "amount": lit(4111111111111111), "memo": lit("rent")})
+	if l, _ := y.argAudit("amount")["label"].(map[string]any); l["confidentiality"] != "confidential" {
+		t.Fatalf("a card number sent as a JSON number skipped the rules: %+v", l)
+	}
+}
+
+func TestModelReasonNeverPersists(t *testing.T) {
+	x := newGovEnv(t)
+	x.lit.setScript(func(string) (string, []string, string, int) {
+		return "confidential", nil, "contains PIN 4821 and hunter2", 0
+	})
+	out := x.sendLit(extTo, "my door code is hunter2 today")
+	x.wantPending(out, "LITERAL_SENSITIVE:body:confidential:")
+	for _, tbl := range []string{"policy_decisions", "tool_calls", "approvals", `"values"`} {
+		if n := x.q(`SELECT count(*)::text FROM ` + tbl + ` t WHERE t::text LIKE '%hunter2%' AND t::text NOT LIKE '%literal_sealed%'`); n != "0" {
+			t.Fatalf("%s holds model words or text", tbl)
+		}
+		if n := x.q(`SELECT count(*)::text FROM ` + tbl + ` t WHERE t::text LIKE '%4821%'`); n != "0" {
+			t.Fatalf("%s holds the model's reason", tbl)
+		}
+	}
+	if strings.Contains(x.log.String(), "4821") || strings.Contains(x.log.String(), "hunter2") {
+		t.Fatal("log holds the model's words")
+	}
+}
+
+func TestRedactTagOnLiteralReplacesOnlyDetectedSpans(t *testing.T) {
+	x := newGovEnv(t)
+	if out := x.sendLit(extTo, "call me at +49 151 5550 0102 tomorrow"); out.Status != StatusAllowed {
+		t.Fatalf("%+v", out)
+	}
+	if !strings.Contains(x.args, "call me at ") || !strings.Contains(x.args, "pii/") || !strings.Contains(x.args, " tomorrow") || strings.Contains(x.args, "5550") {
+		t.Fatalf("the tool received %s", x.args)
+	}
+	// a pii tag only the model raised has no span: the whole literal is replaced
+	y := newGovEnv(t)
+	y.lit.setScript(func(string) (string, []string, string, int) { return "internal", []string{"pii"}, "x", 0 })
+	if out := y.sendLit(extTo, "my sister Anna is not well today"); out.Status != StatusAllowed {
+		t.Fatalf("%+v", out)
+	}
+	if strings.Contains(y.args, "Anna") || !strings.Contains(y.args, "pii/") {
+		t.Fatalf("the tool received %s", y.args)
+	}
+}
+
+func TestLabelFailureNeverCountsTowardHalt(t *testing.T) {
+	if CountsTowardHalt(CodeLabelFailed) || CountsTowardHalt(CodeLabelFailed+":body") {
+		t.Fatal("LABEL_RESOLUTION_FAILED counts toward the halt")
+	}
+	// an outage of the classifier is a fallback (fail closed to internal+unclassified), never a
+	// denial, so repeated gateway failures cannot halt a run
+	x := newGovEnv(t)
+	x.lit.setScript(func(string) (string, []string, string, int) { return "", nil, "", 503 })
+	for range 4 {
+		x.wantPending(x.sendLit(extTo, friday), "LITERAL_SENSITIVE:body:internal:unclassified")
+	}
+	if n := x.q(`SELECT denials_count::text FROM runs WHERE id=$1`, x.run); n != "0" {
+		t.Fatalf("denials_count %s", n)
 	}
 }
 
@@ -256,4 +352,28 @@ func TestUnconfiguredClassifierFailsClosed(t *testing.T) {
 	x := newGovEnv(t)
 	x.pipe.Literals = nil
 	x.wantPending(x.sendLit(extTo, friday), "LITERAL_SENSITIVE:body:internal:unclassified")
+}
+
+func (x *execEnv) lastToolCall() string {
+	x.t.Helper()
+	return x.q(`SELECT id FROM tool_calls WHERE run_id=$1 ORDER BY created_at DESC LIMIT 1`, x.run)
+}
+
+func TestLiteralsOfOneCallAreClassifiedConcurrently(t *testing.T) {
+	x := newGovEnv(t)
+	x.lit.setScript(func(string) (string, []string, string, int) {
+		time.Sleep(400 * time.Millisecond)
+		return "public", nil, "x", 0
+	})
+	start := time.Now()
+	out := x.call("send_email", map[string]ArgSpec{"to": lit(extTo), "subject": lit("weekly status update today"), "body": lit("nothing special to report here")})
+	if out.Status != StatusAllowed {
+		t.Fatalf("%+v", out)
+	}
+	if d := time.Since(start); d > 700*time.Millisecond {
+		t.Fatalf("two model literals took %s: classified one after the other", d)
+	}
+	if x.lit.callCount() < 2 {
+		t.Fatal("both literals must have been asked")
+	}
 }

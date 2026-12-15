@@ -6,7 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
+	"slices"
+	"sync"
 
 	"github.com/senaa07/warden/firewall/internal/literals"
 	"github.com/senaa07/warden/firewall/internal/values"
@@ -31,16 +32,18 @@ func (p *Pipeline) literalBundle(ctx context.Context, sha []byte) (literals.Bund
 	return b, nil
 }
 
-// classifyLiteral labels one planner literal. The classifier's answer (label, source, reason) is
-// kept on the argument for the audit row and the approval; the text never leaves the call.
+// classifyLiteral labels one planner literal. The classifier's answer (label, source, generated
+// reason) is kept on the argument for the audit row and the approval; the text never leaves the
+// call. Numbers go through the rules as their decimal text, object keys in sorted order.
 func (p *Pipeline) classifyLiteral(ctx context.Context, c *Call, name string, a *argInfo) *Deny {
-	var texts []string
-	collectStrings(a.JSON, &texts)
-	text := strings.Join(texts, "\n")
+	text, err := literals.TextOf(c.Req.Args[name].Literal)
+	if err != nil {
+		return deny(CodeLabelFailed, fmt.Errorf("literal text: %w", err), CodeLabelFailed+":"+name)
+	}
 	if text == "" {
-		// numbers, booleans and null carry no text to classify
+		// booleans and null carry no text to classify
 		a.Label = values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}, Tags: []string{}}
-		a.Classified, a.Source, a.Reason = true, string(literals.SourceRules), "no text"
+		a.Classified, a.Source, a.Reason = true, string(literals.SourceRules), "rules: public []"
 		return nil
 	}
 	b, err := p.literalBundle(ctx, c.Run.BundleSHA)
@@ -50,7 +53,9 @@ func (p *Pipeline) classifyLiteral(ctx context.Context, c *Call, name string, a 
 	var opts []literals.Option
 	if s, ok := c.sink(name); ok && s.Kind == "recipient" {
 		opts = append(opts, literals.Recipient())
+		a.recipient = true
 	}
+	a.bundle = b
 	var (
 		l   values.Label
 		src literals.Source
@@ -64,6 +69,49 @@ func (p *Pipeline) classifyLiteral(ctx context.Context, c *Call, name string, a 
 	a.Label, a.Classified, a.Source, a.Reason = l, true, string(src), why
 	return nil
 }
+
+// classifyLiterals classifies all planner literals of a call concurrently (bounded), under one
+// overall budget (the classifier timeout): the call's latency is that of the slowest literal, not
+// their sum. The first failure in argument order wins.
+func (p *Pipeline) classifyLiterals(ctx context.Context, c *Call) *Deny {
+	var names []string
+	for name, a := range c.Args {
+		if a.Literal {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	slices.Sort(names)
+	if p.Literals != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, p.Literals.Budget())
+		defer cancel()
+	}
+	denies := make([]*Deny, len(names))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, maxConcurrentLiterals)
+	for i, name := range names {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			denies[i] = p.classifyLiteral(ctx, c, name, c.Args[name])
+		}()
+	}
+	wg.Wait()
+	for _, d := range denies {
+		if d != nil {
+			return d
+		}
+	}
+	return nil
+}
+
+// maxConcurrentLiterals bounds the parallel classifier requests of one call.
+const maxConcurrentLiterals = 4
 
 // sensitive reports whether a classified literal is above public or tagged. An argument that was
 // never classified (an earlier stage denied the call) counts as sensitive.

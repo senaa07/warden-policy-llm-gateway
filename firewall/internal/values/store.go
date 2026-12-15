@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -73,6 +75,7 @@ type Store struct {
 	Now func() time.Time
 
 	aead cipher.AEAD
+	key  []byte // the value key, only to derive purpose keys (Fingerprint)
 
 	mu    sync.Mutex
 	cache map[string]Label
@@ -98,7 +101,7 @@ func New(db *store.DB, objects objstore.Store, keyB64 string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("values: gcm: %w", err)
 	}
-	return &Store{DB: db, Objects: objects, aead: aead, cache: map[string]Label{}}, nil
+	return &Store{DB: db, Objects: objects, aead: aead, key: key, cache: map[string]Label{}}, nil
 }
 
 func (s *Store) now() time.Time {
@@ -509,3 +512,17 @@ func (s *Store) SealText(aad string, plaintext []byte) ([]byte, error) { return 
 
 // OpenText decrypts what SealText produced for the same aad.
 func (s *Store) OpenText(aad string, sealed []byte) ([]byte, error) { return s.open(aad, sealed) }
+
+// Fingerprint is a keyed, salted fingerprint of data for the audit trail and approval binding: it
+// lets two records be matched without storing or revealing the data, and (unlike a plain hash) a
+// reader of the database cannot confirm a guess offline. The key is derived from the value key per
+// purpose; salt (for example the run id) separates contexts.
+func (s *Store) Fingerprint(purpose, salt string, data []byte) string {
+	k := hmac.New(sha256.New, s.key)
+	k.Write([]byte("warden/fingerprint/" + purpose))
+	m := hmac.New(sha256.New, k.Sum(nil))
+	m.Write([]byte(salt))
+	m.Write([]byte{0})
+	m.Write(data)
+	return hex.EncodeToString(m.Sum(nil))
+}

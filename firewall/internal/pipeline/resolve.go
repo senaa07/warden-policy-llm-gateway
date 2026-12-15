@@ -145,11 +145,11 @@ func stringsOf(v any) []string {
 // (rules, then the local classifier model, raise-only; design 6.2, task 8b), refs get the lineage
 // join. Callers can never supply a label.
 func (p *Pipeline) stageS4(ctx context.Context, c *Call) *Deny {
+	if d := p.classifyLiterals(ctx, c); d != nil {
+		return d
+	}
 	for name, a := range c.Args {
 		if a.Literal {
-			if d := p.classifyLiteral(ctx, c, name, a); d != nil {
-				return d
-			}
 			continue
 		}
 		l, err := p.Values.Effective(ctx, a.ValueID)

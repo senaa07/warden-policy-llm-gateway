@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,7 +109,13 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 			"tool": map[string]any{"name": c.Req.Tool},
 		}
 	}
-	digest, redacted, err := digestAndRedact(c.Input)
+	digest, redacted, err := digestAndRedact(c.Input, func(v any) (string, error) {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return "", err
+		}
+		return p.Values.Fingerprint("literal", c.Req.RunID, b), nil
+	})
 	if err != nil {
 		return p.blockedNoAudit(c, deny(CodeAuditUnavailable, err))
 	}
@@ -147,8 +154,8 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 		var refs []byte
 		if c.Pin != nil {
 			var err error
-			// refs binds approvals (digest over the plain call); the stored row seals any literal the
-			// classifier did not label public (or never reached): no sensitive text at rest in the clear.
+			// refs binds approvals (digest over the plain call); the stored row seals every planner
+			// literal: no planner text at rest in the clear (retention applies to the sealed text).
 			refs, err = argsRefs(c.Req.Args)
 			if err != nil {
 				return err
@@ -185,7 +192,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 			return err
 		}
 		if effect == policy.EffectRequireApproval {
-			digest, err := approvals.ArgsDigest(refs)
+			digest, err := p.approvalDigest(c.Req.RunID, refs)
 			if err != nil {
 				return err
 			}
@@ -306,9 +313,6 @@ func (p *Pipeline) storedArgs(c *Call, id string) ([]byte, error) {
 		if e, ok := m[k].(map[string]any); !ok || e["literal"] == nil {
 			continue // an invalid literal holds no text
 		}
-		if a := c.Args[k]; a != nil && !a.sensitiveLiteral() {
-			continue
-		}
 		sealed, err := p.Values.SealText(id+"/"+k, spec.Literal)
 		if err != nil {
 			return nil, fmt.Errorf("seal literal: %w", err)
@@ -366,4 +370,15 @@ func (p *Pipeline) halt(ctx context.Context, runID string) {
 	if p.CloseRun != nil {
 		p.CloseRun(runID)
 	}
+}
+
+// approvalDigest binds an approval to the exact call: HMAC (key derived from the value key, salted
+// with the run id) over sha256(JCS(arg refs)). Approvers can read the stored digest; with a plain
+// hash a planner literal in the call could be confirmed by guessing.
+func (p *Pipeline) approvalDigest(runID string, refs []byte) ([]byte, error) {
+	plain, err := approvals.ArgsDigest(refs)
+	if err != nil {
+		return nil, err
+	}
+	return hex.DecodeString(p.Values.Fingerprint("approval", runID, plain))
 }

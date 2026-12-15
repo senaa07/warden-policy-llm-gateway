@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -151,16 +152,23 @@ func TestRedactDropsRefLiteralsAndUncovered(t *testing.T) {
 	in := map[string]any{
 		"args": map[string]any{
 			"to":   map[string]any{"value_id": "v_1", "literal": "secret@evil.io"},
-			"body": map[string]any{"literal": "planner text"},
+			"body": map[string]any{"planner_literal": true, "literal": "planner text"},
 		},
 		"recipients": map[string]any{"domains": []string{"evil.io"}, "uncovered": []string{"secret@evil.io"}},
 	}
-	digest, red, err := digestAndRedact(in)
+	fp := func(v any) (string, error) { return "FP" + fmt.Sprint(len(fmt.Sprint(v))), nil }
+	digest, red, err := digestAndRedact(in, fp)
 	if err != nil || len(digest) != 32 {
 		t.Fatal(err)
 	}
 	s := string(red)
-	if strings.Contains(s, "secret@evil.io") || !strings.Contains(s, "planner text") || !strings.Contains(s, "evil.io") {
+	// no planner literal text at all, a fingerprint instead; domains stay for replay
+	if strings.Contains(s, "secret@evil.io") || strings.Contains(s, "planner text") || !strings.Contains(s, `"literal_fp":"FP12"`) || !strings.Contains(s, "evil.io") {
 		t.Fatalf("redacted: %s", s)
+	}
+	// the digest depends on the literal (through its fingerprint) and on nothing else random
+	in["args"].(map[string]any)["body"] = map[string]any{"planner_literal": true, "literal": "other text"}
+	if d2, _, _ := digestAndRedact(in, fp); string(d2) == string(digest) {
+		t.Fatal("digest ignores the planner literal")
 	}
 }

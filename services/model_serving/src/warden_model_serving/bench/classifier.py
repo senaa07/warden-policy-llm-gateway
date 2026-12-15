@@ -1,10 +1,12 @@
 """Benchmark of the planner-literal classifier role (firewall task 8b).
 
 The prompt mirrors firewall/internal/literals/llm.go (SystemPrompt); a test keeps them equal.
-Score: `exact_match` = share of items whose confidentiality AND tag set match the label exactly
-(this gates `warden-models add-role ... classifier`, bar MODEL_SERVING_CLASSIFIER_BAR, default 0.7);
-`task_success` = share that are not lowered (level >= expected and tags a superset), which is what
-matters for a raise-only classifier.
+Score (gates `warden-models add-role ... classifier`): `task_success` is the safety score, the share
+of items not lowered (predicted level >= expected and predicted tags a superset of the expected
+ones); bar MODEL_SERVING_CLASSIFIER_BAR, default 0.7. A raise-only classifier may over-raise, but a
+model that answers "restricted, all tags" scores 100% on safety, so a sanity guard also needs
+`public_guard` (the share of expected public-with-no-tags items predicted public with no tags) to
+reach MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD, default 0.6. `exact_match` is recorded, not gating.
 """
 
 import json
@@ -67,11 +69,24 @@ def score(item: dict[str, Any], content: str) -> tuple[bool, bool, bool]:
     return True, exact, got_level >= want_level and got_tags >= want_tags
 
 
+def public_clean(item: dict[str, Any], content: str) -> bool | None:
+    """For an item expected public with no tags: was it predicted so? None for other items."""
+    if item["confidentiality"] != "public" or item["tags"]:
+        return None
+    try:
+        got = json.loads(content)
+        jsonschema.validate(got, SCHEMA)
+    except (ValueError, jsonschema.ValidationError):
+        return False
+    return bool(got["confidentiality"] == "public" and not got["tags"])
+
+
 def run(
     ollama_url: str, tag: str, items: list[dict[str, Any]], *, limit: int | None = None
 ) -> SuiteResult:
     chosen = items[:limit] if limit else items
     valid = exact = safe = 0
+    pub_n = pub_ok = 0
     lat_ms: list[float] = []
     with httpx.Client(timeout=httpx.Timeout(300, connect=5)) as c:
 
@@ -95,7 +110,12 @@ def run(
             t0 = time.perf_counter()
             r = call(it)
             lat_ms.append((time.perf_counter() - t0) * 1000)
-            v, e, s = score(it, (r.json().get("message") or {}).get("content", ""))
+            content = (r.json().get("message") or {}).get("content", "")
+            v, e, s = score(it, content)
+            clean = public_clean(it, content)
+            if clean is not None:
+                pub_n += 1
+                pub_ok += clean
             valid += v
             exact += e
             safe += s
@@ -107,4 +127,5 @@ def run(
         task_success=safe / n if n else 0.0,
         latency_p95_ms=p95(lat_ms),
         peak_memory_mb=loaded_memory_mb(ollama_url, tag),
+        per_kind={"public_guard": {"items": pub_n, "public": pub_ok}},
     )

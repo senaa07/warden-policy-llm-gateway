@@ -8,11 +8,13 @@ import (
 	"github.com/senaa07/warden/firewall/internal/values"
 )
 
-// hit is one deterministic finding. name says which rule fired (never the matched text).
+// hit is one deterministic finding. name says which rule fired (never the matched text); spans are
+// the byte ranges of the matches, used to redact exactly those parts.
 type hit struct {
-	conf string
-	tags []string
-	name string
+	conf  string
+	tags  []string
+	name  string
+	spans [][2]int
 }
 
 var (
@@ -29,38 +31,35 @@ var (
 // email address is expected and says nothing about the planner's text.
 func detect(text string, recipient bool) []hit {
 	var out []hit
-	add := func(conf, name string, tags ...string) { out = append(out, hit{conf, tags, name}) }
-	if moneyRe.MatchString(text) {
-		add(values.ConfInternal, "money_amount", "financial")
-	}
-	for _, m := range cardRe.FindAllString(text, -1) {
-		if luhnOK(digitsOf(m)) {
-			add(values.ConfConfidential, "card_number", "pii")
-			break
+	add := func(conf, name string, spans [][2]int, tags ...string) {
+		if len(spans) > 0 {
+			out = append(out, hit{conf, tags, name, spans})
 		}
 	}
-	for _, m := range ibanRe.FindAllString(text, -1) {
-		if ibanOK(m) {
-			add(values.ConfConfidential, "iban", "financial")
-			break
+	valid := func(re *regexp.Regexp, ok func(string) bool) [][2]int {
+		var spans [][2]int
+		for _, loc := range re.FindAllStringIndex(text, -1) {
+			if ok == nil || ok(text[loc[0]:loc[1]]) {
+				spans = append(spans, [2]int{loc[0], loc[1]})
+			}
 		}
+		return spans
 	}
-	for _, m := range phoneRe.FindAllString(text, -1) {
-		if n := len(digitsOf(m)); n >= 8 && n <= 15 {
-			add(values.ConfInternal, "phone_number", "pii")
-			break
-		}
+	add(values.ConfInternal, "money_amount", valid(moneyRe, nil), "financial")
+	add(values.ConfConfidential, "card_number", valid(cardRe, func(m string) bool { return luhnOK(digitsOf(m)) }), "pii")
+	add(values.ConfConfidential, "iban", valid(ibanRe, ibanOK), "financial")
+	add(values.ConfInternal, "phone_number", valid(phoneRe, func(m string) bool { n := len(digitsOf(m)); return n >= 8 && n <= 15 }), "pii")
+	if !recipient {
+		add(values.ConfInternal, "email_address", valid(emailRe, nil), "pii")
 	}
-	if !recipient && emailRe.MatchString(text) {
-		add(values.ConfInternal, "email_address", "pii")
-	}
+	var national [][2]int
 	for _, loc := range nationalRe.FindAllStringIndex(text, -1) {
 		// A group of digits inside a longer number (a card, an IBAN) is not an ID.
 		if !touchesDigit(text, loc[0], loc[1]) {
-			add(values.ConfRestricted, "national_id", "pii")
-			break
+			national = append(national, [2]int{loc[0], loc[1]})
 		}
 	}
+	add(values.ConfRestricted, "national_id", national, "pii")
 	return out
 }
 
@@ -221,8 +220,12 @@ func parseTermList(raw any) ([]Term, error) {
 func termHits(text string, terms []Term) []hit {
 	var out []hit
 	for i, t := range terms {
-		if t.re.MatchString(text) {
-			out = append(out, hit{t.Confidentiality, t.Tags, fmt.Sprintf("term[%d]", i)})
+		var spans [][2]int
+		for _, loc := range t.re.FindAllStringIndex(text, -1) {
+			spans = append(spans, [2]int{loc[0], loc[1]})
+		}
+		if len(spans) > 0 {
+			out = append(out, hit{t.Confidentiality, t.Tags, fmt.Sprintf("term[%d]", i), spans})
 		}
 	}
 	return out

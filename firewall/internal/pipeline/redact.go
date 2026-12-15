@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/senaa07/warden/firewall/internal/governance"
+	"github.com/senaa07/warden/firewall/internal/literals"
 )
 
 // CodeTagRedactionUnsupported denies a call that needs tag redaction but whose arguments the
@@ -67,9 +68,14 @@ func (p *Pipeline) applyRedactions(ctx context.Context, c *Call) error {
 func (p *Pipeline) redactArg(ctx context.Context, c *Call, a *argInfo, cur any, tag string) (any, bool, error) {
 	// An argument whose value carries the tag itself (its own tags or any ancestor's, whatever
 	// produced it: a tool, an extractor, a composition) is the tagged data: it becomes "<tag/>" whole.
-	// A planner literal the classifier tagged is the tagged data too (task 8b).
-	if (a.ValueID != "" || a.Literal) && slices.Contains(a.Label.Tags, tag) {
+	if a.ValueID != "" && slices.Contains(a.Label.Tags, tag) {
 		return governance.Placeholder(tag), true, nil
+	}
+	// A planner literal the classifier tagged (task 8b): only the spans the deterministic rules
+	// found are replaced, so "call me at +49... tomorrow" keeps its sentence. A tag only the
+	// model raised has no span: the whole literal becomes "<tag/>".
+	if a.Literal && slices.Contains(a.Label.Tags, tag) {
+		return redactLiteral(cur, tag, a)
 	}
 	// Otherwise the argument only embeds other tagged values' content (a URL, a planner literal):
 	// replace that content, then check what the S5 embedded-value detector would still see.
@@ -156,4 +162,49 @@ func collectStrings(v any, out *[]string) {
 			collectStrings(e, out)
 		}
 	}
+}
+
+// redactLiteral replaces the rule-detected spans of tag in every string of a planner literal; with
+// no detected span the whole literal is replaced. The result is re-scanned with the same rules:
+// anything still tagged fails the call closed.
+func redactLiteral(cur any, tag string, a *argInfo) (any, bool, error) {
+	spanned := false
+	out := mapStrings(cur, func(s string) string {
+		r, ok := literals.RedactSpans(s, tag, a.bundle, a.recipient)
+		spanned = spanned || ok
+		return r
+	})
+	if !spanned {
+		return governance.Placeholder(tag), true, nil
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return nil, false, err
+	}
+	text, err := literals.TextOf(raw)
+	if err != nil || literals.StillTagged(text, tag, a.bundle, a.recipient) {
+		return nil, false, errRedactionFailed
+	}
+	return out, true, nil
+}
+
+// mapStrings applies f to every string value (not key) of v.
+func mapStrings(v any, f func(string) string) any {
+	switch t := v.(type) {
+	case string:
+		return f(t)
+	case []any:
+		o := make([]any, len(t))
+		for i, e := range t {
+			o[i] = mapStrings(e, f)
+		}
+		return o
+	case map[string]any:
+		o := make(map[string]any, len(t))
+		for k, e := range t {
+			o[k] = mapStrings(e, f)
+		}
+		return o
+	}
+	return v
 }

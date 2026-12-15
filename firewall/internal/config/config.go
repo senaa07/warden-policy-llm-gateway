@@ -32,6 +32,7 @@ type Config struct {
 	LiteralClassifierURL     string
 	LiteralClassifierKey     string
 	LiteralClassifierTimeout time.Duration
+	LiteralClassifierModel   string // approved classifier model id/tag; part of the cache key
 }
 
 // Load reads configuration from environment variables.
@@ -56,8 +57,9 @@ func Load() (Config, error) {
 		LangfusePublicKey: os.Getenv("LANGFUSE_PUBLIC_KEY"),
 		LangfuseSecretKey: os.Getenv("LANGFUSE_SECRET_KEY"),
 
-		LiteralClassifierURL: getenv("WARDEN_LITERAL_CLASSIFIER_URL", "http://gateway:4000"),
-		LiteralClassifierKey: os.Getenv("WARDEN_LITERAL_CLASSIFIER_KEY"),
+		LiteralClassifierURL:   getenv("WARDEN_LITERAL_CLASSIFIER_URL", "http://gateway:4000"),
+		LiteralClassifierKey:   os.Getenv("WARDEN_LITERAL_CLASSIFIER_KEY"),
+		LiteralClassifierModel: os.Getenv("WARDEN_LITERAL_CLASSIFIER_MODEL"),
 	}
 	var errs []error
 	c.LiteralClassifierTimeout = 10 * time.Second

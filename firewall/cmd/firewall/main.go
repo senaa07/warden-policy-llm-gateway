@@ -192,7 +192,7 @@ func run(log *slog.Logger) error {
 		},
 		CloseRun: mcpMgr.CloseRun, Log: log, Metrics: metrics,
 		Literals: literals.New(literals.Config{
-			URL: cfg.LiteralClassifierURL, Key: cfg.LiteralClassifierKey, Timeout: cfg.LiteralClassifierTimeout, Log: log,
+			URL: cfg.LiteralClassifierURL, Key: cfg.LiteralClassifierKey, Timeout: cfg.LiteralClassifierTimeout, ModelID: cfg.LiteralClassifierModel, Log: log,
 		}),
 	}
 	if cfg.LiteralClassifierKey == "" {
