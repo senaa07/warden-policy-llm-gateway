@@ -17,6 +17,8 @@ type Config struct {
 	S3Endpoint        string
 	S3AccessKey       string
 	S3SecretKey       string
+	ValuesBucket      string
+	ValueKey          string
 	PolicyBucket      string
 	PolicyName        string
 	LangfuseHost      string
@@ -36,6 +38,8 @@ func Load() (Config, error) {
 		S3Endpoint:        os.Getenv("S3_ENDPOINT"),
 		S3AccessKey:       os.Getenv("S3_ACCESS_KEY"),
 		S3SecretKey:       os.Getenv("S3_SECRET_KEY"),
+		ValuesBucket:      getenv("WARDEN_VALUES_BUCKET", "warden-values"),
+		ValueKey:          os.Getenv("WARDEN_VALUE_KEY"),
 		PolicyBucket:      getenv("WARDEN_POLICY_BUCKET", "warden-policies"),
 		PolicyName:        getenv("WARDEN_POLICY_NAME", "ops-assistant"),
 		LangfuseHost:      os.Getenv("LANGFUSE_HOST"),
@@ -43,6 +47,9 @@ func Load() (Config, error) {
 		LangfuseSecretKey: os.Getenv("LANGFUSE_SECRET_KEY"),
 	}
 	var errs []error
+	if c.ValueKey == "" {
+		errs = append(errs, errors.New("WARDEN_VALUE_KEY is required"))
+	}
 	if c.DatabaseURL == "" {
 		errs = append(errs, errors.New("WARDEN_DATABASE_URL is required"))
 	}

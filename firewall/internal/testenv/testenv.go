@@ -7,6 +7,8 @@ package testenv
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"os"
 	"testing"
 	"time"
@@ -63,11 +65,17 @@ func Redis(t *testing.T) *redis.Client {
 // Override with WARDEN_TEST_S3_ENDPOINT / WARDEN_TEST_S3_ACCESS_KEY / WARDEN_TEST_S3_SECRET_KEY.
 func S3(t *testing.T) *objstore.S3 {
 	t.Helper()
+	return S3Bucket(t, "warden-policies")
+}
+
+// S3Bucket is S3 on an arbitrary bucket (created if missing).
+func S3Bucket(t *testing.T, bucket string) *objstore.S3 {
+	t.Helper()
 	s, err := objstore.NewS3(
 		getenv("WARDEN_TEST_S3_ENDPOINT", "http://127.0.0.1:8333"),
 		getenv("WARDEN_TEST_S3_ACCESS_KEY", "warden-dev-access"),
 		getenv("WARDEN_TEST_S3_SECRET_KEY", "warden-dev-secret-key"), //nolint:gosec // G101: dev-only env.example default
-		"warden-policies")
+		bucket)
 	if err != nil {
 		t.Fatalf("test s3 config: %v", err)
 	}
@@ -77,4 +85,42 @@ func S3(t *testing.T) *objstore.S3 {
 		t.Fatalf("test s3 unreachable (set WARDEN_TEST_S3_ENDPOINT): %v", err)
 	}
 	return s
+}
+
+// Run seeds a user principal, an agent and a run, deletes them (and any values of the run) when the
+// test ends, and returns the run id. Values reference runs, so tests that store values need this.
+func Run(t *testing.T, db *store.DB) string {
+	t.Helper()
+	ctx := context.Background()
+	var suffix [6]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatal(err)
+	}
+	n := hex.EncodeToString(suffix[:])
+	user, agent, run := "user:t-"+n, "agent:t-"+n, "run_t"+n
+	for _, q := range []string{
+		`INSERT INTO principals (id, kind, name) VALUES ('` + user + `','user','t')`,
+		`INSERT INTO principals (id, kind, name) VALUES ('` + agent + `','agent','t')`,
+		`INSERT INTO agents (id, owner_id, purpose, policy_bundle_id, gateway_key_alias) VALUES ('` + agent + `','sec','t','bundle:none','none')`,
+		`INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha) VALUES ('` + run + `','` + agent + `','` + user + `','\x00')`,
+	} {
+		if _, err := db.Pool.Exec(ctx, q); err != nil {
+			t.Fatalf("seed run: %v", err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, q := range []string{
+			`UPDATE runs SET query_value_id = NULL WHERE id = '` + run + `'`,
+			`DELETE FROM value_lineage WHERE child_id IN (SELECT id FROM "values" WHERE run_id = '` + run + `')`,
+			`DELETE FROM "values" WHERE run_id = '` + run + `'`,
+			`DELETE FROM runs WHERE id = '` + run + `'`,
+			`DELETE FROM agents WHERE id = '` + agent + `'`,
+			`DELETE FROM principals WHERE id IN ('` + user + `','` + agent + `')`,
+		} {
+			if _, err := db.Pool.Exec(ctx, q); err != nil {
+				t.Errorf("cleanup: %v", err)
+			}
+		}
+	})
+	return run
 }

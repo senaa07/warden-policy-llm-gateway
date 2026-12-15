@@ -1,0 +1,130 @@
+//go:build integration
+
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/senaa07/warden/firewall/internal/auth"
+	"github.com/senaa07/warden/firewall/internal/testenv"
+	"github.com/senaa07/warden/firewall/internal/values"
+)
+
+func TestValuesEndpoints(t *testing.T) {
+	db := testenv.DB(t)
+	s, err := values.New(db, testenv.S3Bucket(t, "warden-values"), "AfoYs3g1gdlE9xbodCKGLEmPZtly18xlSFkEhtnyD4M=")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, otherRun := testenv.Run(t, db), testenv.Run(t, db)
+	var logs bytes.Buffer
+	v := &Values{Store: s, Log: newTestLogger(&logs)}
+	mux := http.NewServeMux()
+	caller := "api"
+	v.Register(mux, func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h.ServeHTTP(w, r.WithContext(auth.WithCaller(r.Context(), caller)))
+		})
+	})
+	put := func(run string, l values.Label, content string) string {
+		var id string
+		if err := db.Tx(context.Background(), func(tx pgx.Tx) error {
+			var err error
+			id, err = s.Put(context.Background(), tx, values.NewValue{RunID: run, ProducerKind: "tool_output", ValueType: "text", Label: l, Content: []byte(content)})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	untrustedConf := put(run, values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfConfidential, Readers: []string{"alice", "bob"}}, "email body")
+	trustedPub := put(run, values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}}, "query")
+	foreign := put(otherRun, values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}}, "x")
+
+	do := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rd *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rd = bytes.NewReader(b)
+		} else {
+			rd = bytes.NewReader(nil)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(method, path, rd))
+		return rec
+	}
+	code := func(rec *httptest.ResponseRecorder) string {
+		var e struct{ Code string }
+		_ = json.Unmarshal(rec.Body.Bytes(), &e)
+		return e.Code
+	}
+	good := map[string]any{"parents": []string{untrustedConf, trustedPub}, "content": "2026-12-20", "value_type": "date", "producer_kind": "extractor"}
+
+	rec := do("POST", "/v1/values/derive", good)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("derive: %d %s", rec.Code, rec.Body)
+	}
+	var m values.Meta
+	if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.RunID != run || m.Label.Integrity != "untrusted" || m.Label.Confidentiality != "confidential" || !slices.Equal(m.Label.Readers, []string{"alice", "bob"}) {
+		t.Fatalf("derived label %+v", m)
+	}
+
+	for _, k := range []string{"label", "integrity", "confidentiality", "readers", "endorsed", "tags"} {
+		b := map[string]any{}
+		for kk, vv := range good {
+			b[kk] = vv
+		}
+		b[k] = "trusted"
+		if rec := do("POST", "/v1/values/derive", b); rec.Code != 400 || code(rec) != "LABEL_NOT_ALLOWED" {
+			t.Fatalf("%s: %d %s", k, rec.Code, rec.Body)
+		}
+	}
+	b := map[string]any{"parents": []string{trustedPub, foreign}, "content": "x", "value_type": "text", "producer_kind": "composed"}
+	if rec := do("POST", "/v1/values/derive", b); rec.Code != 400 || code(rec) != "VALUE_NOT_FOUND" {
+		t.Fatalf("foreign parent: %d %s", rec.Code, rec.Body)
+	}
+	b["parents"] = []string{"v_nope"}
+	if rec := do("POST", "/v1/values/derive", b); rec.Code != 400 || code(rec) != "VALUE_NOT_FOUND" {
+		t.Fatalf("missing parent: %d %s", rec.Code, rec.Body)
+	}
+	b["parents"], b["producer_kind"] = []string{trustedPub}, "tool_output"
+	if rec := do("POST", "/v1/values/derive", b); rec.Code != 400 || code(rec) != "BAD_REQUEST" {
+		t.Fatalf("bad producer_kind: %d %s", rec.Code, rec.Body)
+	}
+
+	rec = do("GET", "/v1/values/"+m.ID, nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"effective_label"`) || strings.Contains(rec.Body.String(), "2026-12-20") {
+		t.Fatalf("get: %d %s", rec.Code, rec.Body)
+	}
+	if rec := do("GET", "/v1/values/v_nope", nil); rec.Code != 404 || code(rec) != "VALUE_NOT_FOUND" {
+		t.Fatalf("get missing: %d", rec.Code)
+	}
+
+	rec = do("GET", "/v1/values/"+m.ID+"/content", nil)
+	if rec.Code != 200 || rec.Body.String() != "2026-12-20" {
+		t.Fatalf("content: %d %s", rec.Code, rec.Body)
+	}
+	if l := logs.String(); !strings.Contains(l, "value content read") || !strings.Contains(l, m.ID) || !strings.Contains(l, run) || !strings.Contains(l, `"caller":"api"`) {
+		t.Fatalf("content read not logged: %s", l)
+	}
+	caller = "cli"
+	if rec := do("GET", "/v1/values/"+m.ID+"/content", nil); rec.Code != 403 {
+		t.Fatalf("non-api content: %d", rec.Code)
+	}
+}
+
+func newTestLogger(w io.Writer) *slog.Logger { return slog.New(slog.NewJSONHandler(w, nil)) }

@@ -1,0 +1,212 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"slices"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/senaa07/warden/firewall/internal/auth"
+	"github.com/senaa07/warden/firewall/internal/httpx"
+	"github.com/senaa07/warden/firewall/internal/values"
+)
+
+const maxDeriveBody = 8 << 20
+
+// Values serves the /v1/values routes (design 6.1).
+type Values struct {
+	Store *values.Store
+	Log   *slog.Logger
+}
+
+// Register mounts the routes on mux, wrapped by auth (service-token middleware).
+func (v *Values) Register(mux *http.ServeMux, auth func(http.Handler) http.Handler) {
+	mux.Handle("POST /v1/values/derive", auth(http.HandlerFunc(v.derive)))
+	mux.Handle("GET /v1/values/{id}", auth(http.HandlerFunc(v.get)))
+	mux.Handle("GET /v1/values/{id}/content", auth(http.HandlerFunc(v.content)))
+}
+
+func (v *Values) logger() *slog.Logger {
+	if v.Log != nil {
+		return v.Log
+	}
+	return slog.Default()
+}
+
+// labelFields are body keys a caller must never send: labels come only from the lineage join.
+var labelFields = []string{"label", "integrity", "confidentiality", "readers", "endorsed", "endorsed_by", "tags"}
+
+var (
+	deriveKinds = []string{"extractor", "composed"}
+	valueTypes  = []string{"text", "email_address", "date", "number", "json", "file"}
+)
+
+type deriveRequest struct {
+	Parents      []string `json:"parents"`
+	Content      *string  `json:"content"`
+	ValueType    string   `json:"value_type"`
+	ProducerKind string   `json:"producer_kind"`
+}
+
+func (v *Values) unavailable(w http.ResponseWriter, op string, err error) {
+	v.logger().Error("value store failure", "op", op, "err", err)
+	httpx.WriteError(w, http.StatusServiceUnavailable, "VALUE_STORE_UNAVAILABLE", "value store unavailable")
+}
+
+func (v *Values) derive(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxDeriveBody))
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "request body too large")
+			return
+		}
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "request body unreadable")
+		return
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "body must be a JSON object")
+		return
+	}
+	for _, k := range labelFields {
+		if _, ok := keys[k]; ok {
+			httpx.WriteError(w, http.StatusBadRequest, "LABEL_NOT_ALLOWED", "labels are computed by the firewall and cannot be set")
+			return
+		}
+	}
+	var req deriveRequest
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid body: "+err.Error())
+		return
+	}
+	if req.Content == nil || len(req.Parents) == 0 || !slices.Contains(valueTypes, req.ValueType) ||
+		!slices.Contains(deriveKinds, req.ProducerKind) {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST",
+			"parents (non-empty), content, value_type and producer_kind (extractor|composed) are required")
+		return
+	}
+	ctx := r.Context()
+	var runID string
+	labels := make([]values.Label, 0, len(req.Parents))
+	for _, p := range req.Parents {
+		m, err := v.Store.Meta(ctx, p)
+		if errors.Is(err, values.ErrNotFound) {
+			httpx.WriteError(w, http.StatusBadRequest, "VALUE_NOT_FOUND", "parent value not found")
+			return
+		}
+		if err != nil {
+			v.unavailable(w, "derive meta", err)
+			return
+		}
+		if runID == "" {
+			runID = m.RunID
+		} else if m.RunID != runID {
+			httpx.WriteError(w, http.StatusBadRequest, "VALUE_NOT_FOUND", "parents must all belong to the same run")
+			return
+		}
+		l, err := v.Store.Effective(ctx, p)
+		if err != nil {
+			v.unavailable(w, "derive effective", err)
+			return
+		}
+		labels = append(labels, l)
+	}
+	nv := values.NewValue{
+		RunID: runID, ProducerKind: req.ProducerKind, Label: values.Join(labels...),
+		ValueType: req.ValueType, Content: []byte(*req.Content), Parents: req.Parents,
+	}
+	nv.Label.Endorsed = false
+	var id string
+	err = v.Store.DB.Tx(ctx, func(tx pgx.Tx) error {
+		var perr error
+		id, perr = v.Store.Put(ctx, tx, nv)
+		return perr
+	})
+	switch {
+	case err == nil:
+	case errors.Is(err, values.ErrParentNotFound):
+		httpx.WriteError(w, http.StatusBadRequest, "VALUE_NOT_FOUND", "parents must all belong to the same run")
+		return
+	default:
+		v.unavailable(w, "derive put", err)
+		return
+	}
+	m, err := v.Store.Meta(ctx, id)
+	if err != nil {
+		v.unavailable(w, "derive readback", err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, m)
+}
+
+type valueView struct {
+	values.Meta
+	Effective values.Label `json:"effective_label"`
+}
+
+func (v *Values) get(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	m, err := v.Store.Meta(r.Context(), id)
+	if errors.Is(err, values.ErrNotFound) {
+		httpx.WriteError(w, http.StatusNotFound, "VALUE_NOT_FOUND", "value not found")
+		return
+	}
+	if err != nil {
+		v.unavailable(w, "get meta", err)
+		return
+	}
+	eff, err := v.Store.Effective(r.Context(), id)
+	if err != nil {
+		v.unavailable(w, "get effective", err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, valueView{Meta: m, Effective: eff})
+}
+
+func (v *Values) content(w http.ResponseWriter, r *http.Request) {
+	id, caller := r.PathValue("id"), auth.Caller(r.Context())
+	if caller != "api" {
+		v.logger().Warn("value content read denied", "caller", caller, "value_id", id)
+		httpx.WriteError(w, http.StatusForbidden, "FORBIDDEN", "only the api service may read value content")
+		return
+	}
+	m, err := v.Store.Meta(r.Context(), id)
+	if errors.Is(err, values.ErrNotFound) {
+		httpx.WriteError(w, http.StatusNotFound, "VALUE_NOT_FOUND", "value not found")
+		return
+	}
+	if err != nil {
+		v.unavailable(w, "content meta", err)
+		return
+	}
+	// Log before returning content so every read is recorded even if the write to the client fails.
+	v.logger().Info("value content read", "caller", caller, "value_id", id, "run_id", m.RunID)
+	b, err := v.Store.Content(r.Context(), id)
+	switch {
+	case err == nil:
+	case errors.Is(err, values.ErrNotFound):
+		httpx.WriteError(w, http.StatusNotFound, "VALUE_NOT_FOUND", "value content expired or removed")
+		return
+	case errors.Is(err, values.ErrCorrupt):
+		v.logger().Error("value content failed authentication", "value_id", id, "run_id", m.RunID, "err", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "VALUE_CORRUPT", "stored content failed integrity check")
+		return
+	default:
+		v.unavailable(w, "content", err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(b); err != nil { //nolint:gosec // G705: served as octet-stream with nosniff, never rendered as HTML
+		v.logger().Warn("value content write failed", "value_id", id, "err", err)
+	}
+}

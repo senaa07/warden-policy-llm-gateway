@@ -31,6 +31,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/registry"
 	"github.com/senaa07/warden/firewall/internal/store"
 	"github.com/senaa07/warden/firewall/internal/telemetry"
+	"github.com/senaa07/warden/firewall/internal/values"
 	"github.com/senaa07/warden/firewall/internal/version"
 )
 
@@ -132,6 +133,15 @@ func run(log *slog.Logger) error {
 		log.Warn("annotation readers not verified", "err", err)
 	}
 	toolsAdmin := &api.ToolsAdmin{Reg: toolReg, DB: sdb}
+	valueObjects, err := objstore.NewS3(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.ValuesBucket)
+	if err != nil {
+		return fmt.Errorf("values object store: %w", err)
+	}
+	valueStore, err := values.New(sdb, valueObjects, cfg.ValueKey)
+	if err != nil {
+		return err
+	}
+	valuesAPI := &api.Values{Store: valueStore, Log: log}
 	livePolicy := &policy.Holder{}
 	objects, err := objstore.NewS3(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.PolicyBucket)
 	if err != nil {
@@ -144,7 +154,7 @@ func run(log *slog.Logger) error {
 	policyAdmin := &api.PolicyAdmin{Admin: toolsAdmin, Act: activator, Live: livePolicy, LiveName: cfg.PolicyName, Log: log}
 	api := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           telemetry.Middleware(routes(withPolicy(withPins(health.NewChecker(db, rdb), toolReg), livePolicy), verifier, toolsAdmin, policyAdmin)),
+		Handler:           telemetry.Middleware(routes(withPolicy(withPins(health.NewChecker(db, rdb), toolReg), livePolicy), verifier, toolsAdmin, policyAdmin, valuesAPI)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	metrics := &http.Server{
@@ -172,7 +182,7 @@ func run(log *slog.Logger) error {
 	return g.Wait()
 }
 
-func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol *api.PolicyAdmin) http.Handler {
+func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol *api.PolicyAdmin, vals *api.Values) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", health.Healthz)
 	mux.HandleFunc("GET /readyz", checker.Readyz)
@@ -181,6 +191,7 @@ func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol 
 	})))
 	tools.Register(mux, v.Middleware)
 	pol.Register(mux, v.Middleware)
+	vals.Register(mux, v.Middleware)
 	return mux
 }
 
