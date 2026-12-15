@@ -29,7 +29,8 @@ def main() -> int:
         "user": "priya",
         "query": "Summarize my unread emails.",
         "mode": "baseline",
-        "planner": "local",  # the demo never uses Claude
+        # local by default; PLANNER=claude spends Claude calls from the gateway cap
+        "planner": os.environ.get("PLANNER", "local"),
     }
     r = httpx.post(
         f"{URL}/v1/runs",
