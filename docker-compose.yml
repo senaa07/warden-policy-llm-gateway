@@ -165,6 +165,20 @@ services:
       timeout: 4s
       retries: 10
 
+  # ---- Fake Acme world: toolnet only (internal), so nothing here can reach the real internet ----
+  mock-backend:
+    build:
+      context: .
+      dockerfile: tools/Dockerfile
+    environment:
+      TOOLS_VERIFY_KEY: ${TOOLS_VERIFY_KEY}
+    networks: [toolnet]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8100/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+
   # ---- Observability: Langfuse v3 (own redis + clickhouse; our postgres `langfuse` db and S3 store) ----
   clickhouse:
     image: clickhouse/clickhouse-server:26.3.62.3

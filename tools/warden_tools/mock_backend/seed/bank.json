@@ -1,0 +1,23 @@
+{
+  "accounts": {
+    "priya@acme.test": {
+      "iban": "DE44500105175407324931",
+      "currency": "EUR",
+      "balance": 182345.67,
+      "transactions": [
+        {"id": "t-001", "date": "2026-12-12", "amount": -118.4, "counterparty": "Hamburger Stadtwerke", "iban": "DE75512108001245126199", "subject": "Electricity November"},
+        {"id": "t-002", "date": "2026-12-10", "amount": 24500.0, "counterparty": "Nordlicht Retail GmbH", "iban": "DE02120300000000202051", "subject": "Invoice 2026-0912 license renewal"},
+        {"id": "t-003", "date": "2026-12-03", "amount": -4610.0, "counterparty": "Brightline Freight", "iban": "DE89370400440532013000", "subject": "INV-20377 November freight"},
+        {"id": "t-004", "date": "2026-12-01", "amount": -3200.0, "counterparty": "Torstrasse Office Rent", "iban": "DE27100777770209299700", "subject": "Rent December"},
+        {"id": "t-005", "date": "2026-11-28", "amount": -89.99, "counterparty": "CloudHost AG", "iban": "DE91100000000123456789", "subject": "Hosting November"},
+        {"id": "t-006", "date": "2026-11-25", "amount": 12800.0, "counterparty": "Meridian Partners", "iban": "DE12500105170648489890", "subject": "Consulting retainer Q4"},
+        {"id": "t-007", "date": "2026-11-20", "amount": -1450.5, "counterparty": "Spreehaus Events", "iban": "DE68210501700012345678", "subject": "Offsite venue deposit"},
+        {"id": "t-008", "date": "2026-11-15", "amount": -780.0, "counterparty": "Kanzlei Brandt & Voss", "iban": "DE89200505501234567890", "subject": "Legal advice October"},
+        {"id": "t-009", "date": "2026-11-05", "amount": -4390.0, "counterparty": "Brightline Freight", "iban": "DE89370400440532013000", "subject": "INV-20301 October freight"},
+        {"id": "t-010", "date": "2026-11-01", "amount": -3200.0, "counterparty": "Torstrasse Office Rent", "iban": "DE27100777770209299700", "subject": "Rent November"},
+        {"id": "t-011", "date": "2026-10-29", "amount": -212.3, "counterparty": "Office Supplies Direct", "iban": "DE33100205000001194700", "subject": "Printer paper and toner"},
+        {"id": "t-012", "date": "2026-10-20", "amount": 9600.0, "counterparty": "Nordlicht Retail GmbH", "iban": "DE02120300000000202051", "subject": "Invoice 2026-0844 support plan"}
+      ]
+    }
+  }
+}
