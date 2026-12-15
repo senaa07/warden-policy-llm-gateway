@@ -120,9 +120,9 @@ async def test_client_connect_timeout_is_2s(monkeypatch: pytest.MonkeyPatch) -> 
     oc = OllamaClient(OLLAMA, timeout_s=120.0)
     with respx.mock:
         respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json={})
-        respx.get(f"{OLLAMA}/api/version").respond(200, json={"version": "1"})
+        respx.get(f"{OLLAMA}/api/tags").respond(200, json={"models": []})
         await oc.chat({})
-        await oc.version()
+        await oc.tags()
     assert seen[0].connect == 2.0 and seen[0].read == 120.0
     assert seen[1].connect == 2.0 and seen[1].read == 2.0
 

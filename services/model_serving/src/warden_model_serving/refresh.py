@@ -13,6 +13,7 @@ from warden_model_serving.tags import normalize_tag
 log = logging.getLogger(__name__)
 
 WARM_ROLES = {"extractor", "embedder"}
+WARM_TIMEOUT_S = 60.0
 
 
 @dataclass
@@ -56,10 +57,12 @@ async def refresh_once(
     for m in registry.approved():
         if m.model_tag not in loaded and WARM_ROLES & set(m.roles):
             try:
-                await ollama.warm(m)
+                async with asyncio.timeout(WARM_TIMEOUT_S):
+                    await ollama.warm(m)
                 warmed = True
-            except WardenError as e:  # one bad model must not block warming the others
-                log.warning("warm-up failed for %s: %s", m.model_tag, e.code)
+            except (WardenError, TimeoutError) as e:  # one bad model must not block the others
+                code = e.code if isinstance(e, WardenError) else "TIMEOUT"
+                log.warning("warm-up failed for %s: %s", m.model_tag, code)
     if warmed:
         loaded = _loaded(await ollama.ps())
     reasons: list[str] = []

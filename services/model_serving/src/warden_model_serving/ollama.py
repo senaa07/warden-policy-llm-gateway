@@ -8,7 +8,7 @@ from warden_model_serving.registry import ServedModel
 from warden_model_serving.tags import normalize_tag
 
 CONNECT_TIMEOUT_S = 2.0
-VERSION_TIMEOUT_S = 2.0
+GET_TIMEOUT_S = 2.0
 
 
 def _unavailable(e: Exception) -> WardenError:
@@ -37,16 +37,6 @@ class OllamaClient:
             raise WardenError("OLLAMA_ERROR", "ollama returned a non-JSON body", 502) from e
         return out
 
-    async def version(self) -> str:
-        try:
-            async with asyncio.timeout(VERSION_TIMEOUT_S):
-                async with httpx.AsyncClient(timeout=httpx.Timeout(VERSION_TIMEOUT_S)) as c:
-                    r = await c.get(f"{self._base}/api/version")
-                    r.raise_for_status()
-                    return str(r.json()["version"])
-        except (httpx.HTTPError, TimeoutError, KeyError, ValueError) as e:
-            raise _unavailable(e) from e
-
     async def chat(self, body: dict[str, Any]) -> dict[str, Any]:
         return await self._post("/v1/chat/completions", body)
 
@@ -55,8 +45,8 @@ class OllamaClient:
 
     async def _get(self, path: str) -> dict[str, Any]:
         try:
-            async with asyncio.timeout(VERSION_TIMEOUT_S):
-                async with httpx.AsyncClient(timeout=httpx.Timeout(VERSION_TIMEOUT_S)) as c:
+            async with asyncio.timeout(GET_TIMEOUT_S):
+                async with httpx.AsyncClient(timeout=httpx.Timeout(GET_TIMEOUT_S)) as c:
                     r = await c.get(f"{self._base}{path}")
         except (httpx.HTTPError, TimeoutError) as e:
             raise _unavailable(e) from e

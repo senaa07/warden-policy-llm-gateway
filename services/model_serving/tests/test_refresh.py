@@ -7,10 +7,11 @@ import asyncpg
 import httpx
 import pytest
 import respx
+from warden_common.errors import WardenError
 from warden_model_serving.main import create_app
 from warden_model_serving.ollama import OllamaClient
 from warden_model_serving.refresh import ReadyState, refresh_once, run_refresh_loop
-from warden_model_serving.registry import LazyPool, Registry, ServedModel
+from warden_model_serving.registry import LazyPool, Registry, RegistryUnavailable, ServedModel
 from warden_model_serving.tags import registry_id
 
 OLLAMA = "http://ollama:11434"
@@ -237,3 +238,84 @@ async def test_lazypool_concurrent_first_use_creates_one_pool(
     pools = await asyncio.gather(*(lazy.get() for _ in range(5)))
     assert len(created) == 1
     assert all(p is created[0] for p in pools)
+
+
+async def test_quarantine_write_failure_still_blocks_serving() -> None:
+    async def boom(m: ServedModel, o: str | None) -> None:
+        raise OSError("db down")
+
+    db = FakeDb([row("a:latest", ["extractor"])])
+    reg = Registry(db.fetch, boom)
+    with respx.mock:
+        respx.get(f"{OLLAMA}/api/tags").respond(200, json=tags_body(a__latest="evil"))
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json=ps())
+        with pytest.raises(RegistryUnavailable):
+            await refresh_once(reg, OllamaClient(OLLAMA), {"extractor"})
+    with pytest.raises(WardenError) as e:
+        reg.resolve("a")
+    assert e.value.code == "MODEL_QUARANTINED"
+
+
+async def test_lifespan_boot_refresh_and_clean_shutdown() -> None:
+    reg, _, _ = setup([row("ex:latest", ["extractor"]), row("emb:latest", ["embedder"])])
+    app = create_app(ollama_url=OLLAMA, token="t", registry=reg)
+    with respx.mock:
+        respx.get(f"{OLLAMA}/api/tags").respond(
+            200, json=tags_body(ex__latest="aaa", emb__latest="aaa")
+        )
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json=ps("ex:latest", "emb:latest"))
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://s") as c,
+        ):
+            r = await c.get("/readyz")
+    assert r.status_code == 200
+
+
+async def test_shutdown_does_not_wait_for_inflight_warm() -> None:
+    reg, _, _ = setup([row("ex:latest", ["extractor"])])
+    app = create_app(ollama_url=OLLAMA, token="t", registry=reg)
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(30)
+        return httpx.Response(200, json={})
+
+    calls = {"n": 0}
+
+    def ps_cb(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(200, json=ps())
+
+    with respx.mock:
+        respx.get(f"{OLLAMA}/api/tags").respond(200, json=tags_body(ex__latest="aaa"))
+        respx.get(f"{OLLAMA}/api/ps").mock(side_effect=ps_cb)
+        respx.post(f"{OLLAMA}/api/generate").mock(side_effect=hang)
+        t = asyncio.get_running_loop().time()
+        # boot refresh would hang on warm; bound it so this test only exercises shutdown
+        import warden_model_serving.refresh as refresh_mod
+
+        refresh_mod.WARM_TIMEOUT_S = 0.05
+        try:
+            async with app.router.lifespan_context(app):
+                pass
+        finally:
+            refresh_mod.WARM_TIMEOUT_S = 60.0
+    assert asyncio.get_running_loop().time() - t < 2
+
+
+async def test_warm_timeout_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    import warden_model_serving.refresh as refresh_mod
+
+    monkeypatch.setattr(refresh_mod, "WARM_TIMEOUT_S", 0.05)
+    reg, _, ol = setup([row("ex:latest", ["extractor"])])
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(30)
+        return httpx.Response(200, json={})
+
+    with respx.mock:
+        respx.get(f"{OLLAMA}/api/tags").respond(200, json=tags_body(ex__latest="aaa"))
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json=ps())
+        respx.post(f"{OLLAMA}/api/generate").mock(side_effect=hang)
+        state = await refresh_once(reg, ol, {"extractor"})
+    assert state.reasons == ["no loaded model for role extractor"]

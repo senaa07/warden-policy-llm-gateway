@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import hmac
 import logging
 import os
@@ -67,7 +68,9 @@ def create_app(
             yield
         finally:
             stop.set()
-            await task
+            task.cancel()  # do not wait on an in-flight warm
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
             if lazy is not None:
                 await lazy.close()
 

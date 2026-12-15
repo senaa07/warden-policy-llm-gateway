@@ -80,10 +80,15 @@ class Registry:
         return [m for m in self._models if m.status == "approved"]
 
     async def quarantine(self, m: ServedModel, observed_digest: str | None) -> None:
-        await self._write(m, observed_digest)
+        # Fail closed: stop serving first, then persist. If the DB is down the in-memory
+        # quarantine stays; the next refresh reloads, re-detects the drift and persists it.
         self._models = [
             replace(x, status="quarantined") if x.id == m.id else x for x in self._models
         ]
+        try:
+            await self._write(m, observed_digest)
+        except Exception as e:
+            raise RegistryUnavailable("quarantine could not be persisted") from e
 
 
 _SELECT = """
