@@ -95,7 +95,7 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${FIREWALL_HOST_PORT:-18080}:8080"
     networks: [core, toolnet]
     healthcheck:
       # Distroless has no shell or curl; the binary probes itself.

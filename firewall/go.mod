@@ -1,5 +1,7 @@
 module github.com/senaa07/warden/firewall
 
+// Dependencies are pinned to Go 1.25-compatible releases; newer ones require Go 1.26 and bump this directive.
+
 go 1.25
 
 require (
