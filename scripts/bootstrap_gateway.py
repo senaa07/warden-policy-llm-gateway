@@ -40,12 +40,12 @@ def read_env(path: Path) -> dict[str, str]:
 def main() -> int:
     headers = {"Authorization": f"Bearer {MASTER_KEY}"}
     out = Path(os.environ.get("WARDEN_KEYS_FILE", ".env.local"))
+    fallback = Path("gateway-keys.local")
+    existing = read_env(fallback) | read_env(out)  # keys may live in either file
     try:
-        existing = read_env(out)
         out.touch()
     except OSError:
-        out = Path("gateway-keys.local")
-        existing = read_env(out)
+        out = fallback
     with httpx.Client(base_url=GATEWAY_URL, headers=headers, timeout=30) as c:
         listed = c.get("/key/list", params={"return_full_object": "true", "size": 100})
         listed.raise_for_status()

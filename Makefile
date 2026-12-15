@@ -1,6 +1,7 @@
 export DOCKER_CONTEXT := colima
 
-COMPOSE := docker compose --env-file $(if $(wildcard .env),.env,env.example)
+# env.example holds the defaults; .env (if present) overrides it (later file wins).
+COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-file .env)
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
 .PHONY: test lint fmt env check-runtime up-infra migrate migrate-new bootstrap-gateway up down logs ps
@@ -23,7 +24,7 @@ fmt:
 	cd firewall && gofmt -w .
 
 env:
-	cp -n env.example .env
+	@test -e .env || printf '# Local overrides of env.example (later file wins). Never commit.\nCLAUDE_CODE_OAUTH_TOKEN=\n' > .env
 
 check-runtime:
 	./scripts/check-runtime.sh
