@@ -15,6 +15,7 @@ DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden?sslmode=d
 
 @pytest.fixture
 async def pool() -> AsyncIterator[asyncpg.Pool]:
+    # The compose hostname `postgres` only resolves inside the stack; tests run on the host.
     url = os.environ.get("WARDEN_DATABASE_URL", DEFAULT_URL).replace("@postgres:", "@localhost:")
     p = await asyncpg.create_pool(url, min_size=1, max_size=2)
     yield p

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -51,8 +52,6 @@ async def test_chat_passthrough(client: httpx.AsyncClient) -> None:
         r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
     assert r.status_code == 200
     assert r.json() == reply
-    import json
-
     assert json.loads(route.calls.last.request.content) == CHAT
 
 
@@ -183,8 +182,6 @@ async def test_unapproved_model_403_without_ollama_call(
 
 
 async def test_bare_tag_normalized_on_forward(client: httpx.AsyncClient) -> None:
-    import json
-
     with respx.mock:
         route = respx.post(f"{OLLAMA}/v1/embeddings").respond(200, json={"data": []})
         r = await client.post(
@@ -192,3 +189,19 @@ async def test_bare_tag_normalized_on_forward(client: httpx.AsyncClient) -> None
         )
     assert r.status_code == 200
     assert json.loads(route.calls.last.request.content)["model"] == "nomic-embed-text:latest"
+
+
+async def test_db_down_at_startup_serves_503(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WARDEN_DATABASE_URL", "postgres://u:p@127.0.0.1:1/x")
+    app = create_app(ollama_url=OLLAMA, token="test-token")
+    t0 = time.monotonic()
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://svc") as c,
+    ):
+        assert (await c.get("/healthz")).status_code == 200
+        assert (await c.get("/readyz")).status_code == 503
+        r = await c.post("/v1/chat/completions", json=CHAT, headers=AUTH)
+    assert r.status_code == 503
+    assert r.json()["code"] == "REGISTRY_UNAVAILABLE"
+    assert time.monotonic() - t0 < 8

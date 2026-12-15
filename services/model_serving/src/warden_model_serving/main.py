@@ -5,12 +5,11 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
-import asyncpg
 from fastapi import Body, Depends, FastAPI, Header
 from warden_common.errors import Unauthenticated, WardenError, install_error_handlers
 
 from warden_model_serving.ollama import OllamaClient
-from warden_model_serving.registry import Registry, RegistryUnavailable, from_pool
+from warden_model_serving.registry import Registry, RegistryUnavailable, from_url
 
 log = logging.getLogger(__name__)
 
@@ -34,34 +33,36 @@ def create_app(
         if scheme.lower() != "bearer" or not hmac.compare_digest(presented.encode(), expected):
             raise Unauthenticated()
 
-    holder: dict[str, Registry] = {"r": registry} if registry is not None else {}
-
     @asynccontextmanager
-    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if registry is not None:
+            app.state.registry = registry
             yield
             return
         url = os.environ.get("WARDEN_DATABASE_URL", "")
         if not url:
             raise RuntimeError("WARDEN_DATABASE_URL must be set (fail closed)")
-        pool = await asyncpg.create_pool(url, min_size=1, max_size=4)
+        reg, lazy = from_url(url)
+        app.state.registry = reg
         try:
-            reg = from_pool(pool)
-            holder["r"] = reg
-            try:
-                await reg.reload()
-            except RegistryUnavailable:
-                log.exception("initial registry load failed; failing closed")
+            await reg.reload()
+        except RegistryUnavailable:
+            log.exception("initial registry load failed; failing closed until it succeeds")
+        try:
             yield
         finally:
-            await pool.close()
-
-    def reg() -> Registry:
-        if "r" not in holder:
-            raise WardenError("REGISTRY_UNAVAILABLE", "model registry not loaded", 503)
-        return holder["r"]
+            await lazy.close()
 
     app = FastAPI(title="warden-model-serving", lifespan=lifespan)
+    if registry is not None:
+        app.state.registry = registry
+
+    def reg() -> Registry:
+        r: Registry | None = getattr(app.state, "registry", None)
+        if r is None or not r.ready:
+            raise WardenError("REGISTRY_UNAVAILABLE", "model registry not loaded", 503)
+        return r
+
     install_error_handlers(app)
 
     def _gate(body: dict[str, Any]) -> dict[str, Any]:
@@ -77,8 +78,7 @@ def create_app(
 
     @app.get("/readyz")
     async def readyz() -> dict[str, str]:
-        if "r" not in holder or not holder["r"].ready:
-            raise WardenError("REGISTRY_UNAVAILABLE", "model registry not loaded", 503)
+        reg()
         return {"status": "ready", "ollama": await ollama.version()}
 
     @app.post("/v1/chat/completions", dependencies=[Depends(require_token)])

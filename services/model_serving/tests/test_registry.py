@@ -20,10 +20,14 @@ def row(tag: str, status: str = "approved", digest: str = "sha256:abc") -> dict[
     }
 
 
-def make(rows: list[dict[str, Any]]) -> tuple[Registry, list[tuple[ServedModel, str | None]]]:
+def make(
+    rows: list[dict[str, Any]], failing: list[bool] | None = None
+) -> tuple[Registry, list[tuple[ServedModel, str | None]]]:
     written: list[tuple[ServedModel, str | None]] = []
 
     async def fetch() -> list[Mapping[str, Any]]:
+        if failing:
+            raise OSError("db down")
         return list(rows)
 
     async def write(m: ServedModel, observed: str | None) -> None:
@@ -70,13 +74,10 @@ async def test_resolve_prefers_approved() -> None:
 
 async def test_reload_failure_keeps_snapshot() -> None:
     rows = [row("a:latest")]
-    reg, _ = make(rows)
+    failing: list[bool] = []
+    reg, _ = make(rows, failing)
     await reg.reload()
-
-    async def boom() -> list[Mapping[str, Any]]:
-        raise OSError("db down")
-
-    reg._fetch = boom
+    failing.append(True)
     with pytest.raises(RegistryUnavailable):
         await reg.reload()
     assert reg.ready

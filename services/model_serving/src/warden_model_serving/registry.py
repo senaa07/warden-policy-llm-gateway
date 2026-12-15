@@ -92,11 +92,13 @@ _SELECT = """
 """
 
 
-def from_pool(pool: asyncpg.Pool) -> Registry:
+def _from_getter(get_pool: Callable[[], Awaitable[asyncpg.Pool]]) -> Registry:
     async def fetch() -> list[Mapping[str, Any]]:
+        pool = await get_pool()
         return [dict(r) for r in await pool.fetch(_SELECT)]
 
     async def write(m: ServedModel, observed: str | None) -> None:
+        pool = await get_pool()
         details = {
             "model_id": m.id,
             "model_tag": m.model_tag,
@@ -114,3 +116,34 @@ def from_pool(pool: asyncpg.Pool) -> Registry:
             )
 
     return Registry(fetch, write)
+
+
+def from_pool(pool: asyncpg.Pool) -> Registry:
+    async def get() -> asyncpg.Pool:
+        return pool
+
+    return _from_getter(get)
+
+
+class LazyPool:
+    """Creates the asyncpg pool on first use and retries on every later use until it works."""
+
+    def __init__(self, url: str) -> None:
+        self._url = url
+        self._pool: asyncpg.Pool | None = None
+
+    async def get(self) -> asyncpg.Pool:
+        if self._pool is None:
+            self._pool = await asyncpg.create_pool(
+                self._url, min_size=1, max_size=4, timeout=5, command_timeout=5
+            )
+        return self._pool
+
+    async def close(self) -> None:
+        if self._pool is not None:
+            await self._pool.close()
+
+
+def from_url(url: str) -> tuple[Registry, LazyPool]:
+    lazy = LazyPool(url)
+    return _from_getter(lazy.get), lazy
