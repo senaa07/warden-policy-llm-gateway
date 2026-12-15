@@ -35,12 +35,15 @@ type CallResult struct {
 // TransportFunc builds the transport for one new connection to a tool server.
 type TransportFunc func(ctx context.Context, server string) (mcp.Transport, error)
 
+// ErrUnknownServer is returned when no transport is configured for a server name.
+var ErrUnknownServer = errors.New("mcpclient: unknown tool server")
+
 // HTTPTransport dials streamable-HTTP endpoints by server name.
 func HTTPTransport(urls map[string]string) TransportFunc {
 	return func(_ context.Context, server string) (mcp.Transport, error) {
 		u, ok := urls[server]
 		if !ok {
-			return nil, fmt.Errorf("mcpclient: unknown tool server %q", server)
+			return nil, fmt.Errorf("%w %q", ErrUnknownServer, server)
 		}
 		return &mcp.StreamableClientTransport{Endpoint: u}, nil
 	}

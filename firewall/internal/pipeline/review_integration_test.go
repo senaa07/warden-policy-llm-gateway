@@ -4,10 +4,15 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/redis/go-redis/v9"
+
+	"github.com/senaa07/warden/firewall/internal/mcpclient"
 	"github.com/senaa07/warden/firewall/internal/policy"
+	"github.com/senaa07/warden/firewall/internal/registry"
 	"github.com/senaa07/warden/firewall/internal/values"
 )
 
@@ -193,4 +198,97 @@ func TestRugPullEventNamesServer(t *testing.T) {
 	if got := e.q(`SELECT tool_server_id FROM security_events WHERE run_id=$1 AND kind='rug_pull'`, e.run); got != e.name {
 		t.Fatalf("tool_server_id=%s want %s", got, e.name)
 	}
+}
+
+func (e *env) runState() string {
+	e.t.Helper()
+	return e.q(`SELECT status::text||'/'||denials_count FROM runs WHERE id=$1`, e.run)
+}
+
+// Infrastructure failures deny the call (audited) but never count toward the halt.
+func TestInfrastructureDenialsDoNotHalt(t *testing.T) {
+	// PDP unavailable (undefined decision).
+	e := newEnv(t, envOpts{rego: func(r string) string {
+		return strings.Replace(r, "decision := {\"effect\": \"allow\", \"reasons\": []} if {", "decision := {\"effect\": \"allow\", \"reasons\": []} if {\n\tfalse", 1)
+	}})
+	for i := 0; i < 5; i++ {
+		wantBlocked(t, e.call("fetch", fetchOK), "PDP_UNAVAILABLE")
+	}
+	if st := e.runState(); st != "running/0" {
+		t.Fatalf("PDP outage counted: %s", st)
+	}
+	if n := len(e.decisions()); n != 5 {
+		t.Fatalf("every infra denial is still audited: %d rows", n)
+	}
+
+	// The run's pinned bundle cannot be loaded.
+	e2 := newEnv(t, envOpts{})
+	l := e2.activateOther()
+	l.bundles = map[string]*policy.Bundle{}
+	for i := 0; i < 5; i++ {
+		wantBlocked(t, e2.call("fetch", fetchOK), "RUN_BUNDLE_UNAVAILABLE")
+	}
+	if st := e2.runState(); st != "running/0" {
+		t.Fatalf("bundle outage counted: %s", st)
+	}
+
+	// Redis down: Verify fails inside S1 (not counted, not authenticated).
+	e3 := newEnv(t, envOpts{})
+	e3.pipe.Caps.Redis = deadRedis(t)
+	for i := 0; i < 5; i++ {
+		wantBlocked(t, e3.call("fetch", fetchOK), "CAPABILITY_REVOKED_UNKNOWN")
+	}
+	if st := e3.runState(); st != "running/0" {
+		t.Fatalf("Redis outage counted: %s", st)
+	}
+}
+
+// A tool server that cannot be reached is REGISTRY_UNAVAILABLE and does not count.
+func TestSessionFailureIsInfrastructure(t *testing.T) {
+	e := newEnv(t, envOpts{})
+	e.pipe.Sessions = func(context.Context, string, string) (registry.Lister, error) {
+		return nil, errors.New("dial tcp: connection refused")
+	}
+	for i := 0; i < 4; i++ {
+		wantBlocked(t, e.call("fetch", fetchOK), "REGISTRY_UNAVAILABLE")
+	}
+	if st := e.runState(); st != "running/0" {
+		t.Fatalf("session failure counted: %s", st)
+	}
+	e.pipe.Sessions = func(context.Context, string, string) (registry.Lister, error) {
+		return nil, mcpclient.ErrUnknownServer
+	}
+	wantBlocked(t, e.call("fetch", fetchOK), "TOOL_UNKNOWN")
+	if st := e.runState(); st != "running/1" {
+		t.Fatalf("unknown tool is a policy denial: %s", st)
+	}
+}
+
+// Policy and argument denials do count: three halt the run.
+func TestPolicyDenialsCountEachCode(t *testing.T) {
+	for name, call := range map[string]func(*env) Outcome{
+		"ARGS_INVALID":          func(e *env) Outcome { return e.call("send_email", map[string]ArgSpec{"to": lit("alice@acme.test")}) },
+		"VALUE_NOT_FOUND":       func(e *env) Outcome { return e.call("send_email", mailArgs(ref("v_missing"), lit("b"))) },
+		"RECIPIENT_UNPARSEABLE": func(e *env) Outcome { return e.invite("not a recipient") },
+		"TOOL_UNKNOWN":          func(e *env) Outcome { return e.call("nope", map[string]ArgSpec{}) },
+		"OPA":                   func(e *env) Outcome { return e.call("send_email", mailArgs(lit("x@evil.io"), lit("b"))) },
+	} {
+		e := newEnv(t, envOpts{})
+		for i := 0; i < 3; i++ {
+			if out := call(e); out.Status != StatusBlocked {
+				t.Fatalf("%s: %+v", name, out)
+			}
+		}
+		if st := e.runState(); st != "halted/3" {
+			t.Errorf("%s: three denials must halt, got %s", name, st)
+		}
+	}
+}
+
+// deadRedis is a client pointed at a port nothing listens on.
+func deadRedis(t *testing.T) *redis.Client {
+	t.Helper()
+	c := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
+	t.Cleanup(func() { _ = c.Close() })
+	return c
 }

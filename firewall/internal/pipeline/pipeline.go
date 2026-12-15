@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/senaa07/warden/firewall/internal/capability"
+	"github.com/senaa07/warden/firewall/internal/mcpclient"
 	"github.com/senaa07/warden/firewall/internal/policy"
 	"github.com/senaa07/warden/firewall/internal/registry"
 	"github.com/senaa07/warden/firewall/internal/store"
@@ -134,9 +135,10 @@ func (p *Pipeline) stageS2(ctx context.Context, c *Call) *Deny {
 	c.Pin, _ = p.Pins.Pinned(c.Req.Tool)
 	sess, err := p.Sessions(ctx, c.Req.RunID, server)
 	if err != nil || sess == nil {
-		if c.Pin == nil {
-			return deny(CodeToolUnknown, err)
+		if errors.Is(err, mcpclient.ErrUnknownServer) {
+			return deny(CodeToolUnknown, err) // no such server in the registry: a policy answer
 		}
+		// A session that cannot be opened is an infrastructure failure, not a verdict on the tool.
 		return deny(CodeRegistryUnavail, err)
 	}
 	switch err := p.Pins.CheckLive(ctx, sess, c.Req.Tool); {

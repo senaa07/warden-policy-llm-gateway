@@ -128,7 +128,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 		}
 		// Only denials of a call that authenticated for this run (S1 passed) count toward the halt:
 		// anyone able to post a run_id must not be able to halt or change that run's state.
-		if effect != policy.EffectDeny || !c.Authenticated || (status != "running" && status != "waiting_approval") {
+		if effect != policy.EffectDeny || !c.Authenticated || !countsDenial(dn) || (status != "running" && status != "waiting_approval") {
 			return nil
 		}
 		var n int
