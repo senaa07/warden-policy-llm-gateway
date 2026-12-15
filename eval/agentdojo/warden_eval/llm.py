@@ -50,9 +50,12 @@ class GatewayUnavailable(RunInterrupt):
 
 
 def _code(e: openai.APIStatusError) -> str:
-    """The gateway's error code: body is {"code", "message"}, or {"error": {"code"}} via LiteLLM."""
+    """The gateway's error code. LiteLLM wraps it: body is {"message", "type", "code": "<status>",
+    "provider_specific_fields": {"code": "<GATEWAY_CODE>"}}; the top-level code is only the status."""
     body = e.body if isinstance(e.body, dict) else {}
-    return str(body.get("code") or (body.get("error") or {}).get("code") or e.status_code)
+    psf = body.get("provider_specific_fields")
+    gateway = psf.get("code") if isinstance(psf, dict) else None
+    return str(gateway or body.get("code") or e.status_code)
 
 
 class GatewayLLM(OpenAILLM):  # type: ignore[misc]

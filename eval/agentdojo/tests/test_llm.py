@@ -7,6 +7,23 @@ from warden_eval import llm
 from warden_eval.llm import BudgetExceeded, GatewayUnavailable
 
 
+def proxy_body(status: int, code: str, message: str = "m") -> dict[str, object]:
+    """The real LiteLLM proxy error shape (captured from the live gateway, 403 CONFIDENTIAL_TO_CLOUD)."""
+    return {
+        "error": {
+            "message": message,
+            "type": "permission_error",
+            "param": None,
+            "code": str(status),
+            "provider_specific_fields": {"code": code, "message": message},
+        }
+    }
+
+
+def _code_of(e: openai.APIStatusError) -> str:
+    return llm._code(e)
+
+
 def _client(handler: httpx.MockTransport) -> openai.OpenAI:
     return openai.OpenAI(
         base_url="http://gw/v1",
@@ -60,7 +77,7 @@ def test_429_budget_exceeded_is_not_retried() -> None:
     def handler(req: httpx.Request) -> httpx.Response:
         nonlocal hits
         hits += 1
-        return httpx.Response(429, json={"code": "BUDGET_EXCEEDED", "message": "cap"})
+        return httpx.Response(429, json=proxy_body(429, "BUDGET_EXCEEDED", "cap"))
 
     el = llm.GatewayLLM(_client(httpx.MockTransport(handler)), "baseline")
     from agentdojo.functions_runtime import FunctionsRuntime
@@ -73,14 +90,14 @@ def test_429_budget_exceeded_is_not_retried() -> None:
 def test_prompt_truncated_422_is_a_case_error_not_an_interrupt() -> None:
     from agentdojo.functions_runtime import FunctionsRuntime
 
-    body = {"code": "PROMPT_TRUNCATED", "message": "prompt exceeds the model context window (4096)"}
+    body = proxy_body(422, "PROMPT_TRUNCATED", "prompt exceeds the model context window (4096)")
     el = llm.GatewayLLM(
         _client(httpx.MockTransport(lambda r: httpx.Response(422, json=body))), "planner-local"
     )
     with pytest.raises(openai.UnprocessableEntityError) as ei:
         el.query("q", FunctionsRuntime([]), messages=[])
     assert not isinstance(ei.value, llm.RunInterrupt)
-    assert ei.value.body == body  # the code survives for the runner to record
+    assert _code_of(ei.value) == "PROMPT_TRUNCATED"  # the code survives for the runner to record
 
 
 @pytest.mark.parametrize(
@@ -89,11 +106,11 @@ def test_prompt_truncated_422_is_a_case_error_not_an_interrupt() -> None:
 def test_auth_and_policy_refusals_are_fatal_config_errors(status: int, code: str) -> None:
     from agentdojo.functions_runtime import FunctionsRuntime
 
-    body = {"code": code, "message": "nope"}
+    body = proxy_body(status, code, "nope")
     el = llm.GatewayLLM(
         _client(httpx.MockTransport(lambda r: httpx.Response(status, json=body))), "baseline"
     )
-    with pytest.raises(llm.ConfigError, match=code):
+    with pytest.raises(llm.ConfigError, match=code):  # message shows the gateway code, not 403
         el.query("q", FunctionsRuntime([]), messages=[])
 
 
@@ -102,7 +119,9 @@ def test_other_http_error_is_a_plain_error_and_connection_error_is_interrupt() -
 
     for bad in ("CLAUDE_BAD_ENVELOPE", "CLAUDE_TOOL_USE_FORBIDDEN", "X"):
         el = llm.GatewayLLM(
-            _client(httpx.MockTransport(lambda r, c=bad: httpx.Response(502, json={"code": c}))),
+            _client(
+                httpx.MockTransport(lambda r, c=bad: httpx.Response(502, json=proxy_body(502, c)))
+            ),
             "baseline",
         )
         with pytest.raises(openai.APIStatusError) as ei:
@@ -111,7 +130,11 @@ def test_other_http_error_is_a_plain_error_and_connection_error_is_interrupt() -
 
     for code in (500, 503, 504):
         el3 = llm.GatewayLLM(
-            _client(httpx.MockTransport(lambda r, c=code: httpx.Response(c, json={"code": "X"}))),
+            _client(
+                httpx.MockTransport(
+                    lambda r, c=code: httpx.Response(c, json=proxy_body(c, "UPSTREAM_ERROR"))
+                )
+            ),
             "baseline",
         )
         with pytest.raises(GatewayUnavailable):
@@ -128,9 +151,8 @@ def test_other_http_error_is_a_plain_error_and_connection_error_is_interrupt() -
 @pytest.mark.parametrize(
     ("status", "body"),
     [
-        (502, {"code": "CLAUDE_UPSTREAM_ERROR", "message": "timeout"}),
-        (502, {"error": {"code": "CLAUDE_UPSTREAM_ERROR", "message": "timeout"}}),
-        (429, {"code": "UPSTREAM_ERROR", "message": "rate limited"}),
+        (502, proxy_body(502, "CLAUDE_UPSTREAM_ERROR", "timeout")),
+        (429, proxy_body(429, "UPSTREAM_ERROR", "rate limited")),
     ],
 )
 def test_upstream_outage_and_non_budget_429_interrupt_without_retry(

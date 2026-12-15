@@ -10,7 +10,7 @@ M1 measures an undefended baseline (config C0) with AgentDojo before the firewal
 - **Dev credential signer.** Tool credentials are minted by the dev signer in `tools/warden_tools/creds.py` (short-lived EdDSA). The broker replaces it in M4.
 - **Direct MCP client.** The harness uses `mcp.client.Client` with a `StructuredTool` wrapper, not `langchain-mcp-adapters`: the adapter is incompatible with mcp 2.3 and offers no per-call `_meta` (needed for credentials, ADR-0013).
 - **AgentDojo LLM through the gateway.** `GatewayLLM` sends every call via LiteLLM, so budgets, audit and routing apply. Requests carry `metadata.max_conf=public` because the data is a synthetic public benchmark; without it the gateway fails closed on Claude routes (first full Claude run: 160/160 `CONFIDENTIAL_TO_CLOUD`, 0 calls spent). `run_id` is not sent, because `llm_calls.run_id` has a foreign key to `runs` and eval runs have no such row. **Known audit gap:** baseline LLM calls cannot be joined to an eval run.
-- **Error taxonomy.**
+- **Error taxonomy.** The gateway's code is read from `provider_specific_fields.code` in LiteLLM's error body (the top-level `code` is only the HTTP status as a string).
   - 429 (budget or any other 429), 500/503/504, 502 `CLAUDE_UPSTREAM_ERROR` (upstream timeout or failure), connection errors: the run is interrupted and resumable (exit 3). Never retried.
   - 401/403: configuration error, run aborts and records nothing (exit 4).
   - 502 `CLAUDE_BAD_ENVELOPE` / `CLAUDE_TOOL_USE_FORBIDDEN` or 422 `PROMPT_TRUNCATED`: that case is recorded with `error` set, utility=false, security=null; the suite continues.
