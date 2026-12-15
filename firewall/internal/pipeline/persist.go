@@ -167,6 +167,10 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 		p.logger().Error("write-ahead audit failed", "run", c.Req.RunID, "tool", c.Req.Tool, "err", err)
 		return Outcome{Status: StatusBlocked, Code: CodeAuditUnavailable, SafeMessage: SafeMessage(CodeAuditUnavailable)}
 	}
+	p.Metrics.Decision(effect, code, c.Latency.Seconds())
+	if c.Pin != nil && c.ToolCallID != "" {
+		p.Metrics.ToolCall(c.Req.Tool, map[string]string{policy.EffectDeny: "blocked", policy.EffectRequireApproval: "pending_approval", policy.EffectAllow: "decided"}[effect])
+	}
 	if effect == policy.EffectDeny {
 		// The audit row keeps the code and reasons; the underlying cause lives only here. Value
 		// content never reaches a log: schema errors may echo it, so they go to debug.
@@ -193,17 +197,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 		// The approval row (and approval_id) is created by Task 7.
 		return Outcome{Status: StatusPendingApproval, ToolCallID: c.ToolCallID, DecisionID: decisionID}
 	}
-	out := Outcome{Status: StatusAllowed, ToolCallID: c.ToolCallID, DecisionID: decisionID}
-	if p.Exec != nil && c.Req.Executor == "sandbox" {
-		// S9/S10 plug in here (Task 6), strictly after the decision row is committed.
-		res, err := p.Exec.Execute(ctx, c, decisionID)
-		if err != nil {
-			p.logger().Error("execution failed", "run", c.Req.RunID, "tool", c.Req.Tool, "err", err)
-			return Outcome{Status: StatusBlocked, Code: "EXECUTION_FAILED", SafeMessage: SafeMessage("EXECUTION_FAILED"), ToolCallID: c.ToolCallID, DecisionID: decisionID}
-		}
-		return res
-	}
-	return out
+	return Outcome{Status: StatusAllowed, ToolCallID: c.ToolCallID, DecisionID: decisionID}
 }
 
 func executorOf(e string) string {

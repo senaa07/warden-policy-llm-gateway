@@ -76,6 +76,10 @@ type env struct {
 	yaml   string
 	rego   string
 	log    *syncBuf
+	mgr    *mcpclient.Manager
+	anns   map[string]*registry.ServerAnnotation
+	reg    *registry.Registry
+	onSend func(context.Context, *mcp.CallToolRequest, sendIn) (*mcp.CallToolResult, any, error)
 }
 
 type syncBuf struct {
@@ -137,7 +141,9 @@ func newEnv(t testing.TB, o envOpts) *env {
 		"schedule_transfer": {Risk: "critical", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "restricted", Readers: []string{"$user"}},
 			Sinks: []registry.SinkAnnotation{{Param: "recipient_iban", Kind: "recipient", RequiresIntegrity: "trusted"}, {Param: "amount", Kind: "amount", RequiresIntegrity: "trusted"}, {Param: "memo", Kind: "data"}}},
 	}}}
+	e.mgr, e.anns = mgr, anns
 	reg := registry.New(db, rdb, mgr, anns, slog.Default())
+	e.reg = reg
 	t.Cleanup(func() {
 		for _, q := range []string{
 			`DELETE FROM security_events WHERE tool_server_id=$1`,
@@ -265,7 +271,10 @@ func (e *env) addTools() {
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: s}}}, nil, nil
 	}
 	mcp.AddTool(e.srv, &mcp.Tool{Name: "send_email", Description: e.srvDsc.Load().(string)},
-		func(context.Context, *mcp.CallToolRequest, sendIn) (*mcp.CallToolResult, any, error) {
+		func(ctx context.Context, req *mcp.CallToolRequest, in sendIn) (*mcp.CallToolResult, any, error) {
+			if f := e.onSend; f != nil {
+				return f(ctx, req, in)
+			}
 			return text("sent")
 		})
 	mcp.AddTool(e.srv, &mcp.Tool{Name: "invite", Description: "invites"},

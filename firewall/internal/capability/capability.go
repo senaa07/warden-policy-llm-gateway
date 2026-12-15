@@ -144,6 +144,16 @@ var ErrRedis = errors.New("capability: redis unavailable")
 // Every attempt that passes revocation counts against max_tool_calls, including calls a later
 // stage (S2-S6) denies: the budget limits attempts, not successes (design 6.2).
 func (s *Service) Verify(ctx context.Context, token, runID string) (Claims, error) {
+	return s.verify(ctx, token, runID, true)
+}
+
+// Check is Verify without the call budget: signature, expiry, run binding and revocation only. It
+// is for follow-up requests of an already counted call (posting an external tool's result).
+func (s *Service) Check(ctx context.Context, token, runID string) (Claims, error) {
+	return s.verify(ctx, token, runID, false)
+}
+
+func (s *Service) verify(ctx context.Context, token, runID string, count bool) (Claims, error) {
 	var c Claims
 	_, err := jwt.ParseWithClaims(token, &c,
 		func(*jwt.Token) (any, error) { return s.Key.Public(), nil },
@@ -168,6 +178,9 @@ func (s *Service) Verify(ctx context.Context, token, runID string) (Claims, erro
 	}
 	if jtiRevoked.Val() || agentRevoked.Val() {
 		return Claims{}, &Error{Code: CodeRevoked}
+	}
+	if !count {
+		return c, nil
 	}
 	key := "warden:run:" + runID + ":calls"
 	pipe := s.Redis.TxPipeline()

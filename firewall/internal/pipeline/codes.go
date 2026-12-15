@@ -27,6 +27,14 @@ const (
 	CodeRecipientUnparseable = "RECIPIENT_UNPARSEABLE"
 )
 
+// Execution failure codes (tool_calls.error_code and the status=failed response). They follow an
+// allow decision, so they are not denials and never count toward the halt.
+const (
+	CodeSandboxTimeout  = "SANDBOX_TIMEOUT"
+	CodeToolError       = "TOOL_ERROR"
+	CodeExecutionFailed = "EXECUTION_FAILED"
+)
+
 // Deny is a stage failure: a machine code, internal reasons for the audit row, and the fixed
 // message the planner may see. Internal detail never reaches the caller.
 type Deny struct {
@@ -75,6 +83,9 @@ var safeMessages = map[string]string{
 	"UNANNOTATED_HIGH_RISK_TOOL":      "The tool is high risk and has no safety annotation.",
 	"TOOL_RISK_UNKNOWN":               "The tool's risk tier is unknown.",
 	"INPUT_INCOMPLETE":                "The policy input was incomplete, so the call is refused.",
+	CodeSandboxTimeout:                "The tool did not finish in time; the call was not retried.",
+	CodeToolError:                     "The tool reported an error; its message is stored as an untrusted value.",
+	CodeExecutionFailed:               "The call was allowed but could not be executed; it was not retried.",
 	"approval_required":               "A human approval is required before this call runs.",
 }
 

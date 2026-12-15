@@ -12,6 +12,7 @@ func TestLoad(t *testing.T) {
 	t.Setenv("WARDEN_SERVICE_SECRET", "s")
 	t.Setenv("WARDEN_VALUE_KEY", "k")
 	t.Setenv("WARDEN_CAPABILITY_SIGNING_KEY", "ry5yrOo3Lh1iXwSSnhOZzy85lWTbb1NgfNx3p3RveBQ=")
+	t.Setenv("WARDEN_BROKER_SIGNING_KEY", "IS+z2m2M7xhJFdhVPF9GIylSjCqjm11D0da4WWgcFdw=")
 	t.Setenv("REDIS_URL", "")
 	if _, err := Load(); err == nil {
 		t.Fatal("want error for missing REDIS_URL")

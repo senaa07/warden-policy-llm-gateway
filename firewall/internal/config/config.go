@@ -20,6 +20,7 @@ type Config struct {
 	ValuesBucket      string
 	ValueKey          string
 	CapabilityKey     string
+	BrokerKey         string
 	PolicyBucket      string
 	PolicyName        string
 	LangfuseHost      string
@@ -42,6 +43,7 @@ func Load() (Config, error) {
 		ValuesBucket:      getenv("WARDEN_VALUES_BUCKET", "warden-values"),
 		ValueKey:          os.Getenv("WARDEN_VALUE_KEY"),
 		CapabilityKey:     os.Getenv("WARDEN_CAPABILITY_SIGNING_KEY"),
+		BrokerKey:         os.Getenv("WARDEN_BROKER_SIGNING_KEY"),
 		PolicyBucket:      getenv("WARDEN_POLICY_BUCKET", "warden-policies"),
 		PolicyName:        getenv("WARDEN_POLICY_NAME", "ops-assistant"),
 		LangfuseHost:      os.Getenv("LANGFUSE_HOST"),
@@ -54,6 +56,9 @@ func Load() (Config, error) {
 	}
 	if c.CapabilityKey == "" {
 		errs = append(errs, errors.New("WARDEN_CAPABILITY_SIGNING_KEY is required"))
+	}
+	if c.BrokerKey == "" {
+		errs = append(errs, errors.New("WARDEN_BROKER_SIGNING_KEY is required"))
 	}
 	if c.DatabaseURL == "" {
 		errs = append(errs, errors.New("WARDEN_DATABASE_URL is required"))

@@ -62,6 +62,8 @@ const (
 	StatusAllowed         = "allowed"
 	StatusPendingApproval = "pending_approval"
 	StatusBlocked         = "blocked"
+	// StatusFailed: the call was allowed but its execution failed (never retried).
+	StatusFailed = "failed"
 )
 
 // Outcome is the response body of POST /v1/toolcalls.

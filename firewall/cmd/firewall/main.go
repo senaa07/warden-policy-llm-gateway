@@ -24,6 +24,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/api"
 	"github.com/senaa07/warden/firewall/internal/audit"
 	"github.com/senaa07/warden/firewall/internal/auth"
+	"github.com/senaa07/warden/firewall/internal/broker"
 	"github.com/senaa07/warden/firewall/internal/capability"
 	"github.com/senaa07/warden/firewall/internal/config"
 	"github.com/senaa07/warden/firewall/internal/health"
@@ -93,6 +94,11 @@ func run(log *slog.Logger) error {
 		return fmt.Errorf("WARDEN_CAPABILITY_SIGNING_KEY: %w", err)
 	}
 
+	brokerKey, err := broker.ParseKey(cfg.BrokerKey)
+	if err != nil {
+		return fmt.Errorf("WARDEN_BROKER_SIGNING_KEY: %w", err)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
@@ -125,6 +131,7 @@ func run(log *slog.Logger) error {
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	metrics := telemetry.NewMetrics(reg)
 
 	verifier := auth.Verifier{Secret: []byte(cfg.ServiceSecret), Audience: serviceName}
 
@@ -175,9 +182,30 @@ func run(log *slog.Logger) error {
 			_, found = a.Tools[name]
 			return found
 		},
-		CloseRun: mcpMgr.CloseRun, Log: log,
+		CloseRun: mcpMgr.CloseRun, Log: log, Metrics: metrics,
 	}
-	toolCallsAPI := &api.ToolCalls{Pipe: pipe, Log: log, Admin: toolsAdmin, Audit: &audit.Log{DB: sdb}}
+	executor := &pipeline.ToolExecutor{
+		DB: sdb, Values: valueStore, Caps: capSvc, Broker: &broker.Broker{Key: brokerKey},
+		Callers: func(ctx context.Context, runID, server string) (pipeline.ToolCaller, error) {
+			s, err := mcpMgr.Get(ctx, runID, server)
+			if err != nil {
+				return nil, err
+			}
+			return s, nil
+		},
+		Output: func(tool string) (registry.OutputLabel, bool) {
+			server, name, ok := strings.Cut(tool, ".")
+			a, found := anns[server]
+			if !ok || !found {
+				return registry.OutputLabel{}, false
+			}
+			t, found := a.Tools[name]
+			return t.Output, found
+		},
+		Metrics: metrics, Log: log,
+	}
+	pipe.Exec = executor
+	toolCallsAPI := &api.ToolCalls{Pipe: pipe, Log: log, Admin: toolsAdmin, Audit: &audit.Log{DB: sdb}, Results: executor}
 	objects, err := objstore.NewS3(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.PolicyBucket)
 	if err != nil {
 		return fmt.Errorf("object store: %w", err)
@@ -193,14 +221,14 @@ func run(log *slog.Logger) error {
 		Handler:           telemetry.Middleware(routes(withPolicy(withPins(health.NewChecker(db, rdb), toolReg), livePolicy), verifier, toolsAdmin, policyAdmin, valuesAPI, runsAPI, toolCallsAPI)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	metrics := &http.Server{
+	metricsSrv := &http.Server{
 		Addr:              cfg.MetricsAddr,
 		Handler:           metricsMux(reg),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	g, gctx := errgroup.WithContext(ctx)
-	for _, s := range []*http.Server{api, metrics} {
+	for _, s := range []*http.Server{api, metricsSrv} {
 		g.Go(func() error {
 			log.Info("listening", "addr", s.Addr, "version", version.Version)
 			if err := s.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {

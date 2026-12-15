@@ -8,11 +8,17 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/senaa07/warden/firewall/internal/capability"
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
 	"github.com/senaa07/warden/firewall/internal/policy"
 	"github.com/senaa07/warden/firewall/internal/registry"
 	"github.com/senaa07/warden/firewall/internal/store"
+	"github.com/senaa07/warden/firewall/internal/telemetry"
 	"github.com/senaa07/warden/firewall/internal/values"
 )
 
@@ -45,6 +51,10 @@ type Pipeline struct {
 	// CloseRun closes a run's MCP sessions when it is halted (optional).
 	CloseRun func(runID string)
 	Log      *slog.Logger
+	// Metrics and Tracer are optional (S11): nil Metrics records nothing, nil Tracer uses the
+	// global OpenTelemetry provider.
+	Metrics *telemetry.Metrics
+	Tracer  trace.Tracer
 
 	schemas sync.Map // definition id -> *jsonschema.Resolved
 	sinks   sync.Map // definition id -> []sinkSpec
@@ -65,9 +75,40 @@ func (p *Pipeline) logger() *slog.Logger {
 // S0 (service token) is the HTTP middleware's job. Every failure is a blocked outcome; no error
 // path returns allowed.
 func (p *Pipeline) Decide(ctx context.Context, req Request, token string) Outcome {
+	dctx, span := p.tracer().Start(ctx, "policy.decision", trace.WithAttributes(
+		attribute.String("warden.run_id", req.RunID), attribute.String("warden.tool", req.Tool)))
+	out, c := p.decide(dctx, req, token)
+	span.SetAttributes(attribute.String("warden.status", out.Status), attribute.String("warden.code", out.Code),
+		attribute.Int64("warden.decision_id", out.DecisionID))
+	if out.Status == StatusBlocked {
+		span.SetStatus(codes.Error, out.Code)
+	}
+	span.End() // the decision span ends before execution, which has its own span
+	if out.Status == StatusAllowed && p.Exec != nil && req.Executor == "sandbox" {
+		// S9/S10, strictly after the decision row is committed. A failure is the executor's to
+		// audit (tool_calls) and is never retried here.
+		res, err := p.Exec.Execute(ctx, c, out.DecisionID)
+		if err != nil {
+			p.logger().Error("execution failed", "run", req.RunID, "tool", req.Tool, "err", err)
+			return Outcome{Status: StatusFailed, Code: CodeExecutionFailed, SafeMessage: SafeMessage(CodeExecutionFailed), ToolCallID: out.ToolCallID, DecisionID: out.DecisionID}
+		}
+		return res
+	}
+	return out
+}
+
+func (p *Pipeline) tracer() trace.Tracer {
+	if p.Tracer != nil {
+		return p.Tracer
+	}
+	return otel.Tracer("github.com/senaa07/warden/firewall")
+}
+
+// decide runs S1-S7 and returns the outcome with the call state the executor needs.
+func (p *Pipeline) decide(ctx context.Context, req Request, token string) (Outcome, *Call) {
 	c := &Call{Req: req, Token: token, Start: time.Now()}
 	if d := p.loadRun(ctx, c); d != nil {
-		return p.blockedNoAudit(c, d)
+		return p.blockedNoAudit(c, d), c
 	}
 	stages := []struct {
 		name string
@@ -78,10 +119,10 @@ func (p *Pipeline) Decide(ctx context.Context, req Request, token string) Outcom
 	for _, s := range stages {
 		if d := s.fn(ctx, c); d != nil {
 			d.Stage = s.name
-			return p.persist(ctx, c, d)
+			return p.persist(ctx, c, d), c
 		}
 	}
-	return p.persist(ctx, c, nil)
+	return p.persist(ctx, c, nil), c
 }
 
 // loadRun resolves run_id (S0 tail). An unknown run cannot be audited (the chain is keyed by a
