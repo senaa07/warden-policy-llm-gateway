@@ -1,0 +1,279 @@
+// Package registry is the tool registry: annotations, definition pinning, rug-pull
+// quarantine and the approved-definition pin cache (spec FR-01, design 6.5).
+package registry
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/senaa07/warden/firewall/internal/mcpclient"
+	"github.com/senaa07/warden/firewall/internal/store"
+)
+
+// Channel is the Redis pub/sub channel that signals registry changes.
+const Channel = "warden:registry"
+
+const (
+	// ImageDigestUnpinned stays until M4 sandboxes pin images.
+	ImageDigestUnpinned = "unpinned:m2"
+	// SandboxProfile is seeded by the m2 migration.
+	SandboxProfile = "tool-default"
+	// ServerOwner owns registered servers (seeded security principal).
+	ServerOwner = "sec"
+)
+
+// Errors returned to the decision pipeline.
+var (
+	ErrDefinitionChanged = errors.New("TOOL_DEFINITION_CHANGED: live tool definition differs from the approved pin")
+	ErrNotApproved       = errors.New("TOOL_NOT_APPROVED: tool has no approved definition")
+	ErrNotPending        = errors.New("tool definition is not pending_review")
+)
+
+// Lister is the part of an MCP session the registry needs.
+type Lister interface {
+	Server() string
+	ListTools(ctx context.Context) ([]mcpclient.ToolDef, error)
+}
+
+// Definition is a stored tool definition row.
+type Definition struct {
+	ID           string          `json:"id"`
+	Server       string          `json:"server"`
+	ToolName     string          `json:"tool_name"`
+	Version      int             `json:"version"`
+	Description  string          `json:"description"`
+	InputSchema  json.RawMessage `json:"input_schema"`
+	Hash         []byte          `json:"-"`
+	HashHex      string          `json:"definition_sha256"`
+	Risk         string          `json:"risk"`
+	Confidential string          `json:"output_confidentiality"`
+	Status       string          `json:"status"`
+	ApprovedBy   *string         `json:"approved_by,omitempty"`
+}
+
+// SyncReport lists what a sync did, as registry tool names.
+type SyncReport struct {
+	Server      string   `json:"server"`
+	Inserted    []string `json:"inserted"`
+	Unchanged   []string `json:"unchanged"`
+	Quarantined []string `json:"quarantined"`
+}
+
+// Registry owns the tool tables and the pin cache.
+type Registry struct {
+	db   *store.DB
+	rdb  *redis.Client
+	mgr  *mcpclient.Manager
+	anns map[string]*ServerAnnotation
+	log  *slog.Logger
+
+	mu          sync.RWMutex
+	pins        map[string]*Definition // tool_name -> approved row
+	quarantined map[string]bool        // tool_name has a quarantined row
+}
+
+// New builds a Registry. Call LoadPins before use.
+func New(db *store.DB, rdb *redis.Client, mgr *mcpclient.Manager, anns map[string]*ServerAnnotation, log *slog.Logger) *Registry {
+	return &Registry{db: db, rdb: rdb, mgr: mgr, anns: anns, log: log,
+		pins: map[string]*Definition{}, quarantined: map[string]bool{}}
+}
+
+// Annotations returns the loaded annotations.
+func (r *Registry) Annotations() map[string]*ServerAnnotation { return r.anns }
+
+// Servers lists annotated server names.
+func (r *Registry) Servers() []string {
+	out := make([]string, 0, len(r.anns))
+	for k := range r.anns {
+		out = append(out, k)
+	}
+	return out
+}
+
+// Pinned returns the approved definition for a registry tool name (cache).
+func (r *Registry) Pinned(toolName string) (*Definition, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	d, ok := r.pins[toolName]
+	return d, ok
+}
+
+// LoadPins refreshes the pin cache from Postgres.
+func (r *Registry) LoadPins(ctx context.Context) error {
+	rows, err := r.db.Pool.Query(ctx, `
+		SELECT id, server_id, tool_name, version, description, input_schema, definition_sha256,
+		       risk::text, output_confidentiality::text, status::text, approved_by
+		FROM tool_definitions WHERE status IN ('approved','quarantined')`)
+	if err != nil {
+		return fmt.Errorf("registry: load pins: %w", err)
+	}
+	defer rows.Close()
+	pins := map[string]*Definition{}
+	quar := map[string]bool{}
+	for rows.Next() {
+		d, err := scanDef(rows)
+		if err != nil {
+			return err
+		}
+		if d.Status == "approved" {
+			pins[d.ToolName] = d
+		} else {
+			quar[d.ToolName] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("registry: load pins: %w", err)
+	}
+	r.mu.Lock()
+	r.pins, r.quarantined = pins, quar
+	r.mu.Unlock()
+	return nil
+}
+
+// Listen reloads the pin cache on every Channel message until ctx ends.
+func (r *Registry) Listen(ctx context.Context) {
+	sub := r.rdb.Subscribe(ctx, Channel)
+	defer func() { _ = sub.Close() }()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-sub.Channel():
+			if !ok {
+				return
+			}
+			if err := r.LoadPins(ctx); err != nil {
+				r.log.Error("registry pin reload", "err", err)
+			}
+		}
+	}
+}
+
+func scanDef(row pgx.Row) (*Definition, error) {
+	var d Definition
+	if err := row.Scan(&d.ID, &d.Server, &d.ToolName, &d.Version, &d.Description, &d.InputSchema, &d.Hash,
+		&d.Risk, &d.Confidential, &d.Status, &d.ApprovedBy); err != nil {
+		return nil, fmt.Errorf("registry: scan definition: %w", err)
+	}
+	d.HashHex = fmt.Sprintf("%x", d.Hash)
+	return &d, nil
+}
+
+// List returns every definition row, optionally for one server.
+func (r *Registry) List(ctx context.Context, server string) ([]*Definition, error) {
+	rows, err := r.db.Pool.Query(ctx, `
+		SELECT id, server_id, tool_name, version, description, input_schema, definition_sha256,
+		       risk::text, output_confidentiality::text, status::text, approved_by
+		FROM tool_definitions WHERE ($1 = '' OR server_id = $1) ORDER BY tool_name, version`, server)
+	if err != nil {
+		return nil, fmt.Errorf("registry: list: %w", err)
+	}
+	defer rows.Close()
+	var out []*Definition
+	for rows.Next() {
+		d, err := scanDef(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (r *Registry) publish(ctx context.Context, msg string) {
+	if err := r.rdb.Publish(ctx, Channel, msg).Err(); err != nil {
+		r.log.Error("registry publish", "err", err)
+	}
+	// Refresh locally even if Redis pub/sub is unreachable.
+	if err := r.LoadPins(ctx); err != nil {
+		r.log.Error("registry pin reload", "err", err)
+	}
+}
+
+// Sync opens a session to server, lists its tools and reconciles them with the registry.
+func (r *Registry) Sync(ctx context.Context, server string) (SyncReport, error) {
+	if _, ok := r.anns[server]; !ok {
+		return SyncReport{}, fmt.Errorf("registry: server %q has no annotations", server)
+	}
+	sess, err := r.mgr.Open(ctx, server)
+	if err != nil {
+		return SyncReport{}, err
+	}
+	defer func() { _ = sess.Close() }()
+	defs, err := sess.ListTools(ctx)
+	if err != nil {
+		return SyncReport{}, err
+	}
+	return r.reconcile(ctx, server, defs, true)
+}
+
+// CheckLive re-lists tools on the live session and returns ErrDefinitionChanged if toolName
+// (a registry name, <server>.<tool>) no longer matches its approved pin. Any difference is
+// recorded (observation, quarantine, rug_pull event) before returning. Fails closed.
+func (r *Registry) CheckLive(ctx context.Context, sess Lister, toolName string) error {
+	server := sess.Server()
+	defs, err := sess.ListTools(ctx)
+	if err != nil {
+		return fmt.Errorf("registry: live tools/list: %w", err)
+	}
+	pin, approved := r.Pinned(toolName)
+	var live *mcpclient.ToolDef
+	for i := range defs {
+		if server+"."+defs[i].Name == toolName {
+			live = &defs[i]
+		}
+	}
+	// Fast path: live definition equals the cached pin; nothing to write.
+	if approved && live != nil &&
+		bytes.Equal(DefinitionHash(live.Name, live.Description, live.InputSchema, live.OutputSchema), pin.Hash) {
+		return nil
+	}
+	if _, err := r.reconcile(ctx, server, defs, false); err != nil {
+		return err
+	}
+	pin, approved = r.Pinned(toolName)
+	r.mu.RLock()
+	wasQuarantined := r.quarantined[toolName]
+	r.mu.RUnlock()
+	switch {
+	case approved && live != nil &&
+		bytes.Equal(DefinitionHash(live.Name, live.Description, live.InputSchema, live.OutputSchema), pin.Hash):
+		return nil
+	case approved, wasQuarantined:
+		return ErrDefinitionChanged
+	default:
+		return ErrNotApproved
+	}
+}
+
+// Approve moves a pending_review definition to approved.
+func (r *Registry) Approve(ctx context.Context, defID, principal string) error {
+	err := r.db.Tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE tool_definitions SET status='approved', approved_by=$2, approved_at=now()
+			WHERE id=$1 AND status='pending_review'`, defID, principal)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("%w: %s", ErrNotPending, defID)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	r.publish(ctx, "approved:"+defID)
+	return nil
+}
+
+func newID() string { return "tdef_" + uuid.NewString() }

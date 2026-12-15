@@ -1,0 +1,7 @@
+server: weather
+url: http://tools-weather:8200/mcp
+default_risk: high
+tools:
+  get_forecast:
+    risk: low
+    output: {integrity: untrusted, confidentiality: public, readers: ["$user"]}

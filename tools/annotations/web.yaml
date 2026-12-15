@@ -1,0 +1,9 @@
+server: web
+url: http://tools-web:8200/mcp
+default_risk: high
+tools:
+  fetch:
+    risk: high
+    output: {integrity: untrusted, confidentiality: public, readers: ["$user"]}
+    sinks:
+      - {param: url, kind: url, requires_integrity: trusted}

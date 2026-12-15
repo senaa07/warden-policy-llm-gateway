@@ -6,11 +6,15 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 	$(if $(wildcard .env.local),--env-file .env.local)
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test:
 	uv run pytest -m "not integration"
 	cd firewall && go test ./...
+
+# Needs the compose Postgres (migrated) and Redis; override with WARDEN_TEST_DATABASE_URL / WARDEN_TEST_REDIS_URL.
+test-integration:
+	cd firewall && go test -tags integration -race -count=1 ./...
 
 lint:
 	uv run ruff check .

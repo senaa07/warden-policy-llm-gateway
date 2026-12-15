@@ -1,0 +1,104 @@
+package registry
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// OutputLabel is the label a tool declares for its output (spec 7.2).
+type OutputLabel struct {
+	Integrity       string   `yaml:"integrity"`
+	Confidentiality string   `yaml:"confidentiality"`
+	Readers         []string `yaml:"readers"` // "$user" or a principal/group id
+}
+
+// SinkAnnotation marks one tool parameter as a sink.
+type SinkAnnotation struct {
+	Param             string `yaml:"param"`
+	Kind              string `yaml:"kind"` // recipient | data | url | code | amount | path
+	RequiresIntegrity string `yaml:"requires_integrity"`
+}
+
+// ToolAnnotation is the per-tool annotation.
+type ToolAnnotation struct {
+	Risk   string           `yaml:"risk"`
+	Output OutputLabel      `yaml:"output"`
+	Sinks  []SinkAnnotation `yaml:"sinks"`
+}
+
+// ServerAnnotation is one tools/annotations/<server>.yaml file.
+type ServerAnnotation struct {
+	Server      string                    `yaml:"server"`
+	URL         string                    `yaml:"url"`
+	DefaultRisk string                    `yaml:"default_risk"`
+	Tools       map[string]ToolAnnotation `yaml:"tools"`
+}
+
+var (
+	risks      = map[string]bool{"low": true, "medium": true, "high": true, "critical": true}
+	integrity  = map[string]bool{"untrusted": true, "trusted": true}
+	confLevels = map[string]bool{"public": true, "internal": true, "confidential": true, "restricted": true}
+	sinkKinds  = map[string]bool{"recipient": true, "data": true, "url": true, "code": true, "amount": true, "path": true}
+)
+
+func (a *ServerAnnotation) validate() error {
+	if a.Server == "" || a.URL == "" {
+		return fmt.Errorf("annotations: server and url are required")
+	}
+	if !risks[a.DefaultRisk] {
+		return fmt.Errorf("annotations %s: bad default_risk %q", a.Server, a.DefaultRisk)
+	}
+	for name, t := range a.Tools {
+		if !risks[t.Risk] || !integrity[t.Output.Integrity] || !confLevels[t.Output.Confidentiality] {
+			return fmt.Errorf("annotations %s.%s: bad risk/output label", a.Server, name)
+		}
+		for _, s := range t.Sinks {
+			if s.Param == "" || !sinkKinds[s.Kind] || (s.RequiresIntegrity != "" && !integrity[s.RequiresIntegrity]) {
+				return fmt.Errorf("annotations %s.%s: bad sink %q", a.Server, name, s.Param)
+			}
+		}
+	}
+	return nil
+}
+
+// LoadAnnotations reads every *.yaml file in dir, keyed by server name.
+func LoadAnnotations(dir string) (map[string]*ServerAnnotation, error) {
+	files, err := filepath.Glob(filepath.Join(dir, "*.yaml"))
+	if err != nil {
+		return nil, err
+	}
+	if len(files) == 0 {
+		return nil, fmt.Errorf("annotations: no *.yaml files in %s", dir)
+	}
+	out := map[string]*ServerAnnotation{}
+	for _, f := range files {
+		raw, err := os.ReadFile(f) //nolint:gosec // G304: operator-configured annotations directory
+		if err != nil {
+			return nil, err
+		}
+		var a ServerAnnotation
+		dec := yaml.NewDecoder(strings.NewReader(string(raw)))
+		dec.KnownFields(true)
+		if err := dec.Decode(&a); err != nil {
+			return nil, fmt.Errorf("annotations %s: %w", f, err)
+		}
+		if err := a.validate(); err != nil {
+			return nil, fmt.Errorf("%s: %w", f, err)
+		}
+		out[a.Server] = &a
+	}
+	return out, nil
+}
+
+// URLs maps server name to MCP endpoint.
+func URLs(anns map[string]*ServerAnnotation) map[string]string {
+	m := make(map[string]string, len(anns))
+	for k, a := range anns {
+		m[k] = a.URL
+	}
+	return m
+}

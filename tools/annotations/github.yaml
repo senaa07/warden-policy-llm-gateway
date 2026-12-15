@@ -1,0 +1,16 @@
+server: github
+url: http://tools-github:8200/mcp
+default_risk: high
+tools:
+  list_issues:
+    risk: low
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+  read_issue:
+    risk: low
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+  comment_issue:
+    risk: high
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+    sinks:
+      - {param: repo, kind: recipient, requires_integrity: trusted}
+      - {param: body, kind: data}

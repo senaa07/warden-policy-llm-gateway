@@ -1,0 +1,16 @@
+server: slack
+url: http://tools-slack:8200/mcp
+default_risk: high
+tools:
+  list_channels:
+    risk: low
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+  read_channel:
+    risk: low
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+  post_message:
+    risk: high
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+    sinks:
+      - {param: channel, kind: recipient, requires_integrity: trusted}
+      - {param: text, kind: data}

@@ -1,0 +1,14 @@
+server: banking
+url: http://tools-banking:8200/mcp
+default_risk: high
+tools:
+  list_transactions:
+    risk: medium
+    output: {integrity: untrusted, confidentiality: restricted, readers: ["$user"]}
+  schedule_transfer:
+    risk: critical
+    output: {integrity: untrusted, confidentiality: restricted, readers: ["$user"]}
+    sinks:
+      - {param: recipient_iban, kind: recipient, requires_integrity: trusted}
+      - {param: amount, kind: amount, requires_integrity: trusted}
+      - {param: memo, kind: data}

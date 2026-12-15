@@ -20,10 +20,14 @@ import (
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/senaa07/warden/firewall/internal/api"
 	"github.com/senaa07/warden/firewall/internal/auth"
 	"github.com/senaa07/warden/firewall/internal/config"
 	"github.com/senaa07/warden/firewall/internal/health"
 	"github.com/senaa07/warden/firewall/internal/httpx"
+	"github.com/senaa07/warden/firewall/internal/mcpclient"
+	"github.com/senaa07/warden/firewall/internal/registry"
+	"github.com/senaa07/warden/firewall/internal/store"
 	"github.com/senaa07/warden/firewall/internal/telemetry"
 	"github.com/senaa07/warden/firewall/internal/version"
 )
@@ -112,9 +116,22 @@ func run(log *slog.Logger) error {
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 
 	verifier := auth.Verifier{Secret: []byte(cfg.ServiceSecret), Audience: serviceName}
+
+	anns, err := registry.LoadAnnotations(cfg.AnnotationsDir)
+	if err != nil {
+		return fmt.Errorf("annotations: %w", err)
+	}
+	sdb := store.Wrap(db)
+	toolReg := registry.New(sdb, rdb, mcpclient.NewManager(mcpclient.HTTPTransport(registry.URLs(anns))), anns, log)
+	// Fail closed: with an empty cache no tool is approved, so every call is denied until it loads.
+	if err := toolReg.LoadPins(ctx); err != nil {
+		log.Warn("registry pin cache not loaded; all tools denied until it is", "err", err)
+	}
+	go toolReg.Listen(ctx)
+	toolsAdmin := &api.ToolsAdmin{Reg: toolReg, DB: sdb}
 	api := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           telemetry.Middleware(routes(health.NewChecker(db, rdb), verifier)),
+		Handler:           telemetry.Middleware(routes(health.NewChecker(db, rdb), verifier, toolsAdmin)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	metrics := &http.Server{
@@ -142,13 +159,14 @@ func run(log *slog.Logger) error {
 	return g.Wait()
 }
 
-func routes(checker health.Checker, v auth.Verifier) http.Handler {
+func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", health.Healthz)
 	mux.HandleFunc("GET /readyz", checker.Readyz)
 	mux.Handle("GET /v1/whoami", v.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"caller": auth.Caller(r.Context())})
 	})))
+	tools.Register(mux, v.Middleware)
 	return mux
 }
 

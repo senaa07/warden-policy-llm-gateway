@@ -12,6 +12,7 @@ type Config struct {
 	RedisURL          string
 	ServiceSecret     string
 	ListenAddr        string
+	AnnotationsDir    string
 	MetricsAddr       string
 	LangfuseHost      string
 	LangfusePublicKey string
@@ -25,6 +26,7 @@ func Load() (Config, error) {
 		RedisURL:          os.Getenv("REDIS_URL"),
 		ServiceSecret:     os.Getenv("WARDEN_SERVICE_SECRET"),
 		ListenAddr:        getenv("FIREWALL_LISTEN_ADDR", ":8080"),
+		AnnotationsDir:    getenv("WARDEN_ANNOTATIONS_DIR", "/annotations"),
 		MetricsAddr:       getenv("FIREWALL_METRICS_ADDR", ":9090"),
 		LangfuseHost:      os.Getenv("LANGFUSE_HOST"),
 		LangfusePublicKey: os.Getenv("LANGFUSE_PUBLIC_KEY"),
