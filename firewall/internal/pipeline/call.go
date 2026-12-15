@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/senaa07/warden/firewall/internal/approvals"
 	"github.com/senaa07/warden/firewall/internal/capability"
 	"github.com/senaa07/warden/firewall/internal/policy"
 	"github.com/senaa07/warden/firewall/internal/registry"
@@ -14,12 +15,13 @@ import (
 
 // Request is the body of POST /v1/toolcalls (design 6.1).
 type Request struct {
-	RunID      string             `json:"run_id"`
-	Step       int                `json:"step"`
-	Tool       string             `json:"tool"`
-	Args       map[string]ArgSpec `json:"args"`
-	Executor   string             `json:"executor"`
-	ApprovalID string             `json:"approval_id,omitempty"` // consumed by Task 7; ignored (no endorsement) here
+	RunID    string             `json:"run_id"`
+	Step     int                `json:"step"`
+	Tool     string             `json:"tool"`
+	Args     map[string]ArgSpec `json:"args"`
+	Executor string             `json:"executor"`
+	// ApprovalID resubmits the call with its approval (approved, unused, same run/tool/args).
+	ApprovalID string `json:"approval_id,omitempty"`
 }
 
 // ArgSpec is one argument: exactly one of {"ref": "v_..."} or {"literal": ...}. Any other key
@@ -114,6 +116,9 @@ type Call struct {
 	ToolCallID string
 
 	Args map[string]*argInfo
+	// Approval is the validated approval of a resubmission; it endorses this call only and is
+	// consumed in the decision transaction.
+	Approval *approvals.Grant
 
 	Recipients map[string]any
 	Input      map[string]any

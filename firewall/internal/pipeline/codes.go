@@ -25,6 +25,11 @@ const (
 	CodeCapabilityInvalid    = "CAPABILITY_INVALID"
 	CodeValueUnavailable     = "VALUE_UNAVAILABLE"
 	CodeRecipientUnparseable = "RECIPIENT_UNPARSEABLE"
+	// Resubmission with an approval_id (S8).
+	CodeApprovalRejected = "APPROVAL_REJECTED"
+	CodeApprovalTimeout  = "APPROVAL_TIMEOUT"
+	CodeApprovalMismatch = "APPROVAL_MISMATCH"
+	CodeApprovalUnavail  = "APPROVAL_UNAVAILABLE"
 )
 
 // Execution failure codes (tool_calls.error_code and the status=failed response). They follow an
@@ -95,6 +100,10 @@ var safeMessages = map[string]string{
 	CodeNotExecutable:                 "The call is no longer in a state that can be executed.",
 	CodeExecInterrupted:               "The firewall restarted while the call was running; whether it ran is unknown, and it was not retried.",
 	CodeExternalResultTimeout:         "No result was posted for this externally executed call in time.",
+	CodeApprovalRejected:              "An approver rejected this call.",
+	CodeApprovalTimeout:               "The approval timed out; the call was not run.",
+	CodeApprovalMismatch:              "The approval does not match this call (it may be unused, undecided, already used, or for different arguments).",
+	CodeApprovalUnavail:               "The approval cannot be checked, so the call is refused.",
 	"approval_required":               "A human approval is required before this call runs.",
 }
 

@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/senaa07/warden/firewall/internal/approvals"
 	"github.com/senaa07/warden/firewall/internal/audit"
 	"github.com/senaa07/warden/firewall/internal/policy"
 	"github.com/senaa07/warden/firewall/internal/values"
@@ -69,6 +70,18 @@ func combine(dn *Deny, d policy.Decision) (effect string, reasons []string, code
 // builds the response. If the transaction fails the call is blocked AUDIT_UNAVAILABLE.
 func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 	effect, reasons, code := combine(dn, c.Decision)
+	if dn == nil && c.Approval != nil && effect == policy.EffectRequireApproval {
+		// A valid approval of this exact call satisfies the policy's approval requirement (S8).
+		// It never overrides a deny; it is consumed in the decision transaction below.
+		effect, reasons = policy.EffectAllow, []string{approvals.CodeGranted + ":" + c.Approval.ID}
+	}
+	var provenance []byte
+	if effect == policy.EffectRequireApproval {
+		var perr error
+		if provenance, perr = c.provenanceFor(reasons); perr != nil {
+			return p.blockedNoAudit(c, deny(CodeAuditUnavailable, perr))
+		}
+	}
 	stage := "S6"
 	if dn != nil {
 		stage = dn.Stage
@@ -90,6 +103,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 
 	var decisionID int64
 	var halted bool
+	var approvalID string
 	err = p.DB.Tx(ctx, func(tx pgx.Tx) error {
 		var status string
 		if err := tx.QueryRow(ctx, `SELECT status::text FROM runs WHERE id = $1 FOR UPDATE`, c.Req.RunID).Scan(&status); err != nil {
@@ -99,10 +113,25 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 			// The run was halted by a concurrent decision after this call passed S1.
 			effect, reasons, code, stage = policy.EffectDeny, []string{CodeRunHalted}, CodeRunHalted, "S7"
 		}
+		var approvalUsed *string
+		if c.Approval != nil && effect == policy.EffectAllow {
+			switch err := approvals.Consume(ctx, tx, c.Approval.ID); {
+			case errors.Is(err, approvals.ErrMismatch):
+				// A concurrent resubmission used it first.
+				effect, reasons, code, stage = policy.EffectDeny, []string{CodeApprovalMismatch}, CodeApprovalMismatch, "S8"
+			case err != nil:
+				return err
+			default:
+				id := c.Approval.ID
+				approvalUsed = &id
+			}
+		}
 		toolCallStatus := map[string]string{policy.EffectDeny: "blocked", policy.EffectRequireApproval: "pending_approval", policy.EffectAllow: "decided"}[effect]
 		c.ToolCallID = ""
+		var refs []byte
 		if c.Pin != nil {
-			refs, err := argsRefs(c.Req.Args)
+			var err error
+			refs, err = argsRefs(c.Req.Args)
 			if err != nil {
 				return err
 			}
@@ -112,9 +141,9 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 				errCode = &code
 			}
 			if _, err := tx.Exec(ctx, `
-				INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status, error_code, executor)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-				id, c.Req.RunID, c.Req.Step, c.Pin.ID, refs, toolCallStatus, errCode, executorOf(c.Executor)); err != nil {
+				INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status, error_code, executor, approval_id)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+				id, c.Req.RunID, c.Req.Step, c.Pin.ID, refs, toolCallStatus, errCode, executorOf(c.Executor), approvalUsed); err != nil {
 				return fmt.Errorf("insert tool call: %w", err)
 			}
 			c.ToolCallID = id
@@ -127,6 +156,19 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 		})
 		if err != nil {
 			return err
+		}
+		if effect == policy.EffectRequireApproval {
+			digest, err := approvals.ArgsDigest(refs)
+			if err != nil {
+				return err
+			}
+			approvalID, err = approvals.Insert(ctx, tx, approvals.New{
+				ToolCallID: c.ToolCallID, RunID: c.Req.RunID, DecisionID: decisionID, Reasons: reasons,
+				Provenance: provenance, ArgsDigest: digest,
+			})
+			if err != nil {
+				return err
+			}
 		}
 		// Only denials of a call that authenticated for this run (S1 passed) count toward the halt:
 		// anyone able to post a run_id must not be able to halt or change that run's state.
@@ -196,8 +238,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 	case policy.EffectDeny:
 		return Outcome{Status: StatusBlocked, Code: code, SafeMessage: SafeMessage(code), DecisionID: decisionID}
 	case policy.EffectRequireApproval:
-		// The approval row (and approval_id) is created by Task 7.
-		return Outcome{Status: StatusPendingApproval, ToolCallID: c.ToolCallID, DecisionID: decisionID}
+		return Outcome{Status: StatusPendingApproval, ToolCallID: c.ToolCallID, ApprovalID: approvalID, DecisionID: decisionID}
 	}
 	return Outcome{Status: StatusAllowed, ToolCallID: c.ToolCallID, DecisionID: decisionID}
 }

@@ -67,8 +67,8 @@ func TestRealBundleUntrustedRecipientNeedsApproval(t *testing.T) {
 	e := newEnv(t, envOpts{})
 	to := e.val("alice@acme.test", "email_address", untrustedInternal)
 	out := e.call("send_email", mailArgs(ref(to), lit("hello")))
-	if out.Status != StatusPendingApproval || out.ToolCallID == "" || out.ApprovalID != "" {
-		t.Fatalf("want pending_approval (approval row is Task 7): %+v", out)
+	if out.Status != StatusPendingApproval || out.ToolCallID == "" || out.ApprovalID == "" {
+		t.Fatalf("want pending_approval with an approval id: %+v", out)
 	}
 	if got := e.q(`SELECT status FROM tool_calls WHERE id=$1`, out.ToolCallID); got != "pending_approval" {
 		t.Fatalf("tool_calls.status=%s", got)

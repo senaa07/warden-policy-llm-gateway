@@ -122,7 +122,7 @@ func (p *Pipeline) decide(ctx context.Context, req Request, token string) (Outco
 		name string
 		fn   func(context.Context, *Call) *Deny
 	}{
-		{"S1", p.stageS1}, {"S2", p.stageS2}, {"S3", p.stageS3}, {"S4", p.stageS4}, {"S5", p.stageS5},
+		{"S1", p.stageS1}, {"S2", p.stageS2}, {"S3", p.stageS3}, {"S4", p.stageS4}, {"S8", p.stageApproval}, {"S5", p.stageS5},
 	}
 	for _, s := range stages {
 		if d := s.fn(ctx, c); d != nil {

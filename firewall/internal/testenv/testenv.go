@@ -137,6 +137,7 @@ func PurgeRunAudit(t testing.TB, db *store.DB, run string) {
 		err := db.Tx(ctx, func(tx pgx.Tx) error {
 			for _, q := range []string{
 				`ALTER TABLE policy_decisions DISABLE TRIGGER policy_decisions_append_only`,
+				`UPDATE tool_calls SET approval_id = NULL WHERE run_id = '` + run + `'`,
 				`DELETE FROM approvals WHERE tool_call_id IN (SELECT id FROM tool_calls WHERE run_id = '` + run + `')`,
 				`DELETE FROM policy_decisions WHERE run_id = '` + run + `'`,
 				`ALTER TABLE policy_decisions ENABLE TRIGGER policy_decisions_append_only`,

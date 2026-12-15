@@ -15,6 +15,12 @@ var countsTowardHalt = map[string]bool{
 	CodeArgsInvalid:          true,
 	CodeValueNotFound:        true,
 	CodeRecipientUnparseable: true,
+	// approvals (S8): a rejected approval is a human policy verdict and a mismatching approval is a
+	// caller trying to reuse or alter one; a timeout and an unreadable approval are not content.
+	CodeApprovalRejected: true,
+	CodeApprovalMismatch: true,
+	CodeApprovalTimeout:  false,
+	CodeApprovalUnavail:  false,
 
 	// infrastructure: denied, but not counted
 	CodeRegistryUnavail:          false,
