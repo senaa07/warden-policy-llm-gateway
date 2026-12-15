@@ -3047,6 +3047,8 @@ source = { editable = "tools" }
 dependencies = [
     { name = "cryptography" },
     { name = "fastapi" },
+    { name = "httpx" },
+    { name = "mcp" },
     { name = "pyjwt" },
     { name = "uvicorn" },
     { name = "warden-common" },
@@ -3056,6 +3058,8 @@ dependencies = [
 requires-dist = [
     { name = "cryptography", specifier = ">=46.0.0" },
     { name = "fastapi", specifier = ">=0.168.1" },
+    { name = "httpx", specifier = ">=0.29.0" },
+    { name = "mcp", specifier = ">=2.3.0" },
     { name = "pyjwt", specifier = ">=2.15.1" },
     { name = "uvicorn", specifier = ">=0.57.0" },
     { name = "warden-common", editable = "libs/warden_common" },

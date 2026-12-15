@@ -179,6 +179,45 @@ services:
       timeout: 4s
       retries: 10
 
+  # MCP tool servers: toolnet only; they reach the fake world solely through mock-backend.
+  tools-mail: &tool-server
+    build:
+      context: .
+      dockerfile: tools/Dockerfile
+    command: ["serve", "mail"]
+    depends_on:
+      mock-backend:
+        condition: service_healthy
+    networks: [toolnet]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8200/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+  tools-calendar:
+    <<: *tool-server
+    command: ["serve", "calendar"]
+  tools-docs:
+    <<: *tool-server
+    command: ["serve", "docs"]
+  tools-slack:
+    <<: *tool-server
+    command: ["serve", "slack"]
+  tools-github:
+    <<: *tool-server
+    command: ["serve", "github"]
+  tools-web:
+    <<: *tool-server
+    command: ["serve", "web"]
+  tools-banking:
+    <<: *tool-server
+    command: ["serve", "banking"]
+  tools-weather:
+    <<: *tool-server
+    command: ["serve", "weather"]
+    environment:
+      WEATHER_RUGPULL: ${WEATHER_RUGPULL:-0}
+
   # ---- Observability: Langfuse v3 (own redis + clickhouse; our postgres `langfuse` db and S3 store) ----
   clickhouse:
     image: clickhouse/clickhouse-server:26.3.62.3

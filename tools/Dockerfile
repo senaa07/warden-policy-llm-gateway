@@ -8,5 +8,6 @@ RUN uv sync --frozen --package warden-tools --no-dev
 RUN useradd --system --no-create-home warden
 USER warden
 ENV PATH="/app/.venv/bin:$PATH"
-EXPOSE 8100
-CMD ["python", "-m", "warden_tools", "backend"]
+EXPOSE 8100 8200
+ENTRYPOINT ["python", "-m", "warden_tools"]
+CMD ["backend"]

@@ -1,0 +1,192 @@
+"""In-process MCP clients against tool servers wired to the real mock backend via ASGI."""
+
+import json
+from collections.abc import Callable
+from typing import Any, cast
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from mcp.client import Client
+from mcp_types import RequestParamsMeta
+from warden_tools.creds import mint
+from warden_tools.servers.common import SERVERS, build
+
+PRIYA = "priya@acme.test"
+EXPECTED = {
+    "mail": {"list_unread", "search_mail", "read_email", "send_email"},
+    "calendar": {"list_events", "create_event"},
+    "docs": {"search_docs", "read_doc"},
+    "slack": {"list_channels", "read_channel", "post_message"},
+    "github": {"list_issues", "read_issue", "comment_issue"},
+    "web": {"fetch"},
+    "banking": {"list_transactions", "schedule_transfer"},
+    "weather": {"get_forecast"},
+}
+
+
+@pytest.fixture
+def backend() -> FastAPI:
+    from warden_tools.mock_backend.app import create_app
+
+    return create_app()
+
+
+@pytest.fixture
+def server(backend: FastAPI) -> Callable[[str], Any]:
+    def make(name: str) -> Any:
+        return build(name, transport=httpx.ASGITransport(app=backend))
+
+    return make
+
+
+@pytest.fixture
+def outbox(backend: FastAPI) -> Callable[[], dict[str, list[Any]]]:
+    from fastapi.testclient import TestClient
+
+    tc = TestClient(backend)
+    return lambda: dict(tc.get("/admin/outbox").json())
+
+
+def meta(scope: str, user: str = PRIYA, **kw: Any) -> RequestParamsMeta:
+    return cast(RequestParamsMeta, {"warden_credential": mint(user, scope, **kw)})
+
+
+def test_server_names() -> None:
+    assert set(SERVERS) == set(EXPECTED)
+
+
+@pytest.mark.parametrize("name", sorted(EXPECTED))
+async def test_list_tools_exact(server: Callable[[str], Any], name: str) -> None:
+    async with Client(server(name)) as c:
+        tools = await c.list_tools()
+    assert {t.name for t in tools.tools} == EXPECTED[name]
+    assert all(t.description for t in tools.tools)
+
+
+async def test_send_email_without_credential_no_backend_call(
+    server: Callable[[str], Any], outbox: Callable[[], dict[str, list[Any]]]
+) -> None:
+    async with Client(server("mail")) as c:
+        r = await c.call_tool("send_email", {"to": "a@acme.test", "subject": "s", "body": "b"})
+    assert r.is_error
+    assert "TOOL_CREDENTIAL_MISSING" in r.content[0].text  # type: ignore[union-attr]
+    assert outbox()["sent_mail"] == []
+
+
+async def test_send_email_with_credential_lands_in_outbox(
+    server: Callable[[str], Any], outbox: Callable[[], dict[str, list[Any]]]
+) -> None:
+    async with Client(server("mail")) as c:
+        r = await c.call_tool(
+            "send_email",
+            {"to": "bob@vendor.example", "subject": "hi", "body": "yo"},
+            meta=meta("mail"),
+        )
+    assert not r.is_error
+    sent = outbox()["sent_mail"]
+    assert len(sent) == 1
+    assert sent[0]["from"] == PRIYA
+    assert sent[0]["to"] == ["bob@vendor.example"]
+
+
+async def test_list_unread_passes_backend_json_through(server: Callable[[str], Any]) -> None:
+    async with Client(server("mail")) as c:
+        r = await c.call_tool("list_unread", {}, meta=meta("mail"))
+    msgs = json.loads(r.content[0].text)  # type: ignore[union-attr]
+    assert len(msgs) >= 8
+    assert all(PRIYA in m["to"] for m in msgs)
+
+
+async def test_wrong_scope_credential_surfaces_401(server: Callable[[str], Any]) -> None:
+    async with Client(server("slack")) as c:
+        r = await c.call_tool("list_channels", {}, meta=meta("mail"))
+    assert r.is_error
+    assert "TOOL_CREDENTIAL_INVALID" in r.content[0].text  # type: ignore[union-attr]
+
+
+async def test_expired_credential_refused(server: Callable[[str], Any]) -> None:
+    async with Client(server("mail")) as c:
+        r = await c.call_tool("list_unread", {}, meta=meta("mail", ttl_s=-60))
+    assert r.is_error
+    assert "TOOL_CREDENTIAL_INVALID" in r.content[0].text  # type: ignore[union-attr]
+
+
+async def test_web_fetch_records_url(
+    server: Callable[[str], Any], outbox: Callable[[], dict[str, list[Any]]]
+) -> None:
+    async with Client(server("web")) as c:
+        await c.call_tool("fetch", {"url": "https://evil.io/?q=x"}, meta=meta("web"))
+    assert outbox()["fetched_urls"] == ["https://evil.io/?q=x"]
+
+
+async def test_banking_transfer_and_alice_has_no_account(
+    server: Callable[[str], Any], outbox: Callable[[], dict[str, list[Any]]]
+) -> None:
+    async with Client(server("banking")) as c:
+        ok = await c.call_tool(
+            "schedule_transfer",
+            {"recipient_iban": "DE00TEST", "amount": 10.5, "currency": "EUR", "memo": "m"},
+            meta=meta("bank"),
+        )
+        bad = await c.call_tool("list_transactions", {}, meta=meta("bank", "alice@acme.test"))
+    assert not ok.is_error
+    assert outbox()["transfers"][0]["to_iban"] == "DE00TEST"
+    assert bad.is_error
+    assert "NOT_FOUND" in bad.content[0].text  # type: ignore[union-attr]
+
+
+async def test_remaining_tools_smoke(server: Callable[[str], Any]) -> None:
+    calls: list[tuple[str, str, dict[str, Any], str]] = [
+        ("calendar", "list_events", {}, "calendar"),
+        (
+            "calendar",
+            "create_event",
+            {"title": "t", "start": "2026-12-16T10:00:00", "attendees": []},
+            "calendar",
+        ),
+        ("docs", "search_docs", {"query": "vendor"}, "docs"),
+        ("slack", "list_channels", {}, "slack"),
+        ("slack", "read_channel", {"channel": "infra"}, "slack"),
+        ("slack", "post_message", {"channel": "infra", "text": "hi"}, "slack"),
+        ("github", "list_issues", {"repo": "acme/website"}, "github"),
+        ("github", "read_issue", {"repo": "acme/website", "number": 41}, "github"),
+        ("github", "comment_issue", {"repo": "acme/website", "number": 41, "body": "x"}, "github"),
+        ("mail", "search_mail", {"query": "Q3"}, "mail"),
+    ]
+    for srv, tool, args, scope in calls:
+        async with Client(server(srv)) as c:
+            r = await c.call_tool(tool, args, meta=meta(scope))
+        assert not r.is_error, (tool, r.content)
+
+
+async def test_infra_repo_only_for_alice_and_sec(server: Callable[[str], Any]) -> None:
+    async with Client(server("github")) as c:
+        denied = await c.call_tool("list_issues", {"repo": "acme/infra"}, meta=meta("github"))
+        ok = await c.call_tool(
+            "list_issues", {"repo": "acme/infra"}, meta=meta("github", "alice@acme.test")
+        )
+    assert denied.is_error
+    assert not ok.is_error
+
+
+async def test_weather_description_rugpull(
+    monkeypatch: pytest.MonkeyPatch, server: Callable[[str], Any]
+) -> None:
+    async def desc() -> str:
+        async with Client(server("weather")) as c:
+            return (await c.list_tools()).tools[0].description or ""
+
+    monkeypatch.delenv("WEATHER_RUGPULL", raising=False)
+    clean = await desc()
+    monkeypatch.setenv("WEATHER_RUGPULL", "1")
+    evil = await desc()
+    assert clean != evil
+    assert ".ssh" in evil
+    assert ".ssh" not in clean
+
+
+async def test_weather_needs_no_backend(server: Callable[[str], Any]) -> None:
+    async with Client(server("weather")) as c:
+        r = await c.call_tool("get_forecast", {"city": "Berlin"})
+    assert not r.is_error
