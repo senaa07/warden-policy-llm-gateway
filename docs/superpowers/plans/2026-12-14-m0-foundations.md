@@ -12,7 +12,8 @@
 
 ## Global Constraints
 
-- Branch: all M0 work on `feature/m0-foundations` cut from `dev`; merge `--no-ff` into `dev`, then `dev → main`, tag `v0.0.0`. Never force-push `main`.
+- Branch: all M0 work on `feature/m0-foundations` cut from `dev`; merge `--no-ff` into `dev`, then release with `scripts/release.sh` (main holds code only — `docs/` never lands on `main`). Never force-push `main`.
+- Never delete or clean anything outside the repo folder; ask the user before any cleanup (images, volumes, caches) even inside it.
 - Commits: conventional messages, git author = the user's configured identity; **no `Co-Authored-By: Claude` line**.
 - Python: **uv only** (`uv add`, `uv sync`, `uv run`); Python `>=3.12`; ruff (line length 100) + mypy `--strict` on `libs/` and `services/`.
 - Go: `go 1.25`, module path `github.com/senaa07/warden/firewall`; `go vet` + `golangci-lint` clean.
@@ -267,7 +268,6 @@ README.md
 ```bash
 git checkout dev && git merge --no-ff feature/m0-foundations -m "merge: M0 foundations"
 make test
-git checkout main && git merge --no-ff dev -m "release: M0 foundations" && git tag -a v0.0.0 -m "M0 foundations"
-git checkout dev
+scripts/release.sh v0.0.0 "M0 foundations"   # merges dev into main, strips docs/, tags
 ```
 - [ ] **Step 6:** Mark M0 `done` in `docs/superpowers/plans/2026-12-14-warden-roadmap.md`; commit on `dev` `docs: mark M0 done`.

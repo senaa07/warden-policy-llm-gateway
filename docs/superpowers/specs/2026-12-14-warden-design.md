@@ -229,7 +229,7 @@ FastAPI + Jinja2 + HTMX + one small CSS file (no JS build). Pages: login (seeded
 
 ## 9. Git workflow (user decision)
 
-- `main` = production. Only receives merges from `dev` at milestone releases, tagged `v0.<milestone>` (e.g. `v0.2.0` after M2). Never force-pushed.
+- `main` = production, **code only — `docs/` never lands on `main`**. Only updated by `scripts/release.sh <tag> <title>` (merges `dev`, strips `docs/`, tags). Receives merges from `dev` only at milestone releases, tagged `v0.<milestone>` (e.g. `v0.2.0` after M2). Never force-pushed.
 - `dev` = integration branch; all work lands here.
 - `feature/<phase>-<topic>` branches off `dev` for each phase or feature (e.g. `feature/m0-foundations`, `feature/m2-audit-chain`), merged back into `dev` with `--no-ff` when the phase/feature is finished and its tests pass.
 - Conventional commit messages. Author: the user's git identity (senaa07). No Claude co-author line.
