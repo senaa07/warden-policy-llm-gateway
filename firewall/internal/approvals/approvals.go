@@ -19,7 +19,11 @@ import (
 const (
 	// Timeout is how long a pending approval waits for a decision (spec FR-08).
 	Timeout = 10 * time.Minute
-	// UseWindow is how long an approved approval can be resubmitted, counted from the decision.
+	// UseWindow is how long an approved approval can be resubmitted, counted from the decision
+	// (approve sets expires_at = decided_at + UseWindow, so request-to-use can reach ~20 min; the
+	// 10 min decision timeout of FR-08 is unchanged). An approved approval that is never used just
+	// ages out: it is not moved to expired and writes no audit row, and the original
+	// pending_approval tool_calls row stays as the record of the request.
 	UseWindow = 10 * time.Minute
 	// RequestedFrom is the group a pending approval is addressed to.
 	RequestedFrom = "group:approvers"
@@ -30,6 +34,9 @@ var (
 	ErrRejected = errors.New("approval was rejected")
 	ErrTimeout  = errors.New("approval expired")
 	ErrMismatch = errors.New("approval does not match this call")
+	// ErrPending: the approval matches but is not decided yet. Check also returns the Grant, whose
+	// ToolCallID names the pending call, so the caller can answer pending_approval for it.
+	ErrPending = errors.New("approval is not decided yet")
 )
 
 // ArgsDigest is sha256(JCS(arg refs)): the exact-call binding of an approval (design 6.1).
@@ -77,8 +84,12 @@ func Insert(ctx context.Context, tx pgx.Tx, n New) (string, error) {
 	return id, nil
 }
 
-// Grant is a validated approval for one resubmitted call.
-type Grant struct{ ID string }
+// Grant is a validated approval for one resubmitted call. ToolCallID is the original pending call;
+// Reasons are the approval reasons of the original decision.
+type Grant struct {
+	ID, ToolCallID string
+	Reasons        []string
+}
 
 // Check validates a resubmission against the approval: same run, same tool, same argument digest,
 // same pinned bundle, approved, unused, in time. It is a read; Consume makes it single use.
@@ -92,14 +103,16 @@ func Check(ctx context.Context, q interface {
 		consumed       *time.Time
 		digest, bundle []byte
 		apRun, apTool  string
+		tcID           string
+		reasons        []string
 	)
 	err := q.QueryRow(ctx, `
-		SELECT a.status::text, a.expires_at, a.consumed_at, a.args_digest, tc.run_id, td.tool_name, pd.policy_bundle_sha
+		SELECT a.status::text, a.expires_at, a.consumed_at, a.args_digest, tc.run_id, td.tool_name, pd.policy_bundle_sha, a.tool_call_id, a.reasons
 		FROM approvals a
 		JOIN tool_calls tc ON tc.id = a.tool_call_id
 		JOIN tool_definitions td ON td.id = tc.tool_definition_id
 		JOIN policy_decisions pd ON pd.id = a.decision_id
-		WHERE a.id = $1`, id).Scan(&status, &expires, &consumed, &digest, &apRun, &apTool, &bundle)
+		WHERE a.id = $1`, id).Scan(&status, &expires, &consumed, &digest, &apRun, &apTool, &bundle, &tcID, &reasons)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return nil, fmt.Errorf("%w: unknown approval", ErrMismatch)
@@ -118,7 +131,7 @@ func Check(ctx context.Context, q interface {
 		if now.After(expires) {
 			return nil, ErrTimeout
 		}
-		return nil, fmt.Errorf("%w: not decided yet", ErrMismatch)
+		return &Grant{ID: id, ToolCallID: tcID, Reasons: reasons}, ErrPending
 	case "approved":
 	default:
 		return nil, fmt.Errorf("approval status %q", status)
@@ -129,13 +142,14 @@ func Check(ctx context.Context, q interface {
 	if now.After(expires) {
 		return nil, ErrTimeout
 	}
-	return &Grant{ID: id}, nil
+	return &Grant{ID: id, ToolCallID: tcID, Reasons: reasons}, nil
 }
 
-// Consume marks the approval used inside the decision transaction. A concurrent resubmission
-// that got there first leaves zero rows: ErrMismatch.
+// Consume marks the approval used inside the decision transaction. It re-checks the deadline
+// against the database clock, so use is atomic with the check. A concurrent resubmission that got
+// there first (or an approval that expired meanwhile) leaves zero rows: ErrMismatch.
 func Consume(ctx context.Context, tx pgx.Tx, id string) error {
-	tag, err := tx.Exec(ctx, `UPDATE approvals SET consumed_at = now() WHERE id = $1 AND status = 'approved' AND consumed_at IS NULL`, id)
+	tag, err := tx.Exec(ctx, `UPDATE approvals SET consumed_at = now() WHERE id = $1 AND status = 'approved' AND consumed_at IS NULL AND expires_at > now()`, id)
 	if err != nil {
 		return fmt.Errorf("consume approval: %w", err)
 	}

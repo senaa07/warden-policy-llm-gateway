@@ -6,7 +6,7 @@ func TestCountsTowardHaltTable(t *testing.T) {
 	want := map[string]bool{
 		CodeToolUnknown: true, CodeToolQuarantined: true, CodeToolChanged: true,
 		CodeArgsInvalid: true, CodeValueNotFound: true, CodeRecipientUnparseable: true,
-		CodeApprovalRejected: true, CodeApprovalMismatch: true, CodeApprovalTimeout: false, CodeApprovalUnavail: false,
+		CodeApprovalRejected: true, CodeApprovalMismatch: true, CodeApprovalTimeout: false, CodeApprovalUnavail: false, CodeApprovalPending: false,
 
 		CodeRegistryUnavail: false, CodeValueUnavailable: false, CodeLabelFailed: false,
 		CodePDPUnavailable: false, CodeBundleUnavailable: false, CodeAuditUnavailable: false,

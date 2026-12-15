@@ -30,6 +30,9 @@ const (
 	CodeApprovalTimeout  = "APPROVAL_TIMEOUT"
 	CodeApprovalMismatch = "APPROVAL_MISMATCH"
 	CodeApprovalUnavail  = "APPROVAL_UNAVAILABLE"
+	// CodeApprovalPending is not a denial: a resubmission while the approval is undecided is answered
+	// pending_approval for the same approval (never persisted, never counted).
+	CodeApprovalPending = "APPROVAL_PENDING"
 )
 
 // Execution failure codes (tool_calls.error_code and the status=failed response). They follow an
@@ -54,6 +57,8 @@ type Deny struct {
 	Err     error    // logged, never returned to the caller
 	Stage   string   // S1..S6, set by the pipeline
 	Halt    bool     // halt the run (TOOL_DEFINITION_CHANGED)
+	// PendingApproval/PendingToolCall: the answer is pending_approval for an existing approval.
+	PendingApproval, PendingToolCall string
 }
 
 func (d *Deny) Error() string { return d.Code }

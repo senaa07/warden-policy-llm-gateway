@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -70,10 +71,28 @@ func combine(dn *Deny, d policy.Decision) (effect string, reasons []string, code
 // builds the response. If the transaction fails the call is blocked AUDIT_UNAVAILABLE.
 func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 	effect, reasons, code := combine(dn, c.Decision)
-	if dn == nil && c.Approval != nil && effect == policy.EffectRequireApproval {
-		// A valid approval of this exact call satisfies the policy's approval requirement (S8).
-		// It never overrides a deny; it is consumed in the decision transaction below.
-		effect, reasons = policy.EffectAllow, []string{approvals.CodeGranted + ":" + c.Approval.ID}
+	stage := "S6"
+	if dn != nil {
+		stage = dn.Stage
+	}
+	if dn == nil && c.Approval != nil {
+		granted := approvals.CodeGranted + ":" + c.Approval.ID
+		switch effect {
+		case policy.EffectRequireApproval:
+			// A valid approval of this exact call satisfies the policy's approval requirement (S8),
+			// but only for the reasons the approver was shown: a reason that was not part of the
+			// approved request is a different call. It never overrides a deny and is consumed in
+			// the decision transaction below.
+			if subset(reasons, c.Approval.Reasons) {
+				effect, reasons = policy.EffectAllow, []string{granted}
+			} else {
+				effect, reasons, code, stage = policy.EffectDeny, []string{CodeApprovalMismatch}, CodeApprovalMismatch, "S8"
+			}
+		case policy.EffectAllow:
+			// Endorsement made the policy allow outright: the audit row still records that the
+			// allow relied on this approval.
+			reasons = append(reasons, granted)
+		}
 	}
 	var provenance []byte
 	if effect == policy.EffectRequireApproval {
@@ -81,10 +100,6 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 		if provenance, perr = c.provenanceFor(reasons); perr != nil {
 			return p.blockedNoAudit(c, deny(CodeAuditUnavailable, perr))
 		}
-	}
-	stage := "S6"
-	if dn != nil {
-		stage = dn.Stage
 	}
 	if c.Input == nil {
 		c.Input = map[string]any{
@@ -241,6 +256,15 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 		return Outcome{Status: StatusPendingApproval, ToolCallID: c.ToolCallID, ApprovalID: approvalID, DecisionID: decisionID}
 	}
 	return Outcome{Status: StatusAllowed, ToolCallID: c.ToolCallID, DecisionID: decisionID}
+}
+
+func subset(got, allowed []string) bool {
+	for _, g := range got {
+		if !slices.Contains(allowed, g) {
+			return false
+		}
+	}
+	return true
 }
 
 func executorOf(e string) string {

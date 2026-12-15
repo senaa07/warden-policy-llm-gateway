@@ -219,7 +219,7 @@ func run(log *slog.Logger) error {
 	}
 	go executor.Sweep(ctx, time.Minute)
 	toolCallsAPI := &api.ToolCalls{Pipe: pipe, Log: log, Admin: toolsAdmin, Audit: &audit.Log{DB: sdb}, Results: executor}
-	approvalSvc := &approvals.Service{DB: sdb, FourEyes: pipe.FourEyes, Log: log}
+	approvalSvc := &approvals.Service{DB: sdb, FourEyes: pipe.FourEyes, Content: valueStore.Content, Log: log}
 	go approvalSvc.Sweep(ctx, 30*time.Second)
 	approvalsAPI := &api.ApprovalsAPI{Svc: approvalSvc, Admin: toolsAdmin, Log: log}
 	objects, err := objstore.NewS3(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.PolicyBucket)

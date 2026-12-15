@@ -32,6 +32,10 @@ risk_tiers:
     - banking.schedule_transfer
 approval:
   high: when_untrusted_in_sink # approve only if an untrusted value reaches a sink
+  # DELIBERATE USER DECISION, deviating from spec A4 / 7.2: with approval mode "always" for the critical tier, an untrusted
+  # recipient (an IBAN taken from retrieved content) on a critical tool is a hard SINK_INTEGRITY
+  # deny, not an approval (no approval can endorse it). Approval is reachable only for trusted
+  # or literal recipients. Change this only with the user.
   critical: always
   four_eyes: [banking.schedule_transfer]
   external_mail_allowed_with_approval: false

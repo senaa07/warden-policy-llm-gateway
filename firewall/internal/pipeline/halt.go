@@ -21,6 +21,7 @@ var countsTowardHalt = map[string]bool{
 	CodeApprovalMismatch: true,
 	CodeApprovalTimeout:  false,
 	CodeApprovalUnavail:  false,
+	CodeApprovalPending:  false, // never persisted as a denial; listed so every approval code is classified
 
 	// infrastructure: denied, but not counted
 	CodeRegistryUnavail:          false,

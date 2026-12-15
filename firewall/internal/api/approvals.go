@@ -39,6 +39,10 @@ func (a *ApprovalsAPI) logger() *slog.Logger {
 }
 
 // gate answers the caller/role checks; it returns the approver principal or "".
+//
+// X-Warden-Principal is trusted because only cli/api service-token callers reach this point. The
+// api (M3/M5) must therefore never forward a principal an end user supplied: it sets the header
+// from its own authenticated session. Four-eyes is only as strong as that rule.
 func (a *ApprovalsAPI) gate(w http.ResponseWriter, r *http.Request) string {
 	if caller := auth.Caller(r.Context()); caller != "cli" && caller != "api" {
 		httpx.WriteError(w, http.StatusForbidden, "FORBIDDEN", "only the cli or api service may use approvals")
@@ -52,7 +56,7 @@ func (a *ApprovalsAPI) gate(w http.ResponseWriter, r *http.Request) string {
 	ok, err := a.Admin.hasRole(r.Context(), p, "approver")
 	if err != nil {
 		a.logger().Error("approver role lookup", "err", err)
-		httpx.WriteError(w, http.StatusServiceUnavailable, "AUDIT_UNAVAILABLE", "cannot verify approver role")
+		httpx.WriteError(w, http.StatusServiceUnavailable, "UNAVAILABLE", "cannot verify approver role")
 		return ""
 	}
 	if !ok {
@@ -63,7 +67,8 @@ func (a *ApprovalsAPI) gate(w http.ResponseWriter, r *http.Request) string {
 }
 
 func (a *ApprovalsAPI) list(w http.ResponseWriter, r *http.Request) {
-	if a.gate(w, r) == "" {
+	viewer := a.gate(w, r)
+	if viewer == "" {
 		return
 	}
 	status := "pending"
@@ -73,31 +78,25 @@ func (a *ApprovalsAPI) list(w http.ResponseWriter, r *http.Request) {
 	if status == "all" {
 		status = ""
 	}
-	out, err := a.Svc.List(r.Context(), status)
-	switch {
-	case err == nil:
-		httpx.WriteJSON(w, http.StatusOK, map[string]any{"approvals": out})
-	case status != "" && !validStatus(status):
+	if !approvals.ValidStatus(status) {
 		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "status must be pending, approved, rejected, expired or all")
-	default:
+		return
+	}
+	out, err := a.Svc.List(r.Context(), status, viewer)
+	if err != nil {
 		a.logger().Error("list approvals", "err", err)
 		httpx.WriteError(w, http.StatusServiceUnavailable, "UNAVAILABLE", "approvals cannot be read")
+		return
 	}
-}
-
-func validStatus(s string) bool {
-	switch s {
-	case "pending", "approved", "rejected", "expired":
-		return true
-	}
-	return false
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"approvals": out})
 }
 
 func (a *ApprovalsAPI) get(w http.ResponseWriter, r *http.Request) {
-	if a.gate(w, r) == "" {
+	viewer := a.gate(w, r)
+	if viewer == "" {
 		return
 	}
-	v, err := a.Svc.Get(r.Context(), r.PathValue("id"))
+	v, err := a.Svc.Get(r.Context(), r.PathValue("id"), viewer)
 	switch {
 	case err == nil:
 		httpx.WriteJSON(w, http.StatusOK, v)

@@ -38,7 +38,9 @@ type Service struct {
 	// FourEyes reports whether the bundle with this sha lists tool under approval.four_eyes. An
 	// error fails the decision closed.
 	FourEyes func(ctx context.Context, bundleSHA []byte, tool string) (bool, error)
-	Log      *slog.Logger
+	// Content reads a stored value's plaintext for read-time previews (nil: nothing is revealed).
+	Content func(ctx context.Context, valueID string) ([]byte, error)
+	Log     *slog.Logger
 	// Now is a test clock (default time.Now).
 	Now func() time.Time
 }
@@ -90,11 +92,18 @@ func scanView(row pgx.Row) (View, error) {
 	return v, err
 }
 
-// List returns approvals with the given status ("" = all), newest first.
-func (s *Service) List(ctx context.Context, status string) ([]View, error) {
+// ValidStatus reports whether status is a filter List accepts ("" = all).
+func ValidStatus(status string) bool {
 	switch status {
 	case "", "pending", "approved", "rejected", "expired":
-	default:
+		return true
+	}
+	return false
+}
+
+// List returns approvals with the given status ("" = all), newest first, as viewer may see them.
+func (s *Service) List(ctx context.Context, status, viewer string) ([]View, error) {
+	if !ValidStatus(status) {
 		return nil, fmt.Errorf("unknown status %q", status)
 	}
 	rows, err := s.DB.Pool.Query(ctx, viewSQL+` WHERE ($1 = '' OR a.status::text = $1) ORDER BY a.expires_at DESC, a.id LIMIT 500`, status)
@@ -110,16 +119,28 @@ func (s *Service) List(ctx context.Context, status string) ([]View, error) {
 		}
 		out = append(out, v)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	for i := range out {
+		if err := s.reveal(ctx, &out[i], viewer); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
-// Get returns one approval.
-func (s *Service) Get(ctx context.Context, id string) (View, error) {
+// Get returns one approval as viewer may see it.
+func (s *Service) Get(ctx context.Context, id, viewer string) (View, error) {
 	v, err := scanView(s.DB.Pool.QueryRow(ctx, viewSQL+` WHERE a.id = $1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return View{}, ErrNotFound
 	}
-	return v, err
+	if err != nil {
+		return View{}, err
+	}
+	return v, s.reveal(ctx, &v, viewer)
 }
 
 type locked struct {
@@ -244,7 +265,7 @@ func (s *Service) Decide(ctx context.Context, id, principal, decision, comment s
 	if timedOut {
 		return View{}, ErrExpired
 	}
-	return s.Get(ctx, id)
+	return s.Get(ctx, id, principal)
 }
 
 func nullIfEmpty(s string) *string {

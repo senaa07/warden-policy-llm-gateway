@@ -37,6 +37,11 @@ func (p *Pipeline) stageApproval(ctx context.Context, c *Call) *Deny {
 		return deny(CodeApprovalRejected, err)
 	case errors.Is(err, approvals.ErrTimeout):
 		return deny(CodeApprovalTimeout, err)
+	case errors.Is(err, approvals.ErrPending):
+		// Not decided yet: answer pending_approval for the same approval. No new row, no denial.
+		d := deny(CodeApprovalPending, err)
+		d.PendingApproval, d.PendingToolCall = g.ID, g.ToolCallID
+		return d
 	case errors.Is(err, approvals.ErrMismatch):
 		return deny(CodeApprovalMismatch, err)
 	case err != nil:
@@ -53,10 +58,17 @@ func (p *Pipeline) stageApproval(ctx context.Context, c *Call) *Deny {
 	return nil
 }
 
+// literalPreviewAllowed is the Task 8b hook: planner literals are the user's own text and are
+// shown to the approver today. When literals get a classified label (8b), return false for any
+// literal above public so it is treated like a stored value (withheld unless the viewing
+// approver is a reader).
+func literalPreviewAllowed(*argInfo) bool { return true }
+
 // provenanceFor builds shown_provenance: for every argument the value id, effective label,
-// producer (`<tool>#<call_id>`, user_query, planner_literal) and a content preview, so the
-// approver sees the IBAN or recipient. Sink parameters are always previewed; any other argument
-// is previewed only up to internal confidentiality (a confidential body is withheld, not shown).
+// producer (`<tool>#<call_id>` / user_query / planner_literal) and a typed placeholder. Content
+// is stored only when it may be (a public value, or a planner literal via the hook above); a
+// value above public is never copied into this row. The approvals service reveals such content
+// at read time, and only to an approver who is a reader of the value's label.
 func (c *Call) provenanceFor(reasons []string) ([]byte, error) {
 	args := make(map[string]any, len(c.Args))
 	for name, a := range c.Args {
@@ -64,25 +76,45 @@ func (c *Call) provenanceFor(reasons []string) ([]byte, error) {
 			"label":    labelJSON(a.Label),
 			"producer": producerOf(a),
 			"literal":  a.Literal,
+			"type":     typeOf(a.JSON),
 		}
 		if a.ValueID != "" {
 			e["value_id"] = a.ValueID
 		}
-		_, isSink := c.sink(name)
-		if isSink || a.Label.Confidentiality == values.ConfPublic || a.Label.Confidentiality == values.ConfInternal {
+		showable := a.Label.Confidentiality == values.ConfPublic
+		if a.Literal {
+			showable = literalPreviewAllowed(a)
+		}
+		if showable {
 			prev, err := preview(a.JSON)
 			if err != nil {
 				return nil, err
 			}
 			e["preview"] = prev
 		} else {
-			e["preview_withheld"] = "confidential"
+			e["preview_withheld"] = approvals.WithheldNonPublic
 		}
 		args[name] = e
 	}
 	return json.Marshal(map[string]any{
 		"tool": c.Req.Tool, "run_user": c.Run.User, "reasons": reasons, "args": args,
 	})
+}
+
+func typeOf(v any) string {
+	switch v.(type) {
+	case string:
+		return "string"
+	case float64, json.Number:
+		return "number"
+	case bool:
+		return "boolean"
+	case []any:
+		return "array"
+	case map[string]any:
+		return "object"
+	}
+	return "unknown"
 }
 
 func producerOf(a *argInfo) string {
