@@ -148,7 +148,7 @@ func TestRunPinnedToOtherBundleIsDenied(t *testing.T) {
 	if _, err := e.db.Pool.Exec(context.Background(), `UPDATE runs SET policy_bundle_sha='\x01' WHERE id=$1`, e.run); err != nil {
 		t.Fatal(err)
 	}
-	wantBlocked(t, e.call("fetch", fetchOK), "RUN_BUNDLE_NOT_LOADED")
+	wantBlocked(t, e.call("fetch", fetchOK), "RUN_BUNDLE_UNAVAILABLE") // no loader: fail closed
 }
 
 func TestClosedPoolIsAuditUnavailable(t *testing.T) {

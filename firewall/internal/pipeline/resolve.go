@@ -37,6 +37,9 @@ func (p *Pipeline) schemaFor(id string, raw json.RawMessage) (*jsonschema.Resolv
 
 // stageS3 resolves refs and literals and validates the arguments against the pinned schema.
 func (p *Pipeline) stageS3(ctx context.Context, c *Call) *Deny {
+	if c.Req.Executor != "sandbox" && c.Req.Executor != "external" {
+		return deny(CodeArgsInvalid, errors.New("executor must be sandbox or external"))
+	}
 	c.Args = make(map[string]*argInfo, len(c.Req.Args))
 	instance := make(map[string]any, len(c.Req.Args))
 	for name, spec := range c.Req.Args {
@@ -75,6 +78,11 @@ func (p *Pipeline) stageS3(ctx context.Context, c *Call) *Deny {
 			}
 			a.ValueID, a.JSON = spec.Ref, j
 			a.Provenance = []string{meta.ProducerKind + ":" + meta.ProducerRef}
+		}
+		if hasNUL(a.JSON) {
+			// A NUL cannot be stored in the audit row's JSONB; refuse it here, audited, instead of
+			// failing the write-ahead transaction.
+			return deny(CodeArgsInvalid, errors.New("argument contains a NUL character"), CodeArgsInvalid+":"+name)
 		}
 		a.Strings = stringsOf(a.JSON)
 		c.Args[name] = a
@@ -148,4 +156,24 @@ func (p *Pipeline) stageS4(ctx context.Context, c *Call) *Deny {
 		a.Label = l
 	}
 	return nil
+}
+
+func hasNUL(v any) bool {
+	switch t := v.(type) {
+	case string:
+		return strings.ContainsRune(t, 0)
+	case []any:
+		for _, e := range t {
+			if hasNUL(e) {
+				return true
+			}
+		}
+	case map[string]any:
+		for k, e := range t {
+			if strings.ContainsRune(k, 0) || hasNUL(e) {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -127,6 +127,14 @@ func TestActivateRetiresPreviousAndPointsAgent(t *testing.T) {
 	if st := f.statuses(t); st["2.0.0"] != "active" || st["1.0.0"] != "retired" {
 		t.Fatalf("conflict changed state: %v", st)
 	}
+	// A retired bundle still loads by its hash (pin-per-run), and an unknown hash does not.
+	old, err := f.act.LoadBySHA(ctx, b1.SHA256)
+	if err != nil || old.Hex() != b1.Hex() {
+		t.Fatalf("LoadBySHA(retired): %v", err)
+	}
+	if _, err := f.act.LoadBySHA(ctx, make([]byte, 32)); err == nil {
+		t.Fatal("unknown sha loaded")
+	}
 	// The stored bundle loads back with the same hash and decides identically.
 	loaded, err := f.act.LoadActive(ctx, f.name)
 	if err != nil {

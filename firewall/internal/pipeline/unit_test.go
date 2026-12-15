@@ -50,9 +50,9 @@ func TestMatcher(t *testing.T) {
 	}
 }
 
-func TestClassify(t *testing.T) {
+func TestParseRecipients(t *testing.T) {
 	o := orgData{domains: []string{"acme.test"}, slack: []string{"#ops"}, repos: []string{"acme/infra"}}
-	cases := []struct {
+	ok := []struct {
 		in       string
 		domain   string
 		internal bool
@@ -60,20 +60,62 @@ func TestClassify(t *testing.T) {
 		{"a@acme.test", "acme.test", true},
 		{"A@ACME.TEST", "acme.test", true},
 		{"Alice <a@acme.test>", "acme.test", true},
+		{"alice+news@acme.test", "acme.test", true},
 		{"a@evil.io", "evil.io", false},
 		{"a@sub.acme.test", "sub.acme.test", false},
+		{"a@acme.test.evil.io", "acme.test.evil.io", false},
+		{"a@evil.io.acme.test", "evil.io.acme.test", false}, // only the exact domain is internal
+		{"a@m\u00fcnchen.de", "xn--mnchen-3ya.de", false},
+		{"a@acme.t\u0435st", "xn--acme.tst-", false}, // Cyrillic e lookalike; checked below by prefix
 		{"#ops", "", true},
 		{"#random", "", false},
+		{"@priya", "", false},
 		{"acme/infra", "", true},
 		{"evil/repo", "", false},
-		{"DE0212", "", false},
-		{"not an address @", "", false},
+		{"DE02 1203 0000 0000 2020 51", "", false},
 	}
-	for _, c := range cases {
-		d, in := o.classify(c.in)
-		if d != c.domain || in != c.internal {
-			t.Errorf("%q: got (%q,%v) want (%q,%v)", c.in, d, in, c.domain, c.internal)
+	for _, c := range ok {
+		r, err := o.parse(c.in)
+		if err != nil {
+			t.Errorf("%q: %v", c.in, err)
+			continue
 		}
+		if r.internal != c.internal {
+			t.Errorf("%q: internal=%v want %v", c.in, r.internal, c.internal)
+		}
+		if strings.Contains(c.in, "t\u0435st") {
+			if !strings.Contains(r.domain, "xn--") || r.internal {
+				t.Errorf("lookalike domain %q became %q internal=%v", c.in, r.domain, r.internal)
+			}
+		} else if r.domain != c.domain {
+			t.Errorf("%q: domain %q want %q", c.in, r.domain, c.domain)
+		}
+	}
+	bad := []string{
+		"", "   ", "a@acme.test, x@evil.io", "a@acme.test; x@evil.io", "a@", "@", "a@@evil.io", "not an address @",
+		"a@acme.test\nBcc: x@evil.io", "a@acme.test.", "a@acme..test", "a@-bad.test", "x y", "https://evil.io", "a@acme.test\x00",
+	}
+	for _, in := range bad {
+		if _, err := o.parse(in); err == nil {
+			t.Errorf("%q must be unparseable", in)
+		}
+	}
+}
+
+func TestRecipientLeaves(t *testing.T) {
+	if l, err := recipientLeaves([]any{"a@b.c", []any{"d@e.f"}}); err != nil || len(l) != 2 {
+		t.Fatalf("%v %v", l, err)
+	}
+	for _, v := range []any{map[string]any{"email": "x@evil.io"}, 5.0, nil, true, []any{}, []any{"a@b.c", map[string]any{}}, []any{[]any{}}} {
+		if _, err := recipientLeaves(v); err == nil {
+			t.Errorf("%v must be unparseable", v)
+		}
+	}
+}
+
+func TestHasNUL(t *testing.T) {
+	if !hasNUL(map[string]any{"a": []any{"x\x00"}}) || hasNUL([]any{"ok", 1.0}) {
+		t.Fatal("hasNUL")
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/senaa07/warden/firewall/internal/canon"
 )
@@ -14,19 +15,17 @@ import (
 // stageS5 builds the OPA input (spec 11 example + recipients and embedded_values, design 6.2) and
 // evaluates it against the bundle the run is pinned to.
 func (p *Pipeline) stageS5(ctx context.Context, c *Call) *Deny {
-	eng := p.Policy.Current()
-	if eng == nil {
-		return deny(CodePDPUnavailable, errors.New("no active policy bundle"))
-	}
-	if string(eng.Bundle().SHA256) != string(c.Run.BundleSHA) {
-		// Only the agent's active bundle is loaded; a run pinned to another one cannot be
-		// evaluated against it (and must never be evaluated against a different bundle).
-		return deny(CodeBundleNotLoaded, fmt.Errorf("run pinned to %x, loaded %x", c.Run.BundleSHA, eng.Bundle().SHA256))
+	eng, err := p.engineFor(ctx, c.Run.BundleSHA)
+	if err != nil {
+		return deny(CodeBundleUnavailable, err)
 	}
 	c.Engine = eng
 	org := orgOf(eng.Bundle().Data)
 	rec, err := p.analyseRecipients(ctx, c, org)
-	if err != nil {
+	switch {
+	case errors.Is(err, errUnparseable):
+		return deny(CodeRecipientUnparseable, err, CodeRecipientUnparseable+":"+paramOf(err))
+	case err != nil:
 		return deny(CodeLabelFailed, err)
 	}
 	c.Recipients = rec
@@ -37,9 +36,11 @@ func (p *Pipeline) stageS5(ctx context.Context, c *Call) *Deny {
 			e["value_id"] = a.ValueID
 		}
 		if s, ok := c.sink(name); ok {
-			// url sinks always list embedded values; data sinks of an external call only for planner
-			// literals (a referenced value already carries its own label).
-			if s.Kind == "url" || (s.Kind == "data" && a.Literal && rec["external"] == true) {
+			// url sinks list the non-public values they embed (data sinks carry their own labels).
+			if s.Kind == "url" {
+				if _, isStr := a.JSON.(string); !isStr {
+					return deny(CodeArgsInvalid, errors.New("url argument is not a string"), CodeArgsInvalid+":"+name)
+				}
 				ev, err := p.embeddedValues(ctx, c.Req.RunID, a.Strings)
 				if err != nil {
 					return deny(CodeValueUnavailable, err)
@@ -148,4 +149,13 @@ func digestAndRedact(in map[string]any) ([]byte, json.RawMessage, error) {
 		return nil, nil, err
 	}
 	return canon.SHA256(full), red, nil
+}
+
+// paramOf extracts the "parameter x" suffix errUnparseable errors carry (for the audit reason).
+func paramOf(err error) string {
+	_, p, ok := strings.Cut(err.Error(), "parameter ")
+	if !ok {
+		return "unknown"
+	}
+	return p
 }

@@ -76,6 +76,9 @@ type Store struct {
 
 	mu    sync.Mutex
 	cache map[string]Label
+
+	scanMu sync.Mutex
+	scans  map[string]*runScan
 }
 
 // New builds a Store. keyB64 is the base64 32-byte AES-256 key (WARDEN_VALUE_KEY).
@@ -338,40 +341,117 @@ func (s *Store) Content(ctx context.Context, id string) ([]byte, error) {
 	return pt, nil
 }
 
-// RunValue is one stored value of a run with its own (not lineage-joined) label and plaintext.
+// RunValue is one stored value of a run with its effective label and plaintext.
 type RunValue struct {
 	ID      string
 	Label   Label
 	Content []byte
 }
 
-// NonPublic returns every value of the run whose own confidentiality is above public, with its
-// decrypted content (for the embedded-value scan). Any unreadable value is an error: the scan
-// must not silently skip one.
+// maxScanRuns bounds how many runs keep their decrypted non-public values in memory.
+const maxScanRuns = 64
+
+// runScan is a run's non-public values (effective confidentiality above public), keyed by a
+// fingerprint of the run's value set. Values are immutable, so the cache only grows per run.
+type runScan struct {
+	fp    string
+	seen  map[string]bool
+	small map[string]RunValue // content cached (<= InlineMax)
+	big   []string            // large values: re-read per scan, never held
+	label map[string]Label
+}
+
+// ForgetRun drops a run's cached plaintext (call when the run ends or halts).
+func (s *Store) ForgetRun(runID string) {
+	s.scanMu.Lock()
+	delete(s.scans, runID)
+	s.scanMu.Unlock()
+}
+
+// NonPublic returns every value of the run whose effective confidentiality (the lineage join, not
+// just its own column) is above public, with decrypted content, for the embedded-value scan. The
+// per-run set is cached and refreshed only when the run gained values, so a URL call does not
+// decrypt the whole run again. Any unreadable value is an error: the scan must not skip one.
 func (s *Store) NonPublic(ctx context.Context, runID string) ([]RunValue, error) {
-	rows, err := s.DB.Pool.Query(ctx, `
-		SELECT id, integrity::text, confidentiality::text, readers FROM "values"
-		WHERE run_id = $1 AND confidentiality <> 'public' AND expires_at > $2 ORDER BY id`, runID, s.now())
-	if err != nil {
-		return nil, fmt.Errorf("values: list non-public: %w", err)
+	var n int
+	var maxID string
+	if err := s.DB.Pool.QueryRow(ctx, `SELECT count(*), COALESCE(max(id), '') FROM "values" WHERE run_id = $1 AND expires_at > $2`,
+		runID, s.now()).Scan(&n, &maxID); err != nil {
+		return nil, fmt.Errorf("values: fingerprint run: %w", err)
 	}
-	var out []RunValue
-	for rows.Next() {
-		var v RunValue
-		if err := rows.Scan(&v.ID, &v.Label.Integrity, &v.Label.Confidentiality, &v.Label.Readers); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("values: list non-public: %w", err)
+	fp := fmt.Sprintf("%d/%s", n, maxID)
+	s.scanMu.Lock()
+	rs := s.scans[runID]
+	s.scanMu.Unlock()
+	if rs == nil || rs.fp != fp {
+		var err error
+		if rs, err = s.refreshScan(ctx, runID, rs, fp); err != nil {
+			return nil, err
 		}
+	}
+	out := make([]RunValue, 0, len(rs.small)+len(rs.big))
+	for _, v := range rs.small {
 		out = append(out, v)
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("values: list non-public: %w", err)
-	}
-	for i := range out {
-		if out[i].Content, err = s.Content(ctx, out[i].ID); err != nil {
-			return nil, fmt.Errorf("values: content %s: %w", out[i].ID, err)
+	for _, id := range rs.big {
+		c, err := s.Content(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("values: content %s: %w", id, err)
 		}
+		out = append(out, RunValue{ID: id, Label: rs.label[id], Content: c})
 	}
 	return out, nil
+}
+
+func (s *Store) refreshScan(ctx context.Context, runID string, old *runScan, fp string) (*runScan, error) {
+	rs := &runScan{fp: fp, seen: map[string]bool{}, small: map[string]RunValue{}, label: map[string]Label{}}
+	if old != nil {
+		rs.seen, rs.small, rs.label, rs.big = old.seen, old.small, old.label, old.big
+	}
+	rows, err := s.DB.Pool.Query(ctx, `SELECT id FROM "values" WHERE run_id = $1 AND expires_at > $2 ORDER BY id`, runID, s.now())
+	if err != nil {
+		return nil, fmt.Errorf("values: list run: %w", err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("values: list run: %w", err)
+	}
+	for _, id := range ids {
+		if rs.seen[id] {
+			continue
+		}
+		l, err := s.Effective(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("values: label %s: %w", id, err)
+		}
+		rs.seen[id] = true
+		if l.Confidentiality == ConfPublic {
+			continue
+		}
+		c, err := s.Content(ctx, id)
+		if err != nil {
+			delete(rs.seen, id)
+			return nil, fmt.Errorf("values: content %s: %w", id, err)
+		}
+		l.Endorsed = false
+		rs.label[id] = l
+		if len(c) <= InlineMax {
+			rs.small[id] = RunValue{ID: id, Label: l, Content: c}
+		} else {
+			rs.big = append(rs.big, id)
+		}
+	}
+	s.scanMu.Lock()
+	if s.scans == nil {
+		s.scans = map[string]*runScan{}
+	}
+	if len(s.scans) >= maxScanRuns {
+		for k := range s.scans { // evict one arbitrary run
+			delete(s.scans, k)
+			break
+		}
+	}
+	s.scans[runID] = rs
+	s.scanMu.Unlock()
+	return rs, nil
 }

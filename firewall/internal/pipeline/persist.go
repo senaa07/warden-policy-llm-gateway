@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,13 +27,20 @@ func (p *Pipeline) blockedNoAudit(c *Call, d *Deny) Outcome {
 	return Outcome{Status: StatusBlocked, Code: d.Code, SafeMessage: SafeMessage(d.Code)}
 }
 
-func (p *Pipeline) maxDenials() int {
-	if e := p.Policy.Current(); e != nil {
-		if l, ok := e.Bundle().Data["limits"].(map[string]any); ok {
-			if n, ok := l["max_denials_before_halt"].(json.Number); ok {
-				if v, err := strconv.Atoi(n.String()); err == nil && v > 0 {
-					return v
-				}
+// maxDenials reads limits.max_denials_before_halt from the bundle the run is pinned to (not the
+// active one), defaulting to 3 when the bundle cannot be loaded or does not say.
+func (p *Pipeline) maxDenials(ctx context.Context, c *Call) int {
+	eng := c.Engine
+	if eng == nil {
+		var err error
+		if eng, err = p.engineFor(ctx, c.Run.BundleSHA); err != nil {
+			return defaultMaxDenials
+		}
+	}
+	if l, ok := eng.Bundle().Data["limits"].(map[string]any); ok {
+		if n, ok := l["max_denials_before_halt"].(json.Number); ok {
+			if v, err := strconv.Atoi(n.String()); err == nil && v > 0 {
+				return v
 			}
 		}
 	}
@@ -117,7 +126,9 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 		if err != nil {
 			return err
 		}
-		if effect != policy.EffectDeny || (status != "running" && status != "waiting_approval") {
+		// Only denials of a call that authenticated for this run (S1 passed) count toward the halt:
+		// anyone able to post a run_id must not be able to halt or change that run's state.
+		if effect != policy.EffectDeny || !c.Authenticated || (status != "running" && status != "waiting_approval") {
 			return nil
 		}
 		var n int
@@ -126,7 +137,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 			return fmt.Errorf("count denial: %w", err)
 		}
 		rug := dn != nil && dn.Halt
-		if !rug && n < p.maxDenials() {
+		if !rug && n < p.maxDenials(ctx, c) {
 			return nil
 		}
 		kind, sev := "repeated_denials", "high"
@@ -140,8 +151,12 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 		if _, err := tx.Exec(ctx, `UPDATE runs SET status = 'halted' WHERE id = $1`, c.Req.RunID); err != nil {
 			return fmt.Errorf("halt run: %w", err)
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO security_events (kind, severity, run_id, details) VALUES ($1,$2,$3,$4)`,
-			kind, sev, c.Req.RunID, details); err != nil {
+		var server *string
+		if c.Pin != nil {
+			server = &c.Pin.Server
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO security_events (kind, severity, run_id, tool_server_id, details) VALUES ($1,$2,$3,$4,$5)`,
+			kind, sev, c.Req.RunID, server, details); err != nil {
 			return fmt.Errorf("security event: %w", err)
 		}
 		halted = true
@@ -151,7 +166,23 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 		p.logger().Error("write-ahead audit failed", "run", c.Req.RunID, "tool", c.Req.Tool, "err", err)
 		return Outcome{Status: StatusBlocked, Code: CodeAuditUnavailable, SafeMessage: SafeMessage(CodeAuditUnavailable)}
 	}
+	if effect == policy.EffectDeny {
+		// The audit row keeps the code and reasons; the underlying cause lives only here. Value
+		// content never reaches a log: schema errors may echo it, so they go to debug.
+		lvl := slog.LevelWarn
+		attrs := []any{"run", c.Req.RunID, "tool", c.Req.Tool, "stage", stage, "code", code, "reasons", reasons, "decision_id", decisionID}
+		if dn != nil && dn.Err != nil {
+			if code == CodeArgsInvalid {
+				lvl = slog.LevelWarn
+				p.logger().Debug("denied call detail", append(attrs, "err", dn.Err)...)
+			} else {
+				attrs = append(attrs, "err", dn.Err)
+			}
+		}
+		p.logger().Log(ctx, lvl, "call denied", attrs...)
+	}
 	if halted {
+		p.logger().Warn("run halted", "run", c.Req.RunID, "code", code)
 		p.halt(ctx, c.Req.RunID)
 	}
 	switch effect {
@@ -184,10 +215,17 @@ func executorOf(e string) string {
 func argsRefs(args map[string]ArgSpec) ([]byte, error) {
 	m := make(map[string]any, len(args))
 	for k, a := range args {
+		k = strings.ReplaceAll(k, "\x00", "?") // a NUL cannot be stored in JSONB
 		switch {
 		case a.Ref != "":
 			m[k] = map[string]any{"ref": a.Ref}
 		case a.HasLiteral:
+			var v any
+			if err := json.Unmarshal(a.Literal, &v); err != nil || hasNUL(v) {
+				// Not storable in JSONB (NUL) or not even JSON: the call is denied ARGS_INVALID.
+				m[k] = map[string]any{"invalid": true}
+				continue
+			}
 			m[k] = map[string]any{"literal": a.Literal}
 		default:
 			m[k] = map[string]any{"invalid": true}
@@ -215,6 +253,7 @@ func (p *Pipeline) halt(ctx context.Context, runID string) {
 	if err != nil {
 		p.logger().Error("halt: revoke capability", "run", runID, "err", err)
 	}
+	p.Values.ForgetRun(runID)
 	if p.CloseRun != nil {
 		p.CloseRun(runID)
 	}

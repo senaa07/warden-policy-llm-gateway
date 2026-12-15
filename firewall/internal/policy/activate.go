@@ -145,6 +145,38 @@ func (a *Activator) LoadActive(ctx context.Context, name string) (*Bundle, error
 	return b, nil
 }
 
+// LoadBySHA rebuilds the bundle with the given content hash (any status), so a run keeps deciding
+// under the bundle it was pinned to after a newer one is activated. The rebuilt bundle must hash
+// to sha again.
+func (a *Activator) LoadBySHA(ctx context.Context, sha []byte) (*Bundle, error) {
+	var data []byte
+	var uri string
+	err := a.DB.Pool.QueryRow(ctx, `SELECT data_json, rego_uri FROM policy_bundles WHERE sha256 = $1 ORDER BY created_at LIMIT 1`, sha).
+		Scan(&data, &uri)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("policy: no bundle with sha %x", sha)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("policy: load bundle %x: %w", sha, err)
+	}
+	blob, err := a.Objects.Get(ctx, uri)
+	if err != nil {
+		return nil, err
+	}
+	files, err := Untar(blob)
+	if err != nil {
+		return nil, err
+	}
+	b, err := Compile(data, files)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(b.SHA256, sha) {
+		return nil, fmt.Errorf("policy: stored bundle %x fails its content hash", sha)
+	}
+	return b, nil
+}
+
 // Tar packs the Rego files deterministically (sorted, zero mtime).
 func Tar(files map[string][]byte) ([]byte, error) {
 	names := make([]string, 0, len(files))

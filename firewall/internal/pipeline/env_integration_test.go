@@ -3,13 +3,16 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -37,6 +40,10 @@ type sendIn struct {
 }
 type fetchIn struct {
 	URL string `json:"url"`
+}
+type inviteIn struct {
+	Attendees any    `json:"attendees"`
+	Title     string `json:"title"`
 }
 type transferIn struct {
 	Recipient string  `json:"recipient_iban"`
@@ -66,6 +73,26 @@ type env struct {
 	bundle *policy.Bundle
 	exec   *countingExec
 	caps   *capability.Service
+	yaml   string
+	rego   string
+	log    *syncBuf
+}
+
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
 
 type envOpts struct {
@@ -81,7 +108,7 @@ func newEnv(t testing.TB, o envOpts) *env {
 	t.Helper()
 	ctx := context.Background()
 	db, rdb := testenv.DB(t), testenv.Redis(t)
-	e := &env{t: t, db: db, name: "tp" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8], exec: &countingExec{}}
+	e := &env{t: t, db: db, log: &syncBuf{}, name: "tp" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8], exec: &countingExec{}}
 	e.run = testenv.Run(t, db)
 	vs, err := values.New(db, testenv.S3Bucket(t, "warden-values"), valueKey)
 	if err != nil {
@@ -103,6 +130,8 @@ func newEnv(t testing.TB, o envOpts) *env {
 	anns := map[string]*registry.ServerAnnotation{e.name: {Server: e.name, URL: "x", DefaultRisk: "high", Tools: map[string]registry.ToolAnnotation{
 		"send_email": {Risk: "high", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"$user"}},
 			Sinks: []registry.SinkAnnotation{{Param: "to", Kind: "recipient", RequiresIntegrity: "trusted"}, {Param: "subject", Kind: "data"}, {Param: "body", Kind: "data"}}},
+		"invite": {Risk: "medium", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"$user"}},
+			Sinks: []registry.SinkAnnotation{{Param: "attendees", Kind: "recipient", RequiresIntegrity: "trusted"}, {Param: "title", Kind: "data"}}},
 		"fetch": {Risk: "high", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "public", Readers: []string{"public"}},
 			Sinks: []registry.SinkAnnotation{{Param: "url", Kind: "url", RequiresIntegrity: "trusted"}}},
 		"schedule_transfer": {Risk: "critical", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "restricted", Readers: []string{"$user"}},
@@ -157,6 +186,7 @@ func newEnv(t testing.TB, o envOpts) *env {
 	if o.rego != nil {
 		rs = o.rego(rs)
 	}
+	e.yaml, e.rego = ys, rs
 	e.bundle, err = policy.Compile([]byte(ys), map[string][]byte{"toolcall.rego": []byte(rs)})
 	if err != nil {
 		t.Fatal(err)
@@ -221,7 +251,7 @@ func newEnv(t testing.TB, o envOpts) *env {
 			_, ok = a.Tools[n]
 			return ok
 		},
-		CloseRun: mgr.CloseRun, Log: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})),
+		CloseRun: mgr.CloseRun, Log: slog.New(slog.NewTextHandler(e.log, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	}
 	if !o.noExecSet {
 		e.pipe.Exec = e.exec
@@ -237,6 +267,10 @@ func (e *env) addTools() {
 	mcp.AddTool(e.srv, &mcp.Tool{Name: "send_email", Description: e.srvDsc.Load().(string)},
 		func(context.Context, *mcp.CallToolRequest, sendIn) (*mcp.CallToolResult, any, error) {
 			return text("sent")
+		})
+	mcp.AddTool(e.srv, &mcp.Tool{Name: "invite", Description: "invites"},
+		func(context.Context, *mcp.CallToolRequest, inviteIn) (*mcp.CallToolResult, any, error) {
+			return text("ok")
 		})
 	mcp.AddTool(e.srv, &mcp.Tool{Name: "fetch", Description: "fetches"},
 		func(context.Context, *mcp.CallToolRequest, fetchIn) (*mcp.CallToolResult, any, error) {
@@ -320,4 +354,34 @@ func (e *env) q(sql string, args ...any) string {
 		e.t.Fatal(err)
 	}
 	return s
+}
+
+// activateOther makes a different bundle (same rules, new version string, so a different sha)
+// the live one and returns a loader that still serves the env's own bundle by sha.
+func (e *env) activateOther() *fakeLoader {
+	e.t.Helper()
+	other, err := policy.Compile([]byte(strings.Replace(e.yaml, "version: 1.3.0", "version: 9.9.9", 1)), map[string][]byte{"toolcall.rego": []byte(e.rego)})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.holder.Set(policy.NewEngine(other))
+	l := &fakeLoader{bundles: map[string]*policy.Bundle{string(e.bundle.SHA256): e.bundle}}
+	e.pipe.Bundles = l
+	return l
+}
+
+type fakeLoader struct {
+	mu      sync.Mutex
+	bundles map[string]*policy.Bundle
+	calls   int
+}
+
+func (f *fakeLoader) LoadBySHA(_ context.Context, sha []byte) (*policy.Bundle, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if b, ok := f.bundles[string(sha)]; ok {
+		return b, nil
+	}
+	return nil, errors.New("bundle not found")
 }

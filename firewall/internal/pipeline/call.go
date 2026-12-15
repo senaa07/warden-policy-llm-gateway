@@ -114,8 +114,11 @@ type Call struct {
 	Recipients map[string]any
 	Input      map[string]any
 	Engine     *policy.Engine
-	Decision   policy.Decision
-	Latency    time.Duration
+	// Authenticated is set once S1 verified the capability for this run. Only then can a denial
+	// count toward the run's halt or change its state.
+	Authenticated bool
+	Decision      policy.Decision
+	Latency       time.Duration
 }
 
 func (c *Call) sink(param string) (sinkSpec, bool) {

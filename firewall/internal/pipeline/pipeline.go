@@ -34,6 +34,8 @@ type Pipeline struct {
 	Pins   Pins
 	Values *values.Store
 	Policy *policy.Holder
+	// Bundles loads the bundle a run is pinned to when it is not the active one (pin-per-run).
+	Bundles BundleLoader
 	// Sessions returns the run's live MCP session for a server (nil Lister on error).
 	Sessions func(ctx context.Context, runID, server string) (registry.Lister, error)
 	// Annotated reports whether the registry has a source annotation for the tool.
@@ -45,6 +47,8 @@ type Pipeline struct {
 
 	schemas sync.Map // definition id -> *jsonschema.Resolved
 	sinks   sync.Map // definition id -> []sinkSpec
+	engOnce sync.Once
+	engines *engineCache
 	// beforeAudit is a test hook run just before the write-ahead transaction.
 	beforeAudit func()
 }
@@ -113,6 +117,7 @@ func (p *Pipeline) stageS1(ctx context.Context, c *Call) *Deny {
 		return deny(CodeCapabilityInvalid, errors.New("token agent/user does not match the run"))
 	}
 	c.Claims = claims
+	c.Authenticated = true
 	if c.Run.Status != "running" && c.Run.Status != "waiting_approval" {
 		return deny(CodeRunHalted, errors.New("run status "+c.Run.Status))
 	}
@@ -151,9 +156,6 @@ func (p *Pipeline) stageS2(ctx context.Context, c *Call) *Deny {
 	c.Pin = pin
 	if c.Sinks, err = p.sinksFor(ctx, pin.ID); err != nil {
 		return deny(CodeRegistryUnavail, err)
-	}
-	if c.Req.Executor != "sandbox" && c.Req.Executor != "external" {
-		return deny(CodeArgsInvalid, errors.New("executor must be sandbox or external"))
 	}
 	return nil
 }

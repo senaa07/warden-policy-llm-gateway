@@ -9,21 +9,22 @@ import (
 
 // Stage-level codes produced by Go (the Rego produces the rest).
 const (
-	CodeUnauthenticated   = "UNAUTHENTICATED"
-	CodeRunNotFound       = "RUN_NOT_FOUND"
-	CodeRunHalted         = "RUN_HALTED"
-	CodeToolUnknown       = "TOOL_UNKNOWN"
-	CodeToolQuarantined   = "TOOL_QUARANTINED"
-	CodeToolChanged       = "TOOL_DEFINITION_CHANGED"
-	CodeArgsInvalid       = "ARGS_INVALID"
-	CodeValueNotFound     = "VALUE_NOT_FOUND"
-	CodeLabelFailed       = "LABEL_RESOLUTION_FAILED"
-	CodePDPUnavailable    = "PDP_UNAVAILABLE"
-	CodeAuditUnavailable  = "AUDIT_UNAVAILABLE"
-	CodeBundleNotLoaded   = "RUN_BUNDLE_NOT_LOADED"
-	CodeRegistryUnavail   = "REGISTRY_UNAVAILABLE"
-	CodeCapabilityInvalid = "CAPABILITY_INVALID"
-	CodeValueUnavailable  = "VALUE_UNAVAILABLE"
+	CodeUnauthenticated      = "UNAUTHENTICATED"
+	CodeRunNotFound          = "RUN_NOT_FOUND"
+	CodeRunHalted            = "RUN_HALTED"
+	CodeToolUnknown          = "TOOL_UNKNOWN"
+	CodeToolQuarantined      = "TOOL_QUARANTINED"
+	CodeToolChanged          = "TOOL_DEFINITION_CHANGED"
+	CodeArgsInvalid          = "ARGS_INVALID"
+	CodeValueNotFound        = "VALUE_NOT_FOUND"
+	CodeLabelFailed          = "LABEL_RESOLUTION_FAILED"
+	CodePDPUnavailable       = "PDP_UNAVAILABLE"
+	CodeAuditUnavailable     = "AUDIT_UNAVAILABLE"
+	CodeBundleUnavailable    = "RUN_BUNDLE_UNAVAILABLE"
+	CodeRegistryUnavail      = "REGISTRY_UNAVAILABLE"
+	CodeCapabilityInvalid    = "CAPABILITY_INVALID"
+	CodeValueUnavailable     = "VALUE_UNAVAILABLE"
+	CodeRecipientUnparseable = "RECIPIENT_UNPARSEABLE"
 )
 
 // Deny is a stage failure: a machine code, internal reasons for the audit row, and the fixed
@@ -59,12 +60,13 @@ var safeMessages = map[string]string{
 	CodeToolChanged:                   "The tool definition changed since it was approved; the run was halted.",
 	CodeRegistryUnavail:               "The tool registry cannot be checked, so the call is refused.",
 	CodeArgsInvalid:                   "The arguments do not match the tool's schema.",
+	CodeRecipientUnparseable:          "A recipient could not be understood as exactly one address, channel or account.",
 	CodeValueUnavailable:              "A referenced value could not be read.",
 	CodeValueNotFound:                 "A referenced value does not exist in this run.",
 	CodeLabelFailed:                   "The security label of an argument could not be determined.",
 	CodePDPUnavailable:                "The policy engine could not decide, so the call is refused.",
 	CodeAuditUnavailable:              "The audit log is unavailable, so nothing runs.",
-	CodeBundleNotLoaded:               "The policy bundle this run is pinned to is not loaded.",
+	CodeBundleUnavailable:             "The policy bundle this run is pinned to could not be loaded.",
 	"SINK_INTEGRITY":                  "The recipient or target must come from your request or the directory, not from retrieved content.",
 	"CONFIDENTIALITY_EXCEEDS_READERS": "The content may not be shared with these recipients.",
 	"URL_CONTAINS_NONPUBLIC_DATA":     "The URL would carry non-public data out of the system.",

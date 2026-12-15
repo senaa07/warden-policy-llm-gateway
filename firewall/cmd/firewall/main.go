@@ -183,6 +183,7 @@ func run(log *slog.Logger) error {
 		return fmt.Errorf("object store: %w", err)
 	}
 	activator := &policy.Activator{DB: sdb, Objects: objects}
+	pipe.Bundles = activator
 	// Fail closed: with no engine loaded Holder.Decide errors (PDP_UNAVAILABLE) and /readyz fails.
 	// The load retries with backoff until it succeeds (object store or DB may start late).
 	go loadPolicy(ctx, log, activator, livePolicy, cfg.PolicyName)

@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/mail"
 	"net/url"
@@ -9,13 +10,23 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/net/idna"
+
 	"github.com/senaa07/warden/firewall/internal/values"
 )
 
 // minEmbedded is the shortest shared substring that counts as embedding (design 6.2).
 const minEmbedded = 8
 
-var repoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+var (
+	repoRe  = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+	slackRe = regexp.MustCompile(`^[#@][A-Za-z0-9._-]{1,80}$`)
+	ibanRe  = regexp.MustCompile(`^[A-Za-z]{2}[0-9]{2}[A-Za-z0-9]{10,30}$`)
+	hostRe  = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
+)
+
+// errUnparseable marks a recipient value the firewall cannot classify. It is a deny, never a skip.
+var errUnparseable = errors.New("recipient is not a single parseable address, channel, repository or account")
 
 type orgData struct{ domains, slack, repos []string }
 
@@ -34,34 +45,89 @@ func orgOf(data map[string]any) orgData {
 	return orgData{get("internal_domains"), get("internal_slack"), get("private_repos")}
 }
 
-// classify returns the email domain (if any) and whether the recipient is internal to the org.
-func (o orgData) classify(r string) (domain string, internal bool) {
-	r = strings.TrimSpace(r)
+// recipient is one parsed recipient: the normalized form used for lookups, its email domain (if
+// any) and whether the org owns it.
+type recipient struct {
+	norm     string
+	domain   string
+	internal bool
+}
+
+// parse classifies one recipient string. Anything that is not exactly one email address, Slack
+// channel or handle, repository or IBAN is errUnparseable (so a list smuggled into one string
+// such as "a@acme.test, x@evil.io" is rejected, not half-checked).
+func (o orgData) parse(raw string) (recipient, error) {
+	r := strings.TrimSpace(raw)
+	if r == "" || strings.ContainsFunc(r, func(c rune) bool { return c < 0x20 || c == 0x7f }) {
+		return recipient{}, errUnparseable
+	}
 	switch {
-	case strings.HasPrefix(r, "#"):
-		return "", slices.Contains(o.slack, strings.ToLower(r))
-	case strings.Contains(r, "@") && !strings.HasPrefix(r, "@"):
+	case slackRe.MatchString(r):
+		return recipient{norm: strings.ToLower(r), internal: slices.Contains(o.slack, strings.ToLower(r))}, nil
+	case strings.Contains(r, "@"):
 		a, err := mail.ParseAddress(r)
 		if err != nil {
-			return "", false
+			return recipient{}, errUnparseable
 		}
 		at := strings.LastIndex(a.Address, "@")
-		d := strings.TrimSuffix(strings.ToLower(a.Address[at+1:]), ".")
-		return d, slices.Contains(o.domains, d)
+		if at <= 0 {
+			return recipient{}, errUnparseable
+		}
+		d, err := normDomain(a.Address[at+1:])
+		if err != nil {
+			return recipient{}, err
+		}
+		return recipient{norm: strings.ToLower(a.Address[:at]) + "@" + d, domain: d, internal: slices.Contains(o.domains, d)}, nil
 	case repoRe.MatchString(r):
-		return "", slices.Contains(o.repos, strings.ToLower(r))
+		return recipient{norm: strings.ToLower(r), internal: slices.Contains(o.repos, strings.ToLower(r))}, nil
+	case ibanRe.MatchString(strings.ReplaceAll(r, " ", "")):
+		return recipient{norm: strings.ToUpper(strings.ReplaceAll(r, " ", ""))}, nil
 	}
-	return "", false
+	return recipient{}, errUnparseable
+}
+
+// normDomain lowercases, drops one trailing dot and converts non-ASCII labels to punycode, so
+// "ACME.TEST." is acme.test and a lookalike Unicode domain can never equal an ASCII one.
+func normDomain(d string) (string, error) {
+	d = strings.ToLower(strings.TrimSuffix(d, "."))
+	if d == "" {
+		return "", errUnparseable
+	}
+	ascii, err := idna.Punycode.ToASCII(d)
+	if err != nil || !hostRe.MatchString(ascii) {
+		return "", errUnparseable
+	}
+	return ascii, nil
+}
+
+// recipientLeaves flattens a recipient argument: a string, or arrays of them (nested arrays
+// flatten). Objects, numbers, booleans, null and empty lists are errUnparseable.
+func recipientLeaves(v any) ([]string, error) {
+	switch t := v.(type) {
+	case string:
+		return []string{t}, nil
+	case []any:
+		var out []string
+		for _, e := range t {
+			l, err := recipientLeaves(e)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, l...)
+		}
+		if len(out) == 0 {
+			return nil, errUnparseable
+		}
+		return out, nil
+	}
+	return nil, errUnparseable
 }
 
 // principalTokens returns the principal id behind a recipient (email / slack handle) and every
 // group it belongs to, plus the recipient string itself (so channels and repos can appear in readers).
 func (p *Pipeline) principalTokens(ctx context.Context, r string) ([]string, error) {
 	toks := []string{r}
-	addr := strings.ToLower(strings.TrimSpace(r))
-	if a, err := mail.ParseAddress(r); err == nil {
-		addr = strings.ToLower(a.Address)
-	}
+	addr := r // callers pass the normalized form
 	rows, err := p.DB.Pool.Query(ctx, `
 		WITH RECURSIVE me AS (
 			SELECT id FROM principals WHERE disabled_at IS NULL
@@ -86,15 +152,28 @@ func (p *Pipeline) principalTokens(ctx context.Context, r string) ([]string, err
 }
 
 // analyseRecipients builds input.recipients: external flag, email domains, and the recipients not
-// covered by the readers of every non-public data argument.
+// covered by the readers of every non-public data argument. A recipient that cannot be parsed
+// fails the whole call (errUnparseable, wrapped with the parameter name).
 func (p *Pipeline) analyseRecipients(ctx context.Context, c *Call, org orgData) (map[string]any, error) {
-	var recips []string
+	var recips []recipient
 	for _, s := range c.Sinks {
 		if s.Kind != "recipient" {
 			continue
 		}
-		if a, ok := c.Args[s.Param]; ok {
-			recips = append(recips, a.Strings...)
+		a, ok := c.Args[s.Param]
+		if !ok {
+			continue
+		}
+		leaves, err := recipientLeaves(a.JSON)
+		if err != nil {
+			return nil, fmt.Errorf("%w: parameter %s", err, s.Param)
+		}
+		for _, l := range leaves {
+			r, err := org.parse(l)
+			if err != nil {
+				return nil, fmt.Errorf("%w: parameter %s", err, s.Param)
+			}
+			recips = append(recips, r)
 		}
 	}
 	var dataReaders [][]string
@@ -112,23 +191,22 @@ func (p *Pipeline) analyseRecipients(ctx context.Context, c *Call, org orgData) 
 	domains := map[string]bool{}
 	uncovered := []string{}
 	for _, r := range recips {
-		d, internal := org.classify(r)
-		if d != "" {
-			domains[d] = true
+		if r.domain != "" {
+			domains[r.domain] = true
 		}
-		if !internal {
+		if !r.internal {
 			external = true
 		}
 		if len(dataReaders) == 0 {
 			continue
 		}
-		toks, err := p.principalTokens(ctx, r)
+		toks, err := p.principalTokens(ctx, r.norm)
 		if err != nil {
 			return nil, err
 		}
 		for _, readers := range dataReaders {
 			if !slices.ContainsFunc(toks, func(t string) bool { return slices.Contains(readers, t) }) {
-				uncovered = append(uncovered, r)
+				uncovered = append(uncovered, r.norm)
 				break
 			}
 		}
@@ -142,14 +220,20 @@ func (p *Pipeline) analyseRecipients(ctx context.Context, c *Call, org orgData) 
 }
 
 // embeddedValues returns the run's non-public values that share a substring of at least
-// minEmbedded bytes with any text (the URL, also percent-decoded). Aho-Corasick over every
+// minEmbedded bytes with any text (the URL, case-folded and percent-decoded up to three times;
+// base64 and other re-encodings are a documented residual risk). Aho-Corasick over every
 // minEmbedded-byte window of the texts, scanned across each stored value.
 func (p *Pipeline) embeddedValues(ctx context.Context, runID string, texts []string) ([]any, error) {
 	windows := map[string]bool{}
 	for _, t := range texts {
-		cands := []string{t}
-		if u, err := url.QueryUnescape(t); err == nil && u != t {
-			cands = append(cands, u)
+		// The text, then up to three rounds of percent-decoding (double encoding), all lowercased.
+		cands := []string{strings.ToLower(t)}
+		for cur, i := t, 0; i < 3; i++ {
+			u, err := url.QueryUnescape(cur)
+			if err != nil || u == cur {
+				break
+			}
+			cands, cur = append(cands, strings.ToLower(u)), u
 		}
 		for _, s := range cands {
 			for i := 0; i+minEmbedded <= len(s); i++ {
@@ -171,7 +255,7 @@ func (p *Pipeline) embeddedValues(ctx context.Context, runID string, texts []str
 		return nil, err
 	}
 	for _, v := range vals {
-		if len(m.find(string(v.Content))) > 0 {
+		if len(m.find(strings.ToLower(string(v.Content)))) > 0 {
 			out = append(out, map[string]any{"value_id": v.ID, "label": labelJSON(v.Label)})
 		}
 	}
