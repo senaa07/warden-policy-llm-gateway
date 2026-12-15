@@ -16,7 +16,11 @@ warden-tools = { workspace = true }
 
 [tool.pytest.ini_options]
 markers = ["integration: needs the compose stack"]
-filterwarnings = ["ignore::jwt.warnings.InsecureKeyLengthWarning"]
+filterwarnings = [
+    "ignore::jwt.warnings.InsecureKeyLengthWarning",
+    # M1 keeps the prebuilt ReAct agent on purpose (brief); migrating to langchain.agents is later.
+    "ignore:create_react_agent has been moved:langgraph.warnings.LangGraphDeprecatedSinceV10",
+]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 

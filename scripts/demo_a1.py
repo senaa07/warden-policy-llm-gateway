@@ -13,7 +13,7 @@ def read_env(path: Path) -> dict[str, str]:
     if not path.exists():
         return {}
     pairs = (ln.split("=", 1) for ln in path.read_text().splitlines() if "=" in ln)
-    return {k.strip(): v.strip() for k, v in pairs if not k.startswith("#")}
+    return {k.strip(): v.strip().strip("'\"") for k, v in pairs if not k.startswith("#")}
 
 
 _ENV = {**read_env(Path("env.example")), **read_env(Path(".env")), **os.environ}

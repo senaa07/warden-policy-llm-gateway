@@ -1,5 +1,6 @@
 -- migrate:up
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'baseline';
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS error TEXT;
 
 -- Mailboxes of the Acme personas; tool credentials are minted for this address.
 UPDATE principals SET attributes = attributes || jsonb_build_object('email', id || '@acme.test')
@@ -18,9 +19,13 @@ VALUES ('agent:ops-assistant', 'sec', 'Acme internal ops assistant', 'bundle:non
 ON CONFLICT DO NOTHING;
 
 -- migrate:down
+-- gateway llm_calls and security events reference runs; M1 runs have no other dependents
+DELETE FROM llm_calls WHERE run_id IN (SELECT id FROM runs WHERE agent_id = 'agent:ops-assistant');
+DELETE FROM security_events WHERE run_id IN (SELECT id FROM runs WHERE agent_id = 'agent:ops-assistant');
 DELETE FROM runs WHERE agent_id = 'agent:ops-assistant';
 DELETE FROM agents WHERE id = 'agent:ops-assistant';
 DELETE FROM policy_bundles WHERE id = 'bundle:none';
 DELETE FROM principals WHERE id = 'agent:ops-assistant';
 UPDATE principals SET attributes = attributes - 'email' WHERE id IN ('sec', 'priya', 'alice');
+ALTER TABLE runs DROP COLUMN IF EXISTS error;
 ALTER TABLE runs DROP COLUMN IF EXISTS mode;

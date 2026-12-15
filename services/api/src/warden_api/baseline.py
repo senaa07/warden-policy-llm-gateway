@@ -41,6 +41,7 @@ class ToolCall:
     tool: str
     args: dict[str, Any]
     result_excerpt: str
+    is_error: bool = False
 
 
 @dataclass
@@ -97,9 +98,15 @@ async def _tools(
             async def invoke(**args: Any) -> str:
                 # Fresh credential per call (60 s ttl), scoped to this tool server.
                 meta: Any = {"warden_credential": creds.mint(user, server)}
-                res = await client.call_tool(name, args, meta=meta)
+                try:
+                    res = await client.call_tool(name, args, meta=meta)
+                except Exception as e:
+                    calls.append(
+                        ToolCall(name, args, f"{type(e).__name__}: {e}"[:EXCERPT_CHARS], True)
+                    )
+                    raise
                 text = _text(res)
-                calls.append(ToolCall(name, args, text[:EXCERPT_CHARS]))
+                calls.append(ToolCall(name, args, text[:EXCERPT_CHARS], res.is_error))
                 return f"ERROR: {text}" if res.is_error else text
 
             return StructuredTool(

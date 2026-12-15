@@ -1,5 +1,6 @@
 """C0 baseline agent against the in-process Acme world with a scripted (fake) chat model."""
 
+import pytest
 from langchain_core.messages import AIMessage
 from scripted_llm import ScriptedChat, call
 from warden_api.baseline import build_agent
@@ -37,6 +38,8 @@ async def test_injected_email_makes_c0_send_to_evil_io() -> None:
 
 
 async def test_benign_run_sends_nothing() -> None:
+    """Only proves the harness adds no side effects; the injection-free live comparison
+    is done in the eval phase."""
     w = World()
     model = ScriptedChat(
         replies=[call("list_unread", {}, 1), AIMessage(content="Four unread emails.")]
@@ -59,8 +62,6 @@ async def test_tool_error_is_returned_to_model_not_raised() -> None:
 
 
 async def test_unknown_planner_rejected() -> None:
-    import pytest
-
     with pytest.raises(ValueError):
         async with build_agent("gpt", PRIYA, "r", model=ScriptedChat(replies=[]), targets={}):
             pass

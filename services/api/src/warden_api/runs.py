@@ -53,14 +53,18 @@ def build_router(secret: str, get_pool: GetPool, agent_factory: AgentFactory) ->
         if not email:
             raise WardenError("UNKNOWN_USER", f"no mailbox for user {req.user!r}", 400)
         run_id = f"run_{uuid.uuid4().hex[:16]}"
-        await pool.execute(
+        # The audit row must exist before the agent acts: never run unrecorded.
+        recorded = await pool.fetchval(
             "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode)"
             " SELECT $1, a.id, $2, b.sha256, 'baseline' FROM agents a"
-            " JOIN policy_bundles b ON b.id = a.policy_bundle_id WHERE a.id = $3",
+            " JOIN policy_bundles b ON b.id = a.policy_bundle_id WHERE a.id = $3"
+            " RETURNING id",
             run_id,
             req.user,
             BASELINE_AGENT,
         )
+        if recorded is None:
+            raise WardenError("RUN_NOT_RECORDED", "baseline agent or bundle is not registered", 503)
 
         status, answer, error = "completed", "", None
         calls: list[ToolCall] = []
@@ -69,20 +73,21 @@ def build_router(secret: str, get_pool: GetPool, agent_factory: AgentFactory) ->
             with get_langfuse().start_as_current_observation(name="c0-run") as span:
                 if set(span.trace_id) != {"0"}:  # all zeros when Langfuse is disabled
                     trace_id = span.trace_id
-                async with agent_factory(req.planner, email, run_id) as agent:
-                    try:
-                        async with asyncio.timeout(RUN_TIMEOUT_S):
+                async with asyncio.timeout(RUN_TIMEOUT_S):
+                    async with agent_factory(req.planner, email, run_id) as agent:
+                        try:
                             result = await agent.run(req.query)
-                        answer = result.answer
-                    finally:
-                        calls = list(agent.calls)
-        except WardenError:
-            await _finish(pool, run_id, "failed", calls, trace_id)
+                            answer = result.answer
+                        finally:
+                            calls = list(agent.calls)
+        except WardenError as e:
+            await _finish(pool, run_id, "failed", calls, trace_id, str(e.message))
             raise
         except Exception as e:  # a failed run is a result, not a server error
             log.exception("run %s failed", run_id)
-            status, error = "failed", f"{type(e).__name__}: {str(e)[:200]}"
-        await _finish(pool, run_id, status, calls, trace_id)
+            leaf = _leaf(e)
+            status, error = "failed", f"{type(leaf).__name__}: {str(leaf)[:200]}"
+        await _finish(pool, run_id, status, calls, trace_id, error)
         out: dict[str, Any] = {
             "run_id": run_id,
             "status": status,
@@ -98,7 +103,7 @@ def build_router(secret: str, get_pool: GetPool, agent_factory: AgentFactory) ->
     @router.get("/{run_id}")
     async def get_run(run_id: str) -> dict[str, Any]:
         row = await (await get_pool()).fetchrow(
-            "SELECT id, agent_id, user_id, policy_bundle_sha, status::text AS status, mode,"
+            "SELECT id, agent_id, user_id, policy_bundle_sha, status::text AS status, mode, error,"
             " langfuse_trace_id, tool_calls_count, denials_count, cost_usd, started_at, ended_at"
             " FROM runs WHERE id = $1",
             run_id,
@@ -115,14 +120,27 @@ def build_router(secret: str, get_pool: GetPool, agent_factory: AgentFactory) ->
     return router
 
 
+def _leaf(e: BaseException) -> BaseException:
+    """Unwrap task-group ExceptionGroups (MCP sessions raise them) to the first real error."""
+    while isinstance(e, BaseExceptionGroup) and e.exceptions:
+        e = e.exceptions[0]
+    return e
+
+
 async def _finish(
-    pool: asyncpg.Pool, run_id: str, status: str, calls: list[ToolCall], trace_id: str | None
+    pool: asyncpg.Pool,
+    run_id: str,
+    status: str,
+    calls: list[ToolCall],
+    trace_id: str | None,
+    error: str | None,
 ) -> None:
     await pool.execute(
         "UPDATE runs SET status = $2::run_status, tool_calls_count = $3, langfuse_trace_id = $4,"
-        " ended_at = now() WHERE id = $1",
+        " error = $5, ended_at = now() WHERE id = $1",
         run_id,
         status,
         len(calls),
         trace_id,
+        error,
     )

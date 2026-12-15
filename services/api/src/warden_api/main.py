@@ -1,5 +1,6 @@
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 
 import asyncpg
 import redis.asyncio as aioredis
@@ -54,7 +55,13 @@ def create_app(
             pools.append(await asyncpg.create_pool(settings.database_url, min_size=1, max_size=4))
         return pools[0]
 
-    app = FastAPI(title="warden-api")
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        if pools and pools[0] is not pool:  # only close a pool we created
+            await pools[0].close()
+
+    app = FastAPI(title="warden-api", lifespan=lifespan)
     install_error_handlers(app)
     app.include_router(
         build_router(
