@@ -56,7 +56,7 @@ flowchart LR
 | Service-to-service auth (HS256 tokens, Go ⇄ Python interoperable), standard error bodies | ✅ M0 |
 | Full Postgres schema (labels, lineage, append-only decision log, registry, RAG, evals) | ✅ M0 |
 | Self-hosted Langfuse tracing across Go and Python, prompt content redacted | ✅ M0 |
-| Open-model serving: approved-model registry, digest pinning, warm-up, queues, metrics, model benchmark | ⏳ M0.5 |
+| Open-model serving: approved-model registry, role-based routing, digest pinning, warm-up, queues, metrics, model benchmark (no extractor approved yet, see below) | ✅ M0.5 |
 | Mock Acme tools as MCP servers, undefended baseline agent, AgentDojo adapter | ⏳ M1 |
 | Firewall core: tool pinning (rug-pull defense), capability tokens, OPA decision pipeline, audit chain | ⏳ M2 |
 | Plan-then-execute planner, quarantined extractor, labeled values | ⏳ M3 |
@@ -147,13 +147,33 @@ db/migrations/       SQL schema (dbmate)
 scripts/             Colima setup, gateway bootstrap, smoke test, release
 ```
 
+## Model benchmark
+
+Run with `uv run warden-models benchmark <tag>` on Apple M4 Pro, 48 GB (Ollama on the host). The extraction and RAG datasets are synthetic, and the extractor prompt was written alongside them, so these numbers may be optimistic. Raw rows: `eval/models/results/2026-12-15.json`.
+
+| Model | Role | Exact match | email | enum | amount | date | Schema-valid | p95 latency | Result |
+|---|---|---|---|---|---|---|---|---|---|
+| llama3.1:latest | extractor | 0.885 | 1.00 | 0.96 | 0.78 | 0.80 | 1.000 | 833 ms | FAIL (bar 0.90) |
+| llama3.2:latest | extractor | 0.760 | 1.00 | 0.74 | 0.62 | 0.68 | 1.000 | 439 ms | FAIL (bar 0.90) |
+
+| Model | Role | TTFT p95 | Tokens/s | 4-way p95 latency | Memory | Result |
+|---|---|---|---|---|---|---|
+| llama3.1:latest | planner_local | 154 ms | 47.6 | 10.3 s | 5.2 GB | PASS, approved |
+| llama3.2:latest | planner_local | 103 ms | 99.5 | 5.1 s | 2.6 GB | PASS, not approved (smaller) |
+
+| Model | Role | recall@5 | p95 latency | Memory | Result |
+|---|---|---|---|---|---|
+| nomic-embed-text | embedder | 1.00 | 21 ms | 551 MB | PASS, approved |
+
+No extractor is approved at M0.5: the `extractor` route fails closed (`no approved model for role extractor`). This is revisited before M3. The agent-planning suite is deferred to M3.
+
 ## Documentation
 
 Design documents live on the [`dev` branch](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs):
 
 - [Product spec](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/spec.md) — threat model, data model, policies, evaluation plan
 - [Build design](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/specs/2026-12-14-warden-design.md)
-- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0022)
+- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0023)
 - [Roadmap](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/plans/2026-12-14-warden-roadmap.md)
 
 ## Roadmap
@@ -161,7 +181,7 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 | Milestone | Scope | Status |
 |---|---|---|
 | M0 | Foundations: stack, gateway, schema, tracing, CI | ✅ `v0.0.0` |
-| M0.5 | Open-model serving + model benchmark | next |
+| M0.5 | Open-model serving + model benchmark | ✅ (extractor pending, before M3) |
 | M1 | Mock tools, baseline agent, AgentDojo adapter | |
 | M2 | Firewall core | |
 | M3 | Plan-then-execute + quarantined extractor | |
