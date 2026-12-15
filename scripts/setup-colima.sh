@@ -13,7 +13,7 @@ command -v colima >/dev/null || brew install colima
 command -v docker >/dev/null || { echo "docker CLI not found (install Docker Desktop)" >&2; exit 1; }
 
 # colima start switches the active docker context; remember and restore it.
-prev_ctx="$(docker context show 2>/dev/null || true)"
+prev_ctx="$(env -u DOCKER_CONTEXT docker context show 2>/dev/null || true)"
 
 if colima status >/dev/null 2>&1; then
   echo "colima already running"
@@ -21,7 +21,7 @@ else
   colima start --vm-type vz --cpu "$CPU" --memory "$MEMORY" --disk "$DISK" --mount-type virtiofs
 fi
 
-if [ -n "$prev_ctx" ] && [ "$prev_ctx" != "$(docker context show)" ]; then
+if [ -n "$prev_ctx" ] && [ "$prev_ctx" != "$(env -u DOCKER_CONTEXT docker context show)" ]; then
   docker context use "$prev_ctx" >/dev/null
 fi
 
@@ -42,7 +42,7 @@ fi
 
 # runsc install edits /etc/docker/daemon.json (idempotent); restart so dockerd picks it up.
 # Only touch the daemon when runsc is not yet registered (avoids systemd start-limit on re-runs).
-if ! docker --context colima info --format '{{json .Runtimes}}' 2>/dev/null | grep -q runsc; then
+if ! docker --context colima info --format '{{json .Runtimes}}' 2>/dev/null | grep runsc >/dev/null; then
   colima ssh -- sudo runsc install
   colima ssh -- sudo systemctl reset-failed docker docker.socket || true
   colima ssh -- sudo systemctl restart docker
@@ -52,6 +52,6 @@ for _ in $(seq 1 30); do
   docker --context colima info >/dev/null 2>&1 && break
   sleep 1
 done
-docker --context colima info --format '{{json .Runtimes}}' | grep -q runsc \
+docker --context colima info --format '{{json .Runtimes}}' | grep runsc >/dev/null \
   || { echo "runsc not registered in colima docker daemon" >&2; exit 1; }
 echo "colima + runsc ready (docker context: colima; current default left as: ${prev_ctx:-unchanged})"

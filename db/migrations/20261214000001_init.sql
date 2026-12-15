@@ -455,4 +455,4 @@ DROP TABLE IF EXISTS "values", plans, capability_tokens, runs, tool_definition_o
 DROP FUNCTION IF EXISTS forbid_mutation();
 DROP TYPE IF EXISTS model_status, bundle_status, approval_status, run_status, decision_effect,
     risk_tier, tool_status, conf_level, integrity_level, principal_kind;
--- extensions left installed: shared with init scripts and other databases objects
+-- extensions are left installed: they are shared with the init scripts and other databases

@@ -100,7 +100,10 @@ async def test_llm_calls_cost_must_be_zero(
 async def test_policy_decisions_plain_truncate_rejected(tx: asyncpg.Connection) -> None:
     # Plain TRUNCATE is stopped earlier by the approvals FK; CASCADE (above) hits the trigger.
     await _fixtures(tx)
-    with pytest.raises(asyncpg.PostgresError):
+    with pytest.raises(
+        asyncpg.PostgresError,
+        match="cannot truncate a table referenced in a foreign key constraint",
+    ):
         await tx.execute("TRUNCATE policy_decisions")
 
 

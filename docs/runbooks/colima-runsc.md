@@ -9,7 +9,7 @@ The whole Docker stack runs in a Colima VM whose daemon has the `runsc` runtime;
 
 ## Commands
 ```
-./scripts/setup-colima.sh   # installs colima if missing, starts VM, installs gVisor, restarts docker (idempotent)
+./scripts/setup-colima.sh   # installs colima if missing, starts VM, installs gVisor; restarts docker only if runsc is not yet registered (idempotent)
 make check-runtime          # prints "runsc: ok" and "ollama-from-vm: ok"
 ```
 Overrides: `COLIMA_CPU` (8), `COLIMA_MEMORY` (24, GiB), `COLIMA_DISK` (60, GiB). They apply only when the VM is first created.
@@ -27,5 +27,6 @@ docker context use desktop-linux
 
 ## Troubleshooting
 - `runsc` not listed in `docker --context colima info --format '{{json .Runtimes}}'`: `colima ssh -- sudo runsc install && colima ssh -- sudo systemctl restart docker`.
+- `systemctl restart docker` fails with a start-limit error: `colima ssh -- sudo systemctl reset-failed docker docker.socket`, then restart again.
 - `dmesg: klogctl: Operation not permitted`: gVisor needs `--cap-add=SYSLOG` to read its boot log (check script already passes it).
 - `ollama-from-vm` fails: ensure Ollama is running on the host, then retest from a container with `docker --context colima run --rm alpine:3.20 wget -qO- http://host.lima.internal:11434/api/version`.
