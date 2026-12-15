@@ -53,7 +53,17 @@ check "make check-runtime" make -s check-runtime
 echo "== 2. readiness"
 check "api        /readyz"              ready "http://127.0.0.1:$API_PORT/readyz"
 check "firewall   /readyz"              ready "http://127.0.0.1:$FW_PORT/readyz"
-check "model-srv  /readyz"              ready "http://127.0.0.1:$MS_PORT/readyz"
+ms_ready() {
+  local body code
+  body="$(mktemp)"
+  code="$(curl -s -o "$body" -w '%{http_code}' --max-time 10 "http://127.0.0.1:$MS_PORT/readyz")"
+  if [ "$code" = 200 ]; then rm -f "$body"; return 0; fi
+  if grep -q "no approved model" "$body"; then
+    echo "hint: no approved model yet; see README section 'Approve the local models'"
+  fi
+  rm -f "$body"; return 1
+}
+check "model-srv  /readyz"              ms_ready
 check "gateway    /health/readiness"    ready "http://127.0.0.1:$GW_PORT/health/readiness"
 check "langfuse   /api/public/health"   ready "http://127.0.0.1:$LF_PORT/api/public/health"
 
