@@ -67,6 +67,7 @@ jobs:
           --health-timeout 3s --health-retries 10
     env:
       WARDEN_DATABASE_URL: postgres://warden:ci-only@localhost:5432/warden?sslmode=disable
+      WARDEN_ADMIN_DATABASE_URL: postgres://warden:ci-only@localhost:5432/warden?sslmode=disable # warden-models CLI (host-side admin URL)
       REDIS_URL: redis://localhost:6379/0
     steps:
       - uses: actions/checkout@v4
