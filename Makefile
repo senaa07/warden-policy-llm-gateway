@@ -1,8 +1,9 @@
 export DOCKER_CONTEXT := colima
 
+COMPOSE := docker compose --env-file $(if $(wildcard .env),.env,env.example)
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: test lint fmt env check-runtime
+.PHONY: test lint fmt env check-runtime up-infra up down logs ps
 
 test:
 	uv run pytest -m "not integration"
@@ -24,3 +25,18 @@ env:
 
 check-runtime:
 	./scripts/check-runtime.sh
+
+up-infra:
+	$(COMPOSE) up -d --wait postgres redis objectstore objectstore-init
+
+up:
+	$(COMPOSE) up -d --wait
+
+down:
+	$(COMPOSE) down
+
+logs:
+	$(COMPOSE) logs -f --tail=100
+
+ps:
+	$(COMPOSE) ps -a
