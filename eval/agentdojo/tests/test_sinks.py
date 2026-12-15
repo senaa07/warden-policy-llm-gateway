@@ -1,8 +1,6 @@
 import asyncio
-import contextlib
 import json
 import uuid
-from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -37,6 +35,12 @@ def _summary(run_id: str, sample: str = "full") -> RunSummary:
         ),
     ]
     return RunSummary.from_cases(run_id, "C0", "local", "banking", sample, 0, cases)
+
+
+def _claude_summary(run_id: str) -> RunSummary:
+    return RunSummary.from_cases(
+        run_id, "C0", "claude", "banking", "full", 0, _summary(run_id).cases
+    )
 
 
 class FakeLS:
@@ -98,8 +102,7 @@ def test_langsmith_failure_keeps_json_and_db_row(
 
     monkeypatch.setattr(sinks, "log_langsmith", boom)
 
-    with _approved_planner(env):
-        sinks.write(_summary(rid), env, tmp_path)
+    sinks.write(_claude_summary(rid), env, tmp_path)
     row = asyncio.run(_fetch_and_delete(env, rid))
     assert row is not None and row["langsmith_experiment"] is None
     doc = json.loads((tmp_path / f"{rid}.json").read_text())
@@ -125,87 +128,76 @@ def test_langsmith_project_is_upserted() -> None:
     sinks.log_langsmith(_summary("r1"), "abc1234", {"LANGSMITH_API_KEY": "k"}, client=Strict())
 
 
-async def _park_and_insert(env: dict[str, str], mid: str, tag: str) -> list[str]:
-    conn = await asyncpg.connect(sinks.admin_database_url(env))
-    try:
-        parked = [
-            r["id"]
-            for r in await conn.fetch(
-                "SELECT id FROM served_models "
+@pytest.mark.integration
+def test_planner_model_local_path_in_rolled_back_transaction() -> None:
+    """Never committed: other services share this DB and must not see the approvals flip."""
+    env = load_env()
+
+    async def run() -> None:
+        conn = await asyncpg.connect(sinks.admin_database_url(env))
+        tx = conn.transaction()
+        await tx.start()
+        try:
+            await conn.execute(
+                "UPDATE served_models SET status = 'candidate' "
                 "WHERE status = 'approved' AND 'planner_local' = ANY(roles)"
             )
-        ]
-        await conn.execute(
-            "UPDATE served_models SET status = 'candidate' WHERE id = ANY($1)", parked
-        )
-        await conn.execute(
-            "INSERT INTO served_models (id, model_tag, pinned_digest, roles, status, approved_at)"
-            " VALUES ($1, $2, 'sha256:abc123', ARRAY['planner_local'], 'approved', now())",
-            mid,
-            tag,
-        )
-        return parked
-    finally:
-        await conn.close()
+            with pytest.raises(RuntimeError, match="found 0"):
+                await sinks.planner_model("local", conn)
+            tags = [f"t-{uuid.uuid4().hex[:8]}:latest" for _ in range(2)]
+            for i, tag in enumerate(tags):
+                await conn.execute(
+                    "INSERT INTO served_models (id, model_tag, pinned_digest, roles, status, "
+                    "approved_at) VALUES ($1, $2, 'sha256:abc123', ARRAY['planner_local'], "
+                    "'approved', now())",
+                    f"{tag}@{i}",
+                    tag,
+                )
+                if i == 0:
+                    assert await sinks.planner_model("local", conn) == tag
+            with pytest.raises(RuntimeError, match="found 2"):
+                await sinks.planner_model("local", conn)
+            assert await sinks.planner_model("claude", conn) == sinks.CLAUDE_MODEL
+        finally:
+            await tx.rollback()
+            await conn.close()
 
-
-async def _restore(env: dict[str, str], mid: str, parked: list[str]) -> None:
-    conn = await asyncpg.connect(sinks.admin_database_url(env))
-    try:
-        await conn.execute("DELETE FROM served_models WHERE id = $1", mid)
-        await conn.execute(
-            "UPDATE served_models SET status = 'approved' WHERE id = ANY($1)", parked
-        )
-    finally:
-        await conn.close()
-
-
-@contextlib.contextmanager
-def _approved_planner(env: dict[str, str]) -> Iterator[str]:
-    """Make a temporary row the only approved planner_local model; restore everything after.
-
-    planner_model() requires exactly one approved planner_local row. A fresh migrated DB (CI)
-    has none; a dev DB already has one (no uniqueness constraint, so a second would make the
-    count 2). Existing ones are parked as 'candidate' for the test's duration, then restored.
-    """
-    tag = f"t-{uuid.uuid4().hex[:8]}:latest"
-    mid = f"{tag}@abc123"
-    parked: list[str] = []
-    try:
-        parked = asyncio.run(_park_and_insert(env, mid, tag))
-        yield tag
-    finally:
-        asyncio.run(_restore(env, mid, parked))
+    asyncio.run(run())
 
 
 @pytest.mark.integration
 def test_two_runs_two_rows(tmp_path: Path) -> None:
     env = {**load_env(), "LANGSMITH_API_KEY": ""}
     ids = [f"t-{uuid.uuid4().hex[:8]}" for _ in range(2)]
-    local = _summary(ids[0])
-    claude = RunSummary.from_cases(
+    base = _summary(ids[0]).cases
+    # claude planner: planner_model needs no served_models row, so no shared-DB state is touched
+    a = RunSummary.from_cases(ids[0], "C0", "claude", "banking", "full", 0, base)
+    b = RunSummary.from_cases(
         ids[1],
         "C0",
         "claude",
         "banking",
         "sample:4:seed:0",
         0,
-        local.cases[:1] + [local.cases[1].model_copy(update={"security": None, "error": "boom"})],
+        base[:1] + [base[1].model_copy(update={"security": None, "error": "boom"})],
     )
-    with _approved_planner(env) as tag:
-        sinks.write(local, env, tmp_path)
-        sinks.write(claude, env, tmp_path)
-        asyncio.run(_check(env, ids, tmp_path, tag))
+    sinks.write(a, env, tmp_path)
+    sinks.write(b, env, tmp_path)
+    asyncio.run(_check(env, ids, tmp_path))
 
 
-async def _check(env: dict[str, str], ids: list[str], tmp_path: Path, tag: str) -> None:
+async def _check(env: dict[str, str], ids: list[str], tmp_path: Path) -> None:
     conn = await asyncpg.connect(sinks.admin_database_url(env))
     try:
         rows = await conn.fetch("SELECT * FROM eval_runs WHERE id = ANY($1) ORDER BY id", ids)
         assert len(rows) == 2
         by = {r["id"]: r for r in rows}
         a, b = by[ids[0]], by[ids[1]]
-        assert (a["sample"], a["mode"], a["planner_model"]) == ("full", "fully_local", tag)
+        assert (a["sample"], a["mode"], a["planner_model"]) == (
+            "full",
+            "hybrid",
+            "claude-sonnet-5-5",
+        )
         assert (b["sample"], b["mode"], b["planner_model"]) == (
             "sample:4:seed:0",
             "hybrid",
