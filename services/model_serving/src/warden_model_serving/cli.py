@@ -1,0 +1,374 @@
+"""`warden-models`: host-side admin CLI for the approved-model registry."""
+
+import argparse
+import asyncio
+import json
+import os
+import shutil
+import sys
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any, Protocol, TypeVar
+
+import asyncpg
+import httpx
+
+from warden_model_serving.tags import normalize_tag, registry_id
+
+GIB = 1024**3
+MIN_FREE_BYTES = 2 * GIB
+ROLES = ("planner_local", "extractor", "embedder", "judge")
+EMBEDDING_DIM = 768
+T = TypeVar("T")
+
+
+def read_env(path: Path) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    pairs = (ln.split("=", 1) for ln in path.read_text().splitlines() if "=" in ln)
+    return {k.strip(): v.strip() for k, v in pairs if not k.startswith("#")}
+
+
+def _repo_root() -> Path:
+    for p in (Path.cwd(), *Path.cwd().parents, *Path(__file__).resolve().parents):
+        if (p / "env.example").exists():
+            return p
+    return Path.cwd()
+
+
+def load_env() -> dict[str, str]:
+    root = _repo_root()
+    # Same layering as scripts/bootstrap_gateway.py: env.example, then .env, then process env.
+    return {**read_env(root / "env.example"), **read_env(root / ".env"), **os.environ}
+
+
+def admin_database_url(env: dict[str, str]) -> str:
+    if env.get("WARDEN_ADMIN_DATABASE_URL"):
+        return env["WARDEN_ADMIN_DATABASE_URL"]
+    pw = env.get("POSTGRES_PASSWORD", "warden-dev-only")
+    return f"postgres://warden:{pw}@127.0.0.1:5432/warden?sslmode=disable"
+
+
+class Refusal(Exception):
+    """Usage error or policy refusal: exit 2."""
+
+
+class Db(Protocol):
+    def upsert_candidate(self, row: dict[str, Any]) -> None: ...
+    def rows_for_tag(self, tag: str) -> list[dict[str, Any]]: ...
+    def latest_benchmark_pass(self, model_id: str, role: str) -> bool | None: ...
+    def approve(self, model_id: str, tag: str, by: str, roles: list[str]) -> None: ...
+    def quarantine(self, tag: str, reason: str) -> list[str]: ...
+    def list_rows(self) -> list[dict[str, Any]]: ...
+
+
+class PgDb:
+    """One short-lived connection per call; the CLI is not latency sensitive."""
+
+    def __init__(self, url: str) -> None:
+        self._url = url
+
+    def _run(self, fn: Callable[[asyncpg.Connection], Awaitable[T]]) -> T:
+        async def go() -> T:
+            conn = await asyncpg.connect(self._url, timeout=5)
+            try:
+                return await fn(conn)
+            finally:
+                await conn.close()
+
+        return asyncio.run(go())
+
+    def upsert_candidate(self, row: dict[str, Any]) -> None:
+        async def fn(c: asyncpg.Connection) -> None:
+            await c.execute(
+                "INSERT INTO served_models (id, model_tag, pinned_digest, roles, context_tokens,"
+                " quantization, embedding_dim, max_concurrency, keep_alive, status)"
+                " VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'candidate')"
+                " ON CONFLICT (model_tag, pinned_digest) DO UPDATE SET"
+                " roles = EXCLUDED.roles, max_concurrency = EXCLUDED.max_concurrency,"
+                " keep_alive = EXCLUDED.keep_alive",
+                row["id"], row["model_tag"], row["pinned_digest"], row["roles"],
+                row["context_tokens"], row["quantization"], row["embedding_dim"],
+                row["max_concurrency"], row["keep_alive"],
+            )  # fmt: skip
+
+        self._run(fn)
+
+    def rows_for_tag(self, tag: str) -> list[dict[str, Any]]:
+        async def fn(c: asyncpg.Connection) -> list[dict[str, Any]]:
+            rs = await c.fetch(
+                "SELECT id, model_tag, pinned_digest, roles, embedding_dim, status::text AS status"
+                " FROM served_models WHERE model_tag = $1",
+                tag,
+            )
+            return [dict(r) for r in rs]
+
+        return self._run(fn)
+
+    def latest_benchmark_pass(self, model_id: str, role: str) -> bool | None:
+        async def fn(c: asyncpg.Connection) -> bool | None:
+            v = await c.fetchval(
+                "SELECT passed_thresholds FROM model_benchmarks"
+                " WHERE served_model_id = $1 AND role = $2 ORDER BY id DESC LIMIT 1",
+                model_id,
+                role,
+            )
+            return None if v is None else bool(v)
+
+        return self._run(fn)
+
+    def approve(self, model_id: str, tag: str, by: str, roles: list[str]) -> None:
+        async def fn(c: asyncpg.Connection) -> None:
+            async with c.transaction():
+                await c.execute(
+                    "UPDATE served_models SET status = 'retired'"
+                    " WHERE model_tag = $1 AND status = 'approved' AND id <> $2",
+                    tag, model_id,
+                )  # fmt: skip
+                await c.execute(
+                    "UPDATE served_models SET status = 'approved', approved_by = $2,"
+                    " approved_at = now(), roles = $3 WHERE id = $1",
+                    model_id, by, roles,
+                )  # fmt: skip
+
+        self._run(fn)
+
+    def quarantine(self, tag: str, reason: str) -> list[str]:
+        async def fn(c: asyncpg.Connection) -> list[str]:
+            async with c.transaction():
+                ids = [
+                    r["id"]
+                    for r in await c.fetch(
+                        "UPDATE served_models SET status = 'quarantined'"
+                        " WHERE model_tag = $1 AND status = 'approved' RETURNING id, pinned_digest",
+                        tag,
+                    )
+                ]
+                for mid in ids:
+                    details = {"model_id": mid, "model_tag": tag, "reason": reason, "by": "cli"}
+                    await c.execute(
+                        "INSERT INTO security_events (kind, severity, details)"
+                        " VALUES ('model_drift', 'medium', $1::jsonb)",
+                        json.dumps(details),
+                    )
+                return ids
+
+        return self._run(fn)
+
+    def list_rows(self) -> list[dict[str, Any]]:
+        async def fn(c: asyncpg.Connection) -> list[dict[str, Any]]:
+            rs = await c.fetch(
+                "SELECT s.id, s.status::text AS status, s.roles, s.context_tokens,"
+                " s.quantization, s.embedding_dim, s.created_at FROM served_models s"
+                " ORDER BY s.created_at"
+            )
+            out = []
+            for r in rs:
+                d = dict(r)
+                d["bench"] = {
+                    role: await c.fetchval(
+                        "SELECT passed_thresholds FROM model_benchmarks"
+                        " WHERE served_model_id = $1 AND role = $2 ORDER BY id DESC LIMIT 1",
+                        d["id"],
+                        role,
+                    )
+                    for role in d["roles"]
+                }
+                out.append(d)
+            return out
+
+        return self._run(fn)
+
+
+# ---- Ollama -------------------------------------------------------------------------------
+
+
+def _free_bytes() -> int:
+    d = Path(os.environ.get("OLLAMA_MODELS_DIR", "~/.ollama/models")).expanduser()
+    while not d.exists() and d != d.parent:
+        d = d.parent
+    return shutil.disk_usage(d).free
+
+
+def _refuse_disk(need_bytes: int, free: int) -> Refusal:
+    return Refusal(
+        f"refused: not enough disk (need {need_bytes / GIB:.1f} GiB, free {free / GIB:.1f} GiB)"
+    )
+
+
+def cmd_pull(args: argparse.Namespace, ollama: str) -> int:
+    tag = normalize_tag(args.tag)
+    free = _free_bytes()
+    if free < MIN_FREE_BYTES:
+        raise _refuse_disk(MIN_FREE_BYTES, free)
+    with httpx.stream(
+        "POST", f"{ollama}/api/pull", json={"model": tag, "stream": True},
+        timeout=httpx.Timeout(None, connect=5),
+    ) as r:  # fmt: skip
+        if r.status_code >= 400:
+            r.read()
+            raise RuntimeError(f"ollama pull failed: {r.status_code} {r.text[:200]}")
+        for line in r.iter_lines():
+            if not line.strip():
+                continue
+            msg = json.loads(line)
+            if msg.get("error"):
+                raise RuntimeError(f"ollama pull failed: {msg['error']}")
+            total = msg.get("total")
+            if total:
+                remaining = int(total) - int(msg.get("completed", 0))
+                free = _free_bytes()
+                if free - remaining < MIN_FREE_BYTES:
+                    raise _refuse_disk(remaining + MIN_FREE_BYTES, free)  # leaving `with` closes
+            print(msg.get("status", ""), flush=True)
+    print(f"pulled {tag}")
+    return 0
+
+
+def _installed_digest(ollama: str, tag: str) -> str | None:
+    r = httpx.get(f"{ollama}/api/tags", timeout=5)
+    r.raise_for_status()
+    for m in r.json().get("models", []):
+        if normalize_tag(m.get("name") or m.get("model", "")) == tag:
+            return str(m["digest"]).removeprefix("sha256:")
+    return None
+
+
+def cmd_register(args: argparse.Namespace, ollama: str, db: Db) -> int:
+    tag = normalize_tag(args.tag)
+    roles = [x.strip() for x in args.roles.split(",") if x.strip()]
+    bad = [x for x in roles if x not in ROLES]
+    if not roles or bad:
+        raise Refusal(f"invalid roles {bad or args.roles!r}; allowed: {', '.join(ROLES)}")
+    digest = _installed_digest(ollama, tag)
+    if digest is None:
+        raise Refusal(f"not pulled: {tag} (run `warden-models pull {tag}` first)")
+    show = httpx.post(f"{ollama}/api/show", json={"model": tag}, timeout=10)
+    show.raise_for_status()
+    body = show.json()
+    info = body.get("model_info") or {}
+    arch = info.get("general.architecture", "")
+    ctx = info.get(f"{arch}.context_length")
+    dim = info.get(f"{arch}.embedding_length") if "embedder" in roles else None
+    mid = registry_id(tag, digest)
+    db.upsert_candidate(
+        {
+            "id": mid,
+            "model_tag": tag,
+            "pinned_digest": digest,
+            "roles": roles,
+            "context_tokens": ctx,
+            "quantization": (body.get("details") or {}).get("quantization_level"),
+            "embedding_dim": dim,
+            "max_concurrency": args.max_concurrency,
+            "keep_alive": args.keep_alive,
+        }
+    )
+    print(mid)
+    return 0
+
+
+def cmd_approve(args: argparse.Namespace, ollama: str, db: Db) -> int:
+    tag = normalize_tag(args.tag)
+    digest = _installed_digest(ollama, tag)
+    if digest is None:
+        raise Refusal(f"not pulled: {tag}")
+    mid = registry_id(tag, digest)
+    row = next((r for r in db.rows_for_tag(tag) if r["id"] == mid), None)
+    if row is None:
+        raise Refusal(f"{mid} is not registered (run `warden-models register {tag}`)")
+    roles = [x.strip() for x in args.roles.split(",")] if args.roles else list(row["roles"])
+    extra = [x for x in roles if x not in row["roles"]]
+    if extra:
+        raise Refusal(f"roles {extra} were not registered for {mid}")
+    for role in roles:
+        if db.latest_benchmark_pass(mid, role) is not True:
+            raise Refusal(f"refused: no passing benchmark for role {role} on {mid}")
+        if role == "embedder" and row["embedding_dim"] != EMBEDDING_DIM:
+            raise Refusal(
+                f"refused: embedder {mid} has embedding_dim {row['embedding_dim']},"
+                f" need {EMBEDDING_DIM}"
+            )
+    db.approve(mid, tag, args.by, roles)
+    print(f"approved {mid} for {','.join(roles)} by {args.by}")
+    return 0
+
+
+def cmd_quarantine(args: argparse.Namespace, db: Db) -> int:
+    tag = normalize_tag(args.tag)
+    ids = db.quarantine(tag, args.reason)
+    for i in ids:
+        print(f"quarantined {i}")
+    if not ids:
+        print(f"no approved rows for {tag}")
+    return 0
+
+
+def cmd_list(db: Db) -> int:
+    print(f"{'ID':<40} {'STATUS':<12} {'ROLES':<22} {'CTX':>7} {'QUANT':<8} {'DIM':>5}  BENCH")
+    for r in db.list_rows():
+        bench = " ".join(
+            f"{k}={'pass' if v else 'fail' if v is False else '-'}"
+            for k, v in (r.get("bench") or {}).items()
+        )
+        print(
+            f"{r['id']:<40} {r['status']:<12} {','.join(r['roles']):<22}"
+            f" {r['context_tokens'] or '-':>7} {r['quantization'] or '-':<8}"
+            f" {r['embedding_dim'] or '-':>5}  {bench}"
+        )
+    return 0
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="warden-models")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("pull").add_argument("tag")
+    r = sub.add_parser("register")
+    r.add_argument("tag")
+    r.add_argument("--roles", required=True)
+    r.add_argument("--max-concurrency", type=int, default=1)
+    r.add_argument("--keep-alive", default="30m")
+    a = sub.add_parser("approve")
+    a.add_argument("tag")
+    a.add_argument("--by", required=True)
+    a.add_argument("--roles", default="")
+    q = sub.add_parser("quarantine")
+    q.add_argument("tag")
+    q.add_argument("--reason", default="manual quarantine")
+    sub.add_parser("list")
+    sub.add_parser("benchmark")
+    return p
+
+
+def main(argv: list[str] | None = None, db: Db | None = None) -> int:
+    try:
+        args = _parser().parse_args(argv)
+    except SystemExit as e:
+        return int(e.code) if isinstance(e.code, int) else 2
+    env = load_env()
+    ollama = env.get("OLLAMA_HOST_URL", "http://127.0.0.1:11434").rstrip("/")
+    try:
+        if args.cmd == "pull":
+            return cmd_pull(args, ollama)
+        if args.cmd == "benchmark":
+            print("benchmark: not implemented yet", file=sys.stderr)
+            return 1
+        store: Db = db or PgDb(admin_database_url(env))
+        if args.cmd == "register":
+            return cmd_register(args, ollama, store)
+        if args.cmd == "approve":
+            return cmd_approve(args, ollama, store)
+        if args.cmd == "quarantine":
+            return cmd_quarantine(args, store)
+        return cmd_list(store)
+    except (Refusal, ValueError) as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    except (httpx.HTTPError, OSError, RuntimeError, KeyError, asyncpg.PostgresError) as e:
+        # runtime failure: Ollama/DB down, bad response
+        print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

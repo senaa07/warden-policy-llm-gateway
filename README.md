@@ -90,6 +90,7 @@ make env                  # creates .env — an override layer for secrets only
 claude setup-token        # put the value in .env as CLAUDE_CODE_OAUTH_TOKEN=...
 make up                   # builds and starts the stack, creates per-role gateway keys
 make smoke                # end-to-end check; every line should print PASS
+make models ARGS="list"   # warden-models admin CLI: pull | register | approve | quarantine | list
 ```
 
 `env.example` carries working dev-only defaults; `.env` only overrides (a blank `KEY=` overrides with an empty string, so keep only lines you mean). Only the `gateway` container receives the Claude token; without it Claude routes fail closed (`503 CLAUDE_AUTH_MISSING`) and local routes keep working. `make smoke` makes exactly one real Claude call.

@@ -1,0 +1,143 @@
+import shutil
+from collections import namedtuple
+from typing import Any
+
+import httpx
+import pytest
+import respx
+from warden_model_serving import cli
+
+OLLAMA = "http://127.0.0.1:11434"
+GIB = 1024**3
+DIGEST = "a" * 64
+MID = f"nomic-embed-text:latest@{'a' * 12}"
+
+
+class FakeDb:
+    def __init__(
+        self, rows: list[dict[str, Any]] | None = None, bench: dict[str, bool] | None = None
+    ):
+        self.rows = rows or []
+        self.bench = bench or {}
+        self.writes: list[tuple[str, Any]] = []
+
+    def upsert_candidate(self, row: dict[str, Any]) -> None:
+        self.writes.append(("upsert", row))
+
+    def rows_for_tag(self, tag: str) -> list[dict[str, Any]]:
+        return [r for r in self.rows if r["model_tag"] == tag]
+
+    def latest_benchmark_pass(self, model_id: str, role: str) -> bool | None:
+        return self.bench.get(role)
+
+    def approve(self, model_id: str, tag: str, by: str, roles: list[str]) -> None:
+        self.writes.append(("approve", (model_id, by, roles)))
+
+    def quarantine(self, tag: str, reason: str) -> list[str]:
+        self.writes.append(("quarantine", tag))
+        return []
+
+    def list_rows(self) -> list[dict[str, Any]]:
+        return []
+
+
+def _tags(mock: respx.MockRouter, installed: bool = True) -> None:
+    models = [{"name": "nomic-embed-text:latest", "digest": DIGEST}] if installed else []
+    mock.get(f"{OLLAMA}/api/tags").respond(json={"models": models})
+
+
+def _row(dim: int | None, roles: list[str]) -> dict[str, Any]:
+    return {
+        "id": MID, "model_tag": "nomic-embed-text:latest", "pinned_digest": DIGEST,
+        "roles": roles, "embedding_dim": dim, "status": "candidate",
+    }  # fmt: skip
+
+
+def test_register_unpulled_exits_2_without_write(respx_mock: respx.MockRouter) -> None:
+    _tags(respx_mock, installed=False)
+    db = FakeDb()
+    assert cli.main(["register", "nomic-embed-text", "--roles", "embedder"], db) == 2
+    assert db.writes == []
+
+
+def test_register_writes_candidate(respx_mock: respx.MockRouter) -> None:
+    _tags(respx_mock)
+    respx_mock.post(f"{OLLAMA}/api/show").respond(
+        json={
+            "details": {"quantization_level": "F16"},
+            "model_info": {
+                "general.architecture": "nomic-bert",
+                "nomic-bert.context_length": 2048,
+                "nomic-bert.embedding_length": 768,
+            },
+        }
+    )
+    db = FakeDb()
+    assert cli.main(["register", "nomic-embed-text", "--roles", "embedder"], db) == 0
+    ((_, row),) = db.writes
+    assert row["id"] == MID and row["embedding_dim"] == 768
+    assert row["context_tokens"] == 2048 and row["quantization"] == "F16"
+
+
+def test_approve_without_benchmark_refused(
+    respx_mock: respx.MockRouter, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _tags(respx_mock)
+    db = FakeDb(rows=[_row(None, ["extractor"])])
+    assert cli.main(["approve", "nomic-embed-text", "--by", "sec"], db) == 2
+    assert "extractor" in capsys.readouterr().err
+    assert db.writes == []
+
+
+def test_approve_embedder_wrong_dim_refused(respx_mock: respx.MockRouter) -> None:
+    _tags(respx_mock)
+    db = FakeDb(rows=[_row(384, ["embedder"])], bench={"embedder": True})
+    assert cli.main(["approve", "nomic-embed-text", "--by", "sec"], db) == 2
+    assert db.writes == []
+
+
+def test_approve_ok(respx_mock: respx.MockRouter) -> None:
+    _tags(respx_mock)
+    db = FakeDb(rows=[_row(768, ["embedder"])], bench={"embedder": True})
+    assert cli.main(["approve", "nomic-embed-text", "--by", "sec"], db) == 0
+    assert db.writes == [("approve", (MID, "sec", ["embedder"]))]
+
+
+class _Stream(httpx.SyncByteStream):
+    def __init__(self, lines: list[bytes]) -> None:
+        self.lines = lines
+        self.closed = False
+
+    def __iter__(self):  # type: ignore[no-untyped-def]
+        yield from self.lines
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_pull_refuses_and_closes_stream(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: usage(100 * GIB, 97 * GIB, 3 * GIB))
+    stream = _Stream(
+        [b'{"status":"pulling","total":2147483648,"completed":0}\n', b'{"status":"more"}\n']
+    )
+    respx_mock.post(f"{OLLAMA}/api/pull").mock(return_value=httpx.Response(200, stream=stream))
+    assert cli.main(["pull", "nomic-embed-text"]) == 2
+    assert stream.closed
+
+
+def test_pull_refusal_message(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: usage(100 * GIB, 97 * GIB, 3 * GIB))
+    respx_mock.post(f"{OLLAMA}/api/pull").respond(
+        content=b'{"status":"pulling","total":2147483648,"completed":0}\n'
+    )
+    assert cli.main(["pull", "nomic-embed-text"]) == 2
+    assert "refused: not enough disk (need 4.0 GiB, free 3.0 GiB)" in capsys.readouterr().err

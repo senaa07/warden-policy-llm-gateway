@@ -10,6 +10,9 @@ dependencies = [
     "warden-common",
 ]
 
+[project.scripts]
+warden-models = "warden_model_serving.cli:main"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
