@@ -11,3 +11,4 @@ coverage.out
 .pytest_cache/
 .env.local
 gateway-keys.local
+.vscode/
