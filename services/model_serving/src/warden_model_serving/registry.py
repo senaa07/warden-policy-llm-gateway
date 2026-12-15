@@ -50,6 +50,8 @@ class Registry:
         self._fetch = fetch_rows
         self._write = write_quarantine
         self._models: list[ServedModel] = []
+        self._pending_quarantine: set[str] = set()  # ids whose DB write failed: sticky in memory
+        self._pending_data: dict[str, tuple[ServedModel, str | None]] = {}
         self.ready = False
 
     async def reload(self) -> None:
@@ -58,7 +60,11 @@ class Registry:
             models = [_model(r) for r in rows]
         except Exception as e:  # keep the last snapshot; callers decide how loudly to fail
             raise RegistryUnavailable("registry reload failed") from e
-        self._models = [m for m in models if m.status in ("approved", "quarantined")]
+        self._models = [
+            replace(m, status="quarantined") if m.id in self._pending_quarantine else m
+            for m in models
+            if m.status in ("approved", "quarantined")
+        ]
         self.ready = True
 
     def resolve(self, tag: str) -> ServedModel:
@@ -80,15 +86,32 @@ class Registry:
         return [m for m in self._models if m.status == "approved"]
 
     async def quarantine(self, m: ServedModel, observed_digest: str | None) -> None:
-        # Fail closed: stop serving first, then persist. If the DB is down the in-memory
-        # quarantine stays; the next refresh reloads, re-detects the drift and persists it.
+        # Fail closed: stop serving first, then persist. A failed write stays pending (and
+        # survives reload()) until retry_pending() persists it.
+        self._pending_quarantine.add(m.id)
+        self._pending_data[m.id] = (m, observed_digest)
         self._models = [
             replace(x, status="quarantined") if x.id == m.id else x for x in self._models
         ]
+        await self._persist(m.id)
+
+    async def _persist(self, model_id: str) -> None:
+        m, observed = self._pending_data[model_id]
         try:
-            await self._write(m, observed_digest)
+            await self._write(m, observed)
         except Exception as e:
             raise RegistryUnavailable("quarantine could not be persisted") from e
+        self._pending_quarantine.discard(model_id)
+        del self._pending_data[model_id]
+
+    async def retry_pending(self) -> list[Exception]:
+        errors: list[Exception] = []
+        for model_id in list(self._pending_data):
+            try:
+                await self._persist(model_id)
+            except RegistryUnavailable as e:
+                errors.append(e)
+        return errors
 
 
 _SELECT = """

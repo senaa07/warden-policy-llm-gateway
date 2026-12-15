@@ -272,7 +272,9 @@ async def test_lifespan_boot_refresh_and_clean_shutdown() -> None:
     assert r.status_code == 200
 
 
-async def test_shutdown_does_not_wait_for_inflight_warm() -> None:
+async def test_shutdown_does_not_wait_for_inflight_warm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     reg, _, _ = setup([row("ex:latest", ["extractor"])])
     app = create_app(ollama_url=OLLAMA, token="t", registry=reg)
 
@@ -294,12 +296,9 @@ async def test_shutdown_does_not_wait_for_inflight_warm() -> None:
         # boot refresh would hang on warm; bound it so this test only exercises shutdown
         import warden_model_serving.refresh as refresh_mod
 
-        refresh_mod.WARM_TIMEOUT_S = 0.05
-        try:
-            async with app.router.lifespan_context(app):
-                pass
-        finally:
-            refresh_mod.WARM_TIMEOUT_S = 60.0
+        monkeypatch.setattr(refresh_mod, "WARM_TIMEOUT_S", 0.05)
+        async with app.router.lifespan_context(app):
+            pass
     assert asyncio.get_running_loop().time() - t < 2
 
 
@@ -319,3 +318,46 @@ async def test_warm_timeout_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
         respx.post(f"{OLLAMA}/api/generate").mock(side_effect=hang)
         state = await refresh_once(reg, ol, {"extractor"})
     assert state.reasons == ["no loaded model for role extractor"]
+
+
+async def test_failed_quarantine_write_is_sticky_across_reload() -> None:
+    fail = [True]
+    db = FakeDb([row("a:latest", ["extractor"])])
+
+    async def write(m: ServedModel, o: str | None) -> None:
+        if fail:
+            raise OSError("db write down")
+        await db.write(m, o)
+
+    reg = Registry(db.fetch, write)  # fetch keeps returning the row as approved
+    await reg.reload()
+    with pytest.raises(RegistryUnavailable):
+        await reg.quarantine(reg.resolve("a"), "evil")
+    await reg.reload()
+    with pytest.raises(WardenError) as e:
+        reg.resolve("a")
+    assert e.value.code == "MODEL_QUARANTINED"
+    assert reg._pending_quarantine == {"a:latest@aaa"}
+    assert await reg.retry_pending() != []
+    fail.clear()
+    assert await reg.retry_pending() == []
+    assert reg._pending_quarantine == set()
+    assert len(db.written) == 1
+
+
+async def test_all_drifted_models_quarantined_despite_write_failure() -> None:
+    db = FakeDb([row("a:latest", ["extractor"]), row("b:latest", ["embedder"])])
+
+    async def boom(m: ServedModel, o: str | None) -> None:
+        raise OSError("db write down")
+
+    reg = Registry(db.fetch, boom)
+    with respx.mock:
+        respx.get(f"{OLLAMA}/api/tags").respond(200, json=tags_body(a__latest="x", b__latest="y"))
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json=ps())
+        with pytest.raises(RegistryUnavailable):
+            await refresh_once(reg, OllamaClient(OLLAMA), set())
+    for tag in ("a", "b"):
+        with pytest.raises(WardenError) as e:
+            reg.resolve(tag)
+        assert e.value.code == "MODEL_QUARANTINED"

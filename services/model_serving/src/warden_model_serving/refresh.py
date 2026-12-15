@@ -40,6 +40,7 @@ async def refresh_once(
     registry: Registry, ollama: OllamaClient, required_roles: set[str]
 ) -> ReadyState:
     await registry.reload()
+    errors = await registry.retry_pending()
     pulled = await ollama.tags()
     drifted = False
     for m in registry.approved():
@@ -48,8 +49,13 @@ async def refresh_once(
             log.error(
                 "model drift: %s pinned=%s observed=%s", m.model_tag, m.pinned_digest, observed
             )
-            await registry.quarantine(m, observed)
+            try:
+                await registry.quarantine(m, observed)
+            except RegistryUnavailable as e:  # in-memory flip already done; keep going
+                errors.append(e)
             drifted = True
+    if errors:
+        raise RegistryUnavailable("quarantine could not be persisted")
     if drifted:
         await registry.reload()
     loaded = _loaded(await ollama.ps())
