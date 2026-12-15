@@ -43,7 +43,7 @@ bootstrap-gateway:
 	uv run scripts/bootstrap_gateway.py
 
 up:
-	$(COMPOSE) up -d --wait
+	$(COMPOSE) up -d --build --wait
 	$(MAKE) bootstrap-gateway
 
 down:
