@@ -1,0 +1,13 @@
+.venv
+.git
+**/__pycache__
+.mypy_cache
+.ruff_cache
+.pytest_cache
+.superpowers
+docs
+firewall
+.env
+.env.*
+*.local
+gateway-keys.local

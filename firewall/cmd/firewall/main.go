@@ -1,0 +1,159 @@
+// Command firewall is the Warden policy firewall service.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/redis/go-redis/v9"
+	"golang.org/x/sync/errgroup"
+
+	"github.com/senaa07/warden/firewall/internal/auth"
+	"github.com/senaa07/warden/firewall/internal/config"
+	"github.com/senaa07/warden/firewall/internal/health"
+	"github.com/senaa07/warden/firewall/internal/httpx"
+	"github.com/senaa07/warden/firewall/internal/telemetry"
+	"github.com/senaa07/warden/firewall/internal/version"
+)
+
+const (
+	serviceName     = "firewall"
+	shutdownTimeout = 10 * time.Second
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "-healthcheck" {
+		os.Exit(probe())
+	}
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if err := run(log); err != nil {
+		log.Error("firewall exited", "err", err)
+		os.Exit(1)
+	}
+}
+
+// probe is the container healthcheck (distroless has no curl): it hits /healthz.
+func probe() int {
+	addr := os.Getenv("FIREWALL_LISTEN_ADDR")
+	if addr == "" {
+		addr = ":8080"
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	// Host is fixed loopback; only the port comes from the process's own listen address.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+port+"/healthz", nil) //nolint:gosec // G704: loopback-only probe
+	if err != nil {
+		return 1
+	}
+	resp, err := http.DefaultClient.Do(req) //nolint:gosec // G704: same loopback-only probe
+	if err != nil {
+		return 1
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
+}
+
+func run(log *slog.Logger) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	shutdownTelemetry, err := telemetry.Setup(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("telemetry: %w", err)
+	}
+	defer func() {
+		flushCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := shutdownTelemetry(flushCtx); err != nil {
+			log.Warn("telemetry shutdown", "err", err)
+		}
+	}()
+
+	// pgxpool and go-redis connect lazily, so startup does not depend on them
+	// being up; /readyz reports their state.
+	db, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("database config: %w", err)
+	}
+	defer db.Close()
+
+	redisOpts, err := redis.ParseURL(cfg.RedisURL)
+	if err != nil {
+		return fmt.Errorf("redis config: %w", err)
+	}
+	rdb := redis.NewClient(redisOpts)
+	defer func() { _ = rdb.Close() }()
+
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+
+	verifier := auth.Verifier{Secret: []byte(cfg.ServiceSecret), Audience: serviceName}
+	api := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           telemetry.Middleware(routes(health.NewChecker(db, rdb), verifier)),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	metrics := &http.Server{
+		Addr:              cfg.MetricsAddr,
+		Handler:           metricsMux(reg),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	g, gctx := errgroup.WithContext(ctx)
+	for _, s := range []*http.Server{api, metrics} {
+		g.Go(func() error {
+			log.Info("listening", "addr", s.Addr, "version", version.Version)
+			if err := s.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+				return err
+			}
+			return nil
+		})
+		g.Go(func() error {
+			<-gctx.Done()
+			shutCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+			defer cancel()
+			return s.Shutdown(shutCtx)
+		})
+	}
+	return g.Wait()
+}
+
+func routes(checker health.Checker, v auth.Verifier) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", health.Healthz)
+	mux.HandleFunc("GET /readyz", checker.Readyz)
+	mux.Handle("GET /v1/whoami", v.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpx.WriteJSON(w, http.StatusOK, map[string]string{"caller": auth.Caller(r.Context())})
+	})))
+	return mux
+}
+
+func metricsMux(reg *prometheus.Registry) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+	return mux
+}

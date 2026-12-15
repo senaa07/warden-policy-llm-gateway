@@ -1,0 +1,35 @@
+[project]
+name = "warden"
+version = "0.0.0"
+requires-python = ">=3.12"
+dependencies = ["warden-common", "warden-api", "warden-model-serving", "warden-gateway"]
+
+[tool.uv.workspace]
+members = ["libs/warden_common", "services/api", "services/model_serving", "services/gateway"]
+
+[tool.uv.sources]
+warden-common = { workspace = true }
+warden-api = { workspace = true }
+warden-model-serving = { workspace = true }
+warden-gateway = { workspace = true }
+
+[tool.pytest.ini_options]
+markers = ["integration: needs the compose stack"]
+filterwarnings = ["ignore::jwt.warnings.InsecureKeyLengthWarning"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+
+[tool.mypy]
+strict = true
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "respx>=0.23.1",
+    "ruff>=0.17.7",
+]
