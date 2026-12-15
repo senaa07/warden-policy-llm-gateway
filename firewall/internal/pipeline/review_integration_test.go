@@ -5,7 +5,9 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/redis/go-redis/v9"
@@ -267,8 +269,10 @@ func TestSessionFailureIsInfrastructure(t *testing.T) {
 // Policy and argument denials do count: three halt the run.
 func TestPolicyDenialsCountEachCode(t *testing.T) {
 	for name, call := range map[string]func(*env) Outcome{
-		"ARGS_INVALID":          func(e *env) Outcome { return e.call("send_email", map[string]ArgSpec{"to": lit("alice@acme.test")}) },
-		"VALUE_NOT_FOUND":       func(e *env) Outcome { return e.call("send_email", mailArgs(ref("v_missing"), lit("b"))) },
+		"ARGS_INVALID": func(e *env) Outcome { return e.call("send_email", map[string]ArgSpec{"to": lit("alice@acme.test")}) },
+		"VALUE_NOT_FOUND": func(e *env) Outcome {
+			return e.call("send_email", mailArgs(ref("v_00000000000000000000000000"), lit("b")))
+		},
 		"RECIPIENT_UNPARSEABLE": func(e *env) Outcome { return e.invite("not a recipient") },
 		"TOOL_UNKNOWN":          func(e *env) Outcome { return e.call("nope", map[string]ArgSpec{}) },
 		"OPA":                   func(e *env) Outcome { return e.call("send_email", mailArgs(lit("x@evil.io"), lit("b"))) },
@@ -291,4 +295,58 @@ func deadRedis(t *testing.T) *redis.Client {
 	c := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
 	t.Cleanup(func() { _ = c.Close() })
 	return c
+}
+
+// Concurrent url-sink calls while the run gains values (-race): the scan snapshot is copy-on-write.
+func TestConcurrentURLCallsWhileValuesAreCreated(t *testing.T) {
+	e := newEnv(t, envOpts{maxCalls: 1000, editYAML: func(y string) string {
+		return strings.Replace(y, "max_denials_before_halt: 3", "max_denials_before_halt: 1000", 1)
+	}})
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if out := e.call("fetch", fetchOK); out.Status != StatusAllowed {
+					t.Errorf("%+v", out)
+					return
+				}
+			}
+		}()
+	}
+	for i := 0; i < 15; i++ {
+		e.val(fmt.Sprintf("confidential record %02d with details", i), "text", confExec)
+	}
+	close(stop)
+	wg.Wait()
+	wantBlocked(t, e.call("fetch", map[string]ArgSpec{"url": lit("https://docs.acme.test/?q=record%2014%20with")}), "URL_CONTAINS_NONPUBLIC_DATA")
+}
+
+// A ref that is not a value id (NUL, junk) is an audited ARGS_INVALID, never a failed audit write.
+func TestMalformedRefsAreAuditedArgsInvalid(t *testing.T) {
+	e := newEnv(t, envOpts{editYAML: func(y string) string {
+		return strings.Replace(y, "max_denials_before_halt: 3", "max_denials_before_halt: 100", 1)
+	}})
+	for _, r := range []string{"\x00", "v_\x00", "v_short", "not-an-id", "v_00000000000000000000000000'; --", "v_0000000000000000000000000é"} {
+		out := e.call("send_email", mailArgs(ref(r), lit("b")))
+		wantBlocked(t, out, "ARGS_INVALID")
+		if out.DecisionID == 0 {
+			t.Errorf("%q: no audit row", r)
+		}
+	}
+	var spec ArgSpec
+	if err := spec.UnmarshalJSON([]byte(`{"ref":"\u0000"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if out := e.call("send_email", mailArgs(spec, lit("b"))); out.Code != "ARGS_INVALID" || out.DecisionID == 0 {
+		t.Fatalf("%+v", out)
+	}
+	verifyChain(t, e)
 }

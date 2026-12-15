@@ -3,6 +3,7 @@ package values
 import (
 	"crypto/rand"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -36,4 +37,18 @@ func newULID(now time.Time) (string, error) {
 	}
 	out[0] = crockford[acc&31]
 	return string(out[:]), nil
+}
+
+// ValidID reports whether id has the shape of a value id (v_ + 26 Crockford base32 chars). Callers
+// validate ids from outside before they reach SQL, logs or JSON columns.
+func ValidID(id string) bool {
+	if len(id) != 28 || id[:2] != "v_" {
+		return false
+	}
+	for i := 2; i < len(id); i++ {
+		if !strings.ContainsRune(crockford, rune(id[i])) {
+			return false
+		}
+	}
+	return true
 }

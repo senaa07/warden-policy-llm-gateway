@@ -55,6 +55,9 @@ func (p *Pipeline) stageS3(ctx context.Context, c *Call) *Deny {
 			}
 			a.JSON, a.Literal, a.Provenance = v, true, []string{"planner_literal"}
 		} else {
+			if !values.ValidID(spec.Ref) {
+				return deny(CodeArgsInvalid, errors.New("ref is not a value id"), CodeArgsInvalid+":"+name)
+			}
 			meta, err := p.Values.Meta(ctx, spec.Ref)
 			switch {
 			case errors.Is(err, values.ErrNotFound):

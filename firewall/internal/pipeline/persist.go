@@ -15,6 +15,7 @@ import (
 
 	"github.com/senaa07/warden/firewall/internal/audit"
 	"github.com/senaa07/warden/firewall/internal/policy"
+	"github.com/senaa07/warden/firewall/internal/values"
 )
 
 const defaultMaxDenials = 3
@@ -217,8 +218,11 @@ func argsRefs(args map[string]ArgSpec) ([]byte, error) {
 	for k, a := range args {
 		k = strings.ReplaceAll(k, "\x00", "?") // a NUL cannot be stored in JSONB
 		switch {
-		case a.Ref != "":
+		case a.Ref != "" && values.ValidID(a.Ref):
 			m[k] = map[string]any{"ref": a.Ref}
+		case a.Ref != "":
+			// Never put a raw caller string into JSONB (a NUL would fail the write-ahead insert).
+			m[k] = map[string]any{"invalid": true}
 		case a.HasLiteral:
 			var v any
 			if err := json.Unmarshal(a.Literal, &v); err != nil || hasNUL(v) {

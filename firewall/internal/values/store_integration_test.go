@@ -6,9 +6,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -234,5 +237,80 @@ func TestObjectStoreFailureLeavesNoRow(t *testing.T) {
 	var n int
 	if err := db.Pool.QueryRow(t.Context(), `SELECT count(*) FROM "values" WHERE run_id=$1`, run).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("rows=%d err=%v", n, err)
+	}
+}
+
+var confLabel = values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfConfidential, Readers: []string{"alice"}}
+
+func ids(vs []values.RunValue) []string {
+	var out []string
+	for _, v := range vs {
+		out = append(out, v.ID)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// The per-run scan snapshot is copy-on-write: readers racing with refreshes (new values) must not
+// touch shared maps (run with -race).
+func TestNonPublicConcurrentWithNewValues(t *testing.T) {
+	s, db, run := newStore(t)
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := s.NonPublic(context.Background(), run); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	for i := 0; i < 20; i++ {
+		v := base(run)
+		v.Label = confLabel
+		v.Content = []byte(fmt.Sprintf("confidential content number %02d", i))
+		put(t, s, db, v)
+	}
+	close(stop)
+	wg.Wait()
+	got, err := s.NonPublic(context.Background(), run)
+	if err != nil || len(got) != 20 {
+		t.Fatalf("%d values, err %v", len(got), err)
+	}
+}
+
+// An expiry plus an insert that keeps (count, max id) unchanged must still refresh the snapshot.
+func TestNonPublicFingerprintDetectsExpiryPlusInsert(t *testing.T) {
+	s, db, run := newStore(t)
+	ctx := context.Background()
+	t0 := time.Now().UTC().Truncate(time.Millisecond)
+	mk := func(at time.Time, content string) string {
+		s.Now = func() time.Time { return at }
+		v := base(run)
+		v.Label, v.Content = confLabel, []byte(content)
+		return put(t, s, db, v)
+	}
+	v1 := mk(t0, "first confidential")
+	v2 := mk(t0.Add(time.Hour), "second confidential")
+	if got, err := s.NonPublic(ctx, run); err != nil || !slices.Equal(ids(got), []string{v1, v2}) {
+		t.Fatalf("%v %v", ids(got), err)
+	}
+	// v1 expires; a new value is inserted with an id below v2: count and max id are unchanged.
+	if _, err := db.Pool.Exec(ctx, `UPDATE "values" SET expires_at = $2 WHERE id = $1`, v1, t0.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	v0 := mk(t0.Add(-time.Hour), "zeroth confidential")
+	got, err := s.NonPublic(ctx, run)
+	if err != nil || !slices.Equal(ids(got), []string{v0, v2}) {
+		t.Fatalf("stale snapshot: got %v want %v (%v)", ids(got), []string{v0, v2}, err)
 	}
 }

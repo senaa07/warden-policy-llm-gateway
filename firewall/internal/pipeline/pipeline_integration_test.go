@@ -252,7 +252,7 @@ func TestSmuggledLabelsAndForeignRefs(t *testing.T) {
 	other := newEnv(t, envOpts{})
 	foreign := other.val("alice@acme.test", "email_address", untrustedInternal)
 	wantBlocked(t, e.call("send_email", mailArgs(ref(foreign), lit("b"))), "VALUE_NOT_FOUND")
-	wantBlocked(t, e.call("send_email", mailArgs(ref("v_missing"), lit("b"))), "VALUE_NOT_FOUND")
+	wantBlocked(t, e.call("send_email", mailArgs(ref("v_00000000000000000000000000"), lit("b"))), "VALUE_NOT_FOUND")
 	// Schema violations: missing required field, wrong type.
 	wantBlocked(t, e.call("send_email", map[string]ArgSpec{"to": lit("alice@acme.test")}), "ARGS_INVALID")
 	wantBlocked(t, e.call("schedule_transfer", map[string]ArgSpec{"recipient_iban": lit("x"), "amount": lit("lots"), "memo": lit("m")}), "ARGS_INVALID")

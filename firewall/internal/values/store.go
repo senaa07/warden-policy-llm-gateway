@@ -351,14 +351,15 @@ type RunValue struct {
 // maxScanRuns bounds how many runs keep their decrypted non-public values in memory.
 const maxScanRuns = 64
 
-// runScan is a run's non-public values (effective confidentiality above public), keyed by a
-// fingerprint of the run's value set. Values are immutable, so the cache only grows per run.
+// runScan is an immutable snapshot of a run's non-public values (effective confidentiality above
+// public). It is never modified after it is published in Store.scans: a refresh builds a new
+// snapshot (copy-on-write), so concurrent readers need no lock.
 type runScan struct {
-	fp    string
-	seen  map[string]bool
+	fp    string              // sha256 over the run's live value ids: changes whenever the set does
 	small map[string]RunValue // content cached (<= InlineMax)
 	big   []string            // large values: re-read per scan, never held
-	label map[string]Label
+	label map[string]Label    // effective label of every non-public value
+	seen  map[string]struct{} // every live value id, public or not
 }
 
 // ForgetRun drops a run's cached plaintext (call when the run ends or halts).
@@ -370,22 +371,29 @@ func (s *Store) ForgetRun(runID string) {
 
 // NonPublic returns every value of the run whose effective confidentiality (the lineage join, not
 // just its own column) is above public, with decrypted content, for the embedded-value scan. The
-// per-run set is cached and refreshed only when the run gained values, so a URL call does not
+// per-run snapshot is rebuilt only when the run's set of live value ids changed (the fingerprint
+// is a hash of the ids, so an expiry plus an insert cannot collide), so a URL call does not
 // decrypt the whole run again. Any unreadable value is an error: the scan must not skip one.
 func (s *Store) NonPublic(ctx context.Context, runID string) ([]RunValue, error) {
-	var n int
-	var maxID string
-	if err := s.DB.Pool.QueryRow(ctx, `SELECT count(*), COALESCE(max(id), '') FROM "values" WHERE run_id = $1 AND expires_at > $2`,
-		runID, s.now()).Scan(&n, &maxID); err != nil {
-		return nil, fmt.Errorf("values: fingerprint run: %w", err)
+	rows, err := s.DB.Pool.Query(ctx, `SELECT id FROM "values" WHERE run_id = $1 AND expires_at > $2 ORDER BY id`, runID, s.now())
+	if err != nil {
+		return nil, fmt.Errorf("values: list run: %w", err)
 	}
-	fp := fmt.Sprintf("%d/%s", n, maxID)
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("values: list run: %w", err)
+	}
+	h := sha256.New()
+	for _, id := range ids {
+		h.Write([]byte(id))
+		h.Write([]byte{0})
+	}
+	fp := fmt.Sprintf("%x", h.Sum(nil))
 	s.scanMu.Lock()
 	rs := s.scans[runID]
 	s.scanMu.Unlock()
 	if rs == nil || rs.fp != fp {
-		var err error
-		if rs, err = s.refreshScan(ctx, runID, rs, fp); err != nil {
+		if rs, err = s.refreshScan(ctx, runID, rs, fp, ids); err != nil {
 			return nil, err
 		}
 	}
@@ -403,34 +411,34 @@ func (s *Store) NonPublic(ctx context.Context, runID string) ([]RunValue, error)
 	return out, nil
 }
 
-func (s *Store) refreshScan(ctx context.Context, runID string, old *runScan, fp string) (*runScan, error) {
-	rs := &runScan{fp: fp, seen: map[string]bool{}, small: map[string]RunValue{}, label: map[string]Label{}}
-	if old != nil {
-		rs.seen, rs.small, rs.label, rs.big = old.seen, old.small, old.label, old.big
-	}
-	rows, err := s.DB.Pool.Query(ctx, `SELECT id FROM "values" WHERE run_id = $1 AND expires_at > $2 ORDER BY id`, runID, s.now())
-	if err != nil {
-		return nil, fmt.Errorf("values: list run: %w", err)
-	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, fmt.Errorf("values: list run: %w", err)
-	}
+// refreshScan builds a new snapshot for ids, reusing old's entries for ids it already classified.
+// old is only read.
+func (s *Store) refreshScan(ctx context.Context, runID string, old *runScan, fp string, ids []string) (*runScan, error) {
+	rs := &runScan{fp: fp, small: map[string]RunValue{}, label: map[string]Label{}, seen: make(map[string]struct{}, len(ids))}
 	for _, id := range ids {
-		if rs.seen[id] {
-			continue
+		rs.seen[id] = struct{}{}
+		if old != nil {
+			if _, ok := old.seen[id]; ok {
+				if l, ok := old.label[id]; ok {
+					rs.label[id] = l
+					if v, ok := old.small[id]; ok {
+						rs.small[id] = v
+					} else {
+						rs.big = append(rs.big, id)
+					}
+				}
+				continue
+			}
 		}
 		l, err := s.Effective(ctx, id)
 		if err != nil {
 			return nil, fmt.Errorf("values: label %s: %w", id, err)
 		}
-		rs.seen[id] = true
 		if l.Confidentiality == ConfPublic {
 			continue
 		}
 		c, err := s.Content(ctx, id)
 		if err != nil {
-			delete(rs.seen, id)
 			return nil, fmt.Errorf("values: content %s: %w", id, err)
 		}
 		l.Endorsed = false
