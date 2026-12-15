@@ -197,8 +197,13 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 		return x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("mark executing: %w", err))
 	}
 	if tag.RowsAffected() != 1 {
-		// The run was halted (or the call is no longer decided): nothing is executed.
-		return x.failed(ctx, c, CodeRunHalted, errors.New("mark executing: run not live or call not decided"))
+		// Nothing is executed. Say why: the call is no longer decided (a sweep failed it, say), or
+		// the run is not live.
+		var callStatus string
+		if err := x.DB.Pool.QueryRow(ctx, `SELECT status FROM tool_calls WHERE id=$1`, c.ToolCallID).Scan(&callStatus); err != nil || callStatus != "decided" {
+			return x.failed(ctx, c, CodeNotExecutable, fmt.Errorf("mark executing: call status %q: %w", callStatus, err))
+		}
+		return x.failed(ctx, c, CodeRunHalted, errors.New("mark executing: run not live"))
 	}
 
 	// The call runs on a context detached from the client's request: once the allow is committed

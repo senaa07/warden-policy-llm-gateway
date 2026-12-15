@@ -458,3 +458,19 @@ func TestMetricsAndSpans(t *testing.T) {
 		t.Fatalf("latency %d %v", n, err)
 	}
 }
+
+// A call that is no longer decided (the sweep failed it) reports CALL_NOT_EXECUTABLE, not RUN_HALTED,
+// and the tool is not called.
+func TestSweptCallIsNotExecutable(t *testing.T) {
+	x := newExecEnv(t, 5*time.Second, true)
+	x.pipe.Exec = hookExec{inner: x.x, before: func() {
+		x.q(`UPDATE tool_calls SET status='failed', error_code='EXTERNAL_RESULT_TIMEOUT' WHERE run_id=$1 RETURNING id`, x.run)
+	}}
+	out, _ := x.allowedCall()
+	if out.Status != StatusFailed || out.Code != CodeNotExecutable || x.n.Load() != 0 {
+		t.Fatalf("%+v calls=%d", out, x.n.Load())
+	}
+	if got := x.q(`SELECT error_code FROM tool_calls WHERE id=$1`, out.ToolCallID); got != "EXTERNAL_RESULT_TIMEOUT" {
+		t.Fatalf("the sweep's code was overwritten: %s", got)
+	}
+}

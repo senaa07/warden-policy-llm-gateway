@@ -213,10 +213,8 @@ func run(log *slog.Logger) error {
 	pipe.Exec = executor
 	// Calls left executing by a previous process are failed (never retried) before serving; the
 	// sweep expires external calls whose result never arrives.
-	if n, err := executor.RecoverInterrupted(ctx); err != nil {
-		log.Error("recover interrupted tool calls", "err", err)
-	} else if n > 0 {
-		log.Warn("interrupted tool calls marked failed", "calls", n)
+	if err := recoverOnStart(ctx, log, executor); err != nil {
+		return err
 	}
 	go executor.Sweep(ctx, time.Minute)
 	toolCallsAPI := &api.ToolCalls{Pipe: pipe, Log: log, Admin: toolsAdmin, Audit: &audit.Log{DB: sdb}, Results: executor}
@@ -311,4 +309,21 @@ func loadPolicy(ctx context.Context, log *slog.Logger, a *policy.Activator, h *p
 		}
 		delay = min(delay*2, 30*time.Second)
 	}
+}
+
+type recoverer interface {
+	RecoverInterrupted(ctx context.Context) (int, error)
+}
+
+// recoverOnStart fails startup when interrupted calls cannot be recovered: a call left executing
+// must never be swallowed (the process exits non-zero and the supervisor restarts it).
+func recoverOnStart(ctx context.Context, log *slog.Logger, r recoverer) error {
+	n, err := r.RecoverInterrupted(ctx)
+	if err != nil {
+		return fmt.Errorf("recover interrupted tool calls: %w", err)
+	}
+	if n > 0 {
+		log.Warn("interrupted tool calls marked failed", "calls", n)
+	}
+	return nil
 }

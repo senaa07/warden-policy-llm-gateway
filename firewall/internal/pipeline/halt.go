@@ -29,6 +29,7 @@ var countsTowardHalt = map[string]bool{
 	CodeSandboxTimeout:        false,
 	CodeToolError:             false,
 	CodeExecutionFailed:       false,
+	CodeNotExecutable:         false,
 	CodeExecInterrupted:       false,
 	CodeExternalResultTimeout: false,
 

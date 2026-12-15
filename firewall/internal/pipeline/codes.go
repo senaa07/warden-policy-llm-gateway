@@ -35,6 +35,8 @@ const (
 	CodeExecutionFailed = "EXECUTION_FAILED"
 	// Recovery codes: a call found executing after a restart, and an external call whose result
 	// never arrived.
+	// CodeNotExecutable: the call is no longer decided (already failed by a sweep, say).
+	CodeNotExecutable         = "CALL_NOT_EXECUTABLE"
 	CodeExecInterrupted       = "EXECUTION_INTERRUPTED"
 	CodeExternalResultTimeout = "EXTERNAL_RESULT_TIMEOUT"
 )
@@ -90,6 +92,7 @@ var safeMessages = map[string]string{
 	CodeSandboxTimeout:                "The tool did not finish in time; whether it ran is unknown, and the call was not retried.",
 	CodeToolError:                     "The tool reported an error; its message is stored as an untrusted value.",
 	CodeExecutionFailed:               "The call was allowed but could not be executed; it was not retried.",
+	CodeNotExecutable:                 "The call is no longer in a state that can be executed.",
 	CodeExecInterrupted:               "The firewall restarted while the call was running; whether it ran is unknown, and it was not retried.",
 	CodeExternalResultTimeout:         "No result was posted for this externally executed call in time.",
 	"approval_required":               "A human approval is required before this call runs.",

@@ -70,6 +70,9 @@ func (x *ToolExecutor) failOrphans(ctx context.Context, where string, args []any
 // RecoverInterrupted runs once at startup, before the firewall serves: a call left `executing`
 // may or may not have run, and a `decided` sandbox call never started; both become failed with
 // EXECUTION_INTERRUPTED. Nothing is retried and the runs continue.
+//
+// Single-instance assumption: this and ExpireExternal assume one firewall process; a second
+// instance starting up would fail the first one's in-flight `executing` calls.
 func (x *ToolExecutor) RecoverInterrupted(ctx context.Context) (int, error) {
 	return x.failOrphans(ctx, `(tc.status = 'executing' OR (tc.status = 'decided' AND tc.executor = 'sandbox'))`, nil, CodeExecInterrupted, "medium")
 }
