@@ -5,12 +5,14 @@ package policy
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"path"
 	"sort"
 	"strings"
 
+	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/open-policy-agent/opa/v1/rego"
 	"github.com/open-policy-agent/opa/v1/storage/inmem"
 	"github.com/open-policy-agent/opa/v1/util"
@@ -33,8 +35,9 @@ type Bundle struct {
 	prepared rego.PreparedEvalQuery
 }
 
-// Compile parses the YAML, checks the Rego compiles (also catching unsafe builtins at prepare
-// time) and returns the bundle. Nothing is evaluated.
+// Compile parses the YAML, validates its schema, checks the Rego compiles against a restricted
+// builtin set (no network, runtime or randomness builtins) and defines the decision rule, and
+// returns the bundle. Nothing is evaluated.
 func Compile(yamlBytes []byte, regoFiles map[string][]byte) (*Bundle, error) {
 	var doc map[string]any
 	if err := yaml.Unmarshal(yamlBytes, &doc); err != nil {
@@ -58,6 +61,10 @@ func Compile(yamlBytes []byte, regoFiles map[string][]byte) (*Bundle, error) {
 		return nil, fmt.Errorf("policy: data json: %w", err)
 	}
 
+	if err := validateData(data); err != nil {
+		return nil, err
+	}
+
 	paths := make([]string, 0, len(regoFiles))
 	for p := range regoFiles {
 		if !validPath(p) {
@@ -66,15 +73,28 @@ func Compile(yamlBytes []byte, regoFiles map[string][]byte) (*Bundle, error) {
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
-	h := bytes.NewBuffer(append([]byte(nil), canonical...))
+	// Frame every part (length + bytes) so no two different bundles share a hash input.
+	var h bytes.Buffer
+	frame(&h, canonical)
 	opts := []func(*rego.Rego){
 		rego.Query(DecisionQuery),
+		rego.Capabilities(restrictedCapabilities()),
 		rego.Store(inmem.NewFromObject(map[string]any{"bundle": data})),
 		rego.StrictBuiltinErrors(true),
 	}
+	definesDecision := false
 	for _, p := range paths {
-		h.Write(regoFiles[p])
+		frame(&h, []byte(p))
+		frame(&h, regoFiles[p])
+		mod, err := ast.ParseModule(p, string(regoFiles[p]))
+		if err != nil {
+			return nil, fmt.Errorf("policy: rego %s: %w", p, err)
+		}
+		definesDecision = definesDecision || hasDecisionRule(mod)
 		opts = append(opts, rego.Module(p, string(regoFiles[p])))
+	}
+	if !definesDecision {
+		return nil, errors.New("policy: rego does not define data.warden.toolcall.decision")
 	}
 	prepared, err := rego.New(opts...).PrepareForEval(context.Background())
 	if err != nil {
@@ -89,6 +109,13 @@ func Compile(yamlBytes []byte, regoFiles map[string][]byte) (*Bundle, error) {
 	}, nil
 }
 
+func frame(h *bytes.Buffer, b []byte) {
+	var n [8]byte
+	binary.BigEndian.PutUint64(n[:], uint64(len(b)))
+	h.Write(n[:])
+	h.Write(b)
+}
+
 func validPath(p string) bool {
 	return p != "" && !path.IsAbs(p) && path.Clean(p) == p && !strings.HasPrefix(p, "..") &&
 		strings.HasSuffix(p, ".rego") && !strings.HasSuffix(p, "_test.rego")
@@ -96,3 +123,41 @@ func validPath(p string) bool {
 
 // DataJSON is the bundle data as stored in policy_bundles.data_json.
 func (b *Bundle) DataJSON() ([]byte, error) { return canon.JCS(b.Data) }
+
+// hasDecisionRule reports whether mod is package warden.toolcall and defines `decision`.
+func hasDecisionRule(mod *ast.Module) bool {
+	if mod.Package.Path.String() != "data.warden.toolcall" {
+		return false
+	}
+	for _, r := range mod.Rules {
+		if r.Head.Name == "decision" {
+			return true
+		}
+	}
+	return false
+}
+
+// bannedBuiltinPrefixes are builtins uploaded Rego may not use: network access, runtime
+// introspection and nondeterminism (a decision must be a function of input and bundle data).
+var bannedBuiltinPrefixes = []string{"http.", "net.lookup", "opa.runtime", "rand.", "uuid.", "trace"}
+
+// restrictedCapabilities is the OPA feature set minus bannedBuiltinPrefixes, with no network.
+func restrictedCapabilities() *ast.Capabilities {
+	caps := ast.CapabilitiesForThisVersion()
+	kept := caps.Builtins[:0:0]
+	for _, b := range caps.Builtins {
+		banned := false
+		for _, p := range bannedBuiltinPrefixes {
+			if strings.HasPrefix(b.Name, p) {
+				banned = true
+				break
+			}
+		}
+		if !banned {
+			kept = append(kept, b)
+		}
+	}
+	caps.Builtins = kept
+	caps.AllowNet = []string{}
+	return caps
+}

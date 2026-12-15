@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 
 	"github.com/senaa07/warden/firewall/internal/httpx"
@@ -18,6 +19,7 @@ type PolicyAdmin struct {
 	Act      *policy.Activator
 	Live     *policy.Holder // engine swapped in when LiveName is activated
 	LiveName string
+	Log      *slog.Logger
 }
 
 type activateRequest struct {
@@ -37,7 +39,13 @@ func (p *PolicyAdmin) activate(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBundleBody))
 	if err != nil {
-		httpx.WriteError(w, http.StatusRequestEntityTooLarge, "BUNDLE_TOO_LARGE", "request body unreadable or too large")
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "BUNDLE_TOO_LARGE", "request body exceeds 1 MiB")
+			return
+		}
+		p.logger().Warn("policy activate: reading request body", "err", err, "principal", principal)
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "request body unreadable")
 		return
 	}
 	var req activateRequest
@@ -65,7 +73,16 @@ func (p *PolicyAdmin) activate(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, policy.ErrVersionConflict):
 		httpx.WriteError(w, http.StatusConflict, "POLICY_VERSION_CONFLICT", err.Error())
 		return
+	case errors.Is(err, policy.ErrUnknownAgent):
+		p.logger().Warn("policy activate failed", "err", err, "bundle", b.Name, "version", b.Version, "principal", principal)
+		httpx.WriteError(w, http.StatusNotFound, "AGENT_NOT_FOUND", "no agent for this bundle name")
+		return
+	case errors.Is(err, policy.ErrObjectStore):
+		p.logger().Error("policy activate failed", "err", err, "bundle", b.Name, "version", b.Version, "principal", principal)
+		httpx.WriteError(w, http.StatusBadGateway, "POLICY_STORE_UNAVAILABLE", "object store unavailable; the previous bundle stays active")
+		return
 	default:
+		p.logger().Error("policy activate failed", "err", err, "bundle", b.Name, "version", b.Version, "principal", principal)
 		httpx.WriteError(w, http.StatusInternalServerError, "POLICY_ACTIVATION_FAILED", "activation failed; the previous bundle stays active")
 		return
 	}
@@ -73,4 +90,11 @@ func (p *PolicyAdmin) activate(w http.ResponseWriter, r *http.Request) {
 		p.Live.Set(policy.NewEngine(b))
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"bundle_id": id, "sha256": b.Hex()})
+}
+
+func (p *PolicyAdmin) logger() *slog.Logger {
+	if p.Log != nil {
+		return p.Log
+	}
+	return slog.Default()
 }

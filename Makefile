@@ -13,10 +13,10 @@ test: opa-test
 	uv run pytest -m "not integration"
 	cd firewall && go test ./...
 
-# Rego unit tests; fails below 90% coverage (CI runs the same with the setup-opa action).
+# Rego unit tests; fails when toolcall.rego coverage is below 90% (CI runs the same with setup-opa).
 opa-test:
 	$(OPA) test policies
-	$(OPA) test policies --coverage --threshold 90 >/dev/null
+	$(OPA) test policies --coverage | python3 scripts/check_rego_coverage.py
 
 # Needs the compose Postgres (migrated) and Redis; override with WARDEN_TEST_DATABASE_URL / WARDEN_TEST_REDIS_URL.
 test-integration:

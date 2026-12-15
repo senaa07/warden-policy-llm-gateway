@@ -138,17 +138,13 @@ func run(log *slog.Logger) error {
 		return fmt.Errorf("object store: %w", err)
 	}
 	activator := &policy.Activator{DB: sdb, Objects: objects}
-	// Fail closed: with no engine loaded Holder.Decide errors, which becomes PDP_UNAVAILABLE.
-	if b, err := activator.LoadActive(ctx, cfg.PolicyName); err != nil {
-		log.Warn("no active policy bundle loaded", "name", cfg.PolicyName, "err", err)
-	} else {
-		livePolicy.Set(policy.NewEngine(b))
-		log.Info("policy bundle loaded", "name", b.Name, "version", b.Version, "sha256", b.Hex())
-	}
-	policyAdmin := &api.PolicyAdmin{Admin: toolsAdmin, Act: activator, Live: livePolicy, LiveName: cfg.PolicyName}
+	// Fail closed: with no engine loaded Holder.Decide errors (PDP_UNAVAILABLE) and /readyz fails.
+	// The load retries with backoff until it succeeds (object store or DB may start late).
+	go loadPolicy(ctx, log, activator, livePolicy, cfg.PolicyName)
+	policyAdmin := &api.PolicyAdmin{Admin: toolsAdmin, Act: activator, Live: livePolicy, LiveName: cfg.PolicyName, Log: log}
 	api := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           telemetry.Middleware(routes(withPins(health.NewChecker(db, rdb), toolReg), verifier, toolsAdmin, policyAdmin)),
+		Handler:           telemetry.Middleware(routes(withPolicy(withPins(health.NewChecker(db, rdb), toolReg), livePolicy), verifier, toolsAdmin, policyAdmin)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	metrics := &http.Server{
@@ -197,4 +193,31 @@ func metricsMux(reg *prometheus.Registry) http.Handler {
 func withPins(c health.Checker, r *registry.Registry) health.Checker {
 	c.Pins = r
 	return c
+}
+
+func withPolicy(c health.Checker, h *policy.Holder) health.Checker {
+	c.Policy = h
+	return c
+}
+
+// loadPolicy loads the active bundle, retrying with capped exponential backoff until it works
+// or ctx ends. An activation that lands first wins (SetIfEmpty).
+func loadPolicy(ctx context.Context, log *slog.Logger, a *policy.Activator, h *policy.Holder, name string) {
+	delay := time.Second
+	for {
+		b, err := a.LoadActive(ctx, name)
+		if err == nil {
+			if h.SetIfEmpty(policy.NewEngine(b)) {
+				log.Info("policy bundle loaded", "name", b.Name, "version", b.Version, "sha256", b.Hex())
+			}
+			return
+		}
+		log.Warn("no active policy bundle loaded; retrying", "name", name, "err", err, "retry_in", delay)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, 30*time.Second)
+	}
 }

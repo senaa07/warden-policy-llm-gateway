@@ -41,7 +41,7 @@ jobs:
       - run: opa check --strict policies
       - run: opa test policies
       - name: opa test (coverage gate >= 90%)
-        run: opa test policies --coverage --threshold 90 > /dev/null
+        run: opa test policies --coverage | python3 scripts/check_rego_coverage.py
 
   go:
     runs-on: ubuntu-latest

@@ -19,6 +19,12 @@ import (
 // ErrVersionConflict means the (name, version) already exists with different content.
 var ErrVersionConflict = errors.New("policy: bundle version already exists with different content")
 
+// ErrUnknownAgent means the agent to point at the bundle does not exist.
+var ErrUnknownAgent = errors.New("policy: unknown agent")
+
+// ErrObjectStore wraps failures to store the bundle's Rego in the object store.
+var ErrObjectStore = errors.New("policy: object store")
+
 // Activator persists and activates bundles.
 type Activator struct {
 	DB      *store.DB
@@ -40,7 +46,7 @@ func (a *Activator) Activate(ctx context.Context, b *Bundle, agentID, principal 
 		return "", err
 	}
 	if err := a.Objects.Put(ctx, ObjectKey(b.SHA256), tarball); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", ErrObjectStore, err)
 	}
 	data, err := b.DataJSON()
 	if err != nil {
@@ -48,6 +54,11 @@ func (a *Activator) Activate(ctx context.Context, b *Bundle, agentID, principal 
 	}
 	id := BundleID(b)
 	err = a.DB.Tx(ctx, func(tx pgx.Tx) error {
+		// Serialize activations of one name so "retire the previous, activate this" cannot
+		// interleave; the partial unique index policy_bundles_one_active is the backstop.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "policy:"+b.Name); err != nil {
+			return fmt.Errorf("policy: lock: %w", err)
+		}
 		var existingSHA []byte
 		switch err := tx.QueryRow(ctx,
 			`SELECT sha256 FROM policy_bundles WHERE name=$1 AND version=$2 FOR UPDATE`,
@@ -78,7 +89,7 @@ func (a *Activator) Activate(ctx context.Context, b *Bundle, agentID, principal 
 			return fmt.Errorf("policy: point agent: %w", err)
 		}
 		if tag.RowsAffected() != 1 {
-			return fmt.Errorf("policy: unknown agent %q", agentID)
+			return fmt.Errorf("%w %q", ErrUnknownAgent, agentID)
 		}
 		return nil
 	})
@@ -92,10 +103,29 @@ func (a *Activator) Activate(ctx context.Context, b *Bundle, agentID, principal 
 func (a *Activator) LoadActive(ctx context.Context, name string) (*Bundle, error) {
 	var data, sha []byte
 	var uri string
-	if err := a.DB.Pool.QueryRow(ctx,
-		`SELECT data_json, rego_uri, sha256 FROM policy_bundles WHERE name=$1 AND status='active'`,
-		name).Scan(&data, &uri, &sha); err != nil {
+	// Fetch up to two rows: more than one active bundle is a corrupted state, never "pick one".
+	rows, err := a.DB.Pool.Query(ctx,
+		`SELECT data_json, rego_uri, sha256 FROM policy_bundles WHERE name=$1 AND status='active' LIMIT 2`, name)
+	if err != nil {
 		return nil, fmt.Errorf("policy: load active %q: %w", name, err)
+	}
+	n := 0
+	for rows.Next() {
+		n++
+		if err := rows.Scan(&data, &uri, &sha); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("policy: load active %q: %w", name, err)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("policy: load active %q: %w", name, err)
+	}
+	switch {
+	case n == 0:
+		return nil, fmt.Errorf("policy: no active bundle %q", name)
+	case n > 1:
+		return nil, fmt.Errorf("policy: more than one active bundle %q", name)
 	}
 	blob, err := a.Objects.Get(ctx, uri)
 	if err != nil {

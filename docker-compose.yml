@@ -108,6 +108,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      objectstore-init:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:${FIREWALL_HOST_PORT:-18080}:8080"
     networks: [core, toolnet]

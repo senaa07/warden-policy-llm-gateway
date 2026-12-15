@@ -92,3 +92,36 @@ func TestPolicyActivateEndpoint(t *testing.T) {
 		t.Fatalf("name mismatch: %d", rec.Code)
 	}
 }
+
+func TestPolicyActivateErrorCodes(t *testing.T) {
+	db := testenv.DB(t)
+	yamlB, err := os.ReadFile("../../../policies/bundles/ops-assistant.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rego, err := os.ReadFile("../../../policies/rego/toolcall.rego")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pa := &PolicyAdmin{Admin: &ToolsAdmin{Reg: registry.New(db, testenv.Redis(t), nil, nil, nil), DB: db},
+		Act: &policy.Activator{DB: db, Objects: testenv.S3(t)}, Live: &policy.Holder{}, LiveName: "x"}
+	mux := http.NewServeMux()
+	pa.Register(mux, func(h http.Handler) http.Handler { return h })
+	do := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/admin/policy/no-such-agent/activate", strings.NewReader(body))
+		req.Header.Set(PrincipalHeader, "sec")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+	good, _ := json.Marshal(map[string]any{
+		"yaml": strings.Replace(string(yamlB), "agent: ops-assistant", "agent: no-such-agent", 1),
+		"rego": map[string]string{"toolcall.rego": string(rego)},
+	})
+	if rec := do(string(good)); rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "AGENT_NOT_FOUND") {
+		t.Fatalf("unknown agent: %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(strings.Repeat("x", maxBundleBody+10)); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("too large: %d", rec.Code)
+	}
+}

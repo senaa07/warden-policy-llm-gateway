@@ -4,6 +4,7 @@ package policy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -179,5 +180,72 @@ func TestActivateObjectStoreDownLeavesStateUntouched(t *testing.T) {
 	}
 	if len(f.statuses(t)) != 0 || f.pointer(t) != "bundle:none" {
 		t.Fatalf("state changed: %v %s", f.statuses(t), f.pointer(t))
+	}
+}
+
+// I5: concurrent activations of different versions serialize; exactly one bundle stays active,
+// and the database refuses a second active row outright.
+func TestConcurrentActivationLeavesOneActive(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	const n = 6
+	errs := make(chan error, n)
+	for i := range n {
+		r := map[string][]byte{"toolcall.rego": append(append([]byte(nil), f.rego["toolcall.rego"]...), fmt.Sprintf("\n# v%d\n", i)...)}
+		b := f.compile(t, fmt.Sprintf("3.0.%d", i), r)
+		go func() {
+			_, err := f.act.Activate(ctx, b, f.agentID, "sec")
+			errs <- err
+		}()
+	}
+	for range n {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	active := 0
+	for _, s := range f.statuses(t) {
+		if s == "active" {
+			active++
+		}
+	}
+	if active != 1 {
+		t.Fatalf("want exactly one active bundle, got %d: %v", active, f.statuses(t))
+	}
+	if _, err := f.act.LoadActive(ctx, f.name); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.db.Pool.Exec(ctx, `INSERT INTO policy_bundles (id, name, version, status, rego_uri, data_json, sha256, created_by)
+		VALUES ($1,$2,'9.9.9','active','x','{}','\x00','sec')`, "bundle:"+f.name+":9.9.9", f.name)
+	if err == nil {
+		t.Fatal("second active row accepted: policy_bundles_one_active missing")
+	}
+}
+
+func TestLoadActiveErrorsWithoutExactlyOne(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.act.LoadActive(context.Background(), f.name); err == nil {
+		t.Fatal("no active bundle must be an error")
+	}
+}
+
+func TestActivateUnknownAgentIsTyped(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.act.Activate(context.Background(), f.compile(t, "1.0.0", f.rego), "agent:nobody", "sec"); !errors.Is(err, ErrUnknownAgent) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestActivateObjectStoreErrorIsTyped(t *testing.T) {
+	f := newFixture(t)
+	dead, err := objstore.NewS3("http://127.0.0.1:1", "a", "b", "warden-policies")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.act.Objects = dead
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := f.act.Activate(ctx, f.compile(t, "1.0.0", f.rego), f.agentID, "sec"); !errors.Is(err, ErrObjectStore) {
+		t.Fatalf("got %v", err)
 	}
 }

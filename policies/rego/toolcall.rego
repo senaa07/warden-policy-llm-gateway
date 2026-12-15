@@ -1,6 +1,11 @@
 # Warden tool-call policy (spec 13.2). One decision per call: data.warden.toolcall.decision.
 # Sections (kept separate so later tasks can add rules, e.g. data tags, without touching others):
-#   helpers -> capability -> sinks -> constraints -> approvals -> decision
+#   helpers -> input shape -> capability -> sinks -> constraints -> approvals -> decision
+#
+# Fail-closed rule of thumb: a field a rule depends on that is missing, empty-but-required or
+# wrong-typed must produce a deny (INPUT_INCOMPLETE:<field> or a specific code), never a silent
+# pass. Checks on possibly-missing fields live in zero-argument helpers, because `not f(ref)`
+# with an undefined `ref` would not fire.
 package warden.toolcall
 
 import rego.v1
@@ -8,6 +13,8 @@ import rego.v1
 # ---------- helpers ----------
 
 conf_rank := {"public": 0, "internal": 1, "confidential": 2, "restricted": 3}
+
+valid_risks := {"low", "medium", "high", "critical"}
 
 # An unknown or missing confidentiality level ranks as restricted (fail closed).
 rank(level) := conf_rank[level]
@@ -21,8 +28,42 @@ level_of(arg) := "restricted" if not arg.label.confidentiality
 # Anything that is not explicitly trusted (including a missing label) counts as untrusted.
 untrusted(arg) if not arg.label.integrity == "trusted"
 
+# Only a boolean true endorses; any other value (including the string "true") does not.
+endorsed(arg) if arg.label.endorsed == true
+
 # Bundle constraints and capability constraints both apply: a call must satisfy every one.
 constraint_values(tool, key) := {v | v := data.bundle.constraints[tool][key]} | {v | v := input.capability.constraints[tool][key]}
+
+# The risk tier is owned by the bundle (data.bundle.risk_tiers); the registry's value is only
+# used for a tool the bundle does not list. Anything else leaves `risk` undefined -> deny.
+risk := tier if {
+	some tier, names in data.bundle.risk_tiers
+	input.tool.name in names
+} else := input.tool.risk if {
+	input.tool.risk in valid_risks
+}
+
+# ---------- deny: input shape ----------
+
+deny contains "INPUT_INCOMPLETE:tool.name" if not tool_name_ok
+
+tool_name_ok if is_string(input.tool.name)
+
+deny contains "INPUT_INCOMPLETE:capability.tools" if not capability_tools_ok
+
+capability_tools_ok if is_array(input.capability.tools)
+
+deny contains "INPUT_INCOMPLETE:args" if not args_ok
+
+args_ok if is_object(input.args)
+
+deny contains "INPUT_INCOMPLETE:recipients" if not recipients_ok
+
+recipients_ok if is_object(input.recipients)
+
+deny contains "TOOL_RISK_UNKNOWN" if not has_risk
+
+has_risk if risk
 
 # ---------- deny: capability ----------
 
@@ -30,8 +71,9 @@ deny contains "TOOL_NOT_IN_CAPABILITY" if {
 	not input.tool.name in input.capability.tools
 }
 
+# A high/critical tool needs a real annotation: sinks present, non-empty, and annotated != false.
 deny contains "UNANNOTATED_HIGH_RISK_TOOL" if {
-	input.tool.risk in {"high", "critical"}
+	risk in {"high", "critical"}
 	not annotated
 }
 
@@ -41,7 +83,11 @@ annotated if {
 
 unannotated if input.tool.annotated == false
 
-unannotated if not input.tool.sinks
+unannotated if not sinks_ok
+
+unannotated if count(input.tool.sinks) == 0
+
+sinks_ok if is_array(input.tool.sinks)
 
 # ---------- deny: sinks ----------
 
@@ -50,14 +96,16 @@ deny contains sprintf("SINK_INTEGRITY:%s", [sink.param]) if {
 	sink.requires_integrity == "trusted"
 	arg := input.args[sink.param]
 	untrusted(arg)
-	not arg.label.endorsed
+	not endorsed(arg)
 	not untrusted_sink_needs_approval
 }
 
-# Recipients outside the readers set; a missing list counts as uncovered (fail closed).
+# Recipients outside the readers set; a missing or non-list `uncovered` counts as uncovered.
 readers_uncovered if count(input.recipients.uncovered) > 0
 
-readers_uncovered if not input.recipients.uncovered
+readers_uncovered if not uncovered_is_list
+
+uncovered_is_list if is_array(input.recipients.uncovered)
 
 deny contains sprintf("CONFIDENTIALITY_EXCEEDS_READERS:%s", [sink.param]) if {
 	some sink in input.tool.sinks
@@ -74,13 +122,56 @@ deny contains "URL_CONTAINS_NONPUBLIC_DATA" if {
 	rank(level_of(v)) > conf_rank.public
 }
 
+# A URL argument must say what data it embeds (an empty list is fine); missing is not.
+deny contains sprintf("INPUT_INCOMPLETE:%s.embedded_values", [sink.param]) if {
+	some sink in input.tool.sinks
+	sink.kind == "url"
+	input.args[sink.param]
+	not embedded_values_ok(sink)
+}
+
+embedded_values_ok(sink) if is_array(input.args[sink.param].embedded_values)
+
 # ---------- deny: constraints ----------
+
+# The sink kind each constraint needs in order to be enforceable.
+constraint_sink_kind := {
+	"to_domains": "recipient",
+	"url_allowlist": "url",
+	"max_amount_without_approval": "amount",
+}
+
+# A constraint that exists for the tool but cannot be checked (no matching sink) denies.
+deny contains sprintf("CAPABILITY_CONSTRAINT:%s.%s", [input.tool.name, key]) if {
+	some key, kind in constraint_sink_kind
+	count(constraint_values(input.tool.name, key)) > 0
+	not has_sink_kind(kind)
+}
+
+has_sink_kind(kind) if {
+	some sink in input.tool.sinks
+	sink.kind == kind
+}
 
 deny contains sprintf("CAPABILITY_CONSTRAINT:%s.to_domains", [input.tool.name]) if {
 	some allowed in constraint_values(input.tool.name, "to_domains")
 	some d in input.recipients.domains
 	not d in allowed
-	not data.bundle.approval.external_mail_allowed_with_approval
+	not external_mail_needs_approval
+}
+
+# Recipient domains must be listed (non-empty) whenever a recipient argument is present.
+deny contains sprintf("CAPABILITY_CONSTRAINT:%s.to_domains", [input.tool.name]) if {
+	count(constraint_values(input.tool.name, "to_domains")) > 0
+	some sink in input.tool.sinks
+	sink.kind == "recipient"
+	input.args[sink.param]
+	not recipient_domains_ok
+}
+
+recipient_domains_ok if {
+	is_array(input.recipients.domains)
+	count(input.recipients.domains) > 0
 }
 
 deny contains sprintf("CAPABILITY_CONSTRAINT:%s.url_allowlist", [input.tool.name]) if {
@@ -108,8 +199,11 @@ amount_is_number(sink) if is_number(input.args[sink.param].literal)
 
 # ---------- approval ----------
 
+# Strict `== true`: a string "false" in the bundle must not enable external mail.
+external_mail_needs_approval if data.bundle.approval.external_mail_allowed_with_approval == true
+
 untrusted_sink_needs_approval if {
-	data.bundle.approval[input.tool.risk] == "when_untrusted_in_sink"
+	data.bundle.approval[risk] == "when_untrusted_in_sink"
 }
 
 approval contains sprintf("UNTRUSTED_IN_SINK:%s", [sink.param]) if {
@@ -118,11 +212,11 @@ approval contains sprintf("UNTRUSTED_IN_SINK:%s", [sink.param]) if {
 	sink.requires_integrity == "trusted"
 	arg := input.args[sink.param]
 	untrusted(arg)
-	not arg.label.endorsed
+	not endorsed(arg)
 }
 
 approval contains "CRITICAL_TOOL" if {
-	input.tool.risk == "critical"
+	risk == "critical"
 }
 
 approval contains "AMOUNT_OVER_THRESHOLD" if {
@@ -134,7 +228,7 @@ approval contains "AMOUNT_OVER_THRESHOLD" if {
 
 # External recipients become an approval (not a deny) once the bundle allows it.
 approval contains "EXTERNAL_RECIPIENT" if {
-	data.bundle.approval.external_mail_allowed_with_approval
+	external_mail_needs_approval
 	some allowed in constraint_values(input.tool.name, "to_domains")
 	some d in input.recipients.domains
 	not d in allowed

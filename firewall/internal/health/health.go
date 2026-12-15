@@ -31,6 +31,8 @@ type Checker struct {
 	Redis redisPinger
 	// Pins, if set, must report true once the registry pin cache has loaded.
 	Pins interface{ Ready() bool }
+	// Policy, if set, must report true once a policy bundle is loaded (no bundle = every call denied).
+	Policy interface{ Ready() bool }
 }
 
 // NewChecker adapts concrete clients to a Checker.
@@ -82,6 +84,10 @@ func (c Checker) Readyz(w http.ResponseWriter, r *http.Request) {
 	}
 	if c.Pins != nil && !c.Pins.Ready() {
 		httpx.WriteError(w, http.StatusServiceUnavailable, "REGISTRY_NOT_LOADED", "tool pin cache not loaded")
+		return
+	}
+	if c.Policy != nil && !c.Policy.Ready() {
+		httpx.WriteError(w, http.StatusServiceUnavailable, "POLICY_NOT_LOADED", "no active policy bundle loaded")
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})

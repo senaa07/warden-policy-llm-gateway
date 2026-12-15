@@ -81,6 +81,13 @@ type Holder struct{ p atomic.Pointer[Engine] }
 // Set installs e.
 func (h *Holder) Set(e *Engine) { h.p.Store(e) }
 
+// SetIfEmpty installs e only when no engine is loaded yet (so a startup load never overwrites
+// a bundle that was activated in the meantime). It reports whether e was installed.
+func (h *Holder) SetIfEmpty(e *Engine) bool { return h.p.CompareAndSwap(nil, e) }
+
+// Ready reports whether an engine is loaded.
+func (h *Holder) Ready() bool { return h.p.Load() != nil }
+
 // Current returns the active engine or nil.
 func (h *Holder) Current() *Engine { return h.p.Load() }
 
