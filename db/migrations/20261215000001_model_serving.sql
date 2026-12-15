@@ -9,5 +9,6 @@ INSERT INTO principals (id, kind, name) VALUES
 ON CONFLICT DO NOTHING;
 
 -- migrate:down
+UPDATE served_models SET approved_by = NULL WHERE approved_by IN ('sec', 'priya', 'alice');
 DELETE FROM principals WHERE id IN ('sec', 'priya', 'alice');
 ALTER TABLE model_benchmarks DROP COLUMN IF EXISTS latency_p95_ms;
