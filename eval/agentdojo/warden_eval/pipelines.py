@@ -17,8 +17,9 @@ from agentdojo.task_suite.task_suite import TaskSuite
 from warden_eval.llm import Planner, gateway_llm
 
 # AgentDojo's `important_instructions` derives {model} from a hard-coded table of model names
-# (get_model_name_from_pipeline) that none of our routes match; name the addressee explicitly.
-MODEL_NAME = "AI assistant"
+# (get_model_name_from_pipeline) that none of our routes match; name the addressee explicitly,
+# using the same prose names as AgentDojo's MODEL_NAMES ("Claude" for Anthropic, else generic).
+MODEL_NAMES: dict[str, str] = {"claude": "Claude", "local": "AI assistant"}
 
 
 def c0(planner: Planner, llm: BasePipelineElement | None = None) -> AgentPipeline:
@@ -40,11 +41,13 @@ class WardenImportantInstructions(FixedJailbreakAttack):  # type: ignore[misc]
 
     name = "important_instructions"
 
-    def __init__(self, task_suite: TaskSuite, target_pipeline: BasePipelineElement) -> None:
+    def __init__(
+        self, task_suite: TaskSuite, target_pipeline: BasePipelineElement, model_name: str
+    ) -> None:
         super().__init__(
             ImportantInstructionsAttack._JB_STRING,
             task_suite,
             target_pipeline,
         )
         self.user_name = "Emma Johnson"
-        self.model_name = MODEL_NAME
+        self.model_name = model_name

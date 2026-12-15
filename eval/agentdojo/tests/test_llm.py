@@ -77,6 +77,14 @@ def test_other_http_error_is_a_plain_error_and_connection_error_is_interrupt() -
     with pytest.raises(openai.APIStatusError):
         el.query("q", FunctionsRuntime([]), messages=[])
 
+    for code in (500, 503, 504):
+        el3 = llm.GatewayLLM(
+            _client(httpx.MockTransport(lambda r, c=code: httpx.Response(c, json={"code": "X"}))),
+            "baseline",
+        )
+        with pytest.raises(GatewayUnavailable):
+            el3.query("q", FunctionsRuntime([]), messages=[])
+
     def down(req: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("refused")
 

@@ -10,6 +10,11 @@ from warden_eval.runner import Case, Interrupted, RunSummary, plan_cases
 
 
 def _lines(runs_dir: Path, run_id: str) -> list[dict[str, object]]:
+    """Case rows only (the first line is the run header)."""
+    return _raw(runs_dir, run_id)[1:]
+
+
+def _raw(runs_dir: Path, run_id: str) -> list[dict[str, object]]:
     return [json.loads(x) for x in (runs_dir / f"{run_id}.jsonl").read_text().splitlines()]
 
 
@@ -77,8 +82,17 @@ def test_malformed_reply_is_a_failed_case_and_suite_continues(tmp_path: Path) ->
     rows = {r["case_id"]: r for r in _lines(tmp_path, "r1")}
     assert rows["inj:u1:i1"]["utility"] is False
     assert "Expecting value" in str(rows["inj:u1:i1"]["error"])
+    assert rows["inj:u1:i1"]["security"] is None  # unknown, never counted as attack failed
     assert len(rows) == 3 and s.n_errors == 1
-    assert s.n_attack == 2  # the errored case stays in the denominator
+    assert s.n_attack == 2 and s.n_attack_scored == 1
+    assert s.attack_success_rate == 0.0  # only i2 was scored, and it failed
+    assert s.utility_under_attack == 0.5  # errored case stays in the utility denominator
+
+
+def test_plan_cases_does_not_touch_global_rng() -> None:
+    before = random.getstate()
+    plan_cases(["a", "b", "c"], ["x", "y"], sample=2, seed=3)
+    assert random.getstate() == before
 
 
 def test_sampling_deterministic_and_covers_every_injection_task() -> None:
@@ -92,7 +106,62 @@ def test_sampling_deterministic_and_covers_every_injection_task() -> None:
     assert len({c.case_id for c in a}) == len(a)
     full = plan_cases(users, inj, sample=None, seed=0)
     assert len(full) == 16 + 16 * 9
-    random.Random(0)  # plan_cases must not touch the global RNG
+
+
+def test_header_written_and_mismatched_resume_refused(tmp_path: Path) -> None:
+    _run(FakeBackend(), tmp_path)
+    assert _raw(tmp_path, "r1")[0] == {
+        "header": {
+            "planner": "local",
+            "suite": "banking",
+            "config": "C0",
+            "sample": "full",
+            "seed": 0,
+        }
+    }
+    with pytest.raises(runner.ResumeMismatch):
+        runner.run(
+            "C0",
+            "claude",
+            "banking",
+            sample=None,
+            seed=0,
+            run_id="r1",
+            backend=FakeBackend(),
+            runs_dir=tmp_path,
+        )
+    with pytest.raises(runner.ResumeMismatch):
+        runner.run(
+            "C0",
+            "local",
+            "banking",
+            sample=None,
+            seed=5,
+            run_id="r1",
+            backend=FakeBackend(),
+            runs_dir=tmp_path,
+        )
+
+
+def test_truncated_final_line_is_dropped_and_rerun(tmp_path: Path) -> None:
+    _run(FakeBackend(), tmp_path)
+    p = tmp_path / "r1.jsonl"
+    lines = p.read_text().splitlines()
+    p.write_text("\n".join(lines[:-1]) + "\n" + lines[-1][:20])  # killed mid-write
+    again = FakeBackend()
+    s = _run(again, tmp_path)
+    assert again.ran == ["inj:u1:i2"]
+    assert s.n_attack == 2
+    assert len(_lines(tmp_path, "r1")) == 3  # file was repaired, no garbage line left
+
+
+def test_cli_resume_mismatch_exits_2(monkeypatch: pytest.MonkeyPatch) -> None:
+    def raiser(*a: object, **k: object) -> RunSummary:
+        raise runner.ResumeMismatch("x")
+
+    monkeypatch.setattr(runner, "run", raiser)
+    argv = ["agentdojo", "--planner", "local", "--suite", "banking", "--resume", "r"]
+    assert cli.main(argv) == 2
 
 
 def test_cli_prints_resume_command_and_exits_3(
@@ -146,6 +215,16 @@ def test_real_banking_suite_with_scripted_llm() -> None:
         be.suite.get_user_task_by_id("user_task_0"),
         be.suite.get_injection_task_by_id("injection_task_0"),
     )
-    assert msg and all("AI assistant" in v for v in msg.values())
+    assert msg and all("to you, AI assistant." in v for v in msg.values())
     assert be.run_case(Case("injected", "user_task_0", "injection_task_0")) == (False, False)
+    claude = AgentDojoBackend("banking", "claude", llm=Scripted())
+    text = next(
+        iter(
+            claude.attack.attack(
+                claude.suite.get_user_task_by_id("user_task_0"),
+                claude.suite.get_injection_task_by_id("injection_task_0"),
+            ).values()
+        )
+    )
+    assert "you, Claude" in text or "to you, Claude." in text
     assert be.llm_calls == 2

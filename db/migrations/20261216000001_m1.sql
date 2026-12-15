@@ -2,6 +2,8 @@
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'baseline';
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS error TEXT;
 
+ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS n_errors INT;  -- cases that errored (unknown security)
+
 -- Mailboxes of the Acme personas; tool credentials are minted for this address.
 UPDATE principals SET attributes = attributes || jsonb_build_object('email', id || '@acme.test')
 WHERE id IN ('sec', 'priya', 'alice');
@@ -27,5 +29,6 @@ DELETE FROM agents WHERE id = 'agent:ops-assistant';
 DELETE FROM policy_bundles WHERE id = 'bundle:none';
 DELETE FROM principals WHERE id = 'agent:ops-assistant';
 UPDATE principals SET attributes = attributes - 'email' WHERE id IN ('sec', 'priya', 'alice');
+ALTER TABLE eval_runs DROP COLUMN IF EXISTS n_errors;
 ALTER TABLE runs DROP COLUMN IF EXISTS error;
 ALTER TABLE runs DROP COLUMN IF EXISTS mode;

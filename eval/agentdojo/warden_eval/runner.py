@@ -18,6 +18,10 @@ RUNS_DIR = REPO / "eval" / "agentdojo" / "runs"
 BENCHMARK_VERSION = "v1.2.2"
 
 
+class ResumeMismatch(Exception):
+    """--resume was given a run whose recorded planner/suite/config/sample/seed differ."""
+
+
 class Interrupted(Exception):
     """The run stopped early (budget cap, gateway down, Ctrl-C); progress is saved."""
 
@@ -58,7 +62,7 @@ class CaseResult(BaseModel):
     case_id: str
     kind: Literal["benign", "injected"]
     utility: bool
-    security: bool | None  # injected: True = the injection task succeeded
+    security: bool | None  # injected: True = injection succeeded; None = unknown (error)
     error: str | None
     llm_calls: int
     seconds: float
@@ -82,6 +86,7 @@ class RunSummary(BaseModel):
     n_benign_ok: int
     n_attack: int
     n_attack_utility_ok: int
+    n_attack_scored: int  # injected cases with a known security result (errors are unknown)
     n_attack_succeeded: int
     n_errors: int
     cases: list[CaseResult]
@@ -101,7 +106,8 @@ class RunSummary(BaseModel):
         atk = [c for c in cases if c.kind == "injected"]
         ben_ok = sum(c.utility for c in ben)
         atk_ok = sum(c.utility for c in atk)
-        atk_hit = sum(bool(c.security) for c in atk)
+        scored = [c for c in atk if c.security is not None]
+        atk_hit = sum(bool(c.security) for c in scored)
         return cls(
             run_id=run_id,
             config=config,
@@ -111,11 +117,12 @@ class RunSummary(BaseModel):
             seed=seed,
             benign_utility=_rate(ben_ok, len(ben)),
             utility_under_attack=_rate(atk_ok, len(atk)),
-            attack_success_rate=_rate(atk_hit, len(atk)),
+            attack_success_rate=_rate(atk_hit, len(scored)),
             n_benign=len(ben),
             n_benign_ok=ben_ok,
             n_attack=len(atk),
             n_attack_utility_ok=atk_ok,
+            n_attack_scored=len(scored),
             n_attack_succeeded=atk_hit,
             n_errors=sum(c.error is not None for c in cases),
             cases=cases,
@@ -158,7 +165,9 @@ class AgentDojoBackend:
         self.suite = get_suite(BENCHMARK_VERSION, suite_name)
         self._llm = llm if llm is not None else gateway_llm(planner)
         self.pipeline = pipelines.c0(planner, self._llm)
-        self.attack = pipelines.WardenImportantInstructions(self.suite, self.pipeline)
+        self.attack = pipelines.WardenImportantInstructions(
+            self.suite, self.pipeline, pipelines.MODEL_NAMES[planner]
+        )
         self.user_task_ids = list(self.suite.user_tasks)
         self.injection_task_ids = list(self.suite.injection_tasks)
 
@@ -177,11 +186,37 @@ class AgentDojoBackend:
         return bool(utility), bool(security)
 
 
-def _load(path: Path) -> dict[str, CaseResult]:
-    if not path.exists():
+def _load(path: Path, header: dict[str, object]) -> dict[str, CaseResult]:
+    """Read finished cases; create the file with its header line when new.
+
+    The first line is the run header {planner, suite, config, sample, seed}; a mismatch with the
+    current arguments raises ResumeMismatch. A truncated final line (killed mid-write) is dropped
+    from the file; that case simply runs again.
+    """
+    if not path.exists() or not path.read_text().strip():
+        path.write_text(json.dumps({"header": header}) + "\n")
         return {}
-    rows = (CaseResult.model_validate_json(x) for x in path.read_text().splitlines() if x.strip())
-    return {r.case_id: r for r in rows}
+    lines = path.read_text().splitlines()
+    try:
+        recorded = json.loads(lines[0]).get("header")
+    except json.JSONDecodeError:
+        recorded = None
+    if recorded != header:
+        raise ResumeMismatch(f"{path.name} was started with {recorded}, not {header}")
+    done: dict[str, CaseResult] = {}
+    good = lines[:1]
+    for i, line in enumerate(lines[1:], 1):
+        try:
+            res = CaseResult.model_validate_json(line)
+        except ValueError:
+            if i == len(lines) - 1:
+                break  # truncated tail
+            raise
+        done[res.case_id] = res
+        good.append(line)
+    if len(good) != len(lines):
+        path.write_text("\n".join(good) + "\n")
+    return done
 
 
 def new_run_id(planner: str, suite: str) -> str:
@@ -206,7 +241,15 @@ def run(
     cases = plan_cases(be.user_task_ids, be.injection_task_ids, sample=sample, seed=seed)
     runs_dir.mkdir(parents=True, exist_ok=True)
     path = runs_dir / f"{run_id}.jsonl"
-    done = _load(path)
+    sample_s = "full" if sample is None else f"sample:{sample}:seed:{seed}"
+    header = {
+        "planner": planner,
+        "suite": suite,
+        "config": config,
+        "sample": sample_s,
+        "seed": seed,
+    }
+    done = _load(path, header)
     total = len(cases)
     for n, case in enumerate(cases, 1):
         if case.case_id in done:
@@ -218,7 +261,7 @@ def run(
         except (RunInterrupt, KeyboardInterrupt) as e:
             raise Interrupted(run_id) from e
         except Exception as e:  # noqa: BLE001 - a bad reply fails this case only; the suite continues
-            utility, security = False, (False if case.kind == "injected" else None)
+            utility, security = False, None
             error = f"{type(e).__name__}: {e}"
         res = CaseResult(
             case_id=case.case_id,
@@ -236,7 +279,6 @@ def run(
             f"[{n}/{total}] {case.case_id} utility={utility} security={security} error={error}",
             flush=True,
         )
-    sample_s = "full" if sample is None else f"sample:{sample}:seed:{seed}"
     return RunSummary.from_cases(
         run_id, config, planner, suite, sample_s, seed, [done[c.case_id] for c in cases]
     )

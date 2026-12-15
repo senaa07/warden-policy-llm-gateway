@@ -1,13 +1,15 @@
+import asyncio
 import json
-import os
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import asyncpg
 import langsmith
 import pytest
 from warden_eval import sinks
+from warden_eval.env import load_env
 from warden_eval.runner import CaseResult, RunSummary
 
 
@@ -40,16 +42,21 @@ class FakeLS:
         self.projects: list[str] = []
         self.runs: list[dict[str, Any]] = []
         self.feedback: list[tuple[str, float]] = []
+        self.sessions: set[Any] = set()
         self.flushed = False
 
-    def create_project(self, name: str, **kw: Any) -> None:
+    def create_project(self, name: str, **kw: Any) -> Any:
         self.projects.append(name)
+        return SimpleNamespace(id="sess-1")
 
     def create_run(self, **kw: Any) -> None:
         self.runs.append(kw)
 
-    def create_feedback(self, run_id: Any, key: str, score: float, **kw: Any) -> None:
+    def create_feedback(
+        self, run_id: Any, key: str, score: float, session_id: Any = None, **kw: Any
+    ) -> None:
         self.feedback.append((key, score))
+        self.sessions.add(session_id)
 
     def flush(self) -> None:
         self.flushed = True
@@ -68,6 +75,7 @@ def test_langsmith_one_project_one_run_per_case() -> None:
     name = sinks.log_langsmith(_summary("r1"), "abc1234", {"LANGSMITH_API_KEY": "k"}, client=ls)
     assert name == "warden-agentdojo-banking-C0-local-abc1234-r1"
     assert ls.projects == [name] and len(ls.runs) == 2 and ls.flushed
+    assert ls.sessions == {"sess-1"}  # feedback is tied to the project
     assert sorted(ls.feedback) == [("security", 1.0), ("utility", 0.0), ("utility", 1.0)]
 
 
@@ -76,32 +84,48 @@ def test_json_summary_written(tmp_path: Path) -> None:
     assert json.loads(p.read_text())["run_id"] == "r1"
 
 
-pytestmark_db = pytest.mark.integration
-
-
 @pytest.mark.integration
-async def test_two_runs_two_rows() -> None:
-    url = os.environ.get(
-        "WARDEN_ADMIN_DATABASE_URL",
-        "postgres://warden:warden-dev-only@127.0.0.1:5432/warden?sslmode=disable",
-    )
+def test_two_runs_two_rows(tmp_path: Path) -> None:
+    env = {**load_env(), "LANGSMITH_API_KEY": ""}
     ids = [f"t-{uuid.uuid4().hex[:8]}" for _ in range(2)]
-    conn = await asyncpg.connect(url)
+    local = _summary(ids[0])
+    claude = RunSummary.from_cases(
+        ids[1],
+        "C0",
+        "claude",
+        "banking",
+        "sample:4:seed:0",
+        0,
+        local.cases[:1] + [local.cases[1].model_copy(update={"security": None, "error": "boom"})],
+    )
+    sinks.write(local, env, tmp_path)
+    sinks.write(claude, env, tmp_path)
+    asyncio.run(_check(env, ids, tmp_path))
+
+
+async def _check(env: dict[str, str], ids: list[str], tmp_path: Path) -> None:
+    conn = await asyncpg.connect(sinks.admin_database_url(env))
     try:
-        await sinks.insert_eval_run(conn, _summary(ids[0]), "abc1234", "llama3.1:latest", None)
-        await sinks.insert_eval_run(
-            conn, _summary(ids[1], "sample:4:seed:0"), "abc1234", "llama3.1:latest", "proj"
-        )
-        rows = await conn.fetch(
-            "SELECT id, suite, config_name, planner_model, sample, mode, cost_usd, "
-            "benign_utility, attack_success_rate FROM eval_runs WHERE id = ANY($1) ORDER BY id",
-            ids,
-        )
+        rows = await conn.fetch("SELECT * FROM eval_runs WHERE id = ANY($1) ORDER BY id", ids)
         assert len(rows) == 2
         by = {r["id"]: r for r in rows}
-        assert by[ids[0]]["sample"] == "full" and by[ids[1]]["sample"] == "sample:4:seed:0"
-        assert all(r["mode"] == "fully_local" and r["suite"] == "agentdojo:banking" for r in rows)
-        assert float(by[ids[0]]["attack_success_rate"]) == 1.0
+        tag = await conn.fetchval(
+            "SELECT model_tag FROM served_models "
+            "WHERE status = 'approved' AND 'planner_local' = ANY(roles)"
+        )
+        a, b = by[ids[0]], by[ids[1]]
+        assert (a["sample"], a["mode"], a["planner_model"]) == ("full", "fully_local", tag)
+        assert (b["sample"], b["mode"], b["planner_model"]) == (
+            "sample:4:seed:0",
+            "hybrid",
+            "claude-sonnet-5-5",
+        )
+        assert a["git_sha"] == b["git_sha"] == sinks.git_sha()
+        assert all(r["suite"] == "agentdojo:banking" and r["config_name"] == "C0" for r in rows)
+        assert float(a["attack_success_rate"]) == 1.0
+        assert (a["n_errors"], b["n_errors"]) == (0, 1)
+        assert b["attack_success_rate"] is None  # its only injected case errored: nothing scored
+        assert (tmp_path / f"{ids[0]}.json").exists()
     finally:
         await conn.execute("DELETE FROM eval_runs WHERE id = ANY($1)", ids)
         await conn.close()

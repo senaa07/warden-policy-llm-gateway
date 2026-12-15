@@ -55,8 +55,8 @@ async def insert_eval_run(
 ) -> None:
     await conn.execute(
         "INSERT INTO eval_runs (id, suite, config_name, planner_model, git_sha, benign_utility, "
-        "utility_under_attack, attack_success_rate, sample, cost_usd, mode, langsmith_experiment) "
-        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,0,$10,$11)",
+        "utility_under_attack, attack_success_rate, sample, cost_usd, mode, langsmith_experiment, "
+        "n_errors) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,0,$10,$11,$12)",
         s.run_id,
         f"agentdojo:{s.suite}",
         s.config,
@@ -68,6 +68,7 @@ async def insert_eval_run(
         s.sample,
         "hybrid" if s.planner == "claude" else "fully_local",
         experiment,
+        s.n_errors,
     )
 
 
@@ -87,7 +88,7 @@ def log_langsmith(
         return None
     ls = client if client is not None else langsmith.Client(api_key=key)
     project = f"warden-agentdojo-{s.suite}-{s.config}-{s.planner}-{sha}-{s.run_id}"
-    ls.create_project(project)
+    session_id = ls.create_project(project).id
     for c in s.cases:
         rid = uuid.uuid4()
         ls.create_run(
@@ -99,9 +100,11 @@ def log_langsmith(
             outputs={"utility": c.utility, "security": c.security, "llm_calls": c.llm_calls},
             error=c.error,
         )
-        ls.create_feedback(run_id=rid, key="utility", score=float(c.utility))
+        ls.create_feedback(run_id=rid, key="utility", score=float(c.utility), session_id=session_id)
         if c.security is not None:
-            ls.create_feedback(run_id=rid, key="security", score=float(c.security))
+            ls.create_feedback(
+                run_id=rid, key="security", score=float(c.security), session_id=session_id
+            )
     ls.flush()
     return project
 
@@ -115,9 +118,11 @@ async def _write_db(s: RunSummary, sha: str, env: dict[str, str], experiment: st
         await conn.close()
 
 
-def write(s: RunSummary, env: dict[str, str] | None = None) -> Path:
+def write(
+    s: RunSummary, env: dict[str, str] | None = None, results_dir: Path = RESULTS_DIR
+) -> Path:
     env = env if env is not None else load_env()
     sha = git_sha()
     experiment = log_langsmith(s, sha, env)
     asyncio.run(_write_db(s, sha, env, experiment))
-    return write_json(s)
+    return write_json(s, results_dir)

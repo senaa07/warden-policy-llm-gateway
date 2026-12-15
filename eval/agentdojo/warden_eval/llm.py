@@ -73,6 +73,11 @@ class GatewayLLM(OpenAILLM):  # type: ignore[misc]
             raise
         except openai.APIConnectionError as e:
             raise GatewayUnavailable(str(e)) from e
+        except openai.APIStatusError as e:
+            # 502 is the Claude JSON-envelope error: a failed case. Other 5xx: gateway is down.
+            if e.status_code in (500, 503, 504):
+                raise GatewayUnavailable(f"HTTP {e.status_code}") from e
+            raise
         out = _openai_to_assistant_message(completion.choices[0].message)
         return query, runtime, env, [*messages, out], extra_args
 

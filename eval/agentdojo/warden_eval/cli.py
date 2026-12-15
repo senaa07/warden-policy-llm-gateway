@@ -26,6 +26,9 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             run_id=args.resume,
         )
+    except runner.ResumeMismatch as e:
+        print(f"cannot resume: {e}", file=sys.stderr)
+        return 2
     except runner.Interrupted as e:
         cmd = (
             f"uv run warden-eval agentdojo --config {args.config} --planner {planner} "
@@ -44,7 +47,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(
         f"attack_success_rate={summary.attack_success_rate} "
-        f"({summary.n_attack_succeeded}/{summary.n_attack}); errors={summary.n_errors}"
+        f"({summary.n_attack_succeeded}/{summary.n_attack_scored} scored of {summary.n_attack}); "
+        f"errors={summary.n_errors}"
     )
     print(f"summary: {path}")
     return 0
