@@ -1,0 +1,72 @@
+"""Orchestration: pick suites for the registered roles, apply thresholds."""
+
+import dataclasses
+import json
+from pathlib import Path
+from typing import Any
+
+from warden_model_serving.bench import extraction, rag, throughput
+from warden_model_serving.bench.common import SuiteResult
+
+EMBEDDING_DIM = 768
+SUITES_BY_ROLE = {
+    "extractor": ("extraction_v1", "throughput"),
+    "planner_local": ("throughput", "throughput_c4"),
+    "judge": ("throughput", "throughput_c4"),
+    "embedder": ("rag_recall_v1",),
+}
+
+
+def passes_extraction(exact: float, schema_valid: float, p95_ms: float, p95_max: float) -> bool:
+    return exact >= 0.90 and schema_valid >= 0.98 and p95_ms <= p95_max
+
+
+def load_jsonl(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(ln) for ln in path.read_text().splitlines() if ln.strip()]
+
+
+def run_suite(
+    name: str, ollama: str, tag: str, data_dir: Path, *, limit: int | None, p95_max: float
+) -> SuiteResult:
+    if name == "extraction_v1":
+        res = extraction.run(ollama, tag, load_jsonl(data_dir / "extraction_v1.jsonl"), limit=limit)
+        lat = res.latency_p95_ms if res.latency_p95_ms is not None else float("inf")
+        res.passed = passes_extraction(
+            res.exact_match or 0.0, res.schema_valid_rate or 0.0, lat, p95_max
+        )
+        return res
+    if name == "rag_recall_v1":
+        res = rag.run(
+            ollama,
+            tag,
+            load_jsonl(data_dir / "rag_v1" / "docs.jsonl"),
+            load_jsonl(data_dir / "rag_v1" / "questions.jsonl"),
+        )
+    else:
+        res = throughput.run(ollama, tag, concurrency=4 if name == "throughput_c4" else 1)
+    res.passed = True  # completed without error
+    return res
+
+
+def run_for_roles(
+    ollama: str,
+    tag: str,
+    roles: list[str],
+    embedding_dim: int | None,
+    data_dir: Path,
+    *,
+    limit: int | None,
+    p95_max: float,
+) -> list[SuiteResult]:
+    """Run each needed suite once; one result per (suite, role)."""
+    cache: dict[str, SuiteResult] = {}
+    out: list[SuiteResult] = []
+    for role in roles:
+        for name in SUITES_BY_ROLE[role]:
+            if name not in cache:
+                cache[name] = run_suite(name, ollama, tag, data_dir, limit=limit, p95_max=p95_max)
+            res = dataclasses.replace(cache[name], role=role)
+            if role == "embedder" and embedding_dim != EMBEDDING_DIM:
+                res.passed = False
+            out.append(res)
+    return out

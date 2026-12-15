@@ -4,15 +4,20 @@ import argparse
 import asyncio
 import json
 import os
+import platform
 import shutil
+import subprocess
 import sys
 from collections.abc import Awaitable, Callable
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
 import asyncpg
 import httpx
 
+from warden_model_serving.bench.common import SuiteResult
+from warden_model_serving.bench.run import run_for_roles
 from warden_model_serving.tags import normalize_tag, registry_id
 
 GIB = 1024**3
@@ -60,6 +65,13 @@ class Db(Protocol):
     def approve(self, model_id: str, tag: str, by: str, roles: list[str]) -> None: ...
     def quarantine(self, tag: str, reason: str) -> list[str]: ...
     def list_rows(self) -> list[dict[str, Any]]: ...
+    def insert_benchmarks(
+        self, model_id: str, results: list[SuiteResult], hardware: str, git_sha: str
+    ) -> None: ...
+
+
+def _num(v: float | None) -> Decimal | None:
+    return None if v is None else Decimal(str(round(v, 4)))
 
 
 class PgDb:
@@ -175,6 +187,26 @@ class PgDb:
                 return ids
 
         return self._run(fn)
+
+    def insert_benchmarks(
+        self, model_id: str, results: list[SuiteResult], hardware: str, git_sha: str
+    ) -> None:
+        async def fn(c: asyncpg.Connection) -> None:
+            async with c.transaction():
+                for r in results:
+                    await c.execute(
+                        "INSERT INTO model_benchmarks (served_model_id, role, suite, exact_match,"
+                        " schema_valid_rate, task_success, recall_at_5, ttft_p95_ms,"
+                        " tokens_per_sec, latency_p95_ms, peak_memory_mb, hardware, git_sha,"
+                        " passed_thresholds) VALUES"
+                        " ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
+                        model_id, r.role, r.suite, _num(r.exact_match), _num(r.schema_valid_rate),
+                        _num(r.task_success), _num(r.recall_at_5), _num(r.ttft_p95_ms),
+                        _num(r.tokens_per_sec), _num(r.latency_p95_ms), r.peak_memory_mb,
+                        hardware, git_sha, r.passed,
+                    )  # fmt: skip
+
+        self._run(fn)
 
     def list_rows(self) -> list[dict[str, Any]]:
         async def fn(c: asyncpg.Connection) -> list[dict[str, Any]]:
@@ -321,6 +353,64 @@ def cmd_approve(args: argparse.Namespace, ollama: str, db: Db) -> int:
     return 0
 
 
+def _hardware() -> str:
+    def sysctl(k: str) -> str:
+        try:
+            return subprocess.run(
+                ["sysctl", "-n", k], capture_output=True, text=True, timeout=5, check=True
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    brand = sysctl("machdep.cpu.brand_string") or platform.processor() or platform.machine()
+    mem = sysctl("hw.memsize")
+    return f"{brand} {int(mem) // GIB}GB" if mem.isdigit() else brand
+
+
+def _git_sha(root: Path) -> str:
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=root, capture_output=True, text=True, timeout=5, check=True,
+        )  # fmt: skip
+        return out.stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _fmt(v: float | None, spec: str) -> str:
+    return "-" if v is None else format(v, spec)
+
+
+def cmd_benchmark(args: argparse.Namespace, ollama: str, db: Db) -> int:
+    tag = normalize_tag(args.tag)
+    digest = _installed_digest(ollama, tag)
+    if digest is None:
+        raise Refusal(f"not pulled: {tag}")
+    mid = registry_id(tag, digest)
+    row = next((r for r in db.rows_for_tag(tag) if r["id"] == mid), None)
+    if row is None:
+        raise Refusal(f"{mid} is not registered (run `warden-models register {tag}`)")
+    root = _repo_root()
+    results = run_for_roles(
+        ollama, tag, list(row["roles"]), row["embedding_dim"], root / "eval" / "models" / "data",
+        limit=args.limit, p95_max=args.extractor_p95_ms,
+    )  # fmt: skip
+    db.insert_benchmarks(mid, results, _hardware(), _git_sha(root))
+    print(f"{'ROLE':<14} {'SUITE':<15} {'EXACT':>6} {'VALID':>6} {'R@5':>5} {'TTFT95':>8}"
+          f" {'TOK/S':>7} {'LAT95':>8} {'MEM_MB':>7}  RESULT")  # fmt: skip
+    for r in results:
+        print(
+            f"{r.role:<14} {r.suite:<15} {_fmt(r.exact_match, '.3f'):>6}"
+            f" {_fmt(r.schema_valid_rate, '.3f'):>6} {_fmt(r.recall_at_5, '.2f'):>5}"
+            f" {_fmt(r.ttft_p95_ms, '.0f'):>8} {_fmt(r.tokens_per_sec, '.1f'):>7}"
+            f" {_fmt(r.latency_p95_ms, '.0f'):>8} {_fmt(r.peak_memory_mb, 'd'):>7}"
+            f"  {'PASS' if r.passed else 'FAIL'}"
+        )
+    print("plan_agentdojo_subset: skipped (M3)")
+    return 0
+
+
 def cmd_quarantine(args: argparse.Namespace, db: Db) -> int:
     tag = normalize_tag(args.tag)
     ids = db.quarantine(tag, args.reason)
@@ -363,7 +453,10 @@ def _parser() -> argparse.ArgumentParser:
     q.add_argument("tag")
     q.add_argument("--reason", default="manual quarantine")
     sub.add_parser("list")
-    sub.add_parser("benchmark")
+    b = sub.add_parser("benchmark")
+    b.add_argument("tag")
+    b.add_argument("--limit", type=int, default=None)
+    b.add_argument("--extractor-p95-ms", type=float, default=3000)
     return p
 
 
@@ -377,10 +470,9 @@ def main(argv: list[str] | None = None, db: Db | None = None) -> int:
     try:
         if args.cmd == "pull":
             return cmd_pull(args, ollama, env)
-        if args.cmd == "benchmark":
-            print("benchmark: not implemented yet", file=sys.stderr)
-            return 1
         store: Db = db or PgDb(admin_database_url(env))
+        if args.cmd == "benchmark":
+            return cmd_benchmark(args, ollama, store)
         if args.cmd == "register":
             return cmd_register(args, ollama, store)
         if args.cmd == "approve":

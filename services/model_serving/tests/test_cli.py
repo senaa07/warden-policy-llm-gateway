@@ -41,6 +41,9 @@ class FakeDb:
     def list_rows(self) -> list[dict[str, Any]]:
         return []
 
+    def insert_benchmarks(self, model_id: str, results: list[Any], hw: str, sha: str) -> None:
+        self.writes.append(("bench", (model_id, [(r.role, r.suite) for r in results])))
+
 
 def _tags(mock: respx.MockRouter, installed: bool = True) -> None:
     models = [{"name": "nomic-embed-text:latest", "digest": DIGEST}] if installed else []
