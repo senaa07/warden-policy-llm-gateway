@@ -200,6 +200,7 @@ async def test_metrics_after_chat_no_text(client: httpx.AsyncClient) -> None:
     reply = {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 5}}
     with respx.mock:
         respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=reply)
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json={"models": []})
         body = {"model": "planner_local", "messages": [{"role": "user", "content": "SECRET-X"}]}
         await client.post("/v1/chat/completions", json=body, headers=AUTH)
     r = await client.get("/metrics")
@@ -294,6 +295,7 @@ async def test_langfuse_span_metadata_only(
     body = {"model": "planner_local", "messages": [{"role": "user", "content": "PROMPT-TXT"}]}
     with respx.mock:
         respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=reply)
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json={"models": []})
         await client.post("/v1/chat/completions", json=body, headers=AUTH)
     assert len(fake.spans) == 1
     name, span = fake.spans[0]
@@ -307,3 +309,70 @@ async def test_langfuse_span_metadata_only(
     assert sent["metadata"]["code"] == 200
     assert "PROMPT-TXT" not in str(fake.spans) + str(span.updates)
     assert "COMPLETION-TXT" not in str(span.updates)
+
+
+def _ps(ctx: int | None) -> dict[str, Any]:
+    m: dict[str, Any] = {"name": "llama3.1:latest", "model": "llama3.1:latest", "size": 1}
+    if ctx is not None:
+        m["context_length"] = ctx
+    return {"models": [m]}
+
+
+def _reply(prompt_tokens: int) -> dict[str, Any]:
+    return {
+        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 3},
+    }
+
+
+@pytest.mark.parametrize("tokens", [4096, 5000])
+async def test_truncated_prompt_is_refused(client: httpx.AsyncClient, tokens: int) -> None:
+    with respx.mock:
+        respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=_reply(tokens))
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json=_ps(4096))
+        r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
+    assert r.status_code == 422
+    assert r.json() == {
+        "code": "PROMPT_TRUNCATED",
+        "message": "prompt exceeds the model context window (4096 tokens)",
+    }
+
+
+async def test_prompt_within_context_is_served(client: httpx.AsyncClient) -> None:
+    with respx.mock:
+        respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=_reply(4095))
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json=_ps(4096))
+        r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
+    assert r.status_code == 200
+
+
+async def test_unreported_context_length_does_not_block(
+    client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("WARNING")
+    with respx.mock:
+        respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=_reply(99999))
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json=_ps(None))
+        r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
+    assert r.status_code == 200
+    assert "truncation guard skipped" in caplog.text
+
+
+async def test_unavailable_logs_the_cause(
+    client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    with respx.mock, caplog.at_level("WARNING"):
+        respx.post(f"{OLLAMA}/v1/chat/completions").mock(side_effect=httpx.ReadTimeout("slow"))
+        r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
+    assert r.status_code == 503
+    assert "ReadTimeout" in caplog.text
+
+
+async def test_ps_failure_during_guard_is_503_without_reply(client: httpx.AsyncClient) -> None:
+    with respx.mock:
+        respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=_reply(10))
+        respx.get(f"{OLLAMA}/api/ps").mock(side_effect=httpx.ConnectError("down"))
+        r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
+    assert r.status_code == 503
+    assert r.json()["code"] == "OLLAMA_UNAVAILABLE"
+    assert "choices" not in r.json()

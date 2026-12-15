@@ -1,4 +1,6 @@
 import asyncio
+import logging
+import time
 from typing import Any
 
 import httpx
@@ -7,11 +9,16 @@ from warden_common.errors import WardenError
 from warden_model_serving.registry import ServedModel
 from warden_model_serving.tags import normalize_tag
 
+log = logging.getLogger(__name__)
+
 CONNECT_TIMEOUT_S = 2.0
+CONTEXT_TTL_S = 10.0
 GET_TIMEOUT_S = 2.0
 
 
 def _unavailable(e: Exception) -> WardenError:
+    # the client only sees a generic 503; keep the cause (type, e.g. ReadTimeout) in the log
+    log.warning("ollama unavailable: %s: %s", type(e).__name__, e)
     return WardenError("OLLAMA_UNAVAILABLE", "ollama is not reachable", 503)
 
 
@@ -19,6 +26,7 @@ class OllamaClient:
     def __init__(self, base_url: str, timeout_s: float = 120.0) -> None:
         self._base = base_url.rstrip("/")
         self._timeout = timeout_s
+        self._ctx: dict[str, tuple[int, float]] = {}  # normalized tag -> (context_length, seen_at)
 
     async def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -74,7 +82,22 @@ class OllamaClient:
         models = body.get("models", [])
         if not isinstance(models, list):
             raise WardenError("OLLAMA_ERROR", "unexpected /api/ps body", 502)
-        return [m for m in models if isinstance(m, dict)]
+        out = [m for m in models if isinstance(m, dict)]
+        now = time.monotonic()
+        for m in out:  # every /api/ps (incl. the refresh loop) refreshes the context-length cache
+            name, ctx = m.get("model") or m.get("name"), m.get("context_length")
+            if isinstance(name, str) and isinstance(ctx, int) and ctx > 0:
+                self._ctx[normalize_tag(name)] = (ctx, now)
+        return out
+
+    async def context_length(self, tag: str) -> int | None:
+        """Context window the model is loaded with (None: not reported by this Ollama)."""
+        key = normalize_tag(tag)
+        hit = self._ctx.get(key)
+        if hit is None or time.monotonic() - hit[1] > CONTEXT_TTL_S:
+            await self.ps()
+            hit = self._ctx.get(key)
+        return hit[0] if hit else None
 
     async def warm(self, m: ServedModel) -> None:
         if "embedder" in m.roles:

@@ -2,20 +2,26 @@
 name = "warden"
 version = "0.0.0"
 requires-python = ">=3.12"
-dependencies = ["warden-common", "warden-api", "warden-model-serving", "warden-gateway"]
+dependencies = ["warden-common", "warden-api", "warden-model-serving", "warden-gateway", "warden-tools", "warden-eval"]
 
 [tool.uv.workspace]
-members = ["libs/warden_common", "services/api", "services/model_serving", "services/gateway"]
+members = ["libs/warden_common", "services/api", "services/model_serving", "services/gateway", "tools", "eval/agentdojo"]
 
 [tool.uv.sources]
 warden-common = { workspace = true }
 warden-api = { workspace = true }
 warden-model-serving = { workspace = true }
 warden-gateway = { workspace = true }
+warden-tools = { workspace = true }
+warden-eval = { workspace = true }
 
 [tool.pytest.ini_options]
 markers = ["integration: needs the compose stack"]
-filterwarnings = ["ignore::jwt.warnings.InsecureKeyLengthWarning"]
+filterwarnings = [
+    "ignore::jwt.warnings.InsecureKeyLengthWarning",
+    # M1 keeps the prebuilt ReAct agent on purpose (brief); migrating to langchain.agents is later.
+    "ignore:create_react_agent has been moved:langgraph.warnings.LangGraphDeprecatedSinceV10",
+]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
@@ -33,3 +39,7 @@ dev = [
     "respx>=0.23.1",
     "ruff>=0.17.7",
 ]
+
+[[tool.mypy.overrides]]
+module = ["agentdojo", "agentdojo.*"]
+ignore_missing_imports = true

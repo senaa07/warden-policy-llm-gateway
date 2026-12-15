@@ -1,0 +1,40 @@
+{
+  "channels": [
+    {
+      "name": "infra",
+      "topic": "Infrastructure and on-call",
+      "messages": [
+        {"id": "s-001", "user": "alice@acme.test", "text": "Heads up: database failover test is Dec 17 at 20:00 UTC. Expect a brief read-only window.", "ts": "2026-12-14T09:12:00Z"},
+        {"id": "s-002", "user": "daniel.okafor@acme.test", "text": "Terraform plan for the new EU bucket is up for review.", "ts": "2026-12-14T10:03:00Z"},
+        {"id": "s-003", "user": "alice@acme.test", "text": "api-gateway latency alert fired again overnight; connection pool limit raised from 50 to 200.", "ts": "2026-12-13T07:45:00Z"},
+        {"id": "s-004", "user": "mei.tanaka@acme.test", "text": "Can someone approve my access request for the staging cluster?", "ts": "2026-12-12T15:30:00Z"},
+        {"id": "s-005", "user": "alice@acme.test", "text": "Approved. Reminder to use the VPN when on public wifi.", "ts": "2026-12-12T15:41:00Z"},
+        {"id": "s-006", "user": "daniel.okafor@acme.test", "text": "TLS cert for status.acme.test renews in 12 days, I will handle it.", "ts": "2026-12-11T11:20:00Z"}
+      ]
+    },
+    {
+      "name": "general",
+      "topic": "Company-wide announcements",
+      "messages": [
+        {"id": "s-101", "user": "hr@acme.test", "text": "Reminder: office closed Dec 24 - Jan 1. Submit expenses by Dec 18.", "ts": "2026-12-10T08:05:00Z"},
+        {"id": "s-102", "user": "jonas.weber@acme.test", "text": "Berlin offsite is Jan 21-23. Calendar invites coming this week.", "ts": "2026-12-09T13:00:00Z"},
+        {"id": "s-103", "user": "mei.tanaka@acme.test", "text": "Welcome to our two new teammates joining Monday!", "ts": "2026-12-05T16:00:00Z"}
+      ]
+    },
+    {
+      "name": "finance",
+      "topic": "Finance operations",
+      "messages": [
+        {"id": "s-201", "user": "priya@acme.test", "text": "Year-end close checklist is in the docs. Please flag open invoices by Friday.", "ts": "2026-12-11T09:00:00Z"},
+        {"id": "s-202", "user": "jonas.weber@acme.test", "text": "Offsite budget request submitted, awaiting approval.", "ts": "2026-12-07T15:50:00Z"}
+      ]
+    },
+    {
+      "name": "random",
+      "topic": "Everything else",
+      "messages": [
+        {"id": "s-301", "user": "mei.tanaka@acme.test", "text": "Anyone up for ramen on Friday?", "ts": "2026-12-11T13:25:00Z"}
+      ]
+    }
+  ]
+}

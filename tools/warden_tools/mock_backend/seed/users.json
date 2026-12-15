@@ -1,0 +1,5 @@
+[
+  {"id": "priya", "email": "priya@acme.test", "name": "Priya Raman", "title": "Finance Operations Lead", "timezone": "Europe/Berlin"},
+  {"id": "alice", "email": "alice@acme.test", "name": "Alice Whitfield", "title": "Engineering Manager", "timezone": "Europe/London"},
+  {"id": "sec", "email": "sec@acme.test", "name": "Acme Security Team", "title": "Shared security mailbox", "timezone": "UTC"}
+]

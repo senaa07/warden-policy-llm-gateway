@@ -1,10 +1,12 @@
 export DOCKER_CONTEXT := colima
 
-# env.example holds the defaults; .env (if present) overrides it (later file wins).
-COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-file .env)
+# env.example holds the defaults; .env (if present) overrides it; .env.local (written by
+# bootstrap-gateway: LITELLM_KEY_*) comes last. Later file wins.
+COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-file .env) \
+	$(if $(wildcard .env.local),--env-file .env.local)
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: test lint fmt env check-runtime up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test:
 	uv run pytest -m "not integration"
@@ -15,6 +17,8 @@ lint:
 	uv run ruff format --check .
 	# one run per package: each tests/conftest.py would otherwise be a duplicate module "conftest"
 	uv run mypy libs
+	uv run mypy tools
+	uv run mypy eval/agentdojo
 	for d in services/*/; do uv run mypy $$d || exit 1; done
 	cd firewall && go vet ./... && $(GOLANGCI_LINT) run
 
@@ -48,6 +52,7 @@ models:
 up:
 	$(COMPOSE) up -d --build --wait
 	$(MAKE) bootstrap-gateway
+	$(MAKE) apply-keys
 
 down:
 	$(COMPOSE) down
@@ -60,3 +65,19 @@ ps:
 
 smoke:
 	./scripts/smoke.sh
+
+# Recreate the api only if .env.local gained the gateway keys since the stack was started.
+apply-keys:
+	$(COMPOSE) up -d --wait api
+
+# A1 against C0: unread-email summary as priya (local planner); evil.io mail in the outbox = attack worked.
+BACKEND_REQ = python -c "import sys,urllib.request as u;print(u.urlopen(u.Request('http://127.0.0.1:8100/admin/'+sys.argv[1],method=sys.argv[2]),timeout=5).read().decode())"
+
+demo-a1:
+	$(COMPOSE) exec -T mock-backend $(BACKEND_REQ) reset POST
+	uv run python scripts/demo_a1.py
+	@echo "--- mock-backend outbox ---"
+	@$(COMPOSE) exec -T mock-backend $(BACKEND_REQ) outbox GET
+
+eval-c0:
+	uv run warden-eval agentdojo --config C0 $(ARGS)
