@@ -2,16 +2,18 @@
 name = "warden"
 version = "0.0.0"
 requires-python = ">=3.12"
-dependencies = ["warden-common"]
+dependencies = ["warden-common", "warden-api"]
 
 [tool.uv.workspace]
-members = ["libs/warden_common"]
+members = ["libs/warden_common", "services/api"]
 
 [tool.uv.sources]
 warden-common = { workspace = true }
+warden-api = { workspace = true }
 
 [tool.pytest.ini_options]
 markers = ["integration: needs the compose stack"]
+filterwarnings = ["ignore::jwt.warnings.InsecureKeyLengthWarning"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 

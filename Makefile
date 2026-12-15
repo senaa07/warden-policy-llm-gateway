@@ -12,7 +12,7 @@ test:
 lint:
 	uv run ruff check .
 	uv run ruff format --check .
-	uv run mypy libs $(wildcard services)
+	uv run mypy libs services
 	cd firewall && go vet ./... && $(GOLANGCI_LINT) run
 
 fmt:
