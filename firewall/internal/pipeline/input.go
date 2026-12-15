@@ -1,0 +1,151 @@
+package pipeline
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/senaa07/warden/firewall/internal/canon"
+)
+
+// stageS5 builds the OPA input (spec 11 example + recipients and embedded_values, design 6.2) and
+// evaluates it against the bundle the run is pinned to.
+func (p *Pipeline) stageS5(ctx context.Context, c *Call) *Deny {
+	eng := p.Policy.Current()
+	if eng == nil {
+		return deny(CodePDPUnavailable, errors.New("no active policy bundle"))
+	}
+	if string(eng.Bundle().SHA256) != string(c.Run.BundleSHA) {
+		// Only the agent's active bundle is loaded; a run pinned to another one cannot be
+		// evaluated against it (and must never be evaluated against a different bundle).
+		return deny(CodeBundleNotLoaded, fmt.Errorf("run pinned to %x, loaded %x", c.Run.BundleSHA, eng.Bundle().SHA256))
+	}
+	c.Engine = eng
+	org := orgOf(eng.Bundle().Data)
+	rec, err := p.analyseRecipients(ctx, c, org)
+	if err != nil {
+		return deny(CodeLabelFailed, err)
+	}
+	c.Recipients = rec
+	args := make(map[string]any, len(c.Args))
+	for name, a := range c.Args {
+		e := map[string]any{"label": labelJSON(a.Label), "literal": a.JSON, "provenance": a.Provenance}
+		if a.ValueID != "" {
+			e["value_id"] = a.ValueID
+		}
+		if s, ok := c.sink(name); ok {
+			// url sinks always list embedded values; data sinks of an external call only for planner
+			// literals (a referenced value already carries its own label).
+			if s.Kind == "url" || (s.Kind == "data" && a.Literal && rec["external"] == true) {
+				ev, err := p.embeddedValues(ctx, c.Req.RunID, a.Strings)
+				if err != nil {
+					return deny(CodeValueUnavailable, err)
+				}
+				e["embedded_values"] = ev
+			}
+		}
+		args[name] = e
+	}
+	sinks := make([]any, 0, len(c.Sinks))
+	for _, s := range c.Sinks {
+		m := map[string]any{"param": s.Param, "kind": s.Kind}
+		if s.RequiresIntegrity != "" {
+			m["requires_integrity"] = s.RequiresIntegrity
+		}
+		sinks = append(sinks, m)
+	}
+	constraints := c.Claims.Constraints
+	if constraints == nil {
+		constraints = map[string]any{}
+	}
+	c.Input = map[string]any{
+		"run":        map[string]any{"id": c.Req.RunID, "user": c.Run.User, "agent": c.Run.Agent, "step": c.Req.Step},
+		"capability": map[string]any{"tools": nonNil(c.Claims.Tools), "constraints": constraints},
+		"tool": map[string]any{"name": c.Req.Tool, "risk": c.Pin.Risk, "annotated": p.Annotated(c.Req.Tool),
+			"sinks": sinks},
+		"args":       args,
+		"recipients": rec,
+	}
+	// The input must be exactly what OPA sees: normalize through JSON so numbers and nested
+	// types are the ones OPA decodes (and the digest covers them).
+	norm, err := normalize(c.Input)
+	if err != nil {
+		return deny(CodePDPUnavailable, err)
+	}
+	c.Input = norm
+	d, err := eng.Decide(ctx, c.Input)
+	if err != nil {
+		return deny(CodePDPUnavailable, err)
+	}
+	c.Decision = d
+	return nil
+}
+
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func normalize(in map[string]any) (map[string]any, error) {
+	b, err := json.Marshal(in)
+	if err != nil {
+		return nil, fmt.Errorf("input marshal: %w", err)
+	}
+	var out map[string]any
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	if err := dec.Decode(&out); err != nil {
+		return nil, fmt.Errorf("input decode: %w", err)
+	}
+	return out, nil
+}
+
+// digestAndRedact returns sha256(JCS(input)) and a copy of the input with value contents removed:
+// the "literal" of every referenced value is dropped (planner literals stay: they are
+// trusted, public text); embedded_values already carry ids and labels only.
+func digestAndRedact(in map[string]any) ([]byte, json.RawMessage, error) {
+	full, err := canon.JCS(in)
+	if err != nil {
+		return nil, nil, err
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		return nil, nil, err
+	}
+	var cp map[string]any
+	if err := json.Unmarshal(b, &cp); err != nil {
+		return nil, nil, err
+	}
+	args, _ := cp["args"].(map[string]any)
+	keys := make([]string, 0, len(args))
+	for k := range args {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if a, ok := args[k].(map[string]any); ok {
+			if _, isRef := a["value_id"]; isRef {
+				delete(a, "literal")
+			}
+		}
+	}
+	// Recipients derived from referenced values are content too: keep how many are uncovered,
+	// not who they are (domains stay: the to_domains rule needs them to be replayed).
+	if rec, ok := cp["recipients"].(map[string]any); ok {
+		if u, ok := rec["uncovered"].([]any); ok {
+			for i := range u {
+				u[i] = "[redacted]"
+			}
+		}
+	}
+	red, err := canon.JCS(cp)
+	if err != nil {
+		return nil, nil, err
+	}
+	return canon.SHA256(full), red, nil
+}

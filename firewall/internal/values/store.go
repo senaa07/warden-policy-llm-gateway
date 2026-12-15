@@ -337,3 +337,41 @@ func (s *Store) Content(ctx context.Context, id string) ([]byte, error) {
 	}
 	return pt, nil
 }
+
+// RunValue is one stored value of a run with its own (not lineage-joined) label and plaintext.
+type RunValue struct {
+	ID      string
+	Label   Label
+	Content []byte
+}
+
+// NonPublic returns every value of the run whose own confidentiality is above public, with its
+// decrypted content (for the embedded-value scan). Any unreadable value is an error: the scan
+// must not silently skip one.
+func (s *Store) NonPublic(ctx context.Context, runID string) ([]RunValue, error) {
+	rows, err := s.DB.Pool.Query(ctx, `
+		SELECT id, integrity::text, confidentiality::text, readers FROM "values"
+		WHERE run_id = $1 AND confidentiality <> 'public' AND expires_at > $2 ORDER BY id`, runID, s.now())
+	if err != nil {
+		return nil, fmt.Errorf("values: list non-public: %w", err)
+	}
+	var out []RunValue
+	for rows.Next() {
+		var v RunValue
+		if err := rows.Scan(&v.ID, &v.Label.Integrity, &v.Label.Confidentiality, &v.Label.Readers); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("values: list non-public: %w", err)
+		}
+		out = append(out, v)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("values: list non-public: %w", err)
+	}
+	for i := range out {
+		if out[i].Content, err = s.Content(ctx, out[i].ID); err != nil {
+			return nil, fmt.Errorf("values: content %s: %w", out[i].ID, err)
+		}
+	}
+	return out, nil
+}

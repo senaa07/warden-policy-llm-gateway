@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/senaa07/warden/firewall/internal/api"
+	"github.com/senaa07/warden/firewall/internal/audit"
 	"github.com/senaa07/warden/firewall/internal/auth"
 	"github.com/senaa07/warden/firewall/internal/capability"
 	"github.com/senaa07/warden/firewall/internal/config"
@@ -28,6 +30,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/httpx"
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
 	"github.com/senaa07/warden/firewall/internal/objstore"
+	"github.com/senaa07/warden/firewall/internal/pipeline"
 	"github.com/senaa07/warden/firewall/internal/policy"
 	"github.com/senaa07/warden/firewall/internal/registry"
 	"github.com/senaa07/warden/firewall/internal/store"
@@ -148,11 +151,33 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	valuesAPI := &api.Values{Store: valueStore, Log: log}
+	capSvc := &capability.Service{Key: capKey, Redis: rdb}
 	runsAPI := &api.RunsAPI{
 		Admin: toolsAdmin, Log: log,
-		Runs: &capability.Runs{Service: &capability.Service{Key: capKey, Redis: rdb}, DB: sdb, Values: valueStore, Sessions: mcpMgr},
+		Runs: &capability.Runs{Service: capSvc, DB: sdb, Values: valueStore, Sessions: mcpMgr},
 	}
 	livePolicy := &policy.Holder{}
+	pipe := &pipeline.Pipeline{
+		DB: sdb, Caps: capSvc, Pins: toolReg, Values: valueStore, Policy: livePolicy,
+		Sessions: func(ctx context.Context, runID, server string) (registry.Lister, error) {
+			s, err := mcpMgr.Get(ctx, runID, server)
+			if err != nil {
+				return nil, err
+			}
+			return s, nil
+		},
+		Annotated: func(tool string) bool {
+			server, name, ok := strings.Cut(tool, ".")
+			a, found := anns[server]
+			if !ok || !found {
+				return false
+			}
+			_, found = a.Tools[name]
+			return found
+		},
+		CloseRun: mcpMgr.CloseRun, Log: log,
+	}
+	toolCallsAPI := &api.ToolCalls{Pipe: pipe, Log: log, Admin: toolsAdmin, Audit: &audit.Log{DB: sdb}}
 	objects, err := objstore.NewS3(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.PolicyBucket)
 	if err != nil {
 		return fmt.Errorf("object store: %w", err)
@@ -164,7 +189,7 @@ func run(log *slog.Logger) error {
 	policyAdmin := &api.PolicyAdmin{Admin: toolsAdmin, Act: activator, Live: livePolicy, LiveName: cfg.PolicyName, Log: log}
 	api := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           telemetry.Middleware(routes(withPolicy(withPins(health.NewChecker(db, rdb), toolReg), livePolicy), verifier, toolsAdmin, policyAdmin, valuesAPI, runsAPI)),
+		Handler:           telemetry.Middleware(routes(withPolicy(withPins(health.NewChecker(db, rdb), toolReg), livePolicy), verifier, toolsAdmin, policyAdmin, valuesAPI, runsAPI, toolCallsAPI)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	metrics := &http.Server{
@@ -192,7 +217,7 @@ func run(log *slog.Logger) error {
 	return g.Wait()
 }
 
-func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol *api.PolicyAdmin, vals *api.Values, runs *api.RunsAPI) http.Handler {
+func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol *api.PolicyAdmin, vals *api.Values, runs *api.RunsAPI, tcs *api.ToolCalls) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", health.Healthz)
 	mux.HandleFunc("GET /readyz", checker.Readyz)
@@ -203,6 +228,7 @@ func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol 
 	pol.Register(mux, v.Middleware)
 	vals.Register(mux, v.Middleware)
 	runs.Register(mux, v.Middleware)
+	tcs.Register(mux, v.Middleware)
 	return mux
 }
 

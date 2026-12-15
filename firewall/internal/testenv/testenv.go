@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/senaa07/warden/firewall/internal/objstore"
@@ -32,7 +33,7 @@ func getenv(key, def string) string {
 }
 
 // DB opens the test database and closes it when the test ends.
-func DB(t *testing.T) *store.DB {
+func DB(t testing.TB) *store.DB {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -45,7 +46,7 @@ func DB(t *testing.T) *store.DB {
 }
 
 // Redis opens the test Redis and closes it when the test ends.
-func Redis(t *testing.T) *redis.Client {
+func Redis(t testing.TB) *redis.Client {
 	t.Helper()
 	opts, err := redis.ParseURL(getenv("WARDEN_TEST_REDIS_URL", defaultRedisURL))
 	if err != nil {
@@ -63,13 +64,13 @@ func Redis(t *testing.T) *redis.Client {
 
 // S3 opens the compose object store (SeaweedFS S3) on the warden-policies bucket.
 // Override with WARDEN_TEST_S3_ENDPOINT / WARDEN_TEST_S3_ACCESS_KEY / WARDEN_TEST_S3_SECRET_KEY.
-func S3(t *testing.T) *objstore.S3 {
+func S3(t testing.TB) *objstore.S3 {
 	t.Helper()
 	return S3Bucket(t, "warden-policies")
 }
 
 // S3Bucket is S3 on an arbitrary bucket (created if missing).
-func S3Bucket(t *testing.T, bucket string) *objstore.S3 {
+func S3Bucket(t testing.TB, bucket string) *objstore.S3 {
 	t.Helper()
 	s, err := objstore.NewS3(
 		getenv("WARDEN_TEST_S3_ENDPOINT", "http://127.0.0.1:8333"),
@@ -89,7 +90,7 @@ func S3Bucket(t *testing.T, bucket string) *objstore.S3 {
 
 // Run seeds a user principal, an agent and a run, deletes them (and any values of the run) when the
 // test ends, and returns the run id. Values reference runs, so tests that store values need this.
-func Run(t *testing.T, db *store.DB) string {
+func Run(t testing.TB, db *store.DB) string {
 	t.Helper()
 	ctx := context.Background()
 	var suffix [6]byte
@@ -123,4 +124,46 @@ func Run(t *testing.T, db *store.DB) string {
 		}
 	})
 	return run
+}
+
+// PurgeRunAudit registers a cleanup that deletes the audit rows of run (decisions, tool calls,
+// security events, capability tokens). policy_decisions is append-only, so the delete happens in
+// one transaction that disables the trigger (transactional DDL: no other session ever sees it
+// disabled). Call it after Run so it executes before Run's own cleanup.
+func PurgeRunAudit(t testing.TB, db *store.DB, run string) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx := context.Background()
+		err := db.Tx(ctx, func(tx pgx.Tx) error {
+			for _, q := range []string{
+				`ALTER TABLE policy_decisions DISABLE TRIGGER policy_decisions_append_only`,
+				`DELETE FROM approvals WHERE tool_call_id IN (SELECT id FROM tool_calls WHERE run_id = '` + run + `')`,
+				`DELETE FROM policy_decisions WHERE run_id = '` + run + `'`,
+				`ALTER TABLE policy_decisions ENABLE TRIGGER policy_decisions_append_only`,
+				`DELETE FROM tool_calls WHERE run_id = '` + run + `'`,
+				`DELETE FROM security_events WHERE run_id = '` + run + `'`,
+				`DELETE FROM capability_tokens WHERE run_id = '` + run + `'`,
+			} {
+				if _, err := tx.Exec(ctx, q); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Errorf("purge audit rows of %s: %v", run, err)
+		}
+	})
+}
+
+// DBNoCleanup opens a second pool that the test closes itself (to simulate Postgres going away).
+func DBNoCleanup(t testing.TB) *store.DB {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db, err := store.Open(ctx, getenv("WARDEN_TEST_DATABASE_URL", defaultDatabaseURL))
+	if err != nil {
+		t.Fatalf("test postgres unreachable (set WARDEN_TEST_DATABASE_URL): %v", err)
+	}
+	return db
 }
