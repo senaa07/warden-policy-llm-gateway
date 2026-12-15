@@ -24,3 +24,4 @@
 | [0020](0020-service-authentication.md) | Service authentication with a shared HS256 secret | Accepted |
 | [0021](0021-database-roles.md) | Database roles | Accepted |
 | [0022](0022-gateway-error-envelope.md) | Gateway error envelope | Accepted |
+| [0023](0023-model-serving-metrics-and-approval.md) | Model serving: metrics, approval, role-based routing | Accepted |
