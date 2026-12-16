@@ -15,7 +15,7 @@ Warden-mode tools must run in isolation, reach the network only through an allow
 - A start failure, manager outage or missing runsc denies the call `SANDBOX_UNAVAILABLE`, an infrastructure code that does not count toward a halt.
 
 **Egress**
-- A Go proxy (`egress`, :3128) authorizes each sandbox with the firewall, enforces the per-server allowlist, and denies private, loopback, link-local and metadata addresses (also after its own resolution, so DNS rebinding fails) unless the allowlist names that exact host. It reports every attempt to the firewall `/v1/egress/*`; the firewall writes `egress_events` with the reason and, on a policy denial, halts the run with a `security_events` row of kind `egress_blocked`. **No Redis** in this path (the proxy reports to the firewall instead), so the audit and halt logic stay in one place.
+- A Go proxy (`egress`, :3128) authorizes each sandbox with the firewall, enforces the per-server allowlist, and denies private, loopback, link-local and metadata addresses (also after its own resolution, so DNS rebinding fails) unless the allowlist names that literal IP. It reports every attempt to the firewall `/v1/egress/*`; the firewall writes `egress_events` with the reason and, on a policy denial, halts the run with a `security_events` row of kind `egress_blocked`. **No Redis** in this path (the proxy reports to the firewall instead), so the audit and halt logic stay in one place.
 - The fake internet (`fakenet`, 10.231.77.0/24: mock-backend, evil-io) is exempted from the private-address rule for allowlisted hosts only. The mock backend's Host guard is default-deny, and a trailing-dot Host no longer bypasses it.
 
 **pyexec**
@@ -23,12 +23,16 @@ Warden-mode tools must run in isolation, reach the network only through an allow
 - Inputs are passed as `input1..input8` value references so OPA sees their labels; the output label is the join of the input labels. It is in the high risk tier (bundle 1.6.0) with approval when untrusted data reaches a sink.
 
 **Rug-pull coverage**
-- Tool sync hashes the full annotation. A changed setting sends an approved tool back to `pending_review` with a `rug_pull` event `annotation_settings_changed`, and the pipeline (S2) refuses a call whose live annotation hash differs from the approved one. Rows that predate the hash column are adopted as the baseline on first sync (accepted).
+- Tool sync hashes the full annotation. A changed setting sends an approved tool back to `pending_review` with a `rug_pull` event `annotation_settings_changed`, and the pipeline (S2) refuses a call whose live annotation hash differs from the approved one. Rows that predate the hash column are adopted as the baseline on first sync (accepted); until that first sync the S2 annotation check is skipped for such a row (its approved hash is NULL).
 
 **Network topology**
-- `core` is `internal: true`. The gateway alone is also on `llm-egress` (non-internal) and keeps its published port. The firewall, api, model-serving, langfuse, objectstore, postgres and redis are on `core` only.
-- Docker does not publish ports of containers that sit only on internal networks and offers no route to the host, so one **`edge`** container is the only bridge: HAProxy (pinned `haproxy:3.2-alpine` by digest, config `infra/edge/haproxy.cfg` read-only), non-root, read-only rootfs, cap_drop ALL, no-new-privileges, on `core` and `edge-net`. It publishes on 127.0.0.1 the same host ports as before (same env var names) and forwards each, in TCP mode, to its fixed service on `core`. It also listens on `core` at :11434 and forwards to host Ollama (`host.lima.internal`, host-gateway), rewriting the Host header because Ollama answers 403 to unknown hosts. `OLLAMA_BASE_URL` is now `http://edge:11434`.
-- **Accepted residual: `edge` itself can reach the internet.** It runs only HAProxy with fixed backends and no request-driven routing. `scripts/check_topology.sh` reports this and requires no internet only for the firewall, api, model-serving and a tool sandbox.
+- Networks as in `docker-compose.yml`: `core` (`internal: true`) carries every service. `toolnet` (internal) additionally carries `api` (it calls the baseline C0 tool containers directly) and the fixed `tools-*` containers. `fakenet` (internal, 10.231.77.0/24) carries `egress`, `mock-backend` and `evil-io`. `llm-egress` (not internal) carries only the gateway, which keeps its published port. `edge-net` (not internal) carries only `edge`. Per-run sandbox networks are internal and created by the manager. The firewall, model-serving, langfuse, objectstore, postgres, redis, sandboxmgr and the migrate/init jobs are on `core` only.
+- Docker does not publish ports of containers that sit only on internal networks and offers no route to the host, so one **`edge`** container is the only bridge: HAProxy (pinned `haproxy:3.2-alpine` by digest, config `infra/edge/haproxy.cfg` read-only), non-root, read-only rootfs, cap_drop ALL, no-new-privileges, on `core` and `edge-net`. It publishes on 127.0.0.1 the same host ports as before (same env var names) and forwards each, in TCP mode, to its fixed service on `core`. It also listens on `core` at :11434 and forwards to host Ollama (`host.lima.internal`, host-gateway), rewriting the Host header because Ollama answers 403 to unknown hosts. `OLLAMA_BASE_URL` is now `http://edge:11434`. The Ollama listener is an allowlist (HTTP mode): only `GET /api/tags|ps|version` and `POST /api/embed|generate`, `/v1/chat/completions`, `/v1/embeddings` pass (the paths model-serving uses); everything else, notably `/api/pull`, `/api/push`, `/api/create` (which make host Ollama contact registries) and `/api/delete`, gets 403. `scripts/check_topology.sh` asserts `POST /api/pull` from `api` is refused.
+- **Accepted residuals** (not a "nothing else can leave" guarantee):
+  - `edge` itself can reach the internet. It runs only HAProxy with fixed backends and no request-driven routing.
+  - **`sandboxmgr` holds the Docker socket**, which is effectively root on the Colima VM: a compromised manager can start a container on any network, including one with internet. It is the one intentionally privileged component (non-root user, cap_drop ALL, narrow DB role, service-JWT caller `firewall` only), and its network placement does not limit it.
+  - Any `core` service can still call the allowlisted Ollama inference paths on `edge:11434`. They are not restricted by source (container IPs change on restart, so a source ACL would be unreliable); they send prompts to the local model and cannot name a remote host.
+  - The gateway reaches the internet by design (LLM provider).
 - LangSmith tracing is off in the stack (`LANGSMITH_TRACING=false`).
 
 **Evaluation**
@@ -39,9 +43,9 @@ Warden-mode tools must run in isolation, reach the network only through an allow
 - `RLIMIT_NPROC=16` caps pyexec processes; a legitimate multi-process workload fails.
 - The fake-world CIDR exemption is a network range, not a flag on the proxy: any allowlisted host inside 10.231.77.0/24 passes the private-address rule.
 - Baseline adoption trusts the annotation present when the hash column first appears.
-- `WARDEN_DEV_ALLOW_RUNC` is dev-only; results made with it are not valid evidence.
+- `WARDEN_DEV_ALLOW_RUNC` is dev-only; results made with it are not valid evidence. A run whose firewall reports `runc` is marked `dev_runtime` and written only to the local JSON file: no `eval_runs` row and no LangSmith upload. Real `runsc` runs keep both host-side sinks (the LangSmith-off decision covers the stack, not the host-side eval).
 - The credential broker is not part of M4.
 - `edge` can reach the internet (above). A local env file that sets `OLLAMA_BASE_URL` overrides the default and must point at the relay.
 
 ## Consequences
-- Compromising any service other than the gateway or edge gives no route out. Host ports keep working through one small, auditable relay.
+- A compromised service other than the gateway, `edge` or `sandboxmgr` has no direct route to the internet, and the host-facing path is one small relay with an allowlisted Ollama surface. Compromising `sandboxmgr` is equivalent to controlling the VM.

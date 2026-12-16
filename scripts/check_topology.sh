@@ -17,6 +17,9 @@ probe() { # <netns target args...> -- <url>
 }
 check_blocked() { # <label> <docker network args...>
   local label="$1"; shift
+  # Positive control: the probe container itself must start with these args, so a docker or runtime
+  # error is not mistaken for "blocked".
+  if ! $D run --rm "$@" "$IMAGE" true >/dev/null 2>&1; then echo "$label: FAIL (probe container could not start)" >&2; fail=1; return; fi
   if probe "$@" "$URL"; then echo "$label: FAIL (reached $URL)" >&2; fail=1; else echo "$label: ok (no internet)"; fi
 }
 
@@ -46,6 +49,10 @@ if [ -n "$ms" ] && $D run --rm --network "container:$ms" "$IMAGE" wget -q -T 5 -
 else
   echo "model-serving -> edge -> host ollama: FAIL" >&2; fail=1
 fi
+# The Ollama relay allows only the inference paths model-serving uses; model management is refused.
+api=$(cid api)
+code=$($D run --rm --network "container:$api" "$IMAGE" sh -c 'wget -q -T 5 -O /dev/null --post-data "{}" http://edge:11434/api/pull 2>&1 | grep -o "403 Forbidden"' 2>/dev/null)
+if [ "$code" = "403 Forbidden" ]; then echo "edge ollama relay: ok (POST /api/pull from api refused)"; else echo "edge ollama relay: FAIL (/api/pull not refused)" >&2; fail=1; fi
 # edge is the accepted residual (ADR-0028): HAProxy with fixed backends, not required to be offline.
 ed=$(cid edge)
 if [ -n "$ed" ] && probe --network "container:$ed" "$URL"; then

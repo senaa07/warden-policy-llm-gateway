@@ -274,7 +274,7 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 
 - [Product spec](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/spec.md) — threat model, data model, policies, evaluation plan
 - [Build design](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/specs/2026-12-14-warden-design.md)
-- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0027)
+- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0028)
 - [Roadmap](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/plans/2026-12-14-warden-roadmap.md)
 
 ## M4: sandboxes and egress

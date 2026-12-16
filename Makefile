@@ -69,11 +69,9 @@ models:
 up:
 	$(COMPOSE) up -d --build --wait
 	$(MAKE) sandboxmgr-db-password
-	@if [ "$$($(COMPOSE) exec -T postgres psql -U warden -d warden -Atq -c 'SELECT count(*) FROM tool_servers')" -gt 0 ]; then \
-		$(MAKE) images; \
-	else \
-		echo "no tool servers registered yet: run 'make tools-sync' then 'make images'"; \
-	fi
+	@n=$$($(COMPOSE) exec -T postgres psql -U warden -d warden -Atq -c 'SELECT count(*) FROM tool_servers') || exit 1; \
+	if [ "$$n" -gt 0 ]; then $(MAKE) images; \
+	else echo "no tool servers registered yet: run 'make tools-sync' then 'make images'"; fi
 	$(MAKE) bootstrap-gateway
 	$(MAKE) apply-keys
 	$(MAKE) activate-policy

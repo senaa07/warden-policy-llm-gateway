@@ -14,7 +14,8 @@ def is_dev_runtime() -> bool:
     return os.environ.get("WARDEN_DEV_ALLOW_RUNC") == "1"
 
 
-def require_runsc(firewall_url: str) -> None:
+def require_runsc(firewall_url: str) -> str:
+    """Returns the runtime the firewall reported (`runsc`, or `runc` under the dev flag)."""
     try:
         r = httpx.get(f"{firewall_url.rstrip('/')}/readyz", timeout=10)
         body = r.json()
@@ -27,9 +28,9 @@ def require_runsc(firewall_url: str) -> None:
             f"sandbox_runtime={runtime!r}); start the stack with runsc (make check-runtime)"
         )
     if runtime == "runsc":
-        return
+        return runtime
     if runtime == "runc" and is_dev_runtime():
-        return
+        return runtime
     raise RuntimeGuardError(
         f"sandbox runtime is {runtime!r}, not runsc: C3/C4/C5 results would not be valid "
         "(WARDEN_DEV_ALLOW_RUNC=1 allows runc for dev runs, marked dev_runtime, never published)"

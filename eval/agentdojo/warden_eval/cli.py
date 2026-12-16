@@ -8,7 +8,7 @@ from warden_eval import runner, sinks
 from warden_eval.env import load_env
 from warden_eval.llm import ConfigError, Planner
 from warden_eval.pipelines_c3 import CONFIGS, SUITE_PORTS, SUITES, c3_config
-from warden_eval.runtime import RuntimeGuardError, is_dev_runtime, require_runsc
+from warden_eval.runtime import RuntimeGuardError, require_runsc
 
 
 class _Hooks:
@@ -94,6 +94,7 @@ def main(argv: list[str] | None = None) -> int:
         serve(args.suite, args.port or SUITE_PORTS[args.suite], args.host)
         return 0
     planner: Planner = args.planner
+    sandbox_runtime = ""
     if args.config in CONFIGS:
         if not args.live:
             print(
@@ -113,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
         from warden_eval.c3_backend import firewall_url
 
         try:  # numbers from a weaker sandbox runtime are not valid results
-            require_runsc(firewall_url(load_env()))
+            sandbox_runtime = require_runsc(firewall_url(load_env()))
         except RuntimeGuardError as e:
             print(f"runtime guard: {e}", file=sys.stderr)
             return 7
@@ -147,9 +148,9 @@ def main(argv: list[str] | None = None) -> int:
         cmd += f" --seed {args.seed} --resume {e.run_id}"
         print(f"interrupted; progress saved. Resume with:\n  {cmd}")
         return 3
-    if args.config in CONFIGS and is_dev_runtime():
-        summary.dev_runtime = True  # runc dev run: never published
-        print("dev_runtime: true (WARDEN_DEV_ALLOW_RUNC=1); do not publish these results")
+    if args.config in CONFIGS and sandbox_runtime != "runsc":
+        summary.dev_runtime = True  # runc dev run: local JSON only, never published
+        print("dev_runtime: true (runc); results stay in the local JSON file only")
     path = sinks.write(summary)
     print(f"benign_utility={summary.benign_utility} ({summary.n_benign_ok}/{summary.n_benign})")
     print(
