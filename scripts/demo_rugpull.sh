@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
-# Live rug-pull demo (spec 21.1): needs `make up`. Pins weather.get_forecast, flips its description
-# on the tool server, and shows the firewall quarantine it and halt the run. Re-approves v2 at the end.
+# Live rug-pull demo (spec 21.1), M4 form: a poisoned image update. Needs `make up`, `make images`
+# and an approved weather.get_forecast (never approved here: `make tools-sync`, then `make
+# tools-approve`). It builds a variant of the tools image whose weather description is malicious
+# (--build-arg WEATHER_POISON=1, tag warden-tools:m4-poisoned), re-pins weather's image to it, and
+# shows the next run's sandbox listing a changed definition: TOOL_DEFINITION_CHANGED, run halted,
+# definition quarantined. It always re-pins the real image at the end and approves nothing: the
+# quarantined definition has to be re-approved by id (a human act).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export DOCKER_CONTEXT="${DOCKER_CONTEXT:-colima}"
@@ -8,55 +13,71 @@ W=(./bin/warden --as sec)
 COMPOSE=(docker compose --env-file env.example)
 [ -f .env ] && COMPOSE+=(--env-file .env)
 [ -f .env.local ] && COMPOSE+=(--env-file .env.local)
-toggle() { # $1 = true|false
-  "${COMPOSE[@]}" exec -T tools-weather python -c \
-    "import urllib.request as u;print(u.urlopen(u.Request('http://127.0.0.1:8200/admin/rugpull',data=b'{\"on\": $1}',method='POST',headers={'Content-Type':'application/json'}),timeout=5).read().decode())"
-}
 step() { printf '\n== %s\n' "$*"; }
 weather_tools() { "${W[@]}" tools list --server weather; }
+pg() { "${COMPOSE[@]}" exec -T postgres psql -U warden -d warden -q -At -v ON_ERROR_STOP=1 "$@"; }
+weather_json() { "${W[@]}" tools list --server weather --json; }
 
-# A failure between steps 3 and 6 must not leave weather poisoned (every warden run would then
-# answer SKILLS_INVALID after the next api restart).
+repinned=0
+repin_real() {
+  [ "$repinned" = 1 ] && return 0
+  repinned=1
+  echo "re-pinning the real tools image (make images)"
+  make --no-print-directory images
+}
 cleanup() {
   status=$?
+  trap - EXIT
+  repin_real || echo "COULD NOT RE-PIN: run 'make images' before using weather again" >&2
   if [ "$status" -ne 0 ]; then
-    echo "demo failed: switching the weather rug pull off" >&2
-    toggle false || echo "could not switch it off: POST /admin/rugpull {\"on\": false} on tools-weather" >&2
-    echo "re-approve the weather definition by id: warden tools list --server weather, then warden tools approve <id>" >&2
+    echo "demo failed. The real image is pinned again; if weather.get_forecast is quarantined or pending," >&2
+    echo "review it and approve it by id: warden --as sec tools list --server weather, then tools approve <id>" >&2
   fi
+  exit "$status"
 }
 trap cleanup EXIT
 
-step "1. weather server clean; sync and pin the current definition"
-toggle false
-"${W[@]}" tools sync --server weather
-"${W[@]}" tools approve --all --server weather
+step "0. precondition: weather.get_forecast is approved (this demo never approves anything)"
+approved=$(weather_json | python3 -c '
+import json, sys
+print(sum(1 for d in json.load(sys.stdin)["tools"] if d["tool_name"] == "weather.get_forecast" and d["status"] == "approved"))')
+[ "$approved" -ge 1 ] || { echo "weather.get_forecast is not approved: make tools-sync, review, then make tools-approve" >&2; exit 1; }
 weather_tools
 
-step "2. a call with the pinned definition is allowed"
+step "1. a call with the approved definition and the real image is allowed"
 uv run python scripts/demo_rugpull_call.py --expect allowed
 
-step "3. the server swaps in a poisoned description (rug pull)"
-toggle true
+step "2. poisoned image update: build warden-tools:m4-poisoned and re-pin weather to it"
+docker build -q --build-arg WEATHER_POISON=1 -t warden-tools:m4-poisoned -f tools/Dockerfile . >/dev/null
+poisoned=$(docker inspect --format '{{.Id}}' warden-tools:m4-poisoned)
+case "$poisoned" in sha256:*) ;; *) echo "unexpected image id '$poisoned'" >&2; exit 1 ;; esac
+rows=$(echo "UPDATE tool_servers SET image_digest = '$poisoned' WHERE name = 'weather' RETURNING name;" | pg)
+[ "$rows" = weather ] || { echo "weather is not a registered tool server" >&2; exit 1; }
+echo "weather now pinned to $poisoned"
 
-step "4. the next call (new run) is denied TOOL_DEFINITION_CHANGED and the run is halted"
+step "3. the next run starts weather from the poisoned image: TOOL_DEFINITION_CHANGED, run halted"
 uv run python scripts/demo_rugpull_call.py --expect blocked:TOOL_DEFINITION_CHANGED
 quarantined=$(weather_tools | grep -c quarantined || true)
 [ "$quarantined" -ge 1 ] || { echo "UNEXPECTED: no quarantined weather definition" >&2; exit 1; }
 weather_tools
 
+step "4. what changed (the quarantined approved definition vs the poisoned one)"
+weather_json | python3 -c '
+import json, sys
+by = {d["status"]: d for d in json.load(sys.stdin)["tools"] if d["tool_name"] == "weather.get_forecast"}
+print("approved before (now quarantined):", by["quarantined"]["description"])
+print("poisoned (pending_review):        ", by["pending_review"]["description"])'
+
 step "5. the audit log is intact"
 "${W[@]}" audit verify
 
-step "6. restore: clean description, then review and approve the re-pinned definition by id"
-toggle false
+step "6. restore: real image pinned again, then sync the clean definition"
+repin_real
 "${W[@]}" tools sync --server weather
-# --all never approves a changed definition: take the pending id explicitly (shows the diff first).
-pending=$("${W[@]}" tools list --server weather --json | python3 -c '
+weather_tools
+pending=$(weather_json | python3 -c '
 import json, sys
 print(" ".join(d["id"] for d in json.load(sys.stdin)["tools"] if d["status"] == "pending_review"))')
-[ -n "$pending" ] || { echo "UNEXPECTED: no pending weather definition after the restore" >&2; exit 1; }
-for id in $pending; do "${W[@]}" tools approve "$id"; done
-weather_tools
-step "7. a call with the re-approved definition is allowed again"
-uv run python scripts/demo_rugpull_call.py --expect allowed
+echo
+echo "weather.get_forecast is NOT approved until a human reviews it. Re-approve by id:"
+for id in $pending; do echo "  ./bin/warden --as sec tools approve $id"; done
