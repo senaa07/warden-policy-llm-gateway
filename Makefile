@@ -7,11 +7,17 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: rag-ingest rag-ingest-check test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
 	uv run pytest -m "not integration and not live and not sandbox"
 	cd firewall && go test ./...
+
+# Labeled RAG ingest (one-shot on the core network; needs the stack and the gateway embedder key).
+rag-ingest:
+	$(COMPOSE) --profile tools run --rm rag-ingest
+rag-ingest-check:
+	$(COMPOSE) --profile tools run --rm rag-ingest ingest /corpus --check
 
 # Migration up/down/up round trip with egress rows, on a throwaway Postgres container.
 test-migrations:
@@ -55,6 +61,7 @@ lint:
 	# one run per package: each tests/conftest.py would otherwise be a duplicate module "conftest"
 	uv run mypy libs
 	uv run mypy tools
+	uv run mypy rag
 	uv run mypy eval/agentdojo
 	for d in services/*/; do uv run mypy $$d || exit 1; done
 	cd firewall && go vet ./... && $(GOLANGCI_LINT) run

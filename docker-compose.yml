@@ -184,6 +184,29 @@ services:
       timeout: 4s
       retries: 10
 
+  # Labeled RAG ingest (M5): one-shot on core, run by `make rag-ingest` (profile tools). Embeds through
+  # the gateway `embedder` key (same path as the api). The corpus is mounted read-only.
+  rag-ingest:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: rag/Dockerfile
+    entrypoint: ["warden-rag"]
+    command: ["ingest", "/corpus"]
+    environment:
+      WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
+      GATEWAY_URL: http://gateway:4000
+      LITELLM_KEY_EMBEDDER: ${LITELLM_KEY_EMBEDDER:-}  # from .env.local (make bootstrap-gateway)
+    volumes:
+      - ./rag/corpus:/corpus:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      gateway:
+        condition: service_healthy
+    networks: [core]
+    restart: "no"
+
   # Sandbox manager (M4): the one intentionally privileged component and the only holder of the
   # Docker socket. No published port; core only. Runs non-root and reaches the socket through the
   # socket's group (DOCKER_SOCK_GID; on Colima the VM's docker group is 991) rather than as root.

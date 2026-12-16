@@ -1,0 +1,28 @@
+[project]
+name = "warden-rag"
+version = "0.0.0"
+requires-python = ">=3.12"
+dependencies = [
+    "asyncpg>=0.32.0",
+    "pyyaml>=6.0.5",
+    "warden-common",
+]
+
+[project.scripts]
+warden-rag = "warden_rag.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/warden_rag"]
+
+[tool.uv.sources]
+warden-common = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "asyncpg-stubs>=0.32.0",
+    "types-pyyaml>=6.0.12.20261215",
+]
