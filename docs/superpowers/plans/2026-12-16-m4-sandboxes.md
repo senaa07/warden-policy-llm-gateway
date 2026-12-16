@@ -4,9 +4,9 @@
 
 **Goal:** Warden-mode tools run only in hardened per-run gVisor sandboxes started by a separate sandbox manager, egress goes only through a Go allowlisting proxy, `pyexec` runs code per call with no network, and the compose network is split so only the gateway reaches the internet.
 
-**Architecture:** A new Go service `sandboxmgr` (same Go module as the firewall, `firewall/cmd/sandboxmgr`) is the only holder of the Docker socket; it talks to the Docker Engine API over the Unix socket with stdlib `net/http`, checks pins in its own narrow DB role, and creates a per-(run, server) internal network. The firewall's MCP client asks the manager for a sandbox endpoint instead of a fixed URL. A new Go service `egress` (`firewall/cmd/egress`) is the only route out of `tool-egress` sandboxes; it asks the firewall to authorize each sandbox and reports every attempt to the firewall, which writes `egress_events` and halts on a block.
+**Architecture:** A new Go service `sandboxmgr` (same Go module as the firewall, `firewall/cmd/sandboxmgr`) is the only holder of the Docker socket; it talks to Docker through the official Go SDK (`github.com/docker/docker/client`, user decision), checks pins in its own narrow DB role, and creates a per-(run, server) internal network. The firewall's MCP client asks the manager for a sandbox endpoint instead of a fixed URL. A new Go service `egress` (`firewall/cmd/egress`) is the only route out of `tool-egress` sandboxes; it asks the firewall to authorize each sandbox and reports every attempt to the firewall, which writes `egress_events` and halts on a block.
 
-**Tech Stack:** Go 1.25 (pgx, go-redis, MCP go-sdk, stdlib net/http), Docker Engine API v1.45 over `/var/run/docker.sock`, gVisor `runsc` in Colima, Python 3.12 (tool servers, pyexec runner), dbmate migrations, docker compose.
+**Tech Stack:** Go 1.25 (pgx, go-redis, MCP go-sdk, stdlib net/http), Docker Go SDK (`github.com/docker/docker/client`) over `/var/run/docker.sock`, gVisor `runsc` in Colima, Python 3.12 (tool servers, pyexec runner), dbmate migrations, docker compose.
 
 **Spec:** `docs/superpowers/specs/2026-12-16-m4-sandboxes-design.md` (approved), extending `docs/superpowers/specs/2026-12-14-warden-design.md` §6.5–6.6 and `docs/spec.md` §16.
 
@@ -60,7 +60,7 @@
 ### Task 2: Sandbox manager service
 
 **Files:**
-- Create: `firewall/internal/sandbox/docker.go` (Engine API client over Unix socket, stdlib only), `firewall/internal/sandbox/manager.go` (lifecycle, pin check, hardening), `firewall/internal/sandbox/api.go` (HTTP handlers), `firewall/internal/sandbox/reaper.go`
+- Create: `firewall/internal/sandbox/docker.go` (narrow `Docker` interface over the Docker Go SDK; the manager depends only on that interface), `firewall/internal/sandbox/manager.go` (lifecycle, pin check, hardening), `firewall/internal/sandbox/api.go` (HTTP handlers), `firewall/internal/sandbox/reaper.go`
 - Create: `firewall/cmd/sandboxmgr/main.go`; Modify: `firewall/Dockerfile` (build both binaries), `docker-compose.yml` (service `sandboxmgr`)
 - Test: `firewall/internal/sandbox/manager_test.go` (fake Docker), `firewall/internal/sandbox/manager_integration_test.go` (Postgres only, fake Docker)
 
@@ -74,7 +74,7 @@
 - Produces Go type `sandbox.Profile{ID, Runtime string; CPUMillicores, MemoryMB, PidsLimit, TimeoutMS int; NetworkMode string; ReadonlyRootfs, PerCall bool}` and `func HostConfig(p Profile) map[string]any` (the exact Docker HostConfig JSON; pure, unit-tested).
 - Network per sandbox: name `wdn-<first 12 of sha256(run_id)>-<server>`, `Internal: true`, label `warden.run=<run_id>`. The manager connects to it: the sandbox (alias `tool-<server>`), the firewall container (found by label `com.docker.compose.service=firewall` in the same compose project), and either `mock-backend` (tool-readonly) or `egress` (tool-egress). All containers/networks it creates carry label `warden.managed=1`.
 - Sandbox env: `WARDEN_SANDBOX_ID`; for `tool-egress` also `HTTP_PROXY`/`HTTPS_PROXY=http://<sandbox_id>:<secret>@egress:3128` and `WARDEN_BACKEND_URL=http://<server>.acme.test:8100`. The 32-byte random secret is never stored; `sandbox_executions.proxy_secret_hash = sha256(secret)`.
-- Pin check: `tool_servers.image_digest` for `server` must exist and equal a local image ID (`GET /images/{id}/json` 200); otherwise `IMAGE_NOT_PINNED`. Never pulls.
+- Pin check: `tool_servers.image_digest` for `server` must exist and equal a local image ID (`ImageInspect` succeeds); otherwise `IMAGE_NOT_PINNED`. Never pulls.
 - Reaper: every 60 s destroys sandboxes with `last_used_at` older than 15 min (firewall bumps it via `POST /v1/sandboxes` reuse); at start destroys every `warden.managed=1` container/network with no open `sandbox_executions` row, and closes open rows whose container is gone (`killed_reason='policy'`).
 - Env: `WARDEN_SANDBOXMGR_DATABASE_URL`, `WARDEN_SERVICE_SECRET`, `WARDEN_DEV_ALLOW_RUNC`, `DOCKER_HOST` default `unix:///var/run/docker.sock`. Compose: `/var/run/docker.sock` mounted only here; networks `[core]`; no ports.
 
@@ -87,7 +87,7 @@
   - `TestCreateIdempotentPerRunServer`: two POSTs same (run, server) → one container.
   - `TestDeleteRunRemovesAll`: DELETE removes both containers and networks of that run only.
 - [ ] **Step 2: Run** `cd firewall && go test ./internal/sandbox/` → FAIL (package missing).
-- [ ] **Step 3: Implement** the package and `cmd/sandboxmgr`; the fake Docker is an `httptest.Server` the client dials over TCP in tests.
+- [ ] **Step 3: Implement** the package and `cmd/sandboxmgr`; the fake Docker is an in-memory implementation of the `Docker` interface in tests.
 - [ ] **Step 4: Write `TestReaperIdleAndOrphans`** (integration, Postgres + fake Docker): a row with `last_used_at` 16 min old is destroyed; an orphan labelled container is removed at start.
 - [ ] **Step 5: Run** `go test ./internal/sandbox/ && go test -tags integration ./internal/sandbox/` → PASS; `make lint` → 0 issues.
 - [ ] **Step 6: Live smoke** `DOCKER_CONTEXT=colima make up` then `docker --context colima compose logs sandboxmgr | grep 'runtime=runsc'`.
@@ -158,7 +158,7 @@
 
 **Interfaces:**
 - Annotation `pyexec.yaml`: `server: pyexec`, `executor: pyexec`, `profile: code-exec`, `image: warden-pyexec`, `default_risk: high`, one tool `run` with risk `high`, sinks `[{param: code, kind: code}]`, and an inline `definition` (name, description, inputSchema `{"code": string ≤ 20000 chars, "inputs": array of value refs ≤ 8}`) that sync pins exactly like a `tools/list` result (same JCS hash, same review/approve flow).
-- Manager `POST /v1/exec` body `{"run_id","call_id","code":string,"inputs":[{"name":string,"b64":string}]}` (≤ 32 MiB total) → `{"exit_code":int,"stdout_b64","stderr_b64","files":[{"name","b64"}],"truncated":bool,"killed_reason":""|"timeout"|"oom"|"pids"}`. It creates a fresh volume, fills `/in` with a short-lived helper container (same pyexec image, `network_mode: none`, hardened, its only mount is the new volume), then runs the code container with the volume read-only at `/in`, tmpfs `/work` 256 MB, `NetworkMode: none`, 1 CPU, 1 GB, 64 pids, 60 s wall clock; collects `/work/out` via `GET /containers/{id}/archive`, then removes containers and volume. Input bytes are never logged or written to the DB.
+- Manager `POST /v1/exec` body `{"run_id","call_id","code":string,"inputs":[{"name":string,"b64":string}]}` (≤ 32 MiB total) → `{"exit_code":int,"stdout_b64","stderr_b64","files":[{"name","b64"}],"truncated":bool,"killed_reason":""|"timeout"|"oom"|"pids"}`. It creates a fresh volume, fills `/in` with a short-lived helper container (same pyexec image, `network_mode: none`, hardened, its only mount is the new volume), then runs the code container with the volume read-only at `/in`, tmpfs `/work` 256 MB, `NetworkMode: none`, 1 CPU, 1 GB, 64 pids, 60 s wall clock; collects `/work/out` via `CopyFromContainer`, then removes containers and volume. Input bytes are never logged or written to the DB.
 - Caps (Review Focus 5): stdout and stderr 1 MiB each, at most 10 files × 5 MiB in `/work/out`; excess dropped, `truncated: true`.
 - `killed_reason`: wall clock exceeded → `timeout`; Docker `OOMKilled` → `oom`; exit with `pids.max` hit (runner reports `BlockingIOError`/`EAGAIN` on fork to stderr marker `WARDEN_PIDS_LIMIT`) → `pids`. Recorded in `sandbox_executions`.
 - Firewall: for `executor: pyexec`, after an allow it reads each input value's content (purpose `extract`-free internal read; never sent to an LLM), streams them to `Exec`, stores stdout, stderr and each file as values labelled `values.Join(inputs)` (integrity min, confidentiality max, readers intersection) plus the planner-literal label of `code`; returns their value ids as the call output. A timeout maps to `SANDBOX_TIMEOUT` (existing code).
