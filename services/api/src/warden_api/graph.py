@@ -1,7 +1,8 @@
 """The Warden run graph (design 7.1):
 
 start -> plan -> validate_plan -> execute_step -(approve)-> execute_step ... -> finalize,
-with `replan` (back to plan) on a blocked step, at most MAX_REPLANS times.
+One plan per run (user decision): an invalid plan, a block, a failure or a local error ends the
+run with its code.
 
 State is plain JSON and is checkpointed (Postgres in production). It holds handles and metadata
 only: never the capability and never rendered value content (the answer is a list of descriptors,
@@ -32,10 +33,9 @@ from warden_api.executor import Executor, RunStop, initial_tasks, render_answer
 from warden_api.extractor import Extractor
 from warden_api.firewall_client import FirewallClient, ValueMeta
 from warden_api.plan.validate import Catalog, validate
-from warden_api.planner import PLANNERS, Blocked
+from warden_api.planner import PLANNERS
 
 log = logging.getLogger(__name__)
-MAX_REPLANS = 2  # design 7.1: the 3rd denial halts the run
 QUERY_REF = "$query"
 
 
@@ -74,11 +74,8 @@ class RunState(TypedDict, total=False):
     error_code: str
     plan: dict[str, Any]
     revision: int
-    replans: int
-    feedback: list[dict[str, str]]
     todo: list[dict[str, Any]]
     env: dict[str, str]
-    produced: list[dict[str, Any]]
     step_no: int
     executed: int
     answer: list[dict[str, Any]]  # descriptors (literal | ref, field), never content
@@ -130,9 +127,6 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             "query_value_id": rs.query_value_id,
             "route": "plan",
             "revision": 0,
-            "replans": 0,
-            "feedback": [],
-            "produced": [],
             "env": {},
             "todo": [],
             "step_no": 1,
@@ -150,12 +144,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             metas: list[ValueMeta] = [
                 await deps.firewall.value_meta(s["query_value_id"], ref=QUERY_REF)
             ]
-            for p in s["produced"]:
-                metas.append(await deps.firewall.value_meta(p["id"], f"${p['name']}", p["source"]))
-            feedback = [Blocked(f["code"], f["safe_message"]) for f in s["feedback"]]
-            out = await deps.plan_fn(
-                s["query"], catalog, metas, feedback, s["planner"], run_id=s["run_id"]
-            )
+            out = await deps.plan_fn(s["query"], catalog, metas, s["planner"], run_id=s["run_id"])
         except WardenError as e:
             return _fail(e.code)
         return {"plan": out, "revision": s["revision"] + 1, "route": "validate_plan"}
@@ -194,7 +183,9 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         if capability is None:  # e.g. the api restarted: fail closed (single-worker constraint)
             return _fail("RUN_NOT_RESUMABLE")
         catalog = _narrow(await deps.load_catalog(), s["capability_tools"])
-        ex = Executor(deps.firewall, deps.content, deps.extractor, catalog, lambda _r: capability)
+        ex = Executor(
+            deps.firewall, deps.content, deps.extractor, catalog, lambda _r: capability, s["run_id"]
+        )
         resubmit = s.get("resubmit", False)
         if resubmit:
             await _set_status(deps, s["run_id"], "running")
@@ -212,25 +203,15 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         if out.kind == "pending":
             await _set_status(deps, s["run_id"], "waiting_approval")
             return {**patch, "approval_id": out.approval_id, "route": "approve"}
-        assert out.blocked is not None
-        fb = [*s["feedback"], {"code": out.blocked.code, "safe_message": out.blocked.safe_message}]
-        if s["replans"] >= MAX_REPLANS:
-            return {**_fail(out.blocked.code, "halted"), "feedback": fb}
-        return {
-            **patch,
-            "feedback": fb,
-            "replans": s["replans"] + 1,
-            "approval_id": "",
-            "route": "plan",
-        }
+        return _fail("INTERNAL_ERROR")  # unreachable: every outcome kind is handled above
 
     async def approve(state: RunState) -> dict[str, Any]:
         s = state
         decision = interrupt({"approval_id": s["approval_id"]})
         if decision not in ("approved", "rejected"):
             return _fail("RESUME_INVALID")
-        # Either way the call is resubmitted: the firewall answers allowed, or blocked
-        # APPROVAL_REJECTED, and that denial is the planner feedback.
+        if decision == "rejected":  # the run ends; the call is not resubmitted
+            return _fail("APPROVAL_REJECTED")
         return {"resubmit": True, "route": "execute_step"}
 
     async def finalize(state: RunState) -> dict[str, Any]:
@@ -240,7 +221,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         try:
             if status == "completed" and s.get("answer"):
                 try:  # content is read for the response only; it never enters graph state
-                    deps.rendered[run_id] = await render_answer(deps.content, s["answer"])
+                    deps.rendered[run_id] = await render_answer(deps.content, run_id, s["answer"])
                 except RunStop as e:
                     status, code = "failed", e.code
                 except WardenError as e:
@@ -259,7 +240,8 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         finally:
             deps.capabilities.pop(run_id, None)
         await deps.pool.execute(
-            "UPDATE runs SET status = $2::run_status, error = $3, ended_at = now() WHERE id = $1",
+            "UPDATE runs SET status = CASE WHEN status = 'halted' THEN status ELSE $2::run_status END,"
+            " error = $3, ended_at = now() WHERE id = $1",
             run_id,
             status,
             code or None,
@@ -304,7 +286,7 @@ def _summary(deps: Deps, result: dict[str, Any]) -> dict[str, Any]:
         "run_id": result["run_id"],
         "status": status,
         "error_code": result.get("error_code", ""),
-        "answer": "".join(p["text"] for p in parts),
+        "answer": "".join(p["text"] for p in parts if "text" in p),
         "parts": parts,  # each carries from_retrieved_content (design 7.3)
     }
     if pending:

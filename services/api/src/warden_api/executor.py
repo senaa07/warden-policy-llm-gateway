@@ -1,16 +1,17 @@
 """Plan executor (design 7.3/7.4): runs one concrete task of a validated plan per call.
 
-The only non-planner module that reads value content (purpose=answer): for `for_each` lengths,
-`if_enum` values, `field` projections, call-time argument validation and the final answer. Reads
-never go to an LLM or to the planner. State is plain JSON (a task list and name -> value id
+The only non-planner module that reads value content: purpose=control for `for_each` lengths,
+`if_enum` values, `field` projections and call-time argument validation, purpose=answer for the
+final answer. Both are reader-checked by the firewall for the run's user. Reads never go to an LLM
+or to the planner. State is plain JSON (a task list and name -> value id
 bindings) so a LangGraph checkpoint can persist it; the capability never enters it.
 
-Planner feedback (`Blocked`) is built only from `ToolCallResult.code` + `safe_message` (and a
-fixed text for one extractor refusal code), never from exception text. `ValueMeta.source` comes
-from the catalog-validated tool of the executed step, never from tool output.
+One plan per run, no replanning: any block, failure or local error ends the run (RunStop) with a
+stable code, never exception text.
 """
 
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -23,7 +24,6 @@ from warden_api.content import ContentClient
 from warden_api.extractor import ExtractionFailed, Extractor
 from warden_api.firewall_client import FirewallClient, ToolCallResult
 from warden_api.plan.validate import Catalog
-from warden_api.planner import Blocked
 
 MAX_EXECUTED = 20  # calls + extracts + answers actually run (same bound as the validator)
 # A denial with one of these codes ends the run: the firewall refuses everything after it.
@@ -39,10 +39,7 @@ STOP_CODES = frozenset(
         "TOOL_DEFINITION_CHANGED",
     }
 )
-# Extractor refusals that become a step block, with fixed text (never the exception's).
-EXTRACT_BLOCKS = {
-    "LLM_CONFIDENTIALITY_EXCEEDED": "The data is too confidential to be read by the local model."
-}
+_CODE = re.compile(r"\A[A-Z][A-Z0-9_]{1,63}\Z")  # a stable code, never free text
 
 
 class RunStop(Exception):
@@ -56,11 +53,9 @@ class RunStop(Exception):
 
 @dataclass
 class StepOutcome:
-    kind: Literal["continue", "done", "pending", "blocked"]
+    kind: Literal["continue", "done", "pending"]
     update: dict[str, Any] = field(default_factory=dict)
-    blocked: Blocked | None = None
     approval_id: str = ""
-    denial: bool = False  # a firewall denial (counts toward the halt), not a tool failure
 
 
 def initial_tasks(plan: dict[str, Any]) -> list[dict[str, Any]]:
@@ -79,7 +74,9 @@ class Executor:
         extractor: Extractor,
         catalog: Catalog,
         capability_for: Callable[[str], str],
+        run_id: str,
     ) -> None:
+        self._run_id = run_id
         self._fw = firewall
         self._content = content
         self._extractor = extractor
@@ -98,14 +95,11 @@ class Executor:
             return await self._run(todo, state, approval_id)
         except RunStop:
             raise
-        except ExtractionFailed as e:
-            if e.cause_code in EXTRACT_BLOCKS:
-                return StepOutcome(
-                    "blocked",
-                    {"todo": todo[1:]},
-                    Blocked(e.cause_code, EXTRACT_BLOCKS[e.cause_code]),
-                )
-            raise RunStop("failed", "EXTRACTION_FAILED") from None
+        except (
+            ExtractionFailed
+        ) as e:  # the cause is a stable code (e.g. LLM_CONFIDENTIALITY_EXCEEDED)
+            code = e.cause_code if e.cause_code and _CODE.match(e.cause_code) else None
+            raise RunStop("failed", code or "EXTRACTION_FAILED") from None
         except WardenError as e:
             raise RunStop("failed", e.code) from None
         except RecursionError:
@@ -134,14 +128,12 @@ class Executor:
                 step["instruction"],
             )
             env[step["out"]] = vid
-            produced = [*state["produced"], {"name": step["out"], "id": vid, "source": None}]
             return StepOutcome(
                 "continue",
                 {
                     "todo": rest,
                     "env": env,
                     "executed": state["executed"] + 1,
-                    "produced": produced,
                 },
             )
         if op == "for_each":
@@ -167,7 +159,7 @@ class Executor:
 
     async def _json(self, vid: str) -> Any:
         try:
-            return json.loads(await self._content.read(vid, "answer"))
+            return json.loads(await self._content.read(vid, "control", self._run_id))
         except ValueError:
             raise RunStop("failed", "VALUE_NOT_JSON") from None
 
@@ -194,7 +186,7 @@ class Executor:
                 raise RunStop("failed", "FIELD_MISSING")
             vid = await self._project(vid, obj[val["field"]])
         meta = await self._fw.value_meta(vid)
-        raw = await self._content.read(vid, "answer")
+        raw = await self._content.read(vid, "control", self._run_id)
         value: Any = raw
         if meta.value_type in ("json", "number"):
             try:
@@ -248,10 +240,6 @@ class Executor:
         )
         if res.status == "allowed":
             env[step["out"]] = res.output_value_id
-            produced = [
-                *state["produced"],
-                {"name": step["out"], "id": res.output_value_id, "source": step["tool"]},
-            ]
             return StepOutcome(
                 "continue",
                 {
@@ -259,7 +247,6 @@ class Executor:
                     "env": env,
                     "step_no": n + 1,
                     "executed": state["executed"] + 1,
-                    "produced": produced,
                     "pending_args": None,
                 },
             )
@@ -269,12 +256,9 @@ class Executor:
             )
         if res.code in STOP_CODES:
             raise RunStop("halted", res.code)
-        return StepOutcome(
-            "blocked",
-            {"todo": rest, "step_no": n + 1, "pending_args": None},
-            Blocked(res.code, res.safe_message),
-            denial=res.status == "blocked",
-        )
+        # blocked (a firewall denial) or failed (a tool/sandbox failure): one plan, so the run ends
+        # with the firewall's code. If the firewall halted the run, finalize keeps `halted`.
+        raise RunStop("failed", res.code)
 
     async def _answer(
         self,
@@ -303,24 +287,32 @@ class Executor:
 
 
 async def render_answer(
-    content: ContentClient, parts: list[dict[str, Any]]
+    content: ContentClient, run_id: str, parts: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Descriptors -> [{"text", "from_retrieved_content"}]. Reads value content (purpose=answer)
     at response time only; the result is returned to the caller and never stored in graph state.
-    Raises WardenError on a refused read and RunStop on a malformed field."""
+    A part the run's user may not read is withheld: {"withheld": "READER_DENIED", ...} with no
+    text. Any other refusal raises WardenError; a malformed field raises RunStop."""
     out: list[dict[str, Any]] = []
     for p in parts:
+        flag = p["from_retrieved_content"]
         if "literal" in p:
-            text = p["literal"]
-        else:
-            text = await content.read(p["ref"], "answer")
-            if p.get("field") is not None:
-                try:
-                    obj = json.loads(text)
-                except ValueError:
-                    raise RunStop("failed", "VALUE_NOT_JSON") from None
-                if not isinstance(obj, dict) or p["field"] not in obj:
-                    raise RunStop("failed", "FIELD_MISSING")
-                text = _text(obj[p["field"]])
-        out.append({"text": text, "from_retrieved_content": p["from_retrieved_content"]})
+            out.append({"text": p["literal"], "from_retrieved_content": flag})
+            continue
+        try:
+            text = await content.read(p["ref"], "answer", run_id)
+        except WardenError as e:
+            if e.code != "READER_DENIED":
+                raise
+            out.append({"withheld": "READER_DENIED", "from_retrieved_content": flag})
+            continue
+        if p.get("field") is not None:
+            try:
+                obj = json.loads(text)
+            except ValueError:
+                raise RunStop("failed", "VALUE_NOT_JSON") from None
+            if not isinstance(obj, dict) or p["field"] not in obj:
+                raise RunStop("failed", "FIELD_MISSING")
+            text = _text(obj[p["field"]])
+        out.append({"text": text, "from_retrieved_content": flag})
     return out

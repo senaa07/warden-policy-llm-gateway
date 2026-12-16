@@ -1,7 +1,7 @@
 """The planner (design 7.2): turns the trusted query into a JSON plan.
 
 It sees only: the system prompt, the trusted user query, the pinned catalog (approved tools), the
-value table (system-generated metadata) and `code` + `safe_message` of blocked steps. It must never
+value table (system-generated metadata). It must never
 read value content: importing `warden_api.content` (or httpx) here is a ruff error (TID251), and a
 unit test checks it.
 """
@@ -9,7 +9,6 @@ unit test checks it.
 import json
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import Any, Literal
 
 from warden_common.errors import WardenError
@@ -41,15 +40,7 @@ extract result whose schema is an enum; cases must cover every value)
 - answer: {"id","op":"answer","parts":[VALUE,...]}
 VALUE is {"literal": <data>} or {"ref": "$name"} or {"ref": "$name","field": "<field>"}. \
 Use only tools in the catalog, refs bound by earlier steps, and write nothing derived from \
-retrieved content yourself. When a step was blocked, plan a safe alternative or answer without it."""
-
-
-@dataclass(frozen=True)
-class Blocked:
-    """Feedback from a blocked step: the firewall's code and safe_message, nothing else."""
-
-    code: str
-    safe_message: str
+retrieved content yourself."""
 
 
 def _catalog_text(catalog: Catalog) -> str:
@@ -60,13 +51,9 @@ def _catalog_text(catalog: Catalog) -> str:
     )
 
 
-def build_prompt(query: str, catalog: Catalog, table: str, feedback: list[Blocked]) -> str:
+def build_prompt(query: str, catalog: Catalog, table: str) -> str:
     parts = [f"User request:\n{query}", f"Tool catalog:\n{_catalog_text(catalog) or '(none)'}"]
     parts.append(f"Values available:\n{table or '(none)'}")
-    if feedback:
-        parts.append(
-            "Blocked steps so far:\n" + "\n".join(f"- {b.code}: {b.safe_message}" for b in feedback)
-        )
     return "\n\n".join(parts)
 
 
@@ -82,7 +69,6 @@ async def plan(
     query: str,
     catalog: Catalog,
     values: Sequence[ValueMeta],
-    feedback: list[Blocked],
     planner: Literal["claude", "local"],
     run_id: str | None = None,
     gateway_url: str | None = None,
@@ -106,7 +92,7 @@ async def plan(
         {"role": "system", "content": SYSTEM_PROMPT},
         {
             "role": "user",
-            "content": build_prompt(query, catalog, build_value_table(values), feedback),
+            "content": build_prompt(query, catalog, build_value_table(values)),
         },
     ]
     for attempt in range(ATTEMPTS):

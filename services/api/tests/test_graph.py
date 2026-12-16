@@ -8,7 +8,6 @@ from warden_api.content import ContentClient
 from warden_api.extractor import ExtractionFailed, Extractor
 from warden_api.firewall_client import FirewallClient, RunStart, ToolCallResult, ValueMeta
 from warden_api.graph import Deps, build_graph, resume_graph, run_graph
-from warden_api.planner import Blocked
 from warden_common.errors import WardenError
 
 CAP = "CAPABILITY-SECRET-TOKEN"
@@ -115,9 +114,14 @@ class FakeContent(ContentClient):
         super().__init__("http://fw", "s")
         self.data = data
         self.purposes: list[str] = []
+        self.run_ids: list[str | None] = []
+        self.denied: set[str] = set()  # value ids the run's user may not read
 
-    async def read(self, value_id: str, purpose: str) -> str:
+    async def read(self, value_id: str, purpose: str, run_id: str | None = None) -> str:
         self.purposes.append(purpose)
+        self.run_ids.append(run_id)
+        if value_id in self.denied and purpose != "extract":
+            raise WardenError("READER_DENIED", "denied", 403)
         return self.data[value_id]
 
 
@@ -140,7 +144,10 @@ class FakePool:
 
     async def execute(self, query: str, *args: Any) -> None:
         self.sql.append((query, args))
-        if "SET status = $2::run_status" in query:
+        keep = "SET status = CASE WHEN status = 'halted'" in query
+        if ("SET status = $2::run_status" in query or keep) and not (
+            keep and self.status.get(args[0]) == "halted"
+        ):
             self.status[args[0]] = args[1]
 
     async def fetchval(self, query: str, run_id: str, expect: str, new: str) -> str | None:
@@ -167,11 +174,10 @@ class Scripted:
         query: str,
         catalog: Any,
         metas: Any,
-        feedback: Any,
         planner: str,
         run_id: str | None = None,
     ) -> dict[str, Any]:
-        self.seen.append({"tools": sorted(catalog.tools), "metas": metas, "feedback": feedback})
+        self.seen.append({"tools": sorted(catalog.tools), "metas": metas})
         return self.plans.pop(0)
 
 
@@ -258,22 +264,21 @@ async def test_planner_sees_narrowed_catalog_and_query_meta() -> None:
     assert planner.seen[0]["metas"][0].ref == "$query"
 
 
-async def test_block_replans_with_only_code_and_safe_message() -> None:
-    g, deps, fw, _, planner, _ = make(
-        [{"steps": [search()]}, {"steps": [search(query="y")]}], [blocked(), allowed("v1")]
+async def test_block_ends_the_run_with_its_code_no_replan() -> None:
+    g, deps, fw, pool, planner, _ = make([{"steps": [search()]}], [blocked()])
+    out = await run_graph(g, deps, inputs())
+    assert out["status"] == "failed" and out["error_code"] == "SINK_INTEGRITY"
+    assert len(planner.seen) == 1 and len(fw.calls) == 1 and fw.ended == 1
+    assert pool.final()[2] == "SINK_INTEGRITY"
+
+
+async def test_failed_tool_outcome_ends_the_run() -> None:
+    res = ToolCallResult("failed", code="TOOL_ERROR", safe_message="tool failed")
+    g, deps, _, _, planner, _ = make([{"steps": [search()]}], [res])
+    out = await run_graph(g, deps, inputs())
+    assert (
+        out["status"] == "failed" and out["error_code"] == "TOOL_ERROR" and len(planner.seen) == 1
     )
-    out = await run_graph(g, deps, inputs())
-    assert out["status"] == "completed"
-    assert planner.seen[1]["feedback"] == [Blocked("SINK_INTEGRITY", "msg for SINK_INTEGRITY")]
-    assert len(fw.calls) == 2
-
-
-async def test_three_blocks_halt() -> None:
-    plans = [{"steps": [search()]} for _ in range(3)]
-    g, deps, fw, pool, _, _ = make(plans, [blocked("A"), blocked("B"), blocked("C")])
-    out = await run_graph(g, deps, inputs())
-    assert out["status"] == "halted" and out["error_code"] == "C"
-    assert len(fw.calls) == 3 and pool.final()[1] == "halted"
 
 
 @pytest.mark.parametrize("code", ["RUN_HALTED", "RUN_ENDED", "BUNDLE_CHANGED"])
@@ -281,6 +286,12 @@ async def test_stop_codes_end_the_run(code: str) -> None:
     g, deps, fw, _, planner, _ = make([{"steps": [search()]}], [blocked(code)])
     out = await run_graph(g, deps, inputs())
     assert out["status"] == "halted" and len(planner.seen) == 1 and len(fw.calls) == 1
+
+
+async def test_finalize_keeps_a_status_the_firewall_set() -> None:
+    g, deps, _, pool, _, _ = make([{"steps": [search()]}], [blocked()])
+    await run_graph(g, deps, inputs())
+    assert "CASE WHEN status = 'halted'" in [q for q, _ in pool.sql if "ended_at" in q][-1]
 
 
 def pending_plan() -> dict[str, Any]:
@@ -309,15 +320,13 @@ async def test_pending_approval_interrupts_then_resubmits_with_approval_id() -> 
     assert fw.calls[0]["step"] == fw.calls[1]["step"]
 
 
-async def test_rejected_approval_replans() -> None:
+async def test_rejected_approval_ends_the_run_without_resubmitting() -> None:
     pend = ToolCallResult("pending_approval", approval_id="ap_1")
-    g, deps, _, _, planner, _ = make(
-        [pending_plan(), {"steps": [search()]}], [pend, blocked("APPROVAL_REJECTED"), allowed("v1")]
-    )
+    g, deps, fw, _, planner, _ = make([pending_plan()], [pend])
     await run_graph(g, deps, inputs())
     out = await resume_graph(g, deps, "run_1", "ap_1", "rejected")
-    assert out["status"] == "completed"
-    assert planner.seen[1]["feedback"][0].code == "APPROVAL_REJECTED"
+    assert out["status"] == "failed" and out["error_code"] == "APPROVAL_REJECTED"
+    assert len(fw.calls) == 1 and len(planner.seen) == 1
 
 
 async def test_invalid_plan_never_reaches_firewall() -> None:
@@ -467,7 +476,7 @@ async def test_ref_looking_literal_is_data() -> None:
     assert fw.calls[0]["args"]["body"] == {"literal": lit}
 
 
-async def test_extraction_failure_text_never_reaches_planner() -> None:
+async def test_extraction_failure_ends_the_run_with_a_stable_code_only() -> None:
     plan = {
         "steps": [
             search("r"),
@@ -482,15 +491,9 @@ async def test_extraction_failure_text_never_reaches_planner() -> None:
         ]
     }
     leak = ExtractionFailed("SECRET document text", "LLM_CONFIDENTIALITY_EXCEEDED")
-    g, deps, _, _, planner, _ = make(
-        [plan, {"steps": [search()]}],
-        [allowed("v1"), allowed("v2")],
-        extractor=FakeExtractor(error=leak),
-    )
-    await run_graph(g, deps, inputs())
-    fb = planner.seen[1]["feedback"]
-    assert fb[0].code == "LLM_CONFIDENTIALITY_EXCEEDED" and "SECRET" not in fb[0].safe_message
-
+    g, deps, _, pool, _, _ = make([plan], [allowed("v1")], extractor=FakeExtractor(error=leak))
+    out = await run_graph(g, deps, inputs())
+    assert out["status"] == "failed" and out["error_code"] == "LLM_CONFIDENTIALITY_EXCEEDED"
     g, deps, _, pool, _, _ = make(
         [plan],
         [allowed("v1")],
@@ -601,3 +604,33 @@ async def test_resume_without_capability_ends_firewall_run() -> None:
     with pytest.raises(WardenError):
         await resume_graph(g, deps, "run_1", "ap_1", "approved")
     assert fw.ended == 1 and pool.status["run_1"] == "failed"
+
+
+async def test_structural_reads_use_control_and_answer_uses_answer_with_the_run() -> None:
+    plan = {"steps": [search("r"), answer({"ref": "$r"})]}
+    g, deps, _, _, _, content = make([plan], [allowed("v1")], {"v1": "hi"})
+    await run_graph(g, deps, inputs())
+    assert content.purposes == ["answer"] and content.run_ids == ["run_1"]
+    g, deps, _, _, _, content = make(
+        [foreach_plan(3)], [allowed("v1"), allowed("o1")], {"v_ext": '["a"]', "v_derived1": "a"}
+    )
+    await run_graph(g, deps, inputs("run_2"))
+    assert "control" in content.purposes and "answer" not in content.purposes
+    assert set(content.run_ids) == {"run_2"}
+
+
+async def test_denied_answer_part_is_withheld_and_run_completes() -> None:
+    plan = {"steps": [search("r"), answer({"literal": "A: "}, {"ref": "$r"})]}
+    g, deps, _, _, _, content = make([plan], [allowed("v1")], {"v1": "SECRET-BODY"})
+    content.denied = {"v1"}
+    out = await run_graph(g, deps, inputs())
+    assert out["status"] == "completed" and out["answer"] == "A: "
+    assert out["parts"][1] == {"withheld": "READER_DENIED", "from_retrieved_content": True}
+    assert "SECRET-BODY" not in json.dumps(out)
+
+
+async def test_denied_control_read_fails_the_run() -> None:
+    g, deps, _, _, _, content = make([foreach_plan(3)], [allowed("v1")], {"v_ext": '["a"]'})
+    content.denied = {"v_ext"}
+    out = await run_graph(g, deps, inputs())
+    assert out["status"] == "failed" and out["error_code"] == "READER_DENIED"

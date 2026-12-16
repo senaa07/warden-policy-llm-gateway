@@ -9,7 +9,7 @@ import pytest
 from warden_api import catalog as catalog_mod
 from warden_api.catalog import catalog_from_rows, load_catalog
 from warden_api.firewall_client import FirewallClient, ValueMeta
-from warden_api.planner import Blocked, plan
+from warden_api.planner import plan
 from warden_api.value_table import build_value_table
 from warden_common.errors import WardenError
 
@@ -105,7 +105,6 @@ async def test_gateway_request_has_no_value_content() -> None:
         "Summarize my unread emails.",
         CATALOG,
         [meta],
-        [Blocked("UNTRUSTED_IN_SINK", "argument not allowed")],
         "claude",
         run_id="run-1",
         gateway_url="http://gateway:4000",
@@ -121,7 +120,6 @@ async def test_gateway_request_has_no_value_content() -> None:
     assert body["metadata"] == {"max_conf": "internal", "run_id": "run-1"}
     prompt = body["messages"][1]["content"]
     assert "$v1  type=text  source=mail.read" in prompt
-    assert "UNTRUSTED_IN_SINK: argument not allowed" in prompt
     assert "PINNED mail search" in prompt
     assert not any(r.url.path.endswith("/content") for r in seen)
 
@@ -133,7 +131,7 @@ async def test_local_planner_uses_local_model() -> None:
         seen.append(json.loads(req.content))
         return chat('{"steps": []}')
 
-    await plan("q", CATALOG, [], [], "local", key="k", transport=httpx.MockTransport(handler))
+    await plan("q", CATALOG, [], "local", key="k", transport=httpx.MockTransport(handler))
     assert seen[0]["model"] == "planner-local"
 
 
@@ -146,7 +144,7 @@ async def test_invalid_json_retries_once_then_fails() -> None:
         return replies.pop(0)
 
     with pytest.raises(WardenError) as e:
-        await plan("q", CATALOG, [], [], "local", key="k", transport=httpx.MockTransport(handler))
+        await plan("q", CATALOG, [], "local", key="k", transport=httpx.MockTransport(handler))
     assert e.value.code == "PLANNER_FAILED" and len(sent) == 2
     assert "evil.io" not in json.dumps(sent[1])  # the rejected output is not echoed back
 
@@ -156,7 +154,6 @@ async def test_invalid_then_valid_json_succeeds() -> None:
     out = await plan(
         "q",
         CATALOG,
-        [],
         [],
         "local",
         key="k",
@@ -173,14 +170,14 @@ async def test_gateway_error_is_planner_failed_without_retry() -> None:
         return httpx.Response(500)
 
     with pytest.raises(WardenError) as e:
-        await plan("q", CATALOG, [], [], "local", key="k", transport=httpx.MockTransport(handler))
+        await plan("q", CATALOG, [], "local", key="k", transport=httpx.MockTransport(handler))
     assert e.value.code == "PLANNER_FAILED" and len(calls) == 1
 
 
 async def test_missing_key_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LITELLM_KEY_PLANNER", raising=False)
     with pytest.raises(WardenError) as e:
-        await plan("q", CATALOG, [], [], "claude")
+        await plan("q", CATALOG, [], "claude")
     assert e.value.code == "GATEWAY_KEY_MISSING"
 
 
