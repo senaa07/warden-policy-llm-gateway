@@ -41,9 +41,12 @@ def _problem(out: str, validator: jsonschema.protocols.Validator) -> str | None:
         return "output too long"
     try:
         value = json.loads(out, parse_constant=_reject_constant)
-    except ValueError:
+    except (ValueError, RecursionError):
         return "output is not valid JSON"
-    err = jsonschema.exceptions.best_match(validator.iter_errors(value))
+    try:
+        err = jsonschema.exceptions.best_match(validator.iter_errors(value))
+    except Exception:  # noqa: BLE001 - RecursionError or any validator failure: fail closed
+        return "output could not be validated"
     if err is None:
         return None
     # schema_path is derived from the schema, never from the instance (json_path can carry

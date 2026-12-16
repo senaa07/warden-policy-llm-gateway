@@ -48,6 +48,8 @@ extend-select = ["TID251"]
 "services/api/tests/**" = ["TID251"]
 "services/api/src/warden_api/content.py" = ["TID251"]
 "services/api/src/warden_api/extractor.py" = ["TID251"]
+"services/api/src/warden_api/executor.py" = ["TID251"]
+"services/api/src/warden_api/graph.py" = ["TID251"]  # types only; it reads no content
 "services/api/src/warden_api/firewall_client.py" = ["TID251"]
 "services/api/src/warden_api/gateway_chat.py" = ["TID251"]
 
