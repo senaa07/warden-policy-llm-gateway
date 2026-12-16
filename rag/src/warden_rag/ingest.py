@@ -47,6 +47,8 @@ def scan(
     ok: dict[str, tuple[DocMeta, str, bytes]] = {}
     bad: list[LabelError] = []
     for f in sorted(corpus_dir.rglob("*.md")):
+        if f.name == "CLAUDE.local.md":  # local tooling note (gitignored), never corpus content
+            continue
         rel = f.relative_to(corpus_dir).as_posix()
         raw = f.read_bytes()
         try:
