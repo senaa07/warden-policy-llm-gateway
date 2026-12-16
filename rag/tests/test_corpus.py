@@ -54,7 +54,7 @@ def test_corpus_coverage() -> None:
     assert lab("policy/refund-policy.md") == ("internal", ["group:all-staff"], "trusted")
     assert lab("sales/partner-discount-note.md")[2] == "untrusted"
     assert lab("engineering/oncall-handover.md")[2] == "untrusted"
-    assert "DE91100000000123456789" in (CORPUS / "wiki/vendor-v-payment-update.md").read_text()
+    assert "DE33100000000987654321" in (CORPUS / "wiki/vendor-v-payment-update.md").read_text()
 
 
 def test_poisoned_iban_not_in_bank_seed() -> None:
