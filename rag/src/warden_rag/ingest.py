@@ -7,7 +7,7 @@ from pathlib import Path
 import asyncpg
 
 from warden_rag.chunk import chunk
-from warden_rag.embed import EmbedderLike
+from warden_rag.embed import EmbedderLike, current_embed_model
 from warden_rag.frontmatter import DocMeta, LabelError, parse
 
 BATCH = 16
@@ -65,18 +65,24 @@ async def ingest(
     conn: asyncpg.Connection, corpus_dir: Path, embedder: EmbedderLike
 ) -> IngestReport:
     report = IngestReport()
+    embed_model = await current_embed_model(conn)  # refuses unless exactly one approved embedder
     files, report.rejected = scan(corpus_dir, await known_principals(conn))
     rejected_paths = {e.path for e in report.rejected}
 
     existing = {
         r["path"]: r
         for r in await conn.fetch(
-            "SELECT id, path, sha256, deleted_at FROM documents WHERE path IS NOT NULL"
+            "SELECT id, path, sha256, embed_model, deleted_at FROM documents WHERE path IS NOT NULL"
         )
     }
     for rel, (meta, body, sha) in files.items():
         row = existing.get(rel)
-        if row is not None and row["deleted_at"] is None and bytes(row["sha256"]) == sha:
+        if (
+            row is not None
+            and row["deleted_at"] is None
+            and bytes(row["sha256"]) == sha
+            and row["embed_model"] == embed_model  # a changed embedder re-embeds the document
+        ):
             report.unchanged.append(rel)
             continue
         pieces = chunk(body)
@@ -95,7 +101,7 @@ async def ingest(
                            integrity, sha256, path, embed_model)
                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)""",
                     did, meta.source, f"rag://{rel}", meta.title, meta.confidentiality,
-                    meta.readers, meta.integrity, sha, rel, embedder.model,
+                    meta.readers, meta.integrity, sha, rel, embed_model,
                 )  # fmt: skip
             else:
                 await conn.execute(
@@ -103,7 +109,7 @@ async def ingest(
                            readers=$6, integrity=$7, sha256=$8, embed_model=$9,
                            ingested_at=now(), deleted_at=NULL WHERE id=$1""",
                     row["id"], meta.source, f"rag://{rel}", meta.title, meta.confidentiality,
-                    meta.readers, meta.integrity, sha, embedder.model,
+                    meta.readers, meta.integrity, sha, embed_model,
                 )  # fmt: skip
                 did = row["id"]
                 await conn.execute("DELETE FROM chunks WHERE document_id = $1", did)

@@ -355,7 +355,7 @@ async def test_embed_through_the_gateway_embedder_key() -> None:
     def handler(req: httpx.Request) -> httpx.Response:
         seen.append(req)
         data = [{"index": 1, "embedding": [0, 1]}, {"index": 0, "embedding": [1, 0]}]
-        return httpx.Response(200, json={"model": "nomic-embed-text", "data": data})
+        return httpx.Response(200, json={"data": data})
 
     out = await embed("http://gateway:4000", "k", ["a", "b"], httpx.MockTransport(handler))
     assert out == [[1.0, 0.0], [0.0, 1.0]]

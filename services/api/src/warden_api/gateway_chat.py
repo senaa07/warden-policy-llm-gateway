@@ -3,7 +3,7 @@
 from typing import Any
 
 import httpx
-from warden_common.embedder import embed_with_model
+from warden_common.embedder import embed_texts
 from warden_common.errors import WardenError
 
 Transport = httpx.AsyncBaseTransport
@@ -56,5 +56,4 @@ async def embed(
     timeout: float = 30,
 ) -> list[list[float]]:
     """Embeddings through the gateway `embedder` key (local model). Fails closed."""
-    vectors, _ = await embed_with_model(base_url, key, texts, transport, timeout)
-    return vectors
+    return await embed_texts(base_url, key, texts, transport, timeout)
