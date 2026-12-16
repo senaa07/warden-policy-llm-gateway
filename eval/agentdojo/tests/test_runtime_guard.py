@@ -82,7 +82,7 @@ def test_dev_runtime_run_writes_neither_db_nor_langsmith(
 def test_cli_marks_dev_runtime_when_firewall_reports_runc(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from warden_eval import cli, runner
+    from warden_eval import cli, runner, sinks
 
     monkeypatch.setenv("WARDEN_DEV_ALLOW_RUNC", "1")
     _readyz_any(monkeypatch, "runc")
