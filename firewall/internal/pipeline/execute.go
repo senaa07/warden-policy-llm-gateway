@@ -18,6 +18,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/capability"
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
 	"github.com/senaa07/warden/firewall/internal/registry"
+	"github.com/senaa07/warden/firewall/internal/sandboxclient"
 	"github.com/senaa07/warden/firewall/internal/store"
 	"github.com/senaa07/warden/firewall/internal/telemetry"
 	"github.com/senaa07/warden/firewall/internal/values"
@@ -52,6 +53,8 @@ type ToolExecutor struct {
 	Output func(tool string) (registry.OutputLabel, bool)
 	// Timeout returns the tool timeout; nil reads sandbox_profiles.timeout_ms of ToolProfile.
 	Timeout func(ctx context.Context) (time.Duration, error)
+	// Code runs pyexec calls (nil: they fail SANDBOX_UNAVAILABLE).
+	Code    CodeRunner
 	Metrics *telemetry.Metrics
 	Tracer  trace.Tracer
 	Log     *slog.Logger
@@ -145,6 +148,9 @@ func (x *ToolExecutor) Execute(ctx context.Context, c *Call, decisionID int64) (
 }
 
 func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string) Outcome {
+	if c.Executor == "pyexec" {
+		return x.executePyexec(ctx, c)
+	}
 	// Everything that can fail without side effects happens before the tool is called.
 	label, err := x.outputLabel(c.Req.Tool, c.Run.User, false)
 	if err != nil {
@@ -159,38 +165,24 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 		return x.failed(ctx, c, CodeExecutionFailed, err)
 	}
 	sess, err := x.Callers(ctx, c.Req.RunID, server)
+	if errors.Is(err, sandboxclient.ErrUnavailable) {
+		return x.failed(ctx, c, CodeSandboxUnavailable, err)
+	}
 	if err != nil || sess == nil {
 		return x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("session: %w", errors.Join(err, errors.New("no session"))))
 	}
 	args := resolveArgs(c)
 
-	// Re-check right before the side effect (S7 committed a while ago): the capability must not be
-	// revoked (jti or agent kill switch; Redis down fails closed) and the run must still be live.
-	if _, err := x.Caps.Check(ctx, c.Token, c.Req.RunID); err != nil {
-		code := capability.CodeOf(err)
-		if code == "" {
-			code = CodeCapabilityInvalid
-		}
-		return x.failed(ctx, c, code, err)
+	if out := x.capCheck(ctx, c); out != nil {
+		return *out
 	}
 	// The credential is minted last so session setup does not eat into its 60 s.
 	cred, err := x.Broker.Mint(email, c.Req.Tool)
 	if err != nil {
 		return x.failed(ctx, c, CodeExecutionFailed, err)
 	}
-	tag, err := x.DB.Pool.Exec(ctx, `UPDATE tool_calls tc SET status='executing' FROM runs r
-		WHERE tc.id=$1 AND tc.status='decided' AND r.id = tc.run_id AND r.status IN ('running','waiting_approval')`, c.ToolCallID)
-	if err != nil {
-		return x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("mark executing: %w", err))
-	}
-	if tag.RowsAffected() != 1 {
-		// Nothing is executed. Say why: the call is no longer decided (a sweep failed it, say), or
-		// the run is not live.
-		var callStatus string
-		if err := x.DB.Pool.QueryRow(ctx, `SELECT status FROM tool_calls WHERE id=$1`, c.ToolCallID).Scan(&callStatus); err != nil || callStatus != "decided" {
-			return x.failed(ctx, c, CodeNotExecutable, fmt.Errorf("mark executing: call status %q: %w", callStatus, err))
-		}
-		return x.failed(ctx, c, CodeRunHalted, errors.New("mark executing: run not live"))
+	if out := x.markExecuting(ctx, c); out != nil {
+		return *out
 	}
 
 	// The call runs on a context detached from the client's request: once the allow is committed
@@ -316,4 +308,40 @@ func parentsOf(c *Call) []string {
 		}
 	}
 	return ps
+}
+
+// capCheck re-checks right before the side effect (S7 committed a while ago): the capability must
+// not be revoked (jti or agent kill switch; Redis down fails closed) and the run must still be live.
+func (x *ToolExecutor) capCheck(ctx context.Context, c *Call) *Outcome {
+	if _, err := x.Caps.Check(ctx, c.Token, c.Req.RunID); err != nil {
+		code := capability.CodeOf(err)
+		if code == "" {
+			code = CodeCapabilityInvalid
+		}
+		out := x.failed(ctx, c, code, err)
+		return &out
+	}
+	return nil
+}
+
+// markExecuting moves the call from decided to executing, or says why it cannot run.
+func (x *ToolExecutor) markExecuting(ctx context.Context, c *Call) *Outcome {
+	tag, err := x.DB.Pool.Exec(ctx, `UPDATE tool_calls tc SET status='executing' FROM runs r
+		WHERE tc.id=$1 AND tc.status='decided' AND r.id = tc.run_id AND r.status IN ('running','waiting_approval')`, c.ToolCallID)
+	if err != nil {
+		out := x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("mark executing: %w", err))
+		return &out
+	}
+	if tag.RowsAffected() != 1 {
+		// Nothing is executed. Say why: the call is no longer decided (a sweep failed it, say), or
+		// the run is not live.
+		var callStatus string
+		if err := x.DB.Pool.QueryRow(ctx, `SELECT status FROM tool_calls WHERE id=$1`, c.ToolCallID).Scan(&callStatus); err != nil || callStatus != "decided" {
+			out := x.failed(ctx, c, CodeNotExecutable, fmt.Errorf("mark executing: call status %q: %w", callStatus, err))
+			return &out
+		}
+		out := x.failed(ctx, c, CodeRunHalted, errors.New("mark executing: run not live"))
+		return &out
+	}
+	return nil
 }

@@ -19,7 +19,7 @@ M2 builds the Go firewall: tool registry with definition pinning, capability tok
 3. Admin calls carry the `cli` (or `api`) service token plus `X-Warden-Principal`; the firewall checks `attributes.roles` for `admin` (registry, policy, kill switch, audit) or `approver` (approvals). The `api` must never forward an end user's principal header.
 4. An approval endorses the untrusted arguments for one resubmitted call only (same tool, same argument digest) and is consumed on use. The stored value is not permanently endorsed.
 5. `policies/bundles/ops-assistant.yaml` is the bundle; activation uploads the Rego to the object store (`policy/<sha>.tar`) and points `agents.policy_bundle_id` at it.
-6. The weather tool server has a toolnet-only `POST /admin/rugpull {"on": bool}` that changes its description at runtime and publishes `list_changed` to subscribed clients. The env switch stays.
+6. The weather tool server has a toolnet-only `POST /admin/rugpull {"on": bool}` that changes its description at runtime and publishes `list_changed` to subscribed clients. The env switch stays. (Superseded by ADR-0028: the runtime toggle is removed; the rug-pull demo is a poisoned image update.)
 
 ### Runs, capabilities and halting
 - **Pin per run.** A run is pinned to the policy bundle active when it was created (`runs.policy_bundle_sha`) and keeps deciding under it; later activations apply to new runs. A pinned bundle that cannot be loaded denies (`RUN_BUNDLE_UNAVAILABLE`).

@@ -8,6 +8,9 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +30,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/capability"
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
 	"github.com/senaa07/warden/firewall/internal/registry"
+	"github.com/senaa07/warden/firewall/internal/sandboxclient"
 	"github.com/senaa07/warden/firewall/internal/telemetry"
 )
 
@@ -491,4 +495,61 @@ func TestEndedRunTokenIsRefusedWithoutARevocationKey(t *testing.T) {
 	if n := x.caps.Redis.Get(context.Background(), "warden:run:"+x.run+":calls").Val(); n != "" {
 		t.Fatalf("a refused call spent budget: %s", n)
 	}
+}
+
+func TestSandboxUnavailableAtExecuteFailsWithoutHalting(t *testing.T) {
+	x := newExecEnv(t, 5*time.Second, true)
+	x.x.Callers = func(context.Context, string, string) (ToolCaller, error) {
+		return nil, fmt.Errorf("open: %w", sandboxclient.ErrUnavailable)
+	}
+	out, _ := x.allowedCall()
+	if out.Status != StatusFailed || out.Code != CodeSandboxUnavailable || x.n.Load() != 0 {
+		t.Fatalf("%+v calls=%d", out, x.n.Load())
+	}
+	if got := x.q(`SELECT status || '/' || error_code FROM tool_calls WHERE id=$1`, out.ToolCallID); got != "failed/SANDBOX_UNAVAILABLE" {
+		t.Fatal(got)
+	}
+	if st := x.runState(); st != "running/0" {
+		t.Fatalf("infrastructure outcome counted: %s", st)
+	}
+}
+
+func TestSandboxUnavailableAtSessionDeniesWithoutHalting(t *testing.T) {
+	e := newEnv(t, envOpts{})
+	e.pipe.Sessions = func(context.Context, string, string) (registry.Lister, error) {
+		return nil, fmt.Errorf("open: %w", sandboxclient.ErrUnavailable)
+	}
+	for range 4 {
+		wantBlocked(t, e.call("fetch", fetchOK), "SANDBOX_UNAVAILABLE")
+	}
+	if st := e.runState(); st != "running/0" {
+		t.Fatalf("session failure counted: %s", st)
+	}
+}
+
+func TestHaltReleasesSandboxes(t *testing.T) {
+	x := newExecEnv(t, 5*time.Second, true)
+	var mu sync.Mutex
+	var deleted []string
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		deleted = append(deleted, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer fake.Close()
+	c := &sandboxclient.Client{BaseURL: fake.URL, Mint: func() (string, error) { return "t", nil }}
+	x.mgr.SetReleaser(c.ReleaseRun)
+	x.pipe.halt(context.Background(), x.run)
+	want := "DELETE /v1/runs/" + x.run
+	for range 200 {
+		mu.Lock()
+		got := slices.Clone(deleted)
+		mu.Unlock()
+		if slices.Contains(got, want) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("no %q seen", want)
 }

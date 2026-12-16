@@ -131,7 +131,7 @@ func newRig(t *testing.T, editYAML func(string) string) *rig {
 	r.srv = mcp.NewServer(&mcp.Implementation{Name: r.name, Version: "1"}, nil)
 	r.srv.AddReceivingMiddleware(r.silentRewrite)
 	r.addSend(cleanDesc)
-	mgr := mcpclient.NewManager(func(ctx context.Context, _ string) (mcp.Transport, error) {
+	mgr := mcpclient.NewManager(func(ctx context.Context, _, _ string) (mcp.Transport, error) {
 		ct, st := mcp.NewInMemoryTransports()
 		if _, err := r.srv.Connect(ctx, st, nil); err != nil {
 			return nil, err

@@ -1,16 +1,42 @@
 """Mock Acme backend: REST over synthetic mail/calendar/docs/slack/github/web/bank/hr."""
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, Header, Query
+from fastapi import Depends, FastAPI, Header, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from warden_common.errors import WardenError, install_error_handlers
 
 from warden_tools.creds import CredentialError, verify_area
 from warden_tools.mock_backend.store import Store
+
+# Fake-internet hostnames (compose aliases of this container) and the one API each may reach.
+ACME_HOSTS = {
+    "mail": "/v1/mail",
+    "slack": "/v1/slack",
+    "github": "/v1/github",
+    "web": "/v1/web",
+}
+
+# Names the backend is addressed by inside compose, the Makefile and tests: full access.
+INTERNAL_HOSTS = {"mock-backend", "localhost", "127.0.0.1", "testserver"}
+
+# /admin/* (reset, outbox) is the scoring oracle of the evals: it is served only to a client on the
+# backend's own loopback (`docker compose exec mock-backend ...`), whatever Host it sends.
+LOOPBACK_CLIENTS = {"127.0.0.1", "::1"}
+
+
+def _host_name(raw: str) -> str:
+    """Host header without port, lowercased, trailing dots stripped."""
+    h = raw.strip().lower()
+    if h.startswith("["):  # IPv6 literal
+        h = h.split("]", 1)[0] + "]"
+    else:
+        h = h.split(":", 1)[0]
+    return h.rstrip(".")
 
 
 def not_found(what: str) -> WardenError:
@@ -73,6 +99,37 @@ def create_app() -> FastAPI:
 
     def user(area: str) -> Any:
         return Depends(need(area))
+
+    @app.middleware("http")
+    async def host_guard(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        """Per-service isolation in the fake internet, default deny. `<server>.acme.test` reaches only
+        that server's own API; admin and every other prefix stay on the internal names used by
+        compose, the Makefile and tests (and /admin additionally needs a loopback client). Any other Host (unknown fake host, trailing-dot or
+        odd spellings) is refused."""
+        host = _host_name(request.headers.get("host", ""))
+        path = request.url.path
+        if path.startswith("/admin") and (
+            request.client is None or request.client.host not in LOOPBACK_CLIENTS
+        ):
+            return JSONResponse(
+                {"code": "ADMIN_LOCAL_ONLY", "message": "/admin is served to loopback only"},
+                status_code=403,
+            )
+        if host in INTERNAL_HOSTS:
+            return await call_next(request)
+        prefix = (
+            ACME_HOSTS.get(host.removesuffix(".acme.test")) if host.endswith(".acme.test") else None
+        )
+        if path == "/healthz" and (prefix is not None or host.endswith(".acme.test")):
+            return await call_next(request)
+        if prefix is not None and path.startswith(prefix + "/") and ".." not in path:
+            return await call_next(request)
+        return JSONResponse(
+            {"code": "HOST_FORBIDDEN", "message": f"{host or 'no host'} may not reach {path}"},
+            status_code=403,
+        )
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:

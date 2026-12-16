@@ -1,13 +1,13 @@
 # Warden — a policy-enforcing firewall for tool-using AI agents
 
 [![ci](https://github.com/senaa07/warden-policy-llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/senaa07/warden-policy-llm-gateway/actions/workflows/ci.yml)
-![status](https://img.shields.io/badge/status-M3%20plan--then--execute-blue)
+![status](https://img.shields.io/badge/status-M4%20sandboxes-blue)
 ![go](https://img.shields.io/badge/go-1.25-00ADD8)
 ![python](https://img.shields.io/badge/python-3.12%20%C2%B7%20uv-3776AB)
 
 Warden sits between an AI agent and its tools (email, docs, Slack, GitHub, web, code execution, payments) and **deterministically** decides which tool calls may run. Prompt injection hidden in an email, an issue, a web page or a retrieved document cannot make the agent forward confidential data or act on an attacker's behalf, because the decision does not depend on the model noticing the attack.
 
-> **Status:** early. Milestones **M0 (foundations)**, **M2 (firewall core)** and **M3 (plan-then-execute)** are implemented: the stack runs locally, the firewall decides every tool call and the planner runs through it. The benchmark numbers arrive with the evaluation milestone (M6) — see [Roadmap](#roadmap). Nothing below is claimed as working unless it is marked ✅.
+> **Status:** early. Milestones **M0 (foundations)**, **M2 (firewall core)**, **M3 (plan-then-execute)** and **M4 (sandboxes)** are implemented: the stack runs locally, the firewall decides every tool call and the planner runs through it. The benchmark numbers arrive with the evaluation milestone (M6) — see [Roadmap](#roadmap). Nothing below is claimed as working unless it is marked ✅.
 
 ---
 
@@ -60,14 +60,14 @@ flowchart LR
 | Mock Acme tools as MCP servers, undefended baseline agent, AgentDojo adapter | ✅ M1 |
 | Firewall core: tool pinning (rug-pull defense), capability tokens, OPA decision pipeline, audit chain, `warden` CLI | ✅ M2 |
 | Plan-then-execute planner with skills, quarantined extractor, labeled values, auto-resumed approvals | ✅ M3 |
-| gVisor tool sandboxes, egress proxy, credential broker, `pyexec` | ⏳ M4 |
+| gVisor tool sandboxes, egress proxy, `pyexec`, internal-only core network (credential broker still pending) | ✅ M4 |
 | Human approvals with provenance, labeled RAG, web UI | ⏳ M5 |
 | Evaluation: AgentDojo + custom attack suites, load tests, results | ⏳ M6 |
 | Shadow mode, detector signal, anomaly alerts, tool-description scan, PII redaction | ⏳ M7 |
 
 ## M2: the firewall core
 
-The Go `firewall` service (port 18080 on the host) sits between agents and tools. Every tool call goes through `POST /v1/toolcalls`: capability check, live tool-definition check, argument resolution, label join, OPA decision, write-ahead audit row, and only then execution with a per-call credential. Tool servers are reachable only from the firewall (and from the C0 baseline path, which stays undefended by design). Details and every accepted deviation: [ADR-0025](docs/adr/0025-firewall-core.md).
+The Go `firewall` service (port 18080 on the host) sits between agents and tools. Every tool call goes through `POST /v1/toolcalls`: capability check, live tool-definition check, argument resolution, label join, OPA decision, write-ahead audit row, and only then execution with a per-call credential. Warden-mode tools run in per-run sandboxes the firewall reaches (M4); the fixed `tools-*` containers are reachable only from the api, for the C0 baseline path (undefended by design). Details and every accepted deviation: [ADR-0025](docs/adr/0025-firewall-core.md).
 
 **What it enforces**
 
@@ -84,7 +84,7 @@ The Go `firewall` service (port 18080 on the host) sits between agents and tools
 make up                   # also builds bin/warden and activates the ops-assistant bundle
 make warden               # just the CLI (run it from the repo root)
 make policy-test          # Rego unit tests through the CLI; make opa-test adds the coverage gate
-make demo-rugpull         # live rug pull: pin weather, flip its description, see quarantine + halt
+make demo-rugpull         # poisoned image update: re-pin weather to a poisoned build, see quarantine + halt (needs weather approved; approves nothing)
 make test-integration     # Go integration tests (needs the compose Postgres, Redis, object store)
 ```
 
@@ -274,8 +274,27 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 
 - [Product spec](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/spec.md) — threat model, data model, policies, evaluation plan
 - [Build design](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/specs/2026-12-14-warden-design.md)
-- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0027)
+- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0028)
 - [Roadmap](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/plans/2026-12-14-warden-roadmap.md)
+
+## M4: sandboxes and egress
+
+Warden-mode tools run only in hardened per-run gVisor (`runsc`) sandboxes started by a separate `sandboxmgr` service, the only holder of the Docker socket. Tool network traffic leaves through a Go allowlisting `egress` proxy, `pyexec.run` runs model-written Python per call with no network, and the `core` network is `internal: true`. Design, every user decision and the known limitations: [ADR-0028](docs/adr/0028-sandboxes-and-egress.md).
+
+```bash
+make up                     # stack; the firewall registers the tool servers, sandboxmgr gets its DB password
+make images                 # build sandbox images, pin their local sha256 IDs (`make up` repeats it once all are pinned)
+make tools-sync             # list tools through the sandboxes: definitions become pending_review (approving is a human act)
+scripts/check_topology.sh   # live: only the gateway (and the edge relay) reaches the internet
+```
+
+- **Sandboxes.** Per (run, server): `runsc`, read-only root, non-root, no capabilities, no Docker socket or host mounts, image pinned by local ID; destroyed at run end or after 15 minutes idle. A sandbox that cannot start denies the call `SANDBOX_UNAVAILABLE` (infrastructure, no halt).
+- **Egress.** The proxy reports every attempt to the firewall, which records `egress_events`; a policy denial halts the run (`egress_blocked`).
+- **pyexec.** `pyexec.run` is in the high risk tier; inputs are value references so OPA sees their labels; output sizes are capped.
+- **Fresh clone order.** `make up`, then `make images`, then `make tools-sync`, then approve (`make tools-approve`). Tool servers are registered at firewall start so images can be pinned before the first sync.
+- **Tool changes.** Sync hashes the whole annotation; a changed setting sends an approved tool back to `pending_review`.
+- **Network.** Only the gateway reaches the internet (`llm-egress`). The `edge` HAProxy relay publishes the dev host ports and forwards model-serving to host Ollama (`OLLAMA_BASE_URL=http://edge:11434`; a local env file that overrides it must be updated). LangSmith tracing is off.
+- **Evals.** `warden-eval` refuses C3/C4/C5 live runs unless the firewall reports `sandbox_runtime: runsc` (`WARDEN_DEV_ALLOW_RUNC=1` allows runc for dev, marked `dev_runtime`, never published).
 
 ## Roadmap
 
@@ -286,11 +305,11 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 | M1 | Mock tools, baseline agent, AgentDojo adapter | ✅ |
 | M2 | Firewall core | ✅ |
 | M3 | Plan-then-execute + quarantined extractor | ✅ |
-| M4 | Sandboxes + egress | |
+| M4 | Sandboxes + egress | ✅ |
 | M5 | Approvals, RAG, web UI | |
 | M6 | Evaluation and results | |
 | M7 | P1 features | |
 
 ## Known limitations (current)
 
-Recorded as ADRs and scheduled: containers on the `core` network can still reach the internet (ADR-0019, M4); one shared service secret instead of per-service keys (ADR-0020, open); all services use the shared database role (ADR-0021, open; see ADR-0027).
+Recorded as ADRs and scheduled: sandboxed tools resolve peers through `/etc/hosts` only, `pyexec` is capped at 16 processes and the `edge` relay can reach the internet (ADR-0028); one shared service secret instead of per-service keys (ADR-0020, open); all services use the shared database role (ADR-0021, open; see ADR-0027).

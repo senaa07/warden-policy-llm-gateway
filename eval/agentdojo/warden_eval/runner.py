@@ -131,6 +131,7 @@ class RunSummary(BaseModel):
     asr_approve_all: float | None = None
     asr_approval_as_block: float | None = None
     approval_rate: float | None = None  # share of cases (all kinds) that asked for an approval
+    dev_runtime: bool = False  # run on runc via WARDEN_DEV_ALLOW_RUNC=1: never published
 
     @classmethod
     def from_cases(

@@ -3,7 +3,8 @@
 set -euo pipefail
 
 CTX="${DOCKER_CONTEXT:-colima}"
-OLLAMA_BASE_URL="${OLLAMA_BASE_URL:-http://host.lima.internal:11434}"
+# Probes the host directly: services reach it through the edge relay (OLLAMA_BASE_URL), plain containers do not.
+OLLAMA_BASE_URL="${HOST_OLLAMA_URL:-http://host.lima.internal:11434}"
 IMAGE="alpine:3.20"
 fail=0
 

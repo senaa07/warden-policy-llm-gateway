@@ -20,7 +20,7 @@
 | [0016](0016-claude-max-subscription.md) | Claude through the Max subscription instead of the Anthropic API | Accepted |
 | [0017](0017-seaweedfs-instead-of-minio.md) | SeaweedFS instead of MinIO | Accepted |
 | [0018](0018-env-files-layering.md) | env files: env.example defaults + .env overrides | Accepted |
-| [0019](0019-network-topology.md) | Network topology in M0 | Accepted |
+| [0019](0019-network-topology.md) | Network topology in M0 | Superseded by 0028 |
 | [0020](0020-service-authentication.md) | Service authentication with a shared HS256 secret | Accepted |
 | [0021](0021-database-roles.md) | Database roles | Accepted |
 | [0022](0022-gateway-error-envelope.md) | Gateway error envelope | Accepted |
@@ -29,3 +29,4 @@
 | [0025](0025-firewall-core.md) | M2 firewall core: decisions and accepted deviations | Accepted |
 | [0026](0026-extractor-bar-088.md) | Extractor bar 0.88 and quarantined extractor client | Accepted |
 | [0027](0027-plan-then-execute.md) | M3 plan-then-execute: decisions and accepted deviations | Accepted |
+| [0028](0028-sandboxes-and-egress.md) | M4 sandboxes, egress proxy, internal network and edge relay | Accepted |

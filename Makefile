@@ -7,11 +7,15 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: test-live warden policy-test activate-policy demo-rugpull tools-sync tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
-	uv run pytest -m "not integration and not live"
+	uv run pytest -m "not integration and not live and not sandbox"
 	cd firewall && go test ./...
+
+# Migration up/down/up round trip with egress rows, on a throwaway Postgres container.
+test-migrations:
+	./scripts/test_migrations.sh
 
 # Rego unit tests; fails when toolcall.rego coverage is below 90% (CI runs the same with setup-opa).
 opa-test:
@@ -26,6 +30,24 @@ test-integration:
 # approval with auto-resume, happy path. Needs `make up`; uses DOCKER_CONTEXT (exported above).
 test-live: warden
 	uv run pytest -m live services/api -q
+
+# Live sandbox suite (M4): needs `make up`. It recreates firewall and sandboxmgr with the dev-only
+# debug routes on (WARDEN_DEV_SANDBOX_PROBES=1) and a 30s idle reaper, runs tests/sandbox, then puts
+# both back to the defaults (routes off, 15m idle) and checks that /readyz says debug_probes=false and
+# both routes answer 404. The restore also runs when the bring-up or a test fails and on Ctrl-C.
+# If a run was killed hard (kill -9), `make sandbox-probes-off` resets the stack.
+test-sandbox: warden
+	@restored=0; \
+	restore() { [ $$restored = 1 ] || { restored=1; $(MAKE) --no-print-directory sandbox-probes-off; }; }; \
+	trap restore EXIT; trap 'exit 130' INT TERM; \
+	WARDEN_DEV_SANDBOX_PROBES=1 WARDEN_SANDBOX_IDLE=30s $(COMPOSE) up -d --build --wait firewall sandboxmgr || exit $$?; \
+	rc=0; uv run pytest -m sandbox tests/sandbox -q || rc=$$?; \
+	restore; \
+	SANDBOX_PROBES_OFF=1 uv run pytest -m sandbox tests/sandbox -q -k debug_probes_off || rc=$$?; exit $$rc
+
+# Recreates firewall and sandboxmgr with the default environment: dev-only debug routes off.
+sandbox-probes-off:
+	$(COMPOSE) up -d --wait --force-recreate firewall sandboxmgr
 
 lint:
 	uv run ruff check .
@@ -68,6 +90,13 @@ models:
 
 up:
 	$(COMPOSE) up -d --build --wait
+	@# The firewall registers the tool_servers rows at start (a moment after it is healthy).
+	@n=0; for i in $$(seq 1 30); do \
+		n=$$($(COMPOSE) exec -T postgres psql -U warden -d warden -Atq -c "SELECT count(*) FROM tool_servers WHERE sandbox_profile_id IN ('tool-readonly','tool-egress','code-exec')") || exit 1; \
+		[ "$$n" -gt 0 ] && break; sleep 1; done; \
+		[ "$$n" -gt 0 ] || { echo "the firewall has not registered any tool servers (docker compose logs firewall)" >&2; exit 1; }; \
+	u=$$($(COMPOSE) exec -T postgres psql -U warden -d warden -Atq -c "SELECT count(*) FROM tool_servers WHERE sandbox_profile_id IN ('tool-readonly','tool-egress','code-exec') AND image_digest !~ '^sha256:[0-9a-f]{64}$$'") || exit 1; \
+	if [ "$$u" -gt 0 ]; then echo "$$u tool server(s) have no pinned image yet: run 'make images', then 'make tools-sync'"; else $(MAKE) images; fi
 	$(MAKE) bootstrap-gateway
 	$(MAKE) apply-keys
 	$(MAKE) activate-policy
@@ -89,9 +118,20 @@ activate-policy: warden
 demo-rugpull: warden
 	./scripts/demo_rugpull.sh
 
-# Registers every tool server's tools as pending_review. Approving them is a human act: tools-approve.
+# Registers every tool server's tools as pending_review (needs pinned images: make images first).
+# Approving them is a human act: tools-approve.
 tools-sync: warden
 	./bin/warden --as sec tools sync
+
+# Builds the sandbox images and pins their IDs into tool_servers (run after make up, before tools-sync).
+images:
+	PSQL="$(COMPOSE) exec -T postgres psql -U warden -d warden -q" ./scripts/pin_images.sh
+
+# Sets the warden_sandboxmgr role password (the migration creates it with a placeholder).
+sandboxmgr-db-password:
+	@set -a; . ./env.example; [ ! -f .env ] || . ./.env; set +a; \
+	echo "ALTER ROLE warden_sandboxmgr PASSWORD :'pw'" | \
+	$(COMPOSE) exec -T postgres psql -U warden -d warden -q -v ON_ERROR_STOP=1 -v pw="$$WARDEN_SANDBOXMGR_DB_PASSWORD"
 
 # Lists the pending definitions and approves them only after an interactive y/N.
 tools-approve: warden
@@ -104,6 +144,10 @@ down:
 
 logs:
 	$(COMPOSE) logs -f --tail=100
+
+# Interactive psql on the compose Postgres (same env files as every other target).
+psql:
+	$(COMPOSE) exec postgres psql -U warden -d warden
 
 ps:
 	$(COMPOSE) ps -a

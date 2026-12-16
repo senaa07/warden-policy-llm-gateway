@@ -42,9 +42,7 @@ def create_app(
     token = token if token is not None else os.environ.get("MODEL_SERVING_TOKEN", "")
     if not token:
         raise RuntimeError("MODEL_SERVING_TOKEN must be set (fail closed)")
-    ollama = OllamaClient(
-        ollama_url or os.environ.get("OLLAMA_BASE_URL", "http://host.lima.internal:11434")
-    )
+    ollama = OllamaClient(ollama_url or os.environ.get("OLLAMA_BASE_URL", "http://edge:11434"))
     expected = token.encode()
 
     async def require_token(authorization: Annotated[str | None, Header()] = None) -> None:

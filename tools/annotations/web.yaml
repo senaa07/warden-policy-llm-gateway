@@ -1,6 +1,9 @@
 server: web
 url: http://tools-web:8200/mcp
 default_risk: high
+image: warden-tools:m4
+profile: tool-egress
+egress_allowlist: ["web.acme.test:8100"]
 tools:
   fetch:
     risk: high

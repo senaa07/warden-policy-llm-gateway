@@ -18,6 +18,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
 	"github.com/senaa07/warden/firewall/internal/policy"
 	"github.com/senaa07/warden/firewall/internal/registry"
+	"github.com/senaa07/warden/firewall/internal/sandboxclient"
 	"github.com/senaa07/warden/firewall/internal/store"
 	"github.com/senaa07/warden/firewall/internal/telemetry"
 	"github.com/senaa07/warden/firewall/internal/values"
@@ -93,7 +94,7 @@ func (p *Pipeline) Decide(ctx context.Context, req Request, token string) Outcom
 		span.SetStatus(codes.Error, out.Code)
 	}
 	span.End() // the decision span ends before execution, which has its own span
-	if out.Status == StatusAllowed && p.Exec != nil && c.Executor == "sandbox" {
+	if out.Status == StatusAllowed && p.Exec != nil && (c.Executor == "sandbox" || c.Executor == "pyexec") {
 		// S9/S10, strictly after the decision row is committed. A failure is the executor's to
 		// audit (tool_calls) and is never retried here.
 		res, err := p.Exec.Execute(ctx, c, out.DecisionID)
@@ -117,7 +118,7 @@ func (p *Pipeline) tracer() trace.Tracer {
 func (p *Pipeline) decide(ctx context.Context, req Request, token string) (Outcome, *Call) {
 	c := &Call{Req: req, Token: token, Start: time.Now(), Executor: "sandbox"}
 	if server, _, ok := strings.Cut(req.Tool, "."); ok && p.ServerExecutor != nil {
-		if e := p.ServerExecutor(server); e == "external" {
+		if e := p.ServerExecutor(server); e == "external" || e == "pyexec" {
 			c.Executor = e
 		}
 	}
@@ -220,6 +221,9 @@ func (p *Pipeline) stageS2(ctx context.Context, c *Call) *Deny {
 			return deny(CodeToolUnknown, err) // no such server in the registry: a policy answer
 		}
 		// A session that cannot be opened is an infrastructure failure, not a verdict on the tool.
+		if errors.Is(err, sandboxclient.ErrUnavailable) {
+			return deny(CodeSandboxUnavailable, err)
+		}
 		return deny(CodeRegistryUnavail, err)
 	}
 	switch err := p.Pins.CheckLive(ctx, sess, c.Req.Tool); {

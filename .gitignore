@@ -12,3 +12,6 @@ coverage.out
 .env.local
 gateway-keys.local
 .vscode/
+
+# runc dev runs (dev_runtime): never published
+eval/agentdojo/results/dev/

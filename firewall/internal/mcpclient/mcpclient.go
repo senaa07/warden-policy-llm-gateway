@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"strings"
 	"sync"
@@ -34,15 +35,16 @@ type CallResult struct {
 	Structured any
 }
 
-// TransportFunc builds the transport for one new connection to a tool server.
-type TransportFunc func(ctx context.Context, server string) (mcp.Transport, error)
+// TransportFunc builds the transport for one new connection to a tool server on behalf of a
+// run. Sandboxed servers get a per-run sandbox; runID is ignored by fixed-URL transports.
+type TransportFunc func(ctx context.Context, runID, server string) (mcp.Transport, error)
 
 // ErrUnknownServer is returned when no transport is configured for a server name.
 var ErrUnknownServer = errors.New("mcpclient: unknown tool server")
 
-// HTTPTransport dials streamable-HTTP endpoints by server name.
+// HTTPTransport dials streamable-HTTP endpoints by server name; it ignores the run id.
 func HTTPTransport(urls map[string]string) TransportFunc {
-	return func(_ context.Context, server string) (mcp.Transport, error) {
+	return func(_ context.Context, _, server string) (mcp.Transport, error) {
 		u, ok := urls[server]
 		if !ok {
 			return nil, fmt.Errorf("%w %q", ErrUnknownServer, server)
@@ -165,12 +167,19 @@ type entry struct {
 	ready chan struct{}
 	s     *Session
 	err   error
+	// touched is when the sandbox behind this session was last reported in use (unix nanos).
+	touched atomic.Int64
 }
 
 // Manager opens and caches sessions per (run, server).
 type Manager struct {
 	transport TransportFunc
 	onChanged atomic.Pointer[func(*Session)]
+	releaser  atomic.Pointer[ReleaseFunc]
+	toucher   atomic.Pointer[TouchFunc]
+	// TouchEvery is the longest a cached session goes without telling the sandbox manager it is
+	// in use; zero means DefaultTouchEvery.
+	TouchEvery time.Duration
 
 	mu       sync.Mutex
 	sessions map[key]*entry
@@ -192,9 +201,77 @@ func NewManager(transport TransportFunc) *Manager {
 // notifications/tools/list_changed. It is safe to call while sessions are open.
 func (m *Manager) SetOnListChanged(f func(*Session)) { m.onChanged.Store(&f) }
 
-// Open connects a new session that the Manager does not track; the caller closes it.
-func (m *Manager) Open(ctx context.Context, server string) (*Session, error) {
-	t, err := m.transport(ctx, server)
+// ReleaseFunc destroys everything a run holds outside the firewall (its sandboxes).
+type ReleaseFunc func(ctx context.Context, runID string) error
+
+// SetReleaser sets the function CloseRun calls to free a run's sandboxes. It runs detached
+// from the caller (retried once, errors logged), also when a connect finishes after CloseRun.
+func (m *Manager) SetReleaser(f ReleaseFunc) { m.releaser.Store(&f) }
+
+// TouchFunc tells whatever holds the run's sandbox for a server that it is still in use.
+type TouchFunc func(ctx context.Context, runID, server string) error
+
+// DefaultTouchEvery keeps a used sandbox well inside the manager's idle limit (15 minutes by
+// default, 30 seconds under the live sandbox suite).
+const DefaultTouchEvery = 10 * time.Second
+
+// SetToucher sets the function Get calls, at most every TouchEvery per cached session, so the
+// manager's idle reaper never destroys a sandbox that is being used. Errors are logged only: a
+// missed touch at worst lets a sandbox be reaped, which the next call reports as unavailable.
+func (m *Manager) SetToucher(f TouchFunc) { m.toucher.Store(&f) }
+
+// touch reports the session behind e as in use if it has not been reported lately.
+func (m *Manager) touch(runID, server string, e *entry) {
+	p := m.toucher.Load()
+	if p == nil || *p == nil {
+		return
+	}
+	every := m.TouchEvery
+	if every <= 0 {
+		every = DefaultTouchEvery
+	}
+	now := time.Now().UnixNano()
+	last := e.touched.Load()
+	if now-last < every.Nanoseconds() || !e.touched.CompareAndSwap(last, now) {
+		return
+	}
+	f := *p
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), touchTimeout)
+		defer cancel()
+		if err := f(ctx, runID, server); err != nil {
+			slog.Warn("mcpclient: touch sandbox", "run", runID, "server", server, "err", err)
+		}
+	}()
+}
+
+const touchTimeout = 10 * time.Second
+
+func (m *Manager) release(runID string) {
+	p := m.releaser.Load()
+	if p == nil || *p == nil {
+		return
+	}
+	f := *p
+	go func() {
+		var err error
+		for range 2 {
+			ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+			err = f(ctx, runID)
+			cancel()
+			if err == nil {
+				return
+			}
+		}
+		slog.Error("mcpclient: release run sandboxes", "run", runID, "err", err)
+	}()
+}
+
+const releaseTimeout = 30 * time.Second
+
+// Open connects a new session for runID that the Manager does not track; the caller closes it.
+func (m *Manager) Open(ctx context.Context, runID, server string) (*Session, error) {
+	t, err := m.transport(ctx, runID, server)
 	if err != nil {
 		return nil, err
 	}
@@ -231,6 +308,9 @@ func (m *Manager) Get(ctx context.Context, runID, server string) (*Session, erro
 		m.mu.Unlock()
 		select {
 		case <-e.ready:
+			if e.err == nil {
+				m.touch(runID, server, e)
+			}
 			return e.s, e.err
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -240,22 +320,28 @@ func (m *Manager) Get(ctx context.Context, runID, server string) (*Session, erro
 	m.sessions[k] = e
 	m.mu.Unlock()
 
-	s, err := m.Open(ctx, server)
+	s, err := m.Open(ctx, runID, server)
 	m.mu.Lock()
+	lateClose := m.sessions[k] != e // CloseRun ran while connecting
 	if err == nil {
 		s.onDead = func(dead *Session) { m.evict(k, dead) }
-		if m.sessions[k] != e { // CloseRun ran while connecting
+		if lateClose {
 			err = errors.New("mcpclient: run closed while connecting")
 			_ = s.Close()
 			s = nil
 		}
 	}
 	e.s, e.err = s, err
+	e.touched.Store(time.Now().UnixNano()) // the connect just used (or started) the sandbox
 	if err != nil && m.sessions[k] == e {
 		delete(m.sessions, k)
 	}
 	m.mu.Unlock()
 	close(e.ready)
+	if lateClose {
+		// The sandbox may have been created after CloseRun's release ran: release again.
+		m.release(runID)
+	}
 	return s, err
 }
 
@@ -288,6 +374,7 @@ func (m *Manager) CloseRun(runID string) {
 		}
 	}
 	m.mu.Unlock()
+	m.release(runID)
 	for _, e := range closing {
 		select {
 		case <-e.ready:

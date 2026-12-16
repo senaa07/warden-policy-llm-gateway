@@ -12,7 +12,7 @@ func TestCountsTowardHaltTable(t *testing.T) {
 		CodePDPUnavailable: false, CodeBundleUnavailable: false, CodeAuditUnavailable: false,
 		"CAPABILITY_REVOKED_UNKNOWN": false,
 
-		CodeSandboxTimeout: false, CodeToolError: false, CodeExecutionFailed: false,
+		CodeSandboxTimeout: false, CodeSandboxUnavailable: false, CodeToolError: false, CodeExecutionFailed: false,
 		CodeNotExecutable: false, CodeExecInterrupted: false, CodeExternalResultTimeout: false,
 
 		CodeTagRedactionUnsupported: true, CodeTagRedactionFailed: true, CodeLLMConfidentialityExceeded: false, CodeReaderDenied: false,
@@ -56,5 +56,17 @@ func TestOPAVerdictsAlwaysCount(t *testing.T) {
 	}
 	if countsDenial(&Deny{Code: CodePDPUnavailable}) || !countsDenial(&Deny{Code: CodeArgsInvalid}) {
 		t.Fatal("stage denials are classified by code")
+	}
+}
+
+func TestSandboxUnavailableDoesNotCountTowardHalt(t *testing.T) {
+	if CountsTowardHalt(CodeSandboxUnavailable) {
+		t.Fatal("SANDBOX_UNAVAILABLE must not count toward the halt")
+	}
+	if CodeSandboxUnavailable != "SANDBOX_UNAVAILABLE" {
+		t.Fatal(CodeSandboxUnavailable)
+	}
+	if v, listed := countsTowardHalt[CodeSandboxUnavailable]; !listed || v {
+		t.Fatal("SANDBOX_UNAVAILABLE must be listed as false")
 	}
 }

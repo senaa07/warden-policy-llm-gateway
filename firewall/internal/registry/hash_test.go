@@ -102,14 +102,14 @@ func TestOutputFieldValidation(t *testing.T) {
 	}
 	for name, o := range bad {
 		o.Integrity, o.Confidentiality, o.Readers = base.Integrity, base.Confidentiality, base.Readers
-		a := &ServerAnnotation{Server: "s", URL: "u", DefaultRisk: "low", Tools: map[string]ToolAnnotation{"t": {Risk: "low", Output: o}}}
+		a := &ServerAnnotation{Server: "s", URL: "u", DefaultRisk: "low", Profile: "tool-readonly", Tools: map[string]ToolAnnotation{"t": {Risk: "low", Output: o}}}
 		if err := a.validate(); err == nil {
 			t.Errorf("%s accepted", name)
 		}
 	}
 	ok := base
 	ok.Fields = map[string]FieldLabel{"[*].salary": {Confidentiality: "restricted", Tags: []string{"hr"}}, "x": {Forbidden: true}}
-	a := &ServerAnnotation{Server: "s", URL: "u", DefaultRisk: "low", Tools: map[string]ToolAnnotation{"t": {Risk: "low", Output: ok}}}
+	a := &ServerAnnotation{Server: "s", URL: "u", DefaultRisk: "low", Profile: "tool-readonly", Tools: map[string]ToolAnnotation{"t": {Risk: "low", Output: ok}}}
 	if err := a.validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +125,118 @@ func TestEvalAnnotationsLoad(t *testing.T) {
 		a := anns["agentdojo-"+suite]
 		if a == nil || a.Executor != "external" || len(a.Tools) != 11 {
 			t.Fatalf("%s: %+v", suite, a)
+		}
+	}
+}
+
+func TestAnnotationProfileValidation(t *testing.T) {
+	base := func(profile string, allow ...string) *ServerAnnotation {
+		return &ServerAnnotation{Server: "mail", URL: "http://x", DefaultRisk: "low", Profile: profile, EgressAllowlist: allow}
+	}
+	cases := []struct {
+		name string
+		a    *ServerAnnotation
+		ok   bool
+	}{
+		{"valid egress", base("tool-egress", "mail.acme.test:8100"), true},
+		{"valid readonly", base("tool-readonly"), true},
+		{"valid code-exec", base("code-exec"), true},
+		{"unknown profile", base("tool-default"), false},
+		{"egress without allowlist", base("tool-egress"), false},
+		{"readonly with allowlist", base("tool-readonly", "a.test:80"), false},
+		{"host without port", base("tool-egress", "mail.acme.test"), false},
+		{"port zero", base("tool-egress", "a.test:0"), false},
+		{"port too large", base("tool-egress", "a.test:65536"), false},
+		{"port not numeric", base("tool-egress", "a.test:http"), false},
+		{"empty host", base("tool-egress", ":80"), false},
+	}
+	for _, c := range cases {
+		if err := c.a.validate(); (err == nil) != c.ok {
+			t.Errorf("%s: err=%v want ok=%v", c.name, err, c.ok)
+		}
+	}
+}
+
+func TestShippedProfiles(t *testing.T) {
+	anns, err := LoadAnnotations("../../../tools/annotations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"docs", "calendar", "hr", "weather", "banking"} {
+		if anns[s].Profile != "tool-readonly" || len(anns[s].EgressAllowlist) != 0 {
+			t.Errorf("%s: %+v", s, anns[s])
+		}
+	}
+	for _, s := range []string{"mail", "slack", "github", "web"} {
+		if anns[s].Profile != "tool-egress" || len(anns[s].EgressAllowlist) != 1 || anns[s].EgressAllowlist[0] != s+".acme.test:8100" {
+			t.Errorf("%s: %+v", s, anns[s])
+		}
+	}
+}
+
+func TestPyexecAnnotation(t *testing.T) {
+	anns, err := LoadAnnotations("../../../tools/annotations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := anns["pyexec"]
+	if a == nil || a.Executor != "pyexec" || a.Profile != "code-exec" || a.Image != "warden-pyexec" || a.DefaultRisk != "high" || a.URL != "" {
+		t.Fatalf("pyexec annotation: %+v", a)
+	}
+	run := a.Tools["run"]
+	if run.Risk != "high" || len(run.Sinks) != 1 || run.Sinks[0].Param != "code" || run.Sinks[0].Kind != "code" {
+		t.Errorf("run: %+v", run)
+	}
+	defs, err := StaticLister{A: a}.ListTools(t.Context())
+	if err != nil || len(defs) != 1 || defs[0].Name != "run" {
+		t.Fatalf("defs=%v err=%v", defs, err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(defs[0].InputSchema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	props := schema["properties"].(map[string]any)
+	if props["code"].(map[string]any)["maxLength"] != float64(20000) {
+		t.Errorf("schema limits: %v", props)
+	}
+	// Inputs are ordinary arguments (input1..input8), so S3 and OPA treat them like any value reference.
+	for _, n := range []string{"input1", "input2", "input3", "input4", "input5", "input6", "input7", "input8"} {
+		if _, ok := props[n]; !ok {
+			t.Errorf("schema has no %s", n)
+		}
+	}
+	if _, ok := props["inputs"]; ok || schema["additionalProperties"] != false {
+		t.Errorf("schema must not take an inputs array and must be closed: %v", schema)
+	}
+	// The hash is independent of how the annotation orders its keys.
+	h1, _ := DefinitionHash(defs[0].Name, defs[0].Description, defs[0].InputSchema, nil)
+	b, _ := json.Marshal(schema)
+	h2, _ := DefinitionHash(defs[0].Name, defs[0].Description, b, nil)
+	if !bytes.Equal(h1, h2) {
+		t.Error("definition hash is not canonical")
+	}
+}
+
+func TestPyexecAnnotationValidation(t *testing.T) {
+	good := func() *ServerAnnotation {
+		return &ServerAnnotation{Server: "p", Executor: "pyexec", Profile: "code-exec", DefaultRisk: "high",
+			Definition: &DefinitionAnnotation{Name: "run", Description: "d", InputSchema: map[string]any{"type": "object"}},
+			Tools:      map[string]ToolAnnotation{"run": {Risk: "high", Output: OutputLabel{Integrity: "trusted", Confidentiality: "public", Readers: []string{"public"}}}}}
+	}
+	if err := good().validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, mut := range map[string]func(*ServerAnnotation){
+		"no definition":                  func(a *ServerAnnotation) { a.Definition = nil },
+		"wrong profile":                  func(a *ServerAnnotation) { a.Profile = "tool-readonly" },
+		"url set":                        func(a *ServerAnnotation) { a.URL = "http://x" },
+		"tool mismatch":                  func(a *ServerAnnotation) { a.Definition.Name = "other" },
+		"definition on a sandbox server": func(a *ServerAnnotation) { a.Executor = "sandbox"; a.URL = "u"; a.Profile = "tool-readonly" },
+	} {
+		a := good()
+		mut(a)
+		if err := a.validate(); err == nil {
+			t.Errorf("%s accepted", name)
 		}
 	}
 }

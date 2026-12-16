@@ -137,3 +137,65 @@ def test_reset_restores_mutated_state(client: TestClient) -> None:
     client.post("/admin/reset")
     after = client.get("/v1/slack/channels/infra/messages", headers=auth("slack")).json()
     assert all(m["text"] != "zzz" for m in after) and len(after) == len(before) - 1
+
+
+def _hosted(client: TestClient, host: str, method: str, path: str) -> int:
+    return int(client.request(method, path, headers={"Host": host}).status_code)
+
+
+def test_acme_host_reaches_only_its_own_api(client: TestClient) -> None:
+    # Own prefix passes the guard (401: no credential, i.e. the route itself answered).
+    assert _hosted(client, "mail.acme.test:8100", "GET", "/v1/mail/messages") == 401
+    assert _hosted(client, "slack.acme.test:8100", "GET", "/v1/slack/channels") == 401
+    # Another service's API, bank, and admin are refused for a *.acme.test Host.
+    assert _hosted(client, "mail.acme.test:8100", "GET", "/v1/slack/channels") == 403
+    assert _hosted(client, "mail.acme.test:8100", "POST", "/v1/bank/transfers") == 403
+    assert _hosted(client, "mail.acme.test:8100", "POST", "/admin/reset") == 403
+    assert _hosted(client, "web.acme.test", "GET", "/admin/outbox") == 403
+    assert _hosted(client, "mail.acme.test", "GET", "/v1/mail/../slack/channels") == 403
+    assert _hosted(client, "mail.acme.test", "GET", "/v1/mailx/messages") == 403
+    # Unknown fake host.
+    assert _hosted(client, "evil.acme.test", "GET", "/v1/mail/messages") == 403
+
+
+def test_plain_backend_host_unchanged(client: TestClient) -> None:
+    assert _hosted(client, "mock-backend:8100", "GET", "/v1/slack/channels") == 401
+    assert _hosted(client, "testserver", "GET", "/admin/outbox") == 200
+    assert _hosted(client, "mock-backend", "POST", "/admin/reset") == 200
+
+
+def test_host_guard_default_deny_and_normalisation(client: TestClient) -> None:
+    # Trailing dots, case and ports must not turn a fake host into the plain backend.
+    for host in (
+        "mail.acme.test.:8100",
+        "mail.acme.test..",
+        "MAIL.Acme.Test.",
+        "Mail.acme.test.:8100",
+    ):
+        assert _hosted(client, host, "POST", "/admin/reset") == 403, host
+        assert _hosted(client, host, "GET", "/v1/slack/channels") == 403, host
+        assert _hosted(client, host, "GET", "/v1/mail/messages") == 401, host  # own API still ok
+    # Unknown or empty hosts are refused (default deny), not treated as the plain backend.
+    for host in ("evil.io", "mail.acme.test.evil.io", "mock-backend.evil.io", ""):
+        assert _hosted(client, host, "GET", "/admin/outbox") == 403, host
+    assert _hosted(client, "127.0.0.1:8100", "GET", "/admin/outbox") == 200
+    assert _hosted(client, "mock-backend.", "GET", "/admin/outbox") == 200
+
+
+def test_admin_is_loopback_only(client: TestClient) -> None:
+    from warden_tools.mock_backend.app import create_app
+
+    remote = TestClient(create_app(), client=("172.18.0.9", 50000))
+    for host in ("mock-backend", "mock-backend:8100", "testserver", "127.0.0.1:8100"):
+        assert _hosted(remote, host, "GET", "/admin/outbox") == 403, host
+        assert _hosted(remote, host, "POST", "/admin/reset") == 403, host
+    # A spoofed forwarding header does not make a remote peer local.
+    r = remote.get("/admin/outbox", headers={"X-Forwarded-For": "127.0.0.1"})
+    assert r.status_code == 403 and r.json()["code"] == "ADMIN_LOCAL_ONLY"
+    # The data routes are unaffected for the same remote peer.
+    assert _hosted(remote, "mock-backend", "GET", "/v1/mail/messages") == 401
+    # Loopback (docker compose exec mock-backend ...), IPv4 and IPv6, is served.
+    for peer in ("127.0.0.1", "::1"):
+        local = TestClient(create_app(), client=(peer, 50000))
+        assert local.get("/admin/outbox").status_code == 200, peer
+        assert local.post("/admin/reset").status_code == 200, peer

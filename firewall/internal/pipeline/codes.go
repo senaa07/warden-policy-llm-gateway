@@ -39,9 +39,11 @@ const (
 // Execution failure codes (tool_calls.error_code and the status=failed response). They follow an
 // allow decision, so they are not denials and never count toward the halt.
 const (
-	CodeSandboxTimeout  = "SANDBOX_TIMEOUT"
-	CodeToolError       = "TOOL_ERROR"
-	CodeExecutionFailed = "EXECUTION_FAILED"
+	CodeSandboxTimeout = "SANDBOX_TIMEOUT"
+	// CodeSandboxUnavailable: the sandbox manager could not provide a sandbox (infrastructure).
+	CodeSandboxUnavailable = "SANDBOX_UNAVAILABLE"
+	CodeToolError          = "TOOL_ERROR"
+	CodeExecutionFailed    = "EXECUTION_FAILED"
 	// Recovery codes: a call found executing after a restart, and an external call whose result
 	// never arrived.
 	// CodeNotExecutable: the call is no longer decided (already failed by a sweep, say).
@@ -105,6 +107,7 @@ var safeMessages = map[string]string{
 	"UNANNOTATED_HIGH_RISK_TOOL":      "The tool is high risk and has no safety annotation.",
 	"TOOL_RISK_UNKNOWN":               "The tool's risk tier is unknown.",
 	"INPUT_INCOMPLETE":                "The policy input was incomplete, so the call is refused.",
+	CodeSandboxUnavailable:            "The sandbox for this tool could not be started, so the call was not run.",
 	CodeSandboxTimeout:                "The tool did not finish in time; whether it ran is unknown, and the call was not retried.",
 	CodeToolError:                     "The tool reported an error; its message is stored as an untrusted value.",
 	CodeExecutionFailed:               "The call was allowed but could not be executed; it was not retried.",
