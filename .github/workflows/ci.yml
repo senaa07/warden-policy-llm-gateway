@@ -98,6 +98,11 @@ jobs:
           docker run --rm --network host -v "$PWD/db:/db:ro" \
             -e DATABASE_URL="$WARDEN_DATABASE_URL" \
             ghcr.io/amacneil/dbmate:2.39.0 --wait up
+      - name: Set the sandbox manager role password (the migration only sets a placeholder)
+        run: |
+          docker run --rm --network host pgvector/pgvector:pg16 \
+            psql "$WARDEN_DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "ALTER ROLE warden_sandboxmgr PASSWORD 'sandboxmgr-dev-only'"
       - run: uv run pytest -m integration
       - uses: actions/setup-go@v5
         with:
