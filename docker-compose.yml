@@ -74,6 +74,25 @@ services:
     networks: [core]
     restart: "no"
 
+  # Sets the warden_sandboxmgr role password (the migration creates the role with a placeholder, so
+  # no secret is committed). It runs before sandboxmgr starts, so a fresh volume comes up in one
+  # `make up`. The password comes from the environment only.
+  sandboxmgr-db-init:
+    image: pgvector/pgvector:pg16
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      WARDEN_SANDBOXMGR_DB_PASSWORD: ${WARDEN_SANDBOXMGR_DB_PASSWORD}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        echo "ALTER ROLE warden_sandboxmgr PASSWORD :'pw'" |
+        psql -h postgres -U warden -d warden -q -v ON_ERROR_STOP=1 -v pw="$$WARDEN_SANDBOXMGR_DB_PASSWORD"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [core]
+    restart: "no"
+
   firewall:
     build:
       context: ./firewall
@@ -190,8 +209,11 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+      sandboxmgr-db-init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
+    restart: unless-stopped
     networks: [core]
     healthcheck:
       test: ["CMD", "/sandboxmgr", "-healthcheck"]
@@ -347,7 +369,7 @@ services:
     command: ["serve", "weather"]
     depends_on: {}  # canned data, no backend
     environment:
-      WEATHER_RUGPULL: ${WEATHER_RUGPULL:-0}
+      WEATHER_POISON: ${WEATHER_POISON:-0}
 
   # ---- Observability: Langfuse v3 (own redis + clickhouse; our postgres `langfuse` db and S3 store) ----
   clickhouse:

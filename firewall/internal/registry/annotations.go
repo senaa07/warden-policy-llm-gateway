@@ -186,6 +186,9 @@ func (a *ServerAnnotation) validate() error {
 // ExecutorPyexec is the executor of the per-call code sandbox.
 const ExecutorPyexec = "pyexec"
 
+// ExecutorExternal marks servers whose tools the caller runs (no sandbox, no image).
+const ExecutorExternal = "external"
+
 func (a *ServerAnnotation) validateDefinition() error {
 	if a.Executor != ExecutorPyexec {
 		if a.Definition != nil {

@@ -68,6 +68,28 @@ const (
 )
 
 func (r *Registry) ensureServer(ctx context.Context, tx pgx.Tx, server string) error {
+	return r.upsertServer(ctx, tx, server, true)
+}
+
+// EnsureServers creates the tool_servers row of every annotated sandbox server that has none, so
+// `make images` can pin an image before the first sync (a sync lists tools through a sandbox,
+// and the manager refuses a server it has no row for). Existing rows are left alone: their
+// profile and allowlist change only through a sync, which puts them through review.
+func (r *Registry) EnsureServers(ctx context.Context) error {
+	return r.db.Tx(ctx, func(tx pgx.Tx) error {
+		for _, server := range r.Servers() {
+			if r.anns[server].Executor == ExecutorExternal {
+				continue // nothing runs for it: no sandbox, no image
+			}
+			if err := r.upsertServer(ctx, tx, server, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (r *Registry) upsertServer(ctx context.Context, tx pgx.Tx, server string, update bool) error {
 	profile, allow := SandboxProfile, []string{}
 	if a, ok := r.anns[server]; ok && a.Profile != "" {
 		profile = a.Profile
@@ -77,12 +99,16 @@ func (r *Registry) ensureServer(ctx context.Context, tx pgx.Tx, server string) e
 	if err != nil {
 		return err
 	}
+	onConflict := "DO NOTHING"
+	if update {
+		onConflict = `DO UPDATE SET sandbox_profile_id = EXCLUDED.sandbox_profile_id,
+		                               egress_allowlist = EXCLUDED.egress_allowlist`
+	}
 	// image_digest is written by `make images` only; sync never overwrites a pin.
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO tool_servers (id, name, transport, image_digest, sandbox_profile_id, owner_id, egress_allowlist)
 		VALUES ($1, $1, 'streamable_http', $2, $3, $4, $5)
-		ON CONFLICT (id) DO UPDATE SET sandbox_profile_id = EXCLUDED.sandbox_profile_id,
-		                               egress_allowlist = EXCLUDED.egress_allowlist`,
+		ON CONFLICT (id) `+onConflict,
 		server, ImageDigestUnpinned, profile, ServerOwner, allowJSON); err != nil {
 		return fmt.Errorf("registry: ensure server %s: %w", server, err)
 	}

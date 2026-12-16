@@ -581,3 +581,37 @@ func TestAnnotationBaselineAndSinkOrder(t *testing.T) {
 		t.Fatalf("baseline not adopted: %+v", d)
 	}
 }
+
+// A fresh database has no tool_servers rows. EnsureServers registers every annotated server so
+// images can be pinned before the first sync, and it never touches an existing row.
+func TestEnsureServersRegistersAndKeepsPins(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, true)
+	if n := f.count(`SELECT count(*) FROM tool_servers WHERE id=$1`, f.name); n != 0 {
+		t.Fatalf("server registered before EnsureServers: %d", n)
+	}
+	if err := f.reg.EnsureServers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var digest string
+	if err := f.reg.db.Pool.QueryRow(ctx, `SELECT image_digest FROM tool_servers WHERE id=$1`, f.name).Scan(&digest); err != nil {
+		t.Fatal(err)
+	}
+	if digest != ImageDigestUnpinned {
+		t.Fatalf("digest %q", digest)
+	}
+	const pin = "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+	if _, err := f.reg.db.Pool.Exec(ctx, `UPDATE tool_servers SET image_digest=$2, egress_allowlist='["keep:1"]' WHERE id=$1`, f.name, pin); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.reg.EnsureServers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var allow string
+	if err := f.reg.db.Pool.QueryRow(ctx, `SELECT image_digest, egress_allowlist::text FROM tool_servers WHERE id=$1`, f.name).Scan(&digest, &allow); err != nil {
+		t.Fatal(err)
+	}
+	if digest != pin || !strings.Contains(allow, "keep:1") {
+		t.Fatalf("EnsureServers changed an existing row: %s %s", digest, allow)
+	}
+}

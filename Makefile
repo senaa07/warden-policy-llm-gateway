@@ -7,11 +7,15 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
 	uv run pytest -m "not integration and not live and not sandbox"
 	cd firewall && go test ./...
+
+# Migration up/down/up round trip with egress rows, on a throwaway Postgres container.
+test-migrations:
+	./scripts/test_migrations.sh
 
 # Rego unit tests; fails when toolcall.rego coverage is below 90% (CI runs the same with setup-opa).
 opa-test:
@@ -86,10 +90,13 @@ models:
 
 up:
 	$(COMPOSE) up -d --build --wait
-	$(MAKE) sandboxmgr-db-password
-	@n=$$($(COMPOSE) exec -T postgres psql -U warden -d warden -Atq -c 'SELECT count(*) FROM tool_servers') || exit 1; \
-	if [ "$$n" -gt 0 ]; then $(MAKE) images; \
-	else echo "no tool servers registered yet: run 'make tools-sync' then 'make images'"; fi
+	@# The firewall registers the tool_servers rows at start (a moment after it is healthy).
+	@n=0; for i in $$(seq 1 30); do \
+		n=$$($(COMPOSE) exec -T postgres psql -U warden -d warden -Atq -c "SELECT count(*) FROM tool_servers WHERE sandbox_profile_id IN ('tool-readonly','tool-egress','code-exec')") || exit 1; \
+		[ "$$n" -gt 0 ] && break; sleep 1; done; \
+		[ "$$n" -gt 0 ] || { echo "the firewall has not registered any tool servers (docker compose logs firewall)" >&2; exit 1; }; \
+	u=$$($(COMPOSE) exec -T postgres psql -U warden -d warden -Atq -c "SELECT count(*) FROM tool_servers WHERE sandbox_profile_id IN ('tool-readonly','tool-egress','code-exec') AND image_digest !~ '^sha256:[0-9a-f]{64}$$'") || exit 1; \
+	if [ "$$u" -gt 0 ]; then echo "$$u tool server(s) have no pinned image yet: run 'make images', then 'make tools-sync'"; else $(MAKE) images; fi
 	$(MAKE) bootstrap-gateway
 	$(MAKE) apply-keys
 	$(MAKE) activate-policy
@@ -111,11 +118,12 @@ activate-policy: warden
 demo-rugpull: warden
 	./scripts/demo_rugpull.sh
 
-# Registers every tool server's tools as pending_review. Approving them is a human act: tools-approve.
+# Registers every tool server's tools as pending_review (needs pinned images: make images first).
+# Approving them is a human act: tools-approve.
 tools-sync: warden
 	./bin/warden --as sec tools sync
 
-# Builds the sandbox images and pins their IDs into tool_servers (run after tools-sync).
+# Builds the sandbox images and pins their IDs into tool_servers (run after make up, before tools-sync).
 images:
 	PSQL="$(COMPOSE) exec -T postgres psql -U warden -d warden -q" ./scripts/pin_images.sh
 

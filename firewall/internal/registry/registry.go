@@ -117,7 +117,10 @@ func (r *Registry) Ready() bool { return r.loaded.Load() }
 // Run loads the pin cache with retry until it succeeds, then follows Channel until ctx ends.
 func (r *Registry) Run(ctx context.Context) {
 	for delay := 500 * time.Millisecond; ; delay = min(delay*2, 10*time.Second) {
-		err := r.LoadPins(ctx)
+		err := r.EnsureServers(ctx)
+		if err == nil {
+			err = r.LoadPins(ctx)
+		}
 		if err == nil {
 			break
 		}
@@ -258,6 +261,10 @@ func (r *Registry) Sync(ctx context.Context, server string) (SyncReport, error) 
 		return SyncReport{}, fmt.Errorf("registry: server %q has no annotations", server)
 	}
 	if err := r.CheckAnnotations(ctx); err != nil {
+		return SyncReport{}, err
+	}
+	// The manager starts a sandbox only for a registered server: register it before listing.
+	if err := r.db.Tx(ctx, func(tx pgx.Tx) error { return r.ensureServer(ctx, tx, server) }); err != nil {
 		return SyncReport{}, err
 	}
 	if a := r.anns[server]; a.Executor == ExecutorPyexec {
