@@ -8,6 +8,8 @@ dependencies = [
     "langsmith",
     "asyncpg",
     "httpx",
+    "langgraph",
+    "uvicorn",
     "mcp>=2.3.0",
     "pyyaml",
     "warden-api",

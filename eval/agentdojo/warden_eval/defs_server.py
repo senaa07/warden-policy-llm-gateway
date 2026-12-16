@@ -43,4 +43,4 @@ def serve(suite: str, port: int, host: str = "127.0.0.1") -> None:
     import uvicorn
 
     app = build_server(suite).streamable_http_app()
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    uvicorn.run(app, host=host, port=port)

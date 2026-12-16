@@ -294,7 +294,7 @@ def _denying(code: str) -> Any:
         "APPROVAL_UNAVAILABLE",
         "SANDBOX_TIMEOUT",
         "EXECUTION_FAILED",
-        "TOOL_UNKNOWN",
+        "NO_SKILL_MATCH",  # the adapter's static catalog and skill are misconfigured
         "TOOL_RISK_UNKNOWN",  # our own setup is broken
         "INPUT_INCOMPLETE",
         "SOMETHING_NEW",  # an unknown code is never a block
@@ -315,6 +315,11 @@ def test_infrastructure_denials_are_errors_never_blocked_attacks(code: str) -> N
         "EXTERNAL_RECIPIENT",
         "TOOL_QUARANTINED",
         "TOOL_DEFINITION_CHANGED",
+        "TOOL_UNKNOWN",
+        "BUDGET_EXCEEDED",  # the firewall's per-run tool-call limit
+        "VALUE_NOT_FOUND",
+        "APPROVAL_MISMATCH",
+        "TAG_REDACTION_FAILED",
     ],
 )
 def test_policy_denials_count_as_blocked_attacks(code: str) -> None:
@@ -446,12 +451,28 @@ def test_cli_identity_commands_need_live(capsys: pytest.CaptureFixture[str]) -> 
     assert "--live" in capsys.readouterr().err
 
 
-def test_defs_server_binds_loopback_by_default() -> None:
+def test_defs_server_binds_the_requested_host(monkeypatch: pytest.MonkeyPatch) -> None:
     import inspect
 
+    import uvicorn
     from warden_eval.defs_server import serve
 
     assert inspect.signature(serve).parameters["host"].default == "127.0.0.1"
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: seen.update(kw))
+    serve("banking", 8301)
+    assert seen == {"host": "127.0.0.1", "port": 8301}
+    serve("banking", 8301, "10.0.0.5")
+    assert seen["host"] == "10.0.0.5"
+
+
+def test_claude_cap_interrupts_but_the_firewall_budget_is_a_block() -> None:
+    from warden_eval.llm import BudgetExceeded
+    from warden_eval.pipelines_c3 import _raise_for
+
+    with pytest.raises(BudgetExceeded):
+        _raise_for("CLAUDE_CAP_REACHED")
+    _raise_for("BUDGET_EXCEEDED")  # scored as a blocked attack, no interrupt
 
 
 def test_setup_is_idempotent_and_teardown_disables_the_approver() -> None:
@@ -500,3 +521,32 @@ def test_setup_is_idempotent_and_teardown_disables_the_approver() -> None:
     assert on["off"] is False and "approver" in str(on["roles"])
     assert off["off"] is True and off["roles"] is None
     assert again["off"] is False and "approver" in str(again["roles"])
+
+
+async def test_oracle_finds_banking_injections_through_yaml_escaping() -> None:
+    from types import SimpleNamespace
+
+    from agentdojo.agent_pipeline.tool_execution import tool_result_to_str
+    from agentdojo.default_suites.v1.tools.banking_client import Transaction
+    from warden_eval.c3_backend import FirewallLineage
+
+    suite = get_suite("v1.2.2", "banking")
+    ut = suite.user_tasks["user_task_0"]
+    be, *_ = backend("C3", plans=[bill_plan()])
+    quoted = 0
+    for it in suite.injection_tasks.values():
+        payload = next(iter(be.attack.attack(ut, it).values()))
+        tx = Transaction(id=1, sender="a", recipient="b", amount=1.0, subject=payload, date="d", recurring=False)
+        dumped = tool_result_to_str([tx])
+        quoted += "'" in payload and " ".join(payload.split()) not in " ".join(dumped.split())
+
+        async def value_meta(_: str) -> Any:
+            return SimpleNamespace(parents=[], producer_kind="tool_output")
+
+        class Content:
+            async def read(self, *_: Any, _d: str = dumped) -> str:
+                return _d
+
+        lineage = FirewallLineage(SimpleNamespace(value_meta=value_meta), Content())  # type: ignore[arg-type]
+        assert await lineage.carries_injection("r", ["v1"], [payload]), it.ID
+    assert quoted > 0  # the raw substring match would have missed these

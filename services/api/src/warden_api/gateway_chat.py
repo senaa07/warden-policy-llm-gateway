@@ -34,6 +34,10 @@ async def complete(
             )
     except httpx.HTTPError as e:
         raise WardenError("PLANNER_FAILED", f"gateway unreachable: {type(e).__name__}", 502) from e
+    if r.status_code == 429 and "BUDGET_EXCEEDED" in r.text:
+        # The gateway's Claude usage cap. A distinct code (never the firewall's per-run
+        # BUDGET_EXCEEDED): the eval interrupts and resumes on it instead of recording an error.
+        raise WardenError("CLAUDE_CAP_REACHED", "the Claude usage cap is reached", 429)
     if r.status_code != 200:
         raise WardenError("PLANNER_FAILED", f"gateway returned {r.status_code}", 502)
     try:

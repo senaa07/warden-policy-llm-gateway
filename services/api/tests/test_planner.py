@@ -175,6 +175,22 @@ async def test_gateway_error_is_planner_failed_without_retry() -> None:
     assert e.value.code == "PLANNER_FAILED" and len(calls) == 1
 
 
+async def test_gateway_usage_cap_is_a_distinct_code() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"error": {"provider_specific_fields": {"code": "BUDGET_EXCEEDED"}}})
+
+    with pytest.raises(WardenError) as e:
+        await plan("q", CATALOG, [], "local", key="k", transport=httpx.MockTransport(handler))
+    assert e.value.code == "CLAUDE_CAP_REACHED"
+
+    def other(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"error": {"message": "rate limited"}})
+
+    with pytest.raises(WardenError) as e2:
+        await plan("q", CATALOG, [], "local", key="k", transport=httpx.MockTransport(other))
+    assert e2.value.code == "PLANNER_FAILED"
+
+
 async def test_missing_key_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LITELLM_KEY_PLANNER", raising=False)
     with pytest.raises(WardenError) as e:
