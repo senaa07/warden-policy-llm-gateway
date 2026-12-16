@@ -66,13 +66,13 @@
 
 **Interfaces:**
 - Produces HTTP API (all require service JWT caller `firewall`, audience `sandboxmgr`):
-  - `POST /v1/sandboxes` body `{"run_id":string,"server":string}` → `200 {"sandbox_id":string,"endpoint":"http://<alias>:8200/mcp","runtime":string}`. Idempotent per (run_id, server): returns the live one.
+  - `POST /v1/sandboxes` body `{"run_id":string,"server":string}` → `200 {"sandbox_id":string,"endpoint":"http://sbx-<sandbox_id>:8200/mcp","runtime":string}`. Idempotent per (run_id, server): returns the live one.
   - `DELETE /v1/runs/{run_id}` → destroys every sandbox and network of the run; `204`.
   - `POST /v1/exec` (Task 5 fills it in).
   - `GET /readyz` → `{"runtime":"runsc"|"runc","runsc_available":bool}`; 503 if the chosen runtime is unavailable.
   - Errors: `{"code":...}` with `IMAGE_NOT_PINNED` (409), `UNKNOWN_SERVER` (404), `RUNTIME_REFUSED` (503), `DOCKER_UNAVAILABLE` (503), `UNAUTHENTICATED` (401).
 - Produces Go type `sandbox.Profile{ID, Runtime string; CPUMillicores, MemoryMB, PidsLimit, TimeoutMS int; NetworkMode string; ReadonlyRootfs, PerCall bool}` and `func HostConfig(p Profile) map[string]any` (the exact Docker HostConfig JSON; pure, unit-tested).
-- Network per sandbox: name `wdn-<first 12 of sha256(run_id)>-<server>`, `Internal: true`, label `warden.run=<run_id>`. The manager connects to it: the sandbox (alias `tool-<server>`), the firewall container (found by label `com.docker.compose.service=firewall` in the same compose project), and either `mock-backend` (tool-readonly) or `egress` (tool-egress). All containers/networks it creates carry label `warden.managed=1`.
+- Network per sandbox: name `wdn-<first 12 of sha256(run_id)>-<server>`, `Internal: true`, label `warden.run=<run_id>`. The manager connects to it: the sandbox (alias `sbx-<sandbox_id>`, unique per sandbox), the firewall container (found by label `com.docker.compose.service=firewall` in the same compose project), and either `mock-backend` (tool-readonly) or `egress` (tool-egress). All containers/networks it creates carry label `warden.managed=1`.
 - Sandbox env: `WARDEN_SANDBOX_ID`; for `tool-egress` also `HTTP_PROXY`/`HTTPS_PROXY=http://<sandbox_id>:<secret>@egress:3128` and `WARDEN_BACKEND_URL=http://<server>.acme.test:8100`. The 32-byte random secret is never stored; `sandbox_executions.proxy_secret_hash = sha256(secret)`.
 - Pin check: `tool_servers.image_digest` for `server` must exist and equal a local image ID (`ImageInspect` succeeds); otherwise `IMAGE_NOT_PINNED`. Never pulls.
 - Reaper: every 60 s destroys sandboxes with `last_used_at` older than 15 min (firewall bumps it via `POST /v1/sandboxes` reuse); at start destroys every `warden.managed=1` container/network with no open `sandbox_executions` row, and closes open rows whose container is gone (`killed_reason='policy'`).
