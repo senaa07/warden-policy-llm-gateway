@@ -27,7 +27,7 @@ Semantics fixed here (the executor must agree):
 """
 
 import json
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from importlib import resources
 from typing import Any
@@ -340,15 +340,21 @@ class _Validator:
 
 
 def validate(
-    plan: dict[str, Any], catalog: Catalog, capability_tools: set[str], max_steps: int = 20
+    plan: dict[str, Any],
+    catalog: Catalog,
+    capability_tools: set[str],
+    max_steps: int = 20,
+    preset: Collection[str] = (),
 ) -> list[ValidationError]:
-    """Validate a plan; an empty list means it may run. Never raises on a malformed plan."""
+    """Validate a plan; an empty list means it may run. Never raises on a malformed plan.
+    `preset` names values already bound before the plan starts (the eval-only second round)."""
     errors = _schema_errors(plan)
     if errors:
         return errors  # semantic checks assume a well-formed plan
     v = _Validator(catalog, capability_tools, max_steps)
+    v.names |= set(preset)
     try:
-        total = v.steps(plan["steps"], {}, "/steps")
+        total = v.steps(plan["steps"], {n: _Bound("call") for n in preset}, "/steps")
     except RecursionError:  # e.g. a pathologically nested extract schema
         return [ValidationError(SCHEMA, "", "plan nesting too deep")]
     if total > max_steps:

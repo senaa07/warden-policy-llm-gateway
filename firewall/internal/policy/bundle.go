@@ -121,6 +121,24 @@ func validPath(p string) bool {
 		strings.HasSuffix(p, ".rego") && !strings.HasSuffix(p, "_test.rego")
 }
 
+// EvalAgentPrefix is the registry id prefix of evaluation agents, the only agents whose bundles
+// may switch labels off.
+const EvalAgentPrefix = "agent:agentdojo-"
+
+// IsEvalAgent reports whether agentID is an evaluation agent (agent:agentdojo-<suite>).
+func IsEvalAgent(agentID string) bool {
+	return strings.HasPrefix(agentID, EvalAgentPrefix) && len(agentID) > len(EvalAgentPrefix)
+}
+
+// LabelsEnabled reports whether the label rules are on. Only an explicit boolean false in the
+// bundle's `labels.enabled` turns them off (the default is on); validateData has already
+// rejected every other shape, and the Rego applies the same strict test.
+func (b *Bundle) LabelsEnabled() bool {
+	m, _ := b.Data["labels"].(map[string]any)
+	off, isBool := m["enabled"].(bool)
+	return !isBool || off
+}
+
 // DataJSON is the bundle data as stored in policy_bundles.data_json.
 func (b *Bundle) DataJSON() ([]byte, error) { return canon.JCS(b.Data) }
 

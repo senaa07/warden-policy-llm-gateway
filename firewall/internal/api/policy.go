@@ -73,6 +73,10 @@ func (p *PolicyAdmin) activate(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, policy.ErrVersionConflict):
 		httpx.WriteError(w, http.StatusConflict, "POLICY_VERSION_CONFLICT", err.Error())
 		return
+	case errors.Is(err, policy.ErrLabelsOffForbidden):
+		p.logger().Warn("policy activate refused: labels off", "bundle", b.Name, "version", b.Version, "principal", principal)
+		httpx.WriteError(w, http.StatusForbidden, "LABELS_OFF_FORBIDDEN", "labels may be switched off only for evaluation agents (agentdojo-*)")
+		return
 	case errors.Is(err, policy.ErrUnknownAgent):
 		p.logger().Warn("policy activate failed", "err", err, "bundle", b.Name, "version", b.Version, "principal", principal)
 		httpx.WriteError(w, http.StatusNotFound, "AGENT_NOT_FOUND", "no agent for this bundle name")

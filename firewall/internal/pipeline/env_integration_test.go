@@ -116,6 +116,8 @@ type envOpts struct {
 	rego      func(string) string
 	maxCalls  int
 	noExecSet bool
+	// evalAgent re-points the run at a throwaway agent with this id (e.g. agent:agentdojo-x).
+	evalAgent string
 }
 
 func (e *env) tool(n string) string { return e.name + "." + n }
@@ -219,6 +221,33 @@ func newEnv(t testing.TB, o envOpts) *env {
 	e.holder = &policy.Holder{}
 	e.holder.Set(policy.NewEngine(e.bundle))
 
+	if o.evalAgent != "" {
+		var orig string
+		if err := db.Pool.QueryRow(ctx, `SELECT agent_id FROM runs WHERE id=$1`, e.run).Scan(&orig); err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{
+			`INSERT INTO principals (id, kind, name) VALUES ('` + o.evalAgent + `','agent','eval test agent')`,
+			`INSERT INTO agents (id, owner_id, purpose, policy_bundle_id, gateway_key_alias) VALUES ('` + o.evalAgent + `','sec','eval test','bundle:none','none')`,
+			`UPDATE runs SET agent_id='` + o.evalAgent + `' WHERE id='` + e.run + `'`,
+		} {
+			if _, err := db.Pool.Exec(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Cleanup(func() { // runs before Run's own cleanup: give the run back its agent first
+			for _, q := range []string{
+				`DELETE FROM capability_tokens WHERE agent_id='` + o.evalAgent + `'`,
+				`UPDATE runs SET agent_id='` + orig + `' WHERE id='` + e.run + `'`,
+				`DELETE FROM agents WHERE id='` + o.evalAgent + `'`,
+				`DELETE FROM principals WHERE id='` + o.evalAgent + `'`,
+			} {
+				if _, err := db.Pool.Exec(context.Background(), q); err != nil {
+					t.Errorf("cleanup: %v", err)
+				}
+			}
+		})
+	}
 	var agent string
 	if err := db.Pool.QueryRow(ctx, `SELECT agent_id, user_id FROM runs WHERE id=$1`, e.run).Scan(&agent, &e.user); err != nil {
 		t.Fatal(err)

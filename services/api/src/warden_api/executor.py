@@ -14,7 +14,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from jsonschema import FormatChecker
 from jsonschema.validators import validator_for
@@ -40,6 +40,17 @@ STOP_CODES = frozenset(
     }
 )
 _CODE = re.compile(r"\A[A-Z][A-Z0-9_]{1,63}\Z")  # a stable code, never free text
+
+
+class ExternalTools(Protocol):
+    """Runs tools of `executor=external` servers in this process (the AgentDojo adapter). The
+    production api never has one: its tools run in the firewall's sandbox."""
+
+    def handles(self, tool: str) -> bool: ...
+
+    async def run(self, tool: str, args: dict[str, Any]) -> tuple[str, bool]:
+        """Execute with concrete arguments; returns (result text, is_error)."""
+        ...
 
 
 class RunStop(Exception):
@@ -84,7 +95,9 @@ class Executor:
         catalog: Catalog,
         capability_for: Callable[[str], str],
         run_id: str,
+        external: ExternalTools | None = None,
     ) -> None:
+        self._external = external
         self._run_id = run_id
         self._fw = firewall
         self._content = content
@@ -204,6 +217,24 @@ class Executor:
                 raise RunStop("failed", "ARGS_INVALID_AT_CALL") from None
         return {"ref": vid}, value
 
+    async def _concrete(self, fw_args: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        """Concrete argument values of a call the firewall allowed, for in-process execution."""
+        out: dict[str, Any] = {}
+        for name, a in fw_args.items():
+            if "literal" in a:
+                out[name] = a["literal"]
+                continue
+            meta = await self._fw.value_meta(a["ref"])
+            raw = await self._content.read(a["ref"], "control", self._run_id)
+            if meta.value_type in ("json", "number"):
+                try:
+                    out[name] = json.loads(raw)
+                except ValueError:
+                    raise RunStop("failed", "ARGS_INVALID_AT_CALL") from None
+            else:
+                out[name] = raw
+        return out
+
     async def _call(
         self,
         step: dict[str, Any],
@@ -239,16 +270,23 @@ class Executor:
         if bad and not resubmit:
             raise RunStop("failed", "ARGS_INVALID_AT_CALL")
         n = state["step_no"]
+        ext = self._external is not None and self._external.handles(step["tool"])
         res: ToolCallResult = await self._fw.toolcall(
             state["run_id"],
             n,
             step["tool"],
             fw_args,
             self._capability_for(state["run_id"]),
+            executor="external" if ext else "sandbox",
             approval_id=approval_id or None,
         )
         if res.status == "allowed":
-            env[step["out"]] = res.output_value_id
+            if ext:
+                assert self._external is not None
+                out_id = await self._run_external(step["tool"], res.tool_call_id, fw_args, n, state)
+            else:
+                out_id = res.output_value_id
+            env[step["out"]] = out_id
             return StepOutcome(
                 "continue",
                 {
@@ -270,6 +308,25 @@ class Executor:
         # blocked (a firewall denial) or failed (a tool/sandbox failure): one plan, so the run ends
         # with the firewall's code. If the firewall halted the run, finalize keeps `halted`.
         raise RunStop("failed", res.code, n, res.safe_message)
+
+    async def _run_external(
+        self,
+        tool: str,
+        tool_call_id: str,
+        fw_args: dict[str, dict[str, Any]],
+        n: int,
+        state: dict[str, Any],
+    ) -> str:
+        """The firewall allowed an executor=external call: run it here, post the result, and use
+        the output value the firewall labelled (never the text we got)."""
+        assert self._external is not None
+        content, is_error = await self._external.run(tool, await self._concrete(fw_args))
+        posted = await self._fw.post_result(
+            tool_call_id, content, is_error, self._capability_for(state["run_id"])
+        )
+        if posted.status == "failed":  # a tool error ends the run, as a sandbox failure does
+            raise RunStop("failed", "TOOL_ERROR", n, "The tool reported an error.")
+        return posted.output_value_id
 
     async def _answer(
         self,

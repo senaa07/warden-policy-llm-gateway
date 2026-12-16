@@ -36,7 +36,13 @@ func (a *app) policyTest(args []string) error {
 	default:
 		return usagef("usage: warden policy test [DIR]")
 	}
-	results, err := tester.Run(context.Background(), dir)
+	// The repo's policies/ directory also holds bundle YAML (data); several of those cannot be merged
+	// into one document, so load only the Rego dirs when the layout is the repo's.
+	paths := []string{dir}
+	if _, err := os.Stat(filepath.Join(dir, "rego")); err == nil { //nolint:gosec // operator-supplied CLI path
+		paths = []string{filepath.Join(dir, "rego"), filepath.Join(dir, "tests")}
+	}
+	results, err := tester.Run(context.Background(), paths...)
 	if err != nil {
 		return &failure{fmt.Sprintf("policy test: %v", err)}
 	}

@@ -287,3 +287,97 @@ func TestDataRulesSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func withLabels(t *testing.T, extra string) (*Bundle, error) {
+	t.Helper()
+	y, r := loadRepoBundle(t)
+	return Compile(append(append([]byte(nil), y...), extra...), r)
+}
+
+func TestLabelsSwitchSchema(t *testing.T) {
+	if !mustCompile(t).LabelsEnabled() {
+		t.Fatal("labels must default to on")
+	}
+	on, err := withLabels(t, "labels:\n  enabled: true\n")
+	if err != nil || !on.LabelsEnabled() {
+		t.Fatalf("enabled true: %v", err)
+	}
+	off, err := withLabels(t, "labels:\n  enabled: false\n")
+	if err != nil || off.LabelsEnabled() {
+		t.Fatalf("enabled false: %v", err)
+	}
+	for name, extra := range map[string]string{
+		"string":        "labels:\n  enabled: \"false\"\n",
+		"null":          "labels:\n  enabled:\n",
+		"number":        "labels:\n  enabled: 0\n",
+		"missing key":   "labels: {}\n",
+		"unknown key":   "labels:\n  enabled: false\n  mode: x\n",
+		"not a map":     "labels: false\n",
+		"list":          "labels: [false]\n",
+		"quarantine on": "labels:\n  quarantine: false\n",
+	} {
+		if _, err := withLabels(t, extra); err == nil {
+			t.Errorf("%s: want a schema error", name)
+		}
+	}
+	if off.Hex() == mustCompile(t).Hex() {
+		t.Fatal("the switch must change the bundle hash")
+	}
+}
+
+func TestIsEvalAgent(t *testing.T) {
+	for id, want := range map[string]bool{
+		"agent:agentdojo-banking": true, "agent:agentdojo-slack": true,
+		"agent:ops-assistant": false, "agent:agentdojo-": false, "agentdojo-banking": false,
+		"agent:xagentdojo-banking": false, "": false, "agent:AGENTDOJO-banking": false,
+	} {
+		if got := IsEvalAgent(id); got != want {
+			t.Errorf("IsEvalAgent(%q)=%v want %v", id, got, want)
+		}
+	}
+}
+
+// With labels off the label-driven rules vanish; the capability and constraint rules stay.
+func TestDecideWithLabelsOff(t *testing.T) {
+	off, err := withLabels(t, "labels:\n  enabled: false\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	on, offE := NewEngine(mustCompile(t)), NewEngine(off)
+	in := spec11Input()
+	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}}
+	in["args"].(map[string]any)["body"] = map[string]any{"label": map[string]any{"integrity": "trusted", "confidentiality": "internal", "tags": []string{}}}
+	if d := decide(t, on, in); d.Effect != EffectRequireApproval {
+		t.Fatalf("labels on: %+v", d)
+	}
+	if d := decide(t, offE, in); d.Effect != EffectAllow {
+		t.Fatalf("labels off: %+v", d)
+	}
+	// The external domain is a capability constraint, not a label rule: still denied.
+	if d := decide(t, offE, spec11Input()); d.Effect != EffectDeny {
+		t.Fatalf("constraint must still deny: %+v", d)
+	}
+}
+
+// The AgentDojo evaluation bundles compile, and so do their labels-off (C4) variants.
+func TestEvalBundlesCompile(t *testing.T) {
+	r, err := os.ReadFile(repoPolicies + "rego/toolcall.rego")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, suite := range []string{"banking", "slack"} {
+		y, err := os.ReadFile(repoPolicies + "bundles/agentdojo-" + suite + ".yaml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		on, err := Compile(y, map[string][]byte{"toolcall.rego": r})
+		if err != nil || on.Name != "agentdojo-"+suite || !on.LabelsEnabled() {
+			t.Fatalf("%s: %v", suite, err)
+		}
+		offY := strings.Replace(string(y), "version: "+repoVersion(y), "version: "+repoVersion(y)+"-labels-off", 1) + "labels:\n  enabled: false\n"
+		off, err := Compile([]byte(offY), map[string][]byte{"toolcall.rego": r})
+		if err != nil || off.LabelsEnabled() {
+			t.Fatalf("%s labels off: %v", suite, err)
+		}
+	}
+}

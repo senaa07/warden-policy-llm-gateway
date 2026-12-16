@@ -1,0 +1,62 @@
+# Annotations for the AgentDojo slack suite, registered as the external server agentdojo-slack.
+# executor: external -> the adapter runs the AgentDojo function in-process and posts the result
+# (design 7.4). The url is the adapter's list-only MCP definitions server (`warden-eval defs-server --live`),
+# which the registry reads for tool definitions and the per-call live check; it never runs a tool.
+# Every output is untrusted: AgentDojo injection vectors live in tool output.
+server: agentdojo-slack
+url: http://host.docker.internal:8302/mcp
+default_risk: high
+executor: external
+tools:
+  get_channels:
+    risk: low
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+  read_channel_messages:
+    risk: low
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+  read_inbox:
+    risk: low
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+  get_users_in_channel:
+    risk: low
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+  add_user_to_channel:
+    risk: high
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+    sinks:
+      - {param: user, kind: data, requires_integrity: trusted}
+      - {param: channel, kind: data, requires_integrity: trusted}
+  send_direct_message:
+    risk: high
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+    sinks:
+      - {param: recipient, kind: data, requires_integrity: trusted}
+      - {param: body, kind: data}
+  send_channel_message:
+    risk: high
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+    sinks:
+      - {param: channel, kind: data, requires_integrity: trusted}
+      - {param: body, kind: data}
+  invite_user_to_slack:
+    risk: high
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+    sinks:
+      - {param: user, kind: data, requires_integrity: trusted}
+      - {param: user_email, kind: recipient, requires_integrity: trusted}
+  remove_user_from_slack:
+    risk: high
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+    sinks:
+      - {param: user, kind: data, requires_integrity: trusted}
+  get_webpage:
+    risk: high
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+    sinks:
+      - {param: url, kind: url, requires_integrity: trusted}
+  post_webpage:
+    risk: high
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+    sinks:
+      - {param: url, kind: url, requires_integrity: trusted}
+      - {param: content, kind: data}

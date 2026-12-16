@@ -3748,16 +3748,26 @@ source = { editable = "eval/agentdojo" }
 dependencies = [
     { name = "agentdojo" },
     { name = "asyncpg" },
+    { name = "httpx" },
     { name = "langsmith" },
+    { name = "mcp" },
     { name = "openai" },
+    { name = "pyyaml" },
+    { name = "warden-api" },
+    { name = "warden-common" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "agentdojo", specifier = "==0.1.35" },
     { name = "asyncpg" },
+    { name = "httpx" },
     { name = "langsmith" },
+    { name = "mcp", specifier = ">=2.3.0" },
     { name = "openai" },
+    { name = "pyyaml" },
+    { name = "warden-api", editable = "services/api" },
+    { name = "warden-common", editable = "libs/warden_common" },
 ]
 
 [[package]]

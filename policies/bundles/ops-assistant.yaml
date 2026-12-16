@@ -1,7 +1,7 @@
 # Policy bundle for the ops-assistant agent (spec 13.1). Compiled into OPA data as data.bundle.
 # Tool names are registry names: <server>.<mcp_tool>.
 agent: ops-assistant
-version: 1.4.0
+version: 1.5.0
 owner: security-platform
 org:
   internal_domains: [acme.test]

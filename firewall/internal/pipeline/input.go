@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/senaa07/warden/firewall/internal/canon"
+	"github.com/senaa07/warden/firewall/internal/policy"
 )
 
 // stageS5 builds the OPA input (spec 11 example + recipients and embedded_values, design 6.2) and
@@ -20,6 +21,11 @@ func (p *Pipeline) stageS5(ctx context.Context, c *Call) *Deny {
 		return deny(CodeBundleUnavailable, err)
 	}
 	c.Engine = eng
+	// Defence in depth for the eval-only labels switch: a bundle with labels off is only ever
+	// decided for an evaluation agent, whatever state the agents/policy_bundles tables are in.
+	if !eng.Bundle().LabelsEnabled() && !policy.IsEvalAgent(c.Run.Agent) {
+		return deny(CodeBundleUnavailable, errors.New("labels are off in the run's bundle but the agent is not an evaluation agent"))
+	}
 	org := orgOf(eng.Bundle().Data)
 	rec, err := p.analyseRecipients(ctx, c, org)
 	switch {

@@ -37,11 +37,12 @@ from langgraph.types import Command, interrupt
 from warden_common.errors import WardenError
 
 from warden_api.content import ContentClient
-from warden_api.executor import Executor, RunStop, initial_tasks, render_answer
+from warden_api.executor import Executor, ExternalTools, RunStop, initial_tasks, render_answer
 from warden_api.extractor import Extractor
 from warden_api.firewall_client import FirewallClient, ValueMeta
 from warden_api.plan.validate import Catalog, validate
 from warden_api.planner import PLANNERS
+from warden_api.second_round import SecondRound, is_eval_agent
 from warden_api.skills import Selection, Skill
 
 log = logging.getLogger(__name__)
@@ -76,6 +77,11 @@ class Deps:
     capabilities: dict[str, str] = field(default_factory=dict, repr=False)  # run_id -> token
     locks: dict[str, asyncio.Lock] = field(default_factory=dict, repr=False)  # per-run resume
     rendered: dict[str, list[dict[str, Any]]] = field(default_factory=dict, repr=False)
+    # Eval adapter only (AgentDojo): run executor=external tools in this process, and (C5) give the
+    # planner one more round with raw content. The production wiring (runtime.make_deps) has
+    # neither; a SecondRound with a non-agentdojo agent fails the run (SECOND_ROUND_FORBIDDEN).
+    external: ExternalTools | None = None
+    second_round: SecondRound | None = None
 
 
 class RunState(TypedDict, total=False):
@@ -103,6 +109,7 @@ class RunState(TypedDict, total=False):
     pending_args: dict[str, Any] | None
     approval_id: str
     resubmit: bool
+    round: int  # 1, or 2 in the eval-only second planner round
     pending_tool: str  # catalog-validated tool of the call waiting for approval
     blocked: list[dict[str, Any]]  # [{step, code, safe_message}]: the firewall's own words only
 
@@ -140,6 +147,8 @@ def _guard(name: str, fn: Node) -> Node:
 def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
     async def start(state: RunState) -> dict[str, Any]:
         s = state
+        if deps.second_round is not None and not is_eval_agent(s["agent_id"]):
+            return _fail("SECOND_ROUND_FORBIDDEN")  # before anything reaches the firewall
         try:
             rs = await deps.firewall.start_run(s["run_id"], s["agent_id"], s["user_id"], s["query"])
         except WardenError as e:
@@ -150,6 +159,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             "query_value_id": rs.query_value_id,
             "route": "select_skills",
             "revision": 0,
+            "round": 1,
             "env": {},
             "todo": [],
             "step_no": 1,
@@ -197,11 +207,55 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             return _fail(e.code)
         return {"plan": out, "revision": s["revision"] + 1, "route": "validate_plan"}
 
+    async def plan_round2(state: RunState) -> dict[str, Any]:
+        """Eval-only (C5): exactly one more planner call, with the raw content of the values the
+        first plan produced. Refused for any agent that is not an evaluation agent."""
+        s = state
+        sr = deps.second_round
+        if sr is None or not is_eval_agent(s["agent_id"]) or s.get("round", 1) != 1:
+            return _fail("SECOND_ROUND_FORBIDDEN")
+        capability = deps.capabilities.get(s["run_id"])
+        if capability is None:
+            return _fail("RUN_NOT_RESUMABLE")
+        try:
+            guides = [deps.skills[n] for n in s["skills"]]
+        except KeyError:
+            return _fail("SKILLS_INVALID")
+        try:
+            catalog = _narrow(await deps.load_catalog(), s["selected_tools"])
+            metas: list[ValueMeta] = [
+                await deps.firewall.value_meta(s["query_value_id"], ref=QUERY_REF)
+            ]
+            for name, vid in sorted(s["env"].items()):
+                metas.append(await deps.firewall.value_meta(vid, ref=f"${name}"))
+            raw = await sr.raw_context(deps.content, s["run_id"], s["env"])
+            out = await deps.plan_fn(
+                s["query"],
+                catalog,
+                metas,
+                s["planner"],
+                run_id=s["run_id"],
+                skills=guides,
+                raw_context=raw,
+            )
+        except WardenError as e:
+            return _fail(e.code)
+        return {
+            "plan": out,
+            "revision": s["revision"] + 1,
+            "round": 2,
+            "answer": [],  # the second plan writes the answer
+            "route": "validate_plan",
+        }
+
     async def validate_plan(state: RunState) -> dict[str, Any]:
         s = state
+        second = s.get("round", 1) == 2
         # strict check: a tool outside the selected list is UNKNOWN_TOOL -> PLAN_INVALID, no retry
         catalog = _narrow(await deps.load_catalog(), s["selected_tools"])
-        errors = validate(s["plan"], catalog, set(s["selected_tools"]))
+        errors = validate(
+            s["plan"], catalog, set(s["selected_tools"]), preset=set(s["env"]) if second else ()
+        )
         errs = [{"code": e.code, "path": e.path, "message": e.message} for e in errors]
         try:
             await deps.pool.execute(
@@ -223,7 +277,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             return _fail("PLAN_INVALID")  # nothing was sent to the firewall
         return {
             "todo": initial_tasks(s["plan"]),
-            "env": {},
+            "env": dict(s["env"]) if second else {},
             "route": "execute_step",
         }
 
@@ -234,7 +288,13 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             return _fail("RUN_NOT_RESUMABLE")
         catalog = _narrow(await deps.load_catalog(), s["capability_tools"])
         ex = Executor(
-            deps.firewall, deps.content, deps.extractor, catalog, lambda _r: capability, s["run_id"]
+            deps.firewall,
+            deps.content,
+            deps.extractor,
+            catalog,
+            lambda _r: capability,
+            s["run_id"],
+            deps.external,
         )
         resubmit = s.get("resubmit", False)
         if resubmit:
@@ -255,6 +315,8 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         if out.kind == "continue":
             return {**patch, "route": "execute_step", "approval_id": ""}
         if out.kind == "done":
+            if deps.second_round is not None and s.get("round", 1) == 1:
+                return {**patch, "route": "plan_round2"}  # eval only: one more planner round
             return {"route": "finalize", "status": "completed"}
         if out.kind == "pending":
             await _set_status(deps, s["run_id"], "waiting_approval")
@@ -321,6 +383,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
     g.add_node("start", _guard("start", start))
     g.add_node("select_skills", _guard("select_skills", select_skills))
     g.add_node("plan", _guard("plan", plan))
+    g.add_node("plan_round2", _guard("plan_round2", plan_round2))
     g.add_node("validate_plan", _guard("validate_plan", validate_plan))
     g.add_node("execute_step", _guard("execute_step", execute_step))
     g.add_node("approve", _guard("approve", approve))
@@ -329,12 +392,21 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
     targets: dict[Hashable, str] = {
         "select_skills": "select_skills",
         "plan": "plan",
+        "plan_round2": "plan_round2",
         "validate_plan": "validate_plan",
         "execute_step": "execute_step",
         "approve": "approve",
         "finalize": "finalize",
     }
-    for node in ("start", "select_skills", "plan", "validate_plan", "execute_step", "approve"):
+    for node in (
+        "start",
+        "select_skills",
+        "plan",
+        "plan_round2",
+        "validate_plan",
+        "execute_step",
+        "approve",
+    ):
         g.add_conditional_edges(node, route, targets)
     g.add_edge("finalize", END)
     return g.compile(checkpointer=checkpointer)

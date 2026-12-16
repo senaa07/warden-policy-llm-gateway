@@ -125,6 +125,22 @@ func validateData(d map[string]any) error {
 	if v, ok := d["data_rules"]; ok {
 		errs = append(errs, validateDataRules(v)...)
 	}
+	if v, ok := d["labels"]; ok {
+		m, isMap := v.(map[string]any)
+		if !isMap {
+			add("labels must be a map")
+		}
+		for k, val := range m {
+			if k != "enabled" {
+				add("labels: unknown key %q", k)
+			} else if _, ok := val.(bool); !ok {
+				add("labels.enabled must be a boolean")
+			}
+		}
+		if _, ok := m["enabled"]; isMap && !ok {
+			add("labels.enabled is required when labels is present")
+		}
+	}
 	return errors.Join(errs...)
 }
 

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,10 @@ var ErrVersionConflict = errors.New("policy: bundle version already exists with 
 
 // ErrUnknownAgent means the agent to point at the bundle does not exist.
 var ErrUnknownAgent = errors.New("policy: unknown agent")
+
+// ErrLabelsOffForbidden means a bundle with labels switched off was offered to an agent that is
+// not an evaluation agent (agent:agentdojo-*). The switch exists only for ablation runs.
+var ErrLabelsOffForbidden = errors.New("policy: labels may be switched off only for evaluation agents (agentdojo-*)")
 
 // ErrObjectStore wraps failures to store the bundle's Rego in the object store.
 var ErrObjectStore = errors.New("policy: object store")
@@ -41,6 +46,10 @@ func BundleID(b *Bundle) string { return "bundle:" + b.Name + ":" + b.Version }
 // bundle of the same name and points agentID at it, all in one transaction. On any failure
 // the previous bundle stays active.
 func (a *Activator) Activate(ctx context.Context, b *Bundle, agentID, principal string) (string, error) {
+	labelsOff := !b.LabelsEnabled()
+	if labelsOff && !IsEvalAgent(agentID) {
+		return "", fmt.Errorf("%w (agent %q)", ErrLabelsOffForbidden, agentID)
+	}
 	tarball, err := Tar(b.Rego)
 	if err != nil {
 		return "", err
@@ -90,6 +99,21 @@ func (a *Activator) Activate(ctx context.Context, b *Bundle, agentID, principal 
 		}
 		if tag.RowsAffected() != 1 {
 			return fmt.Errorf("%w %q", ErrUnknownAgent, agentID)
+		}
+		if labelsOff {
+			// Every activation with labels off is audited, in the activation's own transaction.
+			details, err := json.Marshal(map[string]string{
+				"agent": agentID, "bundle_id": id, "bundle_sha256": b.Hex(), "activated_by": principal,
+				"setting": "labels.enabled=false",
+			})
+			if err != nil {
+				return fmt.Errorf("policy: labels-off event: %w", err)
+			}
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO security_events (kind, severity, details) VALUES ('labels_off_activation', 'high', $1)`,
+				details); err != nil {
+				return fmt.Errorf("policy: labels-off event: %w", err)
+			}
 		}
 		return nil
 	})

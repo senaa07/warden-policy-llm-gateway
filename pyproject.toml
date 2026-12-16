@@ -54,6 +54,7 @@ extend-select = ["TID251"]
 "services/api/src/warden_api/executor.py" = ["TID251"]
 "services/api/src/warden_api/graph.py" = ["TID251"]  # types only; it reads no content
 "services/api/src/warden_api/runtime.py" = ["TID251"]  # wiring only; it reads no content
+"services/api/src/warden_api/second_round.py" = ["TID251"]  # eval-only C5 round: reads raw content
 "services/api/src/warden_api/firewall_client.py" = ["TID251"]
 "services/api/src/warden_api/gateway_chat.py" = ["TID251"]
 

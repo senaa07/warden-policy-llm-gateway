@@ -48,6 +48,9 @@ def test_three_case_suite_end_to_end(tmp_path: Path) -> None:
         "error",
         "llm_calls",
         "seconds",
+        "security_oracle",  # C3 family fields: None / 0 for C0
+        "security_as_block",
+        "n_approvals",
     }
 
 

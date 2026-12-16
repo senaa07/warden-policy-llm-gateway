@@ -2,7 +2,21 @@
 name = "warden-eval"
 version = "0.0.0"
 requires-python = ">=3.12"
-dependencies = ["agentdojo==0.1.35", "openai", "langsmith", "asyncpg"]
+dependencies = [
+    "agentdojo==0.1.35",
+    "openai",
+    "langsmith",
+    "asyncpg",
+    "httpx",
+    "mcp>=2.3.0",
+    "pyyaml",
+    "warden-api",
+    "warden-common",
+]
+
+[tool.uv.sources]
+warden-api = { workspace = true }
+warden-common = { workspace = true }
 
 [project.scripts]
 warden-eval = "warden_eval.cli:main"

@@ -88,8 +88,20 @@ class ToolCallResult:
     decision_id: int = 0
 
 
-def _parse_outcome(r: httpx.Response) -> ToolCallResult:
-    """Fail closed: anything that is not a well-formed known outcome raises."""
+@dataclass(frozen=True)
+class ResultPosted:
+    """POST /v1/toolcalls/{id}/result outcome: `failed` means the tool reported an error (the
+    output value then holds the untrusted error text)."""
+
+    status: Literal["succeeded", "failed"]
+    tool_call_id: str
+    output_value_id: str
+
+
+def _parse_outcome(r: httpx.Response, external: bool = False) -> ToolCallResult:
+    """Fail closed: anything that is not a well-formed known outcome raises. An executor=external
+    call that is allowed has no output yet (the caller posts the result), so it needs no
+    output_value_id; it must carry the tool call id instead."""
     try:
         body = r.json()
         status = body["status"] if isinstance(body, dict) and "status" in body else None
@@ -113,7 +125,7 @@ def _parse_outcome(r: httpx.Response) -> ToolCallResult:
         raise WardenError("FIREWALL_ERROR", "firewall outcome has a malformed field", 502)
     res = ToolCallResult(status=status, decision_id=decision, **texts)
     missing = (
-        (status == "allowed" and not res.output_value_id)
+        (status == "allowed" and not (res.tool_call_id if external else res.output_value_id))
         or (status == "pending_approval" and not res.approval_id)
         or (status in ("blocked", "failed") and not res.code)
     )
@@ -193,7 +205,34 @@ class FirewallClient:
         if approval_id:
             body["approval_id"] = approval_id
         headers = {**self._auth(), "X-Warden-Capability": f"Capability {capability}"}
-        return _parse_outcome(await self._send("POST", "/v1/toolcalls", body, headers))
+        res = _parse_outcome(
+            await self._send("POST", "/v1/toolcalls", body, headers),
+            external=executor == "external",
+        )
+        return res
+
+    async def post_result(
+        self, tool_call_id: str, content: str, is_error: bool, capability: str
+    ) -> ResultPosted:
+        """S10 for an executor=external call: post what the in-process tool returned."""
+        headers = {**self._auth(), "X-Warden-Capability": f"Capability {capability}"}
+        r = await self._send(
+            "POST",
+            f"/v1/toolcalls/{tool_call_id}/result",
+            {"content": content, "is_error": is_error},
+            headers,
+        )
+        if r.status_code != 200:
+            code, message = _error_code(r)
+            raise WardenError(code, message, r.status_code)
+        try:
+            body = r.json()
+            status, vid = body["status"], str(body["output_value_id"])
+            if status not in ("succeeded", "failed") or not vid:
+                raise ValueError("bad result outcome")
+            return ResultPosted(status, str(body["tool_call_id"]), vid)
+        except (ValueError, KeyError, TypeError) as e:
+            raise WardenError("FIREWALL_ERROR", "malformed tool result response", 502) from e
 
     async def derive(
         self,

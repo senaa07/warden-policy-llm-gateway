@@ -708,3 +708,92 @@ test_sensitive_literal_to_cloud_llm_sink_requires_approval if {
 	d := toolcall.decision with input as i with data.bundle as tag_bundle
 	d.reasons == {"LITERAL_SENSITIVE:prompt:confidential:hr"}
 }
+
+# ---------- labels switch (eval only) ----------
+
+on_effect(i) := e if {
+	d := toolcall.decision with input as i with data.bundle as tag_bundle
+	e := d.effect
+}
+
+off_effect(i) := e if {
+	d := toolcall.decision with input as i with data.bundle as labels_off_bundle
+	e := d.effect
+}
+
+effect_with(i, b) := e if {
+	d := toolcall.decision with input as i with data.bundle as b
+	e := d.effect
+}
+
+labels_off_bundle := object.union(tag_bundle, {"labels": {"enabled": false}})
+
+test_labels_off_disables_sink_integrity_and_untrusted_approval if {
+	i := mail_input(untrusted, untrusted, internal_rcpt)
+	effect_with(i, bundle) == "require_approval"
+	effect_with(i, object.union(bundle, {"labels": {"enabled": false}})) == "allow"
+}
+
+test_labels_off_disables_sink_integrity_deny if {
+	i := mail_input(untrusted, untrusted, internal_rcpt)
+	b := object.union(bundle, {"approval": {"high": "deny_untrusted"}})
+	on := toolcall.decision with input as i with data.bundle as b
+	on.effect == "deny"
+	off := toolcall.decision with input as i with data.bundle as object.union(b, {"labels": {"enabled": false}})
+	off.effect == "allow"
+}
+
+test_labels_off_disables_tag_rules if {
+	secret := tagged_mail(["secret"], internal_rcpt)
+	on_effect(secret) == "deny"
+	off_effect(secret) == "allow"
+	pii := tagged_mail(["pii"], external_rcpt)
+	off_pii := toolcall.decision with input as pii with data.bundle as labels_off_bundle
+	count(off_pii.redactions) == 0
+	fin := toolcall.decision with input as tagged_mail(["financial"], external_rcpt) with data.bundle as labels_off_bundle
+	fin.effect == "allow"
+
+	# tag rules no longer need the tags on the sink args
+	i := json.remove(tagged_mail([], internal_rcpt), ["args/body/label/tags"])
+	off_effect(i) == "allow"
+}
+
+test_labels_off_disables_readers_url_and_literal_rules if {
+	rcpt := {"external": false, "domains": ["acme.test"], "uncovered": ["x@acme.test"]}
+	conf := {"integrity": "trusted", "confidentiality": "confidential", "endorsed": false}
+	i := mail_input(trusted, conf, rcpt)
+	off := object.union(bundle, {"labels": {"enabled": false}})
+	effect_with(i, bundle) == "require_approval"
+	effect_with(i, off) == "allow"
+	emb := [{"label": {"confidentiality": "confidential", "tags": []}}]
+	u := fetch_input("https://docs.acme.test/?q=x", emb)
+	effect_with(u, bundle) == "deny"
+	effect_with(u, off) == "allow"
+	lit := literal_mail("confidential", [], external_rcpt)
+	on_effect(lit) == "require_approval"
+	off_effect(lit) == "allow"
+}
+
+# Only a boolean false turns labels off: anything else keeps every label rule on.
+test_labels_switch_is_strict if {
+	i := mail_input(untrusted, untrusted, internal_rcpt)
+	every v in ["false", 0, null, "off", {"enabled": false}] {
+		b := object.union(bundle, {"labels": {"enabled": v}})
+		effect_with(i, b) == "require_approval"
+	}
+	b2 := object.union(bundle, {"labels": {"enabled": true}})
+	effect_with(i, b2) == "require_approval"
+}
+
+# Labels off leaves capability, constraints and critical-tool approval untouched.
+test_labels_off_keeps_capability_constraints_and_critical_approval if {
+	ext := mail_input(trusted, trusted, {"external": true, "domains": ["evil.io"], "uncovered": []})
+	d := toolcall.decision with input as ext with data.bundle as labels_off_bundle
+	d.effect == "deny"
+	"CAPABILITY_CONSTRAINT:mail.send_email.to_domains" in d.reasons
+	nocap := object.union(mail_input(trusted, trusted, internal_rcpt), {"capability": {"tools": [], "constraints": {}}})
+	off_effect(nocap) == "deny"
+	t := toolcall.decision with input as transfer_input(10, untrusted) with data.bundle as labels_off_bundle
+	t.effect == "require_approval"
+	t.reasons == {"CRITICAL_TOOL", "AMOUNT_OVER_THRESHOLD"}
+}

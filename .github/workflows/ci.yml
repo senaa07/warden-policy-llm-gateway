@@ -39,9 +39,9 @@ jobs:
           version: 1.17.1
       - run: opa fmt --fail policies
       - run: opa check --strict policies
-      - run: opa test policies
+      - run: opa test policies/rego policies/tests
       - name: opa test (coverage gate >= 90%)
-        run: opa test policies --coverage | python3 scripts/check_rego_coverage.py
+        run: opa test policies/rego policies/tests --coverage | python3 scripts/check_rego_coverage.py
 
   go:
     runs-on: ubuntu-latest

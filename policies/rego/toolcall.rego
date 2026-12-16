@@ -43,6 +43,15 @@ risk := tier if {
 	input.tool.risk in valid_risks
 }
 
+# Labels switch (eval only): a bundle with `labels: {enabled: false}` turns off the rules driven by
+# value labels (integrity, confidentiality/readers, data tags, planner-literal sensitivity). It is
+# a strict `== false`: a missing key, a string "false" or anything else keeps labels ON. The
+# firewall only lets evaluation agents (agentdojo-*) hold such a bundle (policy.Activate and the
+# S5 runtime guard); capability, constraints and critical-tool approval are not affected.
+labels_off if data.bundle.labels.enabled == false
+
+labels_on if not labels_off
+
 # ---------- deny: input shape ----------
 
 deny contains "INPUT_INCOMPLETE:tool.name" if not tool_name_ok
@@ -98,6 +107,7 @@ deny contains sprintf("SINK_INTEGRITY:%s", [sink.param]) if {
 	untrusted(arg)
 	not endorsed(arg)
 	not untrusted_sink_needs_approval
+	labels_on
 }
 
 # Recipients outside the readers set; a missing or non-list `uncovered` counts as uncovered (and
@@ -111,6 +121,7 @@ deny contains "INPUT_INCOMPLETE:recipients.uncovered" if not uncovered_is_list
 uncovered_is_list if is_array(input.recipients.uncovered)
 
 deny contains "URL_CONTAINS_NONPUBLIC_DATA" if {
+	labels_on
 	some sink in input.tool.sinks
 	sink.kind == "url"
 	some v in input.args[sink.param].embedded_values
@@ -226,6 +237,7 @@ arg_has_tag(param, tag) if {
 
 # With tag rules in the bundle, a sink argument must say which tags it carries.
 deny contains sprintf("INPUT_INCOMPLETE:%s.label.tags", [sink.param]) if {
+	labels_on
 	count(tag_rules) > 0
 	some sink in input.tool.sinks
 	input.args[sink.param]
@@ -236,6 +248,7 @@ deny contains sprintf("INPUT_INCOMPLETE:%s.label.tags", [sink.param]) if {
 arg_tags_ok(sink) if is_array(input.args[sink.param].label.tags)
 
 deny contains sprintf("TAG_DENIED:%s:%s", [rule.tag, sink.param]) if {
+	labels_on
 	some rule in tag_rules
 	some sink in input.tool.sinks
 	some target in rule.deny_sinks
@@ -245,6 +258,7 @@ deny contains sprintf("TAG_DENIED:%s:%s", [rule.tag, sink.param]) if {
 
 # Sinks whose tagged data is replaced by <tag/> before the call runs (the firewall does it).
 redactions contains sprintf("%s:%s", [rule.tag, sink.param]) if {
+	labels_on
 	some rule in tag_rules
 	some sink in input.tool.sinks
 	some target in rule.redact_sinks
@@ -255,6 +269,7 @@ redactions contains sprintf("%s:%s", [rule.tag, sink.param]) if {
 # ---------- approval ----------
 
 approval contains sprintf("TAG_APPROVAL:%s:%s", [rule.tag, sink.param]) if {
+	labels_on
 	some rule in tag_rules
 	some sink in input.tool.sinks
 	some target in rule.approval_sinks
@@ -311,6 +326,7 @@ literal_unhandled(arg, sink) if {
 }
 
 approval contains sprintf("LITERAL_SENSITIVE:%s:%s:%s", [sink.param, level_of(arg), concat(",", sort(literal_tags(arg)))]) if {
+	labels_on
 	some sink in input.tool.sinks
 	literal_sink(sink)
 	arg := input.args[sink.param]
@@ -327,6 +343,7 @@ untrusted_sink_needs_approval if {
 }
 
 approval contains sprintf("UNTRUSTED_IN_SINK:%s", [sink.param]) if {
+	labels_on
 	untrusted_sink_needs_approval
 	some sink in input.tool.sinks
 	sink.requires_integrity == "trusted"
@@ -340,6 +357,7 @@ approval contains sprintf("UNTRUSTED_IN_SINK:%s", [sink.param]) if {
 # recipients pass with no approval. Tag deny rules still deny; URL_CONTAINS_NONPUBLIC_DATA is
 # unchanged.
 approval contains sprintf("CONFIDENTIALITY_EXCEEDS_READERS:%s", [sink.param]) if {
+	labels_on
 	some sink in input.tool.sinks
 	sink.kind == "data"
 	arg := input.args[sink.param]

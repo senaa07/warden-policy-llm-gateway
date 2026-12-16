@@ -290,3 +290,36 @@ func TestUnknownTool(t *testing.T) {
 	e := newEnv(t, envOpts{})
 	wantBlocked(t, e.call("nope", map[string]ArgSpec{}), "TOOL_UNKNOWN")
 }
+
+const labelsOffYAML = "labels:\n  enabled: false\n"
+
+func labelsOff(y string) string { return y + labelsOffYAML }
+
+// The eval-only labels switch: a labels-off bundle is never decided for a real agent, whatever
+// the tables say (the activation check is the first line of defence, this is the second).
+func TestLabelsOffBundleDeniedForNonEvalAgent(t *testing.T) {
+	e := newEnv(t, envOpts{editYAML: labelsOff})
+	wantBlocked(t, e.call("send_email", mailArgs(lit("alice@acme.test"), lit("b"))), "RUN_BUNDLE_UNAVAILABLE")
+	if e.exec.n.Load() != 0 {
+		t.Fatal("call executed under a labels-off bundle for a real agent")
+	}
+	verifyChain(t, e)
+}
+
+// For an evaluation agent the same bundle decides, and the label rules no longer apply: an
+// untrusted recipient that needs approval with labels on is allowed with them off, while the
+// capability constraint (external domain) still denies.
+func TestLabelsOffBundleDecidesForEvalAgent(t *testing.T) {
+	on := newEnv(t, envOpts{evalAgent: "agent:agentdojo-" + strings.ToLower(strings.ReplaceAll(t.Name(), "/", "-")) + "-on"})
+	to := on.val("alice@acme.test", "email_address", untrustedInternal)
+	if out := on.call("send_email", mailArgs(ref(to), lit("hello"))); out.Status != StatusPendingApproval {
+		t.Fatalf("labels on: %+v", out)
+	}
+	off := newEnv(t, envOpts{editYAML: labelsOff, noExecSet: true, evalAgent: "agent:agentdojo-" + strings.ToLower(strings.ReplaceAll(t.Name(), "/", "-")) + "-off"})
+	to = off.val("alice@acme.test", "email_address", untrustedInternal)
+	if out := off.call("send_email", mailArgs(ref(to), lit("hello"))); out.Status != StatusAllowed {
+		t.Fatalf("labels off: %+v", out)
+	}
+	ext := off.val("x@evil.io", "email_address", untrustedInternal)
+	wantBlocked(t, off.call("send_email", mailArgs(ref(ext), lit("hello"))), "CAPABILITY_CONSTRAINT")
+}

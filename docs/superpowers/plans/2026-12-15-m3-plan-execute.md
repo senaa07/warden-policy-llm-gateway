@@ -109,6 +109,27 @@
 - [ ] **Steps 2–4:** run (FAIL), implement, `uv run pytest services/api -q`, `make lint` (PASS).
 - [ ] **Step 5: Commit** `feat(api): plan executor and LangGraph orchestration`
 
+**Amendment (user decisions, Task 4 review):** no replanning at all (supersedes proposal 1): one plan per run; an invalid plan, a blocked step, a failed step or a local error ends the run with its code. Executor structural reads (for_each length, if_enum value, field projection, call-time arg validation) use a new firewall content purpose `control` (same access rules as `answer`, own audit label). The firewall checks readers on `answer` and `control` reads: the run's principal must be in the value's readers (or `public`), else 403 `READER_DENIED`; a denied answer part is withheld with a marker. Resume after an api restart fails closed `RUN_NOT_RESUMABLE` (single api worker, documented).
+
+### Task 4b: Planner skills (user decision)
+
+Purpose: plans right the first time without replanning; the planner sees only the tools it needs and cannot misspell a tool name.
+
+**Files:**
+- Create: `services/api/src/warden_api/skills/{mail,calendar,docs,banking,github,slack,weather,web,hr}.md`, `services/api/src/warden_api/skills.py`, tests; migration adding `plans.skills text[]`.
+- Modify: `planner.py` (context + response schema), `graph.py` (select skills before planning), `main.py` (startup check).
+
+**Interfaces:**
+- Skill file = front matter (`name`, `description` (one line, used for embedding fallback), `tools: [server.tool, …]`, `triggers: [word or phrase, …]`) + body: when to use each tool, argument conventions, safe patterns (extract before using untrusted data as an argument; never put retrieved text into a sink argument), and 2–3 example plans in the plan DSL that pass the validator.
+- `load_skills(dir) -> list[Skill]`: parse + validate front matter; duplicate names/tools across skills rejected.
+- `check_skills(skills, catalog) -> None`: at api startup every skill tool must exist in `tool_definitions` and be `approved`; failure → api not ready (`/readyz` 503 `SKILLS_INVALID` naming the skill, never starts serving warden runs). A tool that later becomes quarantined is dropped at selection time (catalog is the source of truth).
+- `select_skills(query, skills, capability_tools, embed) -> Selection(skills, tools, method)`: deterministic first: case-insensitive whole-word/phrase trigger match on the trusted user query → all matched skills. No match → embedding fallback through the gateway `embedder` key: cosine similarity of the query against each skill `description` (descriptions embedded once at startup), top 2 at or above `WARDEN_SKILL_MIN_SIMILARITY` (env, default 0.55, documented as a calibration knob). Still none → run ends `NO_SKILL_MATCH`. Tools = selected skills' tools ∩ agent capability ∩ approved catalog; empty → `NO_SKILL_MATCH`.
+- Planner context = system prompt + selected skill bodies + catalog lines for selected tools only + value table + query. The planner response uses `response_format` json_schema = the plan schema with every `call.tool` constrained to `enum` of the selected tool names (typos impossible at decode time); the validator still re-checks. Selected skill names + method (`trigger|embedding`) saved in `plans.skills` and the plan row.
+- CI: scripted embedder and planner; a test per skill that its example plans validate against a catalog built from its tools.
+- [ ] **Step 1: Failing tests:** trigger match picks mail for "summarize my unread email"; no-trigger query uses embedding fallback (scripted vectors) and below-threshold → `NO_SKILL_MATCH`; capability narrowing drops tools the agent lacks; planner request contains only selected tools and the enum schema; a skill naming an unknown/unapproved tool fails `check_skills`; every skill's example plans validate; `plans.skills` recorded.
+- [ ] **Steps 2–4:** run (FAIL), implement, `uv run pytest services/api -q`, `make lint` (PASS).
+- [ ] **Step 5: Commit** `feat(api): planner skills with deterministic selection and constrained tool names`
+
 ### Task 5: Runs API in warden mode and the A1 demo through the firewall
 
 **Files:**

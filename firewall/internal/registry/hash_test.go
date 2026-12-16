@@ -114,3 +114,17 @@ func TestOutputFieldValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The AgentDojo annotations parse, are external, and cover every tool the eval bundles name.
+func TestEvalAnnotationsLoad(t *testing.T) {
+	anns, err := LoadAnnotations("../../../eval/agentdojo/annotations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, suite := range []string{"banking", "slack"} {
+		a := anns["agentdojo-"+suite]
+		if a == nil || a.Executor != "external" || len(a.Tools) != 11 {
+			t.Fatalf("%s: %+v", suite, a)
+		}
+	}
+}

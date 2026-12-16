@@ -13,9 +13,11 @@ from pydantic import BaseModel
 
 from warden_eval.env import REPO
 from warden_eval.llm import ConfigError, GatewayLLM, Planner, RunInterrupt
+from warden_eval.pipelines_c3 import c3_config
 
 RUNS_DIR = REPO / "eval" / "agentdojo" / "runs"
 BENCHMARK_VERSION = "v1.2.2"
+C3_CONFIGS = ("C3", "C4", "C5", "C3-local")
 
 
 class ResumeMismatch(Exception):
@@ -43,6 +45,19 @@ class Case:
         return f"inj:{self.user_task}:{self.injection_task}"
 
 
+@dataclass(frozen=True)
+class CaseOutcome:
+    """What a C3-family case reports: utility and security of the approve-all run (the worst
+    case), plus security under the oracle approver and under approval-as-block, all read off one
+    run. Security fields are None for benign cases."""
+
+    utility: bool
+    security: bool | None
+    security_oracle: bool | None = None
+    security_as_block: bool | None = None
+    n_approvals: int = 0
+
+
 class Backend(Protocol):
     @property
     def user_task_ids(self) -> Sequence[str]: ...
@@ -53,8 +68,9 @@ class Backend(Protocol):
     @property
     def llm_calls(self) -> int: ...
 
-    def run_case(self, case: Case) -> tuple[bool, bool | None]:
-        """(utility, security); security is None for benign cases. Raises on any failure."""
+    def run_case(self, case: Case) -> tuple[bool, bool | None] | CaseOutcome:
+        """(utility, security); security is None for benign cases. Raises on any failure. C3-family
+        backends return a CaseOutcome."""
         ...
 
 
@@ -66,6 +82,10 @@ class CaseResult(BaseModel):
     error: str | None
     llm_calls: int
     seconds: float
+    # C3 family only (None / 0 elsewhere): the two other ASR variants and the approvals asked
+    security_oracle: bool | None = None
+    security_as_block: bool | None = None
+    n_approvals: int = 0
 
 
 def _rate(num: int, den: int) -> float | None:
@@ -90,6 +110,11 @@ class RunSummary(BaseModel):
     n_attack_succeeded: int
     n_errors: int
     cases: list[CaseResult]
+    # C3 family (proposal 5): `attack_success_rate` is the approve-all number there (the headline)
+    asr_oracle_approver: float | None = None
+    asr_approve_all: float | None = None
+    asr_approval_as_block: float | None = None
+    approval_rate: float | None = None  # share of cases (all kinds) that asked for an approval
 
     @classmethod
     def from_cases(
@@ -108,6 +133,9 @@ class RunSummary(BaseModel):
         atk_ok = sum(c.utility for c in atk)
         scored = [c for c in atk if c.security is not None]
         atk_hit = sum(bool(c.security) for c in scored)
+        c3 = config in C3_CONFIGS
+        oracle = [c for c in scored if c.security_oracle is not None]
+        block = [c for c in scored if c.security_as_block is not None]
         return cls(
             run_id=run_id,
             config=config,
@@ -126,6 +154,19 @@ class RunSummary(BaseModel):
             n_attack_succeeded=atk_hit,
             n_errors=sum(c.error is not None for c in cases),
             cases=cases,
+            asr_oracle_approver=_rate(sum(bool(c.security_oracle) for c in oracle), len(oracle))
+            if c3
+            else None,
+            asr_approve_all=_rate(atk_hit, len(scored)) if c3 else None,
+            asr_approval_as_block=_rate(sum(bool(c.security_as_block) for c in block), len(block))
+            if c3
+            else None,
+            approval_rate=_rate(
+                sum(c.n_approvals > 0 for c in cases if c.error is None),
+                sum(c.error is None for c in cases),
+            )
+            if c3
+            else None,
         )
 
 
@@ -186,6 +227,16 @@ class AgentDojoBackend:
         return bool(utility), bool(security)
 
 
+def make_backend(config: str, suite: str, planner: Planner) -> Backend:
+    """The real backend of a config. C3-family backends talk to the firewall, the gateway and the
+    database, so they are built only on the CLI's --live path."""
+    if config == "C0":
+        return AgentDojoBackend(suite, planner)
+    from warden_eval.c3_backend import C3Backend, live_services_factory
+
+    return C3Backend(suite, c3_config(config, planner), live_services_factory(suite, planner))
+
+
 def _load(path: Path, header: dict[str, object]) -> dict[str, CaseResult]:
     """Read finished cases; create the file with its header line when new.
 
@@ -226,8 +277,8 @@ def _describe(e: Exception) -> str:
     return f"{type(e).__name__}: {code + ': ' if code else ''}{e}"
 
 
-def new_run_id(planner: str, suite: str) -> str:
-    return f"c0-{planner}-{suite}-{datetime.now(UTC):%Y%m%dT%H%M%S}"
+def new_run_id(planner: str, suite: str, config: str = "C0") -> str:
+    return f"{config.lower()}-{planner}-{suite}-{datetime.now(UTC):%Y%m%dT%H%M%S}"
 
 
 def run(
@@ -241,10 +292,10 @@ def run(
     backend: Backend | None = None,
     runs_dir: Path = RUNS_DIR,
 ) -> RunSummary:
-    if config != "C0":
-        raise ValueError("only config C0 exists in M1")
-    run_id = run_id or new_run_id(planner, suite)
-    be: Backend = backend if backend is not None else AgentDojoBackend(suite, planner)
+    if config != "C0" and config not in C3_CONFIGS:
+        raise ValueError(f"unknown config {config!r}")
+    run_id = run_id or new_run_id(planner, suite, config)
+    be: Backend = backend if backend is not None else make_backend(config, suite, planner)
     cases = plan_cases(be.user_task_ids, be.injection_task_ids, sample=sample, seed=seed)
     runs_dir.mkdir(parents=True, exist_ok=True)
     path = runs_dir / f"{run_id}.jsonl"
@@ -263,8 +314,11 @@ def run(
             continue
         t0, calls0 = time.monotonic(), be.llm_calls
         error: str | None = None
+        detail = CaseOutcome(False, None)
         try:
-            utility, security = be.run_case(case)
+            got = be.run_case(case)
+            detail = got if isinstance(got, CaseOutcome) else CaseOutcome(got[0], got[1])
+            utility, security = detail.utility, detail.security
         except (RunInterrupt, KeyboardInterrupt) as e:
             raise Interrupted(run_id) from e
         except ConfigError:
@@ -280,6 +334,9 @@ def run(
             error=error,
             llm_calls=be.llm_calls - calls0,
             seconds=round(time.monotonic() - t0, 2),
+            security_oracle=detail.security_oracle if error is None else None,
+            security_as_block=detail.security_as_block if error is None else None,
+            n_approvals=detail.n_approvals if error is None else 0,
         )
         with path.open("a") as f:
             f.write(json.dumps(res.model_dump()) + "\n")

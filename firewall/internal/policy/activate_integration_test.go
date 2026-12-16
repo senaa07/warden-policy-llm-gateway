@@ -26,9 +26,13 @@ type fixture struct {
 // newFixture creates a throwaway agent and bundle name so the seeded ops-assistant is untouched.
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
+	return newFixtureNamed(t, fmt.Sprintf("t2test-%d", time.Now().UnixNano()))
+}
+
+func newFixtureNamed(t *testing.T, name string) *fixture {
+	t.Helper()
 	db := testenv.DB(t)
 	ctx := context.Background()
-	name := fmt.Sprintf("t2test-%d", time.Now().UnixNano())
 	agentID := "agent:" + name
 	if _, err := db.Pool.Exec(ctx, `INSERT INTO principals (id, kind, name) VALUES ($1,'agent',$2)`, agentID, name); err != nil {
 		t.Fatal(err)
@@ -255,5 +259,81 @@ func TestActivateObjectStoreErrorIsTyped(t *testing.T) {
 	defer cancel()
 	if _, err := f.act.Activate(ctx, f.compile(t, "1.0.0", f.rego), f.agentID, "sec"); !errors.Is(err, ErrObjectStore) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// labelsOff compiles the repo bundle for the fixture with the eval-only labels switch off.
+func (f *fixture) labelsOff(t *testing.T, version string) *Bundle {
+	t.Helper()
+	y, _ := loadRepoBundle(t)
+	s := strings.Replace(string(y), "agent: ops-assistant", "agent: "+f.name, 1)
+	s = strings.Replace(s, "version: "+repoVersion(y), "version: "+version, 1)
+	s += "labels:\n  enabled: false\n"
+	b, err := Compile([]byte(s), f.rego)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func (f *fixture) labelsOffEvents(t *testing.T) int {
+	t.Helper()
+	var n int
+	err := f.db.Pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM security_events WHERE kind='labels_off_activation' AND details->>'agent'=$1`, f.agentID).Scan(&n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestLabelsOffRefusedForNonEvalAgent(t *testing.T) {
+	f := newFixture(t) // agent:t2test-N is not an evaluation agent
+	b := f.labelsOff(t, "1.0.0")
+	if _, err := f.act.Activate(context.Background(), b, f.agentID, "sec"); !errors.Is(err, ErrLabelsOffForbidden) {
+		t.Fatalf("want ErrLabelsOffForbidden, got %v", err)
+	}
+	if len(f.statuses(t)) != 0 || f.pointer(t) != "bundle:none" || f.labelsOffEvents(t) != 0 {
+		t.Fatalf("a refused activation changed state: %v %s", f.statuses(t), f.pointer(t))
+	}
+	// The same bundle with labels on activates fine.
+	if _, err := f.act.Activate(context.Background(), f.compile(t, "1.0.1", f.rego), f.agentID, "sec"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLabelsOffAllowedForEvalAgentAndAudited(t *testing.T) {
+	f := newFixtureNamed(t, fmt.Sprintf("agentdojo-t2test-%d", time.Now().UnixNano()))
+	t.Cleanup(func() {
+		if _, err := f.db.Pool.Exec(context.Background(), `DELETE FROM security_events WHERE kind='labels_off_activation' AND details->>'agent'=$1`, f.agentID); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
+	ctx := context.Background()
+	b := f.labelsOff(t, "1.0.0")
+	id, err := f.act.Activate(ctx, b, f.agentID, "sec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.pointer(t) != id || f.labelsOffEvents(t) != 1 {
+		t.Fatalf("pointer %s events %d", f.pointer(t), f.labelsOffEvents(t))
+	}
+	loaded, err := f.act.LoadActive(ctx, f.name)
+	if err != nil || loaded.LabelsEnabled() {
+		t.Fatalf("labels must load back off: %v", err)
+	}
+	// Every activation with labels off writes an event, a re-activation included.
+	if _, err := f.act.Activate(ctx, b, f.agentID, "sec"); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.labelsOffEvents(t); n != 2 {
+		t.Fatalf("events after re-activation: %d", n)
+	}
+	// A labels-on activation writes none.
+	if _, err := f.act.Activate(ctx, f.compile(t, "2.0.0", f.rego), f.agentID, "sec"); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.labelsOffEvents(t); n != 2 {
+		t.Fatalf("events after labels-on activation: %d", n)
 	}
 }

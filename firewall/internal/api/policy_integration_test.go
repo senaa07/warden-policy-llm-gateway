@@ -127,3 +127,31 @@ func TestPolicyActivateErrorCodes(t *testing.T) {
 		t.Fatalf("too large: %d", rec.Code)
 	}
 }
+
+func TestPolicyActivateLabelsOffOnlyForEvalAgents(t *testing.T) {
+	db := testenv.DB(t)
+	yamlB, _ := os.ReadFile("../../../policies/bundles/ops-assistant.yaml")
+	rego, _ := os.ReadFile("../../../policies/rego/toolcall.rego")
+	pa := &PolicyAdmin{Admin: &ToolsAdmin{Reg: registry.New(db, testenv.Redis(t), nil, nil, nil), DB: db},
+		Act: &policy.Activator{DB: db, Objects: testenv.S3(t)}, Live: &policy.Holder{}, LiveName: "x"}
+	mux := http.NewServeMux()
+	pa.Register(mux, func(h http.Handler) http.Handler { return h })
+	post := func(name string) *httptest.ResponseRecorder {
+		y := strings.Replace(string(yamlB), "agent: ops-assistant", "agent: "+name, 1) + "labels:\n  enabled: false\n"
+		body, _ := json.Marshal(map[string]any{"yaml": y, "rego": map[string]string{"toolcall.rego": string(rego)}})
+		req := httptest.NewRequest(http.MethodPost, "/admin/policy/"+name+"/activate", strings.NewReader(string(body)))
+		req.Header.Set(PrincipalHeader, "sec")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+	// ops-assistant is a real agent: refused before anything is stored.
+	rec := post("ops-assistant")
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "LABELS_OFF_FORBIDDEN") {
+		t.Fatalf("real agent: %d %s", rec.Code, rec.Body)
+	}
+	var n int
+	if err := db.Pool.QueryRow(t.Context(), `SELECT count(*) FROM policy_bundles WHERE name='ops-assistant' AND data_json ? 'labels'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("a refused bundle was stored: %d %v", n, err)
+	}
+}
