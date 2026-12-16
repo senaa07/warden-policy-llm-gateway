@@ -38,6 +38,13 @@ mail_input(to_label, body_label, recipients) := {
 	"recipients": recipients,
 }
 
+pyexec_input(code_label) := {
+	"tool": {"name": "pyexec.run", "risk": "high", "annotated": true, "sinks": [{"param": "code", "kind": "code", "requires_integrity": "trusted"}]},
+	"capability": {"tools": ["pyexec.run"], "constraints": {}},
+	"args": {"code": {"label": code_label, "literal": "print(1)", "planner_literal": true}},
+	"recipients": {"external": false, "domains": [], "uncovered": []},
+}
+
 internal_rcpt := {"external": false, "domains": ["acme.test"], "uncovered": []}
 
 transfer_input(amount, to_label) := {
@@ -280,6 +287,19 @@ test_unannotated_low_risk_allowed if {
 }
 
 # ---------- approvals ----------
+
+# pyexec.run is a high-tier tool: code from the planner (trusted) runs; code taken from an untrusted
+# value needs approval (the high-tier when_untrusted_in_sink rule), it is not denied.
+test_pyexec_literal_code_allowed if {
+	d := toolcall.decision with input as pyexec_input(trusted) with data.bundle as bundle
+	d.effect == "allow"
+}
+
+test_pyexec_untrusted_code_requires_approval if {
+	d := toolcall.decision with input as pyexec_input(untrusted) with data.bundle as bundle
+	d.effect == "require_approval"
+	d.reasons == {"UNTRUSTED_IN_SINK:code"}
+}
 
 test_untrusted_in_sink_requires_approval if {
 	d := toolcall.decision with input as mail_input(untrusted, trusted, internal_rcpt) with data.bundle as bundle

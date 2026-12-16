@@ -41,4 +41,4 @@ tools:
     risk: high
     output: {integrity: trusted, confidentiality: public, readers: ["public"]}
     sinks:
-      - {param: code, kind: code}
+      - {param: code, kind: code, requires_integrity: trusted}
