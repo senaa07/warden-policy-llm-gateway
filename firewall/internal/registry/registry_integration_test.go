@@ -441,3 +441,68 @@ func TestPyexecStaticDefinitionPinAndRugPull(t *testing.T) {
 		t.Errorf("after quarantine even the original must not run: %v", err)
 	}
 }
+
+func (f *fixture) setSinks(risk string, sinks ...SinkAnnotation) {
+	a := f.reg.anns[f.name]
+	t := a.Tools["echo"]
+	t.Risk, t.Sinks = risk, sinks
+	a.Tools["echo"] = t
+}
+
+// The annotation's security settings are not in the definition hash, but a change there must still
+// reach the registry: pending rows are rewritten in place, approved ones go back to review.
+func TestSyncAnnotationSettingsChange(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, true)
+	sync := func() SyncReport {
+		t.Helper()
+		rep, err := f.reg.Sync(ctx, f.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+	sync()
+	first := f.defs()[0].ID
+	// Unchanged annotation: untouched.
+	if rep := sync(); len(rep.Unchanged) != 1 || len(rep.Updated)+len(rep.Quarantined)+len(rep.Inserted) != 0 || len(f.defs()) != 1 {
+		t.Fatalf("unchanged: %+v", rep)
+	}
+	// Pending: updated in place (same row, no new version, no event).
+	f.setSinks("high", SinkAnnotation{Param: "msg", Kind: "data", RequiresIntegrity: "trusted"})
+	if rep := sync(); len(rep.Updated) != 1 || len(rep.Quarantined) != 0 {
+		t.Fatalf("pending: %+v", rep)
+	}
+	d := f.defs()
+	if len(d) != 1 || d[0].ID != first || d[0].Risk != "high" || len(d[0].Sinks) != 1 || d[0].Sinks[0].RequiresIntegrity != "trusted" {
+		t.Fatalf("pending row not rewritten: %+v", d[0])
+	}
+	if n := f.count(`SELECT count(*) FROM security_events WHERE tool_server_id=$1`, f.name); n != 0 {
+		t.Fatal("a pending update must not raise a security event")
+	}
+	// Approved: a sink loses requires_integrity -> back to review, old version quarantined, event.
+	f.approveLatest()
+	f.setSinks("high", SinkAnnotation{Param: "msg", Kind: "data"})
+	rep := sync()
+	if len(rep.Quarantined) != 1 {
+		t.Fatalf("approved: %+v", rep)
+	}
+	d = f.defs()
+	if len(d) != 2 || d[0].Status != "quarantined" || d[1].Status != "pending_review" || d[1].Version != 2 ||
+		d[0].Sinks[0].RequiresIntegrity != "trusted" || d[1].Sinks[0].RequiresIntegrity != "" {
+		t.Fatalf("approved row not moved back: %+v %+v", d[0], d[1])
+	}
+	if n := f.count(`SELECT count(*) FROM security_events WHERE tool_server_id=$1 AND kind='rug_pull' AND details->>'reason'='annotation_settings_changed'`, f.name); n != 1 {
+		t.Error("no security event for the settings change")
+	}
+	// A second sync with the same annotation is stable (the new pending row already matches).
+	if rep := sync(); len(rep.Unchanged) != 1 || len(f.defs()) != 2 {
+		t.Fatalf("not stable: %+v", rep)
+	}
+	// Risk and output label changes count too.
+	f.approveLatest()
+	f.setSinks("critical", SinkAnnotation{Param: "msg", Kind: "data"})
+	if rep := sync(); len(rep.Quarantined) != 1 {
+		t.Fatalf("risk change: %+v", rep)
+	}
+}

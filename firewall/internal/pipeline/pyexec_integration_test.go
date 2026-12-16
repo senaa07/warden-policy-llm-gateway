@@ -82,13 +82,11 @@ func newPyEnv(t *testing.T) *pyEnv {
 		Definition: &registry.DefinitionAnnotation{Name: "run", Description: "runs code", InputSchema: map[string]any{
 			"type": "object", "additionalProperties": false, "required": []any{"code"},
 			"properties": map[string]any{
-				"code": map[string]any{"type": "string", "maxLength": 20000},
-				"inputs": map[string]any{"type": "array", "maxItems": 8, "items": map[string]any{
-					"type": "object", "required": []any{"ref"}, "additionalProperties": false,
-					"properties": map[string]any{"ref": map[string]any{"type": "string"}}}},
+				"code":   map[string]any{"type": "string", "maxLength": 20000},
+				"input1": map[string]any{}, "input2": map[string]any{}, "input3": map[string]any{},
 			}}},
 		Tools: map[string]registry.ToolAnnotation{"run": {Risk: "high", Output: registry.OutputLabel{Integrity: "trusted", Confidentiality: "public", Readers: []string{"public"}},
-			Sinks: []registry.SinkAnnotation{{Param: "code", Kind: "code"}}}}}
+			Sinks: []registry.SinkAnnotation{{Param: "code", Kind: "code", RequiresIntegrity: "trusted"}}}}}
 	x.anns[py] = ann
 	ctx := context.Background()
 	if _, err := x.env.reg.Sync(ctx, py); err != nil {
@@ -119,12 +117,11 @@ func newPyEnv(t *testing.T) *pyEnv {
 }
 
 func (p *pyEnv) call(step int, code string, ids ...string) Outcome {
-	refs := make([]map[string]string, 0, len(ids))
-	for _, id := range ids {
-		refs = append(refs, map[string]string{"ref": id})
+	args := map[string]ArgSpec{"code": lit(code)}
+	for i, id := range ids {
+		args[fmt.Sprintf("input%d", i+1)] = ref(id)
 	}
-	return p.pipe.Decide(context.Background(), Request{RunID: p.run, Step: step, Tool: p.py + ".run",
-		Args: map[string]ArgSpec{"code": lit(code), "inputs": lit(refs)}}, p.token)
+	return p.pipe.Decide(context.Background(), Request{RunID: p.run, Step: step, Tool: p.py + ".run", Args: args}, p.token)
 }
 
 func (p *pyEnv) meta(id string) values.Meta {
@@ -155,13 +152,13 @@ func TestPyexecOutputLabelsJoin(t *testing.T) {
 	if out.Status != StatusAllowed || out.OutputValueID == "" {
 		t.Fatalf("%+v", out)
 	}
-	// What the manager received: opaque names, plain bytes, the code.
+	// What the manager received: the argument names as file names, plain bytes, the code.
 	got := map[string]string{}
 	for _, in := range p.runner.inputs {
 		raw, _ := base64.StdEncoding.DecodeString(in.B64)
 		got[in.Name] = string(raw)
 	}
-	if p.runner.run != p.run || p.runner.code != sumCode || p.runner.call != out.ToolCallID || got[a] != "1" || got[b] != "2" || len(got) != 2 {
+	if p.runner.run != p.run || p.runner.code != sumCode || p.runner.call != out.ToolCallID || got["input1"] != "1" || got["input2"] != "2" || len(got) != 2 {
 		t.Fatalf("manager got run=%q call=%q code=%q inputs=%v", p.runner.run, p.runner.call, p.runner.code, got)
 	}
 	want := values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfConfidential, Readers: []string{p.user}}
@@ -225,14 +222,15 @@ func TestPyexecInputFromAnotherRunRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// S3 refuses it before the decision, like any tool's ref argument.
 	out := p.call(1, sumCode, id)
-	if out.Status != StatusFailed || out.Code != CodeValueNotFound {
+	if out.Status != StatusBlocked || out.Code != CodeValueNotFound {
 		t.Fatalf("%+v", out)
 	}
 	if p.runner.call != "" {
 		t.Fatal("sandbox was called")
 	}
-	if out := p.call(2, sumCode, "v_00000000000000000000000000"); out.Status != StatusFailed || out.Code != CodeValueNotFound {
+	if out := p.call(2, sumCode, "v_00000000000000000000000000"); out.Status != StatusBlocked || out.Code != CodeValueNotFound {
 		t.Fatalf("missing: %+v", out)
 	}
 }
@@ -274,5 +272,42 @@ func TestPyexecDefinitionChangeHalts(t *testing.T) {
 	out := p.call(2, sumCode)
 	if out.Status != StatusBlocked || out.Code != CodeToolChanged {
 		t.Fatalf("%+v", out)
+	}
+}
+
+// OPA sees each input's label (they are ordinary arguments), and a planner literal input is a file too.
+func TestPyexecInputLabelsReachPolicy(t *testing.T) {
+	p := newPyEnv(t)
+	a := p.val("secret numbers", "text", values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfConfidential, Readers: []string{p.user}})
+	args := map[string]ArgSpec{"code": lit(sumCode), "input1": ref(a), "input2": lit("literal data")}
+	out := p.pipe.Decide(context.Background(), Request{RunID: p.run, Step: 1, Tool: p.py + ".run", Args: args}, p.token)
+	if out.Status != StatusAllowed {
+		t.Fatalf("%+v", out)
+	}
+	var in string
+	if err := p.db.Pool.QueryRow(context.Background(), `SELECT input_redacted::text FROM policy_decisions WHERE run_id=$1 ORDER BY chain_seq DESC LIMIT 1`, p.run).Scan(&in); err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Args map[string]struct {
+			Label values.Label `json:"label"`
+		} `json:"args"`
+	}
+	if err := json.Unmarshal([]byte(in), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if l := doc.Args["input1"].Label; l.Integrity != values.Untrusted || l.Confidentiality != values.ConfConfidential {
+		t.Errorf("policy input of input1: %+v", doc.Args["input1"])
+	}
+	if _, ok := doc.Args["input2"]; !ok {
+		t.Error("policy input has no input2")
+	}
+	got := map[string]string{}
+	for _, in := range p.runner.inputs {
+		raw, _ := base64.StdEncoding.DecodeString(in.B64)
+		got[in.Name] = string(raw)
+	}
+	if got["input1"] != "secret numbers" || got["input2"] != "literal data" {
+		t.Errorf("manager got %v", got)
 	}
 }

@@ -54,7 +54,7 @@ type Docker interface {
 	// WaitExit blocks until the container exits or ctx ends.
 	WaitExit(ctx context.Context, id string) (ExitState, error)
 	// Logs returns at most limit bytes of each of the container's stdout and stderr.
-	Logs(ctx context.Context, id string, limit int64) (stdout, stderr []byte, err error)
+	Logs(ctx context.Context, id string, outLimit, errLimit int64) (stdout, stderr []byte, err error)
 }
 
 // ExitState is how a container ended.
@@ -349,15 +349,15 @@ func (s *SDK) WaitExit(ctx context.Context, id string) (ExitState, error) {
 	}
 }
 
-// Logs implements Docker: at most limit bytes of each stream.
-func (s *SDK) Logs(ctx context.Context, id string, limit int64) ([]byte, []byte, error) {
+// Logs implements Docker: at most outLimit bytes of stdout and errLimit of stderr.
+func (s *SDK) Logs(ctx context.Context, id string, outLimit, errLimit int64) ([]byte, []byte, error) {
 	rc, err := s.C.ContainerLogs(ctx, id, container.LogsOptions{ShowStdout: true, ShowStderr: true})
 	if err != nil {
 		return nil, nil, err
 	}
 	defer func() { _ = rc.Close() }()
 	var o, e bytes.Buffer
-	if _, err := stdcopy.StdCopy(&limitWriter{w: &o, n: limit}, &limitWriter{w: &e, n: limit}, rc); err != nil {
+	if _, err := stdcopy.StdCopy(&limitWriter{w: &o, n: outLimit}, &limitWriter{w: &e, n: errLimit}, rc); err != nil {
 		return nil, nil, err
 	}
 	return o.Bytes(), e.Bytes(), nil

@@ -62,6 +62,9 @@ func TestExecHostConfig(t *testing.T) {
 		!reflect.DeepEqual([]string(hc.CapDrop), []string{"ALL"}) || !reflect.DeepEqual(hc.SecurityOpt, []string{"no-new-privileges"}) {
 		t.Errorf("hardening lost: %+v", hc)
 	}
+	if hc.LogConfig.Type != "json-file" || hc.LogConfig.Config["max-size"] != "100m" || hc.LogConfig.Config["max-file"] != "1" {
+		t.Errorf("log config not pinned: %+v", hc.LogConfig)
+	}
 	if hc.NetworkMode != "none" || s.Network != "" || len(s.Aliases) != 0 || len(s.ExtraHosts) != 0 {
 		t.Errorf("code container must have no network: mode=%q net=%q", hc.NetworkMode, s.Network)
 	}

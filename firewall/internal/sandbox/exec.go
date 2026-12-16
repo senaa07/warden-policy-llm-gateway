@@ -30,7 +30,8 @@ const (
 	codeFile       = ".code.py"
 	pyexecUser     = "pyexec"
 	pidsMarker     = "WARDEN_PIDS_LIMIT"
-	logCap         = 96 << 20 // the largest honest result line is about 70 MiB
+	logCap         = 96 << 20      // stdout: the largest honest result line is about 70 MiB
+	errLogCap      = 2 * StreamCap // stderr carries no result; only the runner's own diagnostics
 	maxNameLen     = 128
 	cleanupTimeout = 30 * time.Second
 )
@@ -265,7 +266,7 @@ func (m *Manager) Exec(ctx context.Context, req ExecRequest) (*ExecResult, *Erro
 	}
 	lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer lcancel()
-	so, se, lerr := m.Docker.Logs(lctx, cid, logCap)
+	so, se, lerr := m.Docker.Logs(lctx, cid, logCap, errLogCap)
 	if lerr != nil {
 		return nil, dockerErr(lerr)
 	}

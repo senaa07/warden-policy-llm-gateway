@@ -42,9 +42,9 @@ type FieldLabel struct {
 
 // SinkAnnotation marks one tool parameter as a sink.
 type SinkAnnotation struct {
-	Param             string `yaml:"param"`
-	Kind              string `yaml:"kind"` // recipient | data | url | code | amount | path
-	RequiresIntegrity string `yaml:"requires_integrity"`
+	Param             string `yaml:"param" json:"param"`
+	Kind              string `yaml:"kind" json:"kind"` // recipient | data | url | code | amount | path
+	RequiresIntegrity string `yaml:"requires_integrity" json:"requires_integrity,omitempty"`
 }
 
 // ToolAnnotation is the per-tool annotation.

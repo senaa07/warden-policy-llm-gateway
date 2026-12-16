@@ -219,7 +219,7 @@ func (f *fakeDocker) WaitExit(ctx context.Context, _ string) (ExitState, error) 
 	return f.exit, nil
 }
 
-func (f *fakeDocker) Logs(context.Context, string, int64) ([]byte, []byte, error) {
+func (f *fakeDocker) Logs(context.Context, string, int64, int64) ([]byte, []byte, error) {
 	if f.logOut == nil && f.logErr == nil {
 		return nil, nil, errors.New("no logs scripted")
 	}

@@ -1,6 +1,8 @@
 import base64
 import importlib.util
 import json
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -73,13 +75,17 @@ def test_main_prints_one_result_line(
 ) -> None:
     limits = []
     monkeypatch.setattr(runner.resource, "setrlimit", lambda *a: limits.append(a))
+    monkeypatch.setattr(runner, "_forbid_proc_access", lambda: limits.append("dumpable"))
     work, in_dir = tmp_path / "w", tmp_path / "i"
     work.mkdir()
     in_dir.mkdir()
     (in_dir / ".code.py").write_text("print(1)\n")
     assert runner.main(["runner.py", str(in_dir / ".code.py"), str(work), str(in_dir)]) == 0
     line = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith(runner.MARKER)]
-    assert limits == [(runner.resource.RLIMIT_NPROC, (runner.NPROC_LIMIT, runner.NPROC_LIMIT))]
+    assert limits == [
+        (runner.resource.RLIMIT_NPROC, (runner.NPROC_LIMIT, runner.NPROC_LIMIT)),
+        "dumpable",
+    ]
     assert len(line) == 1 and json.loads(line[0][len(runner.MARKER) :])["exit_code"] == 0
 
 
@@ -89,3 +95,18 @@ def test_runner_ends_stragglers_that_hold_the_pipes(tmp_path: Path) -> None:
     res = _run(tmp_path, code)
     assert time.monotonic() - start < 20
     assert base64.b64decode(res["stdout_b64"]) == b"parent done\n"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="prctl is Linux only")
+def test_forbid_proc_access_clears_dumpable_flag() -> None:
+    """Run in a child so the test process stays dumpable."""
+    code = (
+        "import ctypes, importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('r', {str(Path(str(runner.__file__)))!r})\n"
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "libc = ctypes.CDLL(None)\n"
+        "assert libc.prctl(3, 0, 0, 0, 0) == 1  # PR_GET_DUMPABLE\n"
+        "m._forbid_proc_access()\n"
+        "assert libc.prctl(3, 0, 0, 0, 0) == 0\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)

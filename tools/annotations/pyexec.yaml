@@ -1,8 +1,9 @@
 # Registry annotation for pyexec, the per-call code sandbox (spec 16.1, profile code-exec). There is
 # no MCP server behind it: `definition` is the tool definition that sync pins and every call
 # re-checks, exactly like a tools/list result. Changing it quarantines the tool (rug-pull flow).
-# Output labels are not set here: the firewall labels every output with the join of the labels of
-# the input values and of the code (the floor below is the identity of that join).
+# Each input is an ordinary argument (a value reference like any tool's), so S3 resolves and checks it
+# and OPA sees its label. Output labels are not set here: the firewall labels every output with the
+# join of the labels of the inputs and of the code (the floor below is the identity of that join).
 server: pyexec
 executor: pyexec
 profile: code-exec
@@ -12,10 +13,11 @@ definition:
   name: run
   description: >-
     Run Python 3.12 code (pandas, numpy, matplotlib) in a throwaway sandbox with no network.
-    Each input value is a read-only file named after its value id under /in (also in the
-    WARDEN_IN environment variable). Files written to /work/out (WARDEN_OUT) come back as values,
-    with stdout and stderr. Limits: 60 s, 1 GB, 1 CPU, 64 processes; output is capped at 1 MiB per
-    stream and 10 files of 5 MiB.
+    Pass up to eight input values as input1 to input8 (value references or literals); each one is a
+    read-only file under /in named after its argument (also in the WARDEN_IN environment variable),
+    for example /in/input1. Files written to /work/out (WARDEN_OUT) come back as values, with stdout
+    and stderr. Limits: 60 s, 1 GB, 1 CPU, about 12 processes or threads; output is capped at 1 MiB
+    per stream and 10 files of 5 MiB.
   inputSchema:
     type: object
     properties:
@@ -23,17 +25,14 @@ definition:
         type: string
         minLength: 1
         maxLength: 20000
-      inputs:
-        type: array
-        maxItems: 8
-        items:
-          type: object
-          properties:
-            ref:
-              type: string
-              pattern: "^v_[0-9A-HJKMNP-TV-Z]{26}$"
-          required: [ref]
-          additionalProperties: false
+      input1: {}
+      input2: {}
+      input3: {}
+      input4: {}
+      input5: {}
+      input6: {}
+      input7: {}
+      input8: {}
     required: [code]
     additionalProperties: false
 tools:

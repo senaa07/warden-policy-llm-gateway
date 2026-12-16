@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import ctypes
 import json
 import os
 import resource
@@ -72,6 +73,15 @@ def collect_files(out_dir: Path) -> tuple[list[dict[str, str]], bool]:
     return files, truncated
 
 
+def _forbid_proc_access() -> None:
+    """PR_SET_DUMPABLE=0: the runner is PID 1 and shares the code's uid, so without this the code
+    could open /proc/1/fd/1 and write to the container's real stdout or stderr (the result channel
+    and the Docker log), past every cap. A non-dumpable process's /proc entries belong to root."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_DUMPABLE, 0) failed")
+
+
 def run(code: str, work: str = "/work", in_dir: str = "/in") -> dict[str, Any]:
     out_dir = Path(work) / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -84,19 +94,27 @@ def run(code: str, work: str = "/work", in_dir: str = "/in") -> dict[str, Any]:
         "WARDEN_IN": in_dir,
         "WARDEN_OUT": str(out_dir),
     }
+    # The readers start first, so a fork bomb that uses up RLIMIT_NPROC cannot stop the runner from
+    # reporting (a thread cannot be created once the limit is hit).
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    cap_out, cap_err = (
+        _Capture(os.fdopen(out_r, "rb", buffering=0)),
+        _Capture(os.fdopen(err_r, "rb", buffering=0)),
+    )
+    cap_out.start()
+    cap_err.start()
     child = subprocess.Popen(
         [sys.executable, code],
         cwd=work,
         env=env,
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=out_w,
+        stderr=err_w,
         start_new_session=True,  # its own process group: stragglers are killed with it
     )
-    assert child.stdout is not None and child.stderr is not None  # both are PIPEs
-    cap_out, cap_err = _Capture(child.stdout), _Capture(child.stderr)
-    cap_out.start()
-    cap_err.start()
+    os.close(out_w)
+    os.close(err_w)
     exit_code = child.wait()
     # Processes the code left behind (a fork bomb's children, a background job) would hold the
     # pipes open forever: end them, then the readers see EOF.
@@ -131,6 +149,7 @@ def main(argv: list[str]) -> int:
         print("usage: runner.py <code file> [work dir] [in dir]", file=sys.stderr)
         return 2
     resource.setrlimit(resource.RLIMIT_NPROC, (NPROC_LIMIT, NPROC_LIMIT))
+    _forbid_proc_access()
     result = run(argv[1], *argv[2:4])
     _write_all(1, ("\n" + MARKER + json.dumps(result) + "\n").encode())
     return 0

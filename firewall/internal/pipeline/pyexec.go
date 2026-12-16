@@ -26,58 +26,41 @@ type CodeRunner interface {
 // stuck manager from holding the call forever.
 const pyexecLimit = 90 * time.Second
 
-// maxPyexecInputs matches the tool's input schema (maxItems).
-const maxPyexecInputs = 8
+// pyexecInputs lists the input arguments of a call, in order: input1..input8. Each is a normal
+// argument, so S3 has already checked it (run binding, expiry, schema) and S4/OPA saw its label.
+var pyexecInputNames = []string{"input1", "input2", "input3", "input4", "input5", "input6", "input7", "input8"}
 
-// pyexecInput is one input value read for the sandbox.
+// pyexecInput is one input value read for the sandbox; Name is the argument name and the file name.
 type pyexecInput struct {
-	ID      string
+	Name    string
 	Label   values.Label
 	Content []byte
+	Parent  string // value id, empty for a planner literal
 }
 
-// inputRefs lists the value ids of the `inputs` argument (already validated by the pinned schema).
-func inputRefs(c *Call) ([]string, error) {
-	a, ok := c.Args["inputs"]
-	if !ok {
-		return nil, nil
-	}
-	list, ok := a.JSON.([]any)
-	if !ok {
-		return nil, errors.New("inputs is not an array")
-	}
-	var ids []string
-	for _, e := range list {
-		m, ok := e.(map[string]any)
-		id, _ := m["ref"].(string)
-		if !ok || !values.ValidID(id) {
-			return nil, errors.New("inputs entry is not {ref: value id}")
+// readInputs reads each input argument's plaintext bytes. This is a firewall-internal read (no LLM
+// sees it). A reference is read again from the store so the sandbox gets the exact bytes (the
+// resolved JSON of a value is not byte-exact); a planner literal is its JSON text (a string as is).
+func (x *ToolExecutor) readInputs(ctx context.Context, c *Call) ([]pyexecInput, string, error) {
+	var out []pyexecInput
+	for _, name := range pyexecInputNames {
+		a, ok := c.Args[name]
+		if !ok {
+			continue
 		}
-		if !slices.Contains(ids, id) {
-			ids = append(ids, id)
+		in := pyexecInput{Name: name, Label: a.Label, Parent: a.ValueID}
+		if a.ValueID == "" {
+			if s, isStr := a.JSON.(string); isStr {
+				in.Content = []byte(s)
+			} else if b, err := json.Marshal(a.JSON); err == nil {
+				in.Content = b
+			} else {
+				return nil, CodeExecutionFailed, err
+			}
+			out = append(out, in)
+			continue
 		}
-	}
-	if len(ids) > maxPyexecInputs {
-		return nil, errors.New("too many inputs")
-	}
-	return ids, nil
-}
-
-// readInputs reads each input value's plaintext. This is a firewall-internal read (no LLM sees it,
-// so no LLM confidentiality cap applies); like every tool input, a value must belong to the run.
-func (x *ToolExecutor) readInputs(ctx context.Context, runID string, ids []string) ([]pyexecInput, string, error) {
-	out := make([]pyexecInput, 0, len(ids))
-	for _, id := range ids {
-		meta, err := x.Values.Meta(ctx, id)
-		switch {
-		case errors.Is(err, values.ErrNotFound):
-			return nil, CodeValueNotFound, err
-		case err != nil:
-			return nil, CodeValueUnavailable, err
-		case meta.RunID != runID:
-			return nil, CodeValueNotFound, errors.New("input belongs to another run") // as indistinguishable as for any ref
-		}
-		content, err := x.Values.Content(ctx, id)
+		content, err := x.Values.Content(ctx, a.ValueID)
 		switch {
 		case errors.Is(err, values.ErrExpired):
 			return nil, CodeValueExpired, err
@@ -86,11 +69,8 @@ func (x *ToolExecutor) readInputs(ctx context.Context, runID string, ids []strin
 		case err != nil:
 			return nil, CodeValueUnavailable, err
 		}
-		l, err := x.Values.Effective(ctx, id)
-		if err != nil {
-			return nil, CodeLabelFailed, err
-		}
-		out = append(out, pyexecInput{ID: id, Label: l, Content: content})
+		in.Content = content
+		out = append(out, in)
 	}
 	return out, "", nil
 }
@@ -118,16 +98,18 @@ func (x *ToolExecutor) executePyexec(ctx context.Context, c *Call) Outcome {
 	if code == "" {
 		return x.failed(ctx, c, CodeExecutionFailed, errors.New("code is not a string"))
 	}
-	ids, err := inputRefs(c)
-	if err != nil {
-		return x.failed(ctx, c, CodeExecutionFailed, err)
-	}
-	ins, code2, err := x.readInputs(ctx, c.Req.RunID, ids)
+	ins, code2, err := x.readInputs(ctx, c)
 	if err != nil {
 		return x.failed(ctx, c, code2, err)
 	}
-	// The output label: join of the floor (the annotation, an identity), every input's effective
-	// label and the label of the code (a classified planner literal, or a value's label).
+	var ids []string
+	for _, in := range ins {
+		if in.Parent != "" {
+			ids = append(ids, in.Parent)
+		}
+	}
+	// The output label: join of the floor (the annotation, an identity), the label of every input
+	// argument (S4: effective label of a value, or the classified literal) and of the code.
 	labels := []values.Label{floor}
 	if a := c.Args["code"]; a != nil {
 		labels = append(labels, a.Label)
@@ -135,7 +117,7 @@ func (x *ToolExecutor) executePyexec(ctx context.Context, c *Call) Outcome {
 	req := make([]sandboxclient.ExecInput, 0, len(ins))
 	for _, in := range ins {
 		labels = append(labels, in.Label)
-		req = append(req, sandboxclient.ExecInput{Name: in.ID, B64: base64.StdEncoding.EncodeToString(in.Content)})
+		req = append(req, sandboxclient.ExecInput{Name: in.Name, B64: base64.StdEncoding.EncodeToString(in.Content)})
 	}
 	label := values.Join(labels...)
 	label.Endorsed = false // a derived value is never endorsed

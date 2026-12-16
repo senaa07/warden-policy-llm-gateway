@@ -48,18 +48,19 @@ type Lister interface {
 
 // Definition is a stored tool definition row.
 type Definition struct {
-	ID           string          `json:"id"`
-	Server       string          `json:"server"`
-	ToolName     string          `json:"tool_name"`
-	Version      int             `json:"version"`
-	Description  string          `json:"description"`
-	InputSchema  json.RawMessage `json:"input_schema"`
-	Hash         []byte          `json:"-"`
-	HashHex      string          `json:"definition_sha256"`
-	Risk         string          `json:"risk"`
-	Confidential string          `json:"output_confidentiality"`
-	Status       string          `json:"status"`
-	ApprovedBy   *string         `json:"approved_by,omitempty"`
+	ID           string           `json:"id"`
+	Server       string           `json:"server"`
+	ToolName     string           `json:"tool_name"`
+	Version      int              `json:"version"`
+	Description  string           `json:"description"`
+	InputSchema  json.RawMessage  `json:"input_schema"`
+	Hash         []byte           `json:"-"`
+	HashHex      string           `json:"definition_sha256"`
+	Risk         string           `json:"risk"`
+	Confidential string           `json:"output_confidentiality"`
+	Status       string           `json:"status"`
+	ApprovedBy   *string          `json:"approved_by,omitempty"`
+	Sinks        []SinkAnnotation `json:"sinks"` // filled by List only
 }
 
 // SyncReport lists what a sync did, as registry tool names.
@@ -68,6 +69,9 @@ type SyncReport struct {
 	Inserted    []string `json:"inserted"`
 	Unchanged   []string `json:"unchanged"`
 	Quarantined []string `json:"quarantined"`
+	// Updated are pending_review tools whose annotation settings (risk, output label, sinks) changed
+	// and were rewritten in place.
+	Updated []string `json:"updated"`
 }
 
 // Registry owns the tool tables and the pin cache.
@@ -222,7 +226,15 @@ func (r *Registry) List(ctx context.Context, server string) ([]*Definition, erro
 		}
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, d := range out {
+		if d.Sinks, err = sinksOf(ctx, r.db.Pool, d.ID); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func (r *Registry) publish(ctx context.Context, msg string) {

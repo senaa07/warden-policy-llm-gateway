@@ -196,8 +196,17 @@ func TestPyexecAnnotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	props := schema["properties"].(map[string]any)
-	if props["code"].(map[string]any)["maxLength"] != float64(20000) || props["inputs"].(map[string]any)["maxItems"] != float64(8) {
+	if props["code"].(map[string]any)["maxLength"] != float64(20000) {
 		t.Errorf("schema limits: %v", props)
+	}
+	// Inputs are ordinary arguments (input1..input8), so S3 and OPA treat them like any value reference.
+	for _, n := range []string{"input1", "input2", "input3", "input4", "input5", "input6", "input7", "input8"} {
+		if _, ok := props[n]; !ok {
+			t.Errorf("schema has no %s", n)
+		}
+	}
+	if _, ok := props["inputs"]; ok || schema["additionalProperties"] != false {
+		t.Errorf("schema must not take an inputs array and must be closed: %v", schema)
 	}
 	// The hash is independent of how the annotation orders its keys.
 	h1, _ := DefinitionHash(defs[0].Name, defs[0].Description, defs[0].InputSchema, nil)
