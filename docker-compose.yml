@@ -23,6 +23,8 @@ services:
     image: redis:7-alpine
     volumes:
       - redisdata:/data
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"  # host-side integration tests (go test -tags integration)
     networks: [core]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -90,6 +92,21 @@ services:
       LANGFUSE_HOST: ${LANGFUSE_HOST:-}
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      WARDEN_ANNOTATIONS_DIR: /annotations
+      WARDEN_CAPABILITY_SIGNING_KEY: ${WARDEN_CAPABILITY_SIGNING_KEY}
+      WARDEN_BROKER_SIGNING_KEY: ${WARDEN_BROKER_SIGNING_KEY}
+      WARDEN_VALUE_KEY: ${WARDEN_VALUE_KEY}
+      # Planner-literal classifier: the gateway's `classifier` key (make bootstrap-gateway writes
+      # LITELLM_KEY_CLASSIFIER to .env.local); core network, no topology change.
+      WARDEN_LITERAL_CLASSIFIER_URL: ${WARDEN_LITERAL_CLASSIFIER_URL:-http://gateway:4000}
+      WARDEN_LITERAL_CLASSIFIER_KEY: ${LITELLM_KEY_CLASSIFIER:-}
+      WARDEN_LITERAL_CLASSIFIER_TIMEOUT: ${WARDEN_LITERAL_CLASSIFIER_TIMEOUT:-10s}
+      WARDEN_LITERAL_CLASSIFIER_MODEL: ${WARDEN_LITERAL_CLASSIFIER_MODEL:-}
+      S3_ENDPOINT: ${S3_ENDPOINT}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+    volumes:
+      - ./tools/annotations:/annotations:ro
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -97,6 +114,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      objectstore-init:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:${FIREWALL_HOST_PORT:-18080}:8080"
     networks: [core, toolnet]
@@ -121,7 +140,12 @@ services:
       # C0 baseline agent (M1): LLM via the gateway, tools called directly on toolnet.
       GATEWAY_URL: http://gateway:4000
       LITELLM_KEY_BASELINE: ${LITELLM_KEY_BASELINE:-}  # from .env.local (make bootstrap-gateway)
+      LITELLM_KEY_PLANNER: ${LITELLM_KEY_PLANNER:-}
       LITELLM_KEY_PLANNER_LOCAL: ${LITELLM_KEY_PLANNER_LOCAL:-}
+      LITELLM_KEY_EMBEDDER: ${LITELLM_KEY_EMBEDDER:-}  # skill-selection fallback (local model)
+      WARDEN_SKILL_MIN_SIMILARITY: ${WARDEN_SKILL_MIN_SIMILARITY:-0.55}  # calibration knob
+      WARDEN_APPROVAL_POLL_SECONDS: ${WARDEN_APPROVAL_POLL_SECONDS:-2}  # auto-resume poll interval
+      LITELLM_KEY_EXTRACTOR: ${LITELLM_KEY_EXTRACTOR:-}  # quarantined extractor (local route only)
       TOOLS_DEV_SIGNING_KEY: ${TOOLS_DEV_SIGNING_KEY}
       TOOLS_URL_TEMPLATE: http://tools-{name}:8200/mcp
       LANGFUSE_HOST: ${LANGFUSE_HOST:-}
@@ -218,6 +242,9 @@ services:
   tools-banking:
     <<: *tool-server
     command: ["serve", "banking"]
+  tools-hr:
+    <<: *tool-server
+    command: ["serve", "hr"]
   tools-weather:
     <<: *tool-server
     command: ["serve", "weather"]

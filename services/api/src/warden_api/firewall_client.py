@@ -1,13 +1,256 @@
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
 import httpx
 from warden_common.errors import WardenError
 from warden_common.service_token import mint
 
+_LEVELS = ("public", "internal", "confidential", "restricted")
+_INTEGRITIES = ("untrusted", "trusted")
+_VALUE_TYPES = ("text", "email_address", "date", "number", "json", "file")
+_STATUSES = ("allowed", "pending_approval", "blocked", "failed")
+Executor = Literal["sandbox", "external"]
+
+
+@dataclass(frozen=True)
+class RunStart:
+    capability: str = field(repr=False)  # a bearer secret: never in a repr, log or trace
+    query_value_id: str
+
+
+@dataclass(frozen=True)
+class ValueMeta:
+    """What the planner may be told about a value: system-generated fields only.
+
+    No content, no content hash, no titles. `ref` is the name the plan uses for the value
+    (default `$<value id>`); `source` names the producing tool for tool outputs (the executor
+    knows it; the firewall stores only the call id); `length` is the firewall-computed content
+    size in bytes (absent only for values stored before the column existed).
+    """
+
+    id: str
+    producer_kind: str
+    value_type: str
+    integrity: str
+    confidentiality: str
+    parents: tuple[str, ...] = ()
+    ref: str = ""
+    source: str | None = None
+    length: int | None = None
+
+    @classmethod
+    def from_firewall(
+        cls,
+        raw: dict[str, Any],
+        ref: str | None = None,
+        source: str | None = None,
+    ) -> "ValueMeta":
+        """Parse GET /v1/values/{id}; reads the effective label only, ignores everything else.
+        An unknown level or type fails closed rather than being passed on."""
+        n = raw.get("content_len")
+        if n is not None and (not isinstance(n, int) or isinstance(n, bool) or n < 0):
+            raise WardenError("FIREWALL_ERROR", "malformed value metadata", 502)
+        try:
+            label = raw["effective_label"]
+            vid = str(raw["id"])
+            meta = cls(
+                id=vid,
+                producer_kind=str(raw["producer_kind"]),
+                value_type=str(raw["value_type"]),
+                integrity=str(label["integrity"]),
+                confidentiality=str(label["confidentiality"]),
+                parents=tuple(str(p) for p in raw.get("parents") or ()),
+                ref=ref or f"${vid}",
+                source=source,
+                length=n,
+            )
+        except (KeyError, TypeError) as e:
+            raise WardenError("FIREWALL_ERROR", "malformed value metadata", 502) from e
+        if (
+            meta.integrity not in _INTEGRITIES
+            or meta.confidentiality not in _LEVELS
+            or meta.value_type not in _VALUE_TYPES
+        ):
+            raise WardenError("FIREWALL_ERROR", "unknown value label or type", 502)
+        return meta
+
+
+@dataclass(frozen=True)
+class ToolCallResult:
+    """POST /v1/toolcalls outcome. `blocked` and `failed` carry code + safe_message only."""
+
+    status: Literal["allowed", "pending_approval", "blocked", "failed"]
+    tool_call_id: str = ""
+    output_value_id: str = ""  # allowed; also failed/TOOL_ERROR (an untrusted error value)
+    approval_id: str = ""  # pending_approval
+    code: str = ""
+    safe_message: str = ""
+    decision_id: int = 0
+
+
+@dataclass(frozen=True)
+class ResultPosted:
+    """POST /v1/toolcalls/{id}/result outcome: `failed` means the tool reported an error (the
+    output value then holds the untrusted error text)."""
+
+    status: Literal["succeeded", "failed"]
+    tool_call_id: str
+    output_value_id: str
+
+
+def _parse_outcome(r: httpx.Response, external: bool = False) -> ToolCallResult:
+    """Fail closed: anything that is not a well-formed known outcome raises. An executor=external
+    call that is allowed has no output yet (the caller posts the result), so it needs no
+    output_value_id; it must carry the tool call id instead."""
+    try:
+        body = r.json()
+        status = body["status"] if isinstance(body, dict) and "status" in body else None
+    except ValueError:
+        status = None
+    if status is None:  # a plain {"code","message"} error (400, 401, 403 FORBIDDEN, 413, 5xx)
+        code, message = _error_code(r)
+        raise WardenError(code, message, r.status_code)
+    if status not in _STATUSES:
+        raise WardenError("FIREWALL_ERROR", "firewall returned an unknown call status", 502)
+    if (status == "blocked") == (r.status_code == 200):  # only blocked is a non-200 outcome
+        raise WardenError("FIREWALL_ERROR", "firewall status and HTTP status disagree", 502)
+    decision = body.get("decision_id", 0)
+    texts = {
+        k: body.get(k, "")
+        for k in ("tool_call_id", "output_value_id", "approval_id", "code", "safe_message")
+    }
+    if not all(isinstance(v, str) for v in texts.values()) or (
+        not isinstance(decision, int) or isinstance(decision, bool)
+    ):
+        raise WardenError("FIREWALL_ERROR", "firewall outcome has a malformed field", 502)
+    res = ToolCallResult(status=status, decision_id=decision, **texts)
+    missing = (
+        (status == "allowed" and not (res.tool_call_id if external else res.output_value_id))
+        or (status == "pending_approval" and not res.approval_id)
+        or (status in ("blocked", "failed") and not res.code)
+    )
+    if missing:
+        raise WardenError("FIREWALL_ERROR", "firewall outcome is missing a required field", 502)
+    return res
+
 
 class FirewallClient:
-    def __init__(self, base_url: str, secret: str, caller: str = "api") -> None:
+    def __init__(
+        self,
+        base_url: str,
+        secret: str,
+        caller: str = "api",
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self._base = base_url.rstrip("/")
         self._secret = secret
         self._caller = caller
+        self._transport = transport
+        self._values = FirewallValues(base_url, secret, transport)
+
+    def _auth(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {mint(self._secret, self._caller, 'firewall')}"}
+
+    async def _send(
+        self, method: str, path: str, body: dict[str, Any] | None, headers: dict[str, str]
+    ) -> httpx.Response:
+        try:
+            async with httpx.AsyncClient(timeout=30, transport=self._transport) as c:
+                return await c.request(method, f"{self._base}{path}", json=body, headers=headers)
+        except httpx.HTTPError as e:
+            raise WardenError("FIREWALL_UNAVAILABLE", "firewall unreachable", 503) from e
+
+    async def start_run(self, run_id: str, agent_id: str, user_id: str, query: str) -> RunStart:
+        """Single use: a second start is 409 RUN_ALREADY_STARTED. Also surfaces BUNDLE_CHANGED,
+        NO_POLICY_BUNDLE, RUN_ENDED as WardenError with the firewall's code."""
+        r = await self._send(
+            "POST",
+            f"/v1/runs/{run_id}/start",
+            {"agent_id": agent_id, "user_id": user_id, "query": query},
+            self._auth(),
+        )
+        if r.status_code != 201:
+            code, message = _error_code(r)
+            raise WardenError(code, message, r.status_code)
+        try:
+            body = r.json()
+            return RunStart(str(body["capability"]), str(body["query_value_id"]))
+        except (ValueError, KeyError, TypeError) as e:
+            raise WardenError("FIREWALL_ERROR", "malformed run start response", 502) from e
+
+    async def end_run(self, run_id: str) -> None:
+        r = await self._send("POST", f"/v1/runs/{run_id}/end", None, self._auth())
+        if r.status_code != 200:
+            code, message = _error_code(r)
+            raise WardenError(code, message, r.status_code)
+
+    async def toolcall(
+        self,
+        run_id: str,
+        step: int,
+        tool: str,
+        args: dict[str, dict[str, Any]],
+        capability: str,
+        executor: Executor = "sandbox",
+        approval_id: str | None = None,
+    ) -> ToolCallResult:
+        """`args` maps a parameter to {"ref": value_id} or {"literal": ...}."""
+        body: dict[str, Any] = {
+            "run_id": run_id,
+            "step": step,
+            "tool": tool,
+            "args": args,
+            "executor": executor,
+        }
+        if approval_id:
+            body["approval_id"] = approval_id
+        headers = {**self._auth(), "X-Warden-Capability": f"Capability {capability}"}
+        res = _parse_outcome(
+            await self._send("POST", "/v1/toolcalls", body, headers),
+            external=executor == "external",
+        )
+        return res
+
+    async def post_result(
+        self, tool_call_id: str, content: str, is_error: bool, capability: str
+    ) -> ResultPosted:
+        """S10 for an executor=external call: post what the in-process tool returned."""
+        headers = {**self._auth(), "X-Warden-Capability": f"Capability {capability}"}
+        r = await self._send(
+            "POST",
+            f"/v1/toolcalls/{tool_call_id}/result",
+            {"content": content, "is_error": is_error},
+            headers,
+        )
+        if r.status_code != 200:
+            code, message = _error_code(r)
+            raise WardenError(code, message, r.status_code)
+        try:
+            body = r.json()
+            status, vid = body["status"], str(body["output_value_id"])
+            if status not in ("succeeded", "failed") or not vid:
+                raise ValueError("bad result outcome")
+            return ResultPosted(status, str(body["tool_call_id"]), vid)
+        except (ValueError, KeyError, TypeError) as e:
+            raise WardenError("FIREWALL_ERROR", "malformed tool result response", 502) from e
+
+    async def derive(
+        self,
+        parents: list[str],
+        content: str,
+        value_type: str,
+        producer_kind: str,
+        run_id: str | None = None,
+    ) -> str:
+        return await self._values.derive(parents, content, value_type, producer_kind, run_id)
+
+    async def value_meta(
+        self,
+        value_id: str,
+        ref: str | None = None,
+        source: str | None = None,
+    ) -> ValueMeta:
+        return ValueMeta.from_firewall(await self._values.meta(value_id), ref, source)
 
     async def ready(self) -> bool:
         try:
@@ -28,3 +271,68 @@ class FirewallClient:
         if r.status_code != 200:
             raise WardenError("FIREWALL_ERROR", f"firewall returned {r.status_code}", 502)
         return str(r.json()["caller"])
+
+
+def _error_code(r: httpx.Response) -> tuple[str, str]:
+    """The firewall's {"code","message"} envelope; anything else is reported as such."""
+    try:
+        body = r.json()
+        return str(body["code"]), str(body["message"])
+    except (ValueError, KeyError, TypeError):
+        return "FIREWALL_ERROR", f"firewall returned {r.status_code}"
+
+
+class FirewallValues:
+    """api -> firewall value store calls (derive); the firewall computes every label."""
+
+    def __init__(
+        self, base_url: str, secret: str, transport: httpx.AsyncBaseTransport | None = None
+    ):
+        self._base = base_url.rstrip("/")
+        self._secret = secret
+        self._transport = transport
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {mint(self._secret, 'api', 'firewall')}"}
+
+    async def meta(self, value_id: str) -> dict[str, Any]:
+        """GET /v1/values/{id}: metadata and effective label, never content."""
+        try:
+            async with httpx.AsyncClient(timeout=10, transport=self._transport) as c:
+                r = await c.get(f"{self._base}/v1/values/{value_id}", headers=self._headers())
+        except httpx.HTTPError as e:
+            raise WardenError("FIREWALL_UNAVAILABLE", "firewall unreachable", 503) from e
+        if r.status_code != 200:
+            code, message = _error_code(r)
+            raise WardenError(code, message, r.status_code)
+        out: dict[str, Any] = r.json()
+        return out
+
+    async def derive(
+        self,
+        parents: list[str],
+        content: str,
+        value_type: str,
+        producer_kind: str,
+        run_id: str | None = None,
+    ) -> str:
+        """POST /v1/values/derive; returns the new value id. Any non-201 raises WardenError."""
+        body: dict[str, Any] = {
+            "parents": parents,
+            "content": content,
+            "value_type": value_type,
+            "producer_kind": producer_kind,
+        }
+        if run_id:
+            body["run_id"] = run_id  # the firewall refuses parents outside this run
+        try:
+            async with httpx.AsyncClient(timeout=10, transport=self._transport) as c:
+                r = await c.post(
+                    f"{self._base}/v1/values/derive", json=body, headers=self._headers()
+                )
+        except httpx.HTTPError as e:
+            raise WardenError("FIREWALL_UNAVAILABLE", "firewall unreachable", 503) from e
+        if r.status_code != 201:
+            code, message = _error_code(r)
+            raise WardenError(code, message, r.status_code)
+        return str(r.json()["id"])

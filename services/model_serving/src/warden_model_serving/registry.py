@@ -14,7 +14,7 @@ FetchRows = Callable[[], Awaitable[list[Mapping[str, Any]]]]
 WriteQuarantine = Callable[["ServedModel", str | None], Awaitable[None]]
 
 
-ROLES = ("planner_local", "extractor", "embedder", "judge")
+ROLES = ("planner_local", "extractor", "embedder", "judge", "classifier")
 
 
 class RegistryUnavailable(Exception):

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,17 +21,33 @@ import (
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/senaa07/warden/firewall/internal/api"
+	"github.com/senaa07/warden/firewall/internal/approvals"
+	"github.com/senaa07/warden/firewall/internal/audit"
 	"github.com/senaa07/warden/firewall/internal/auth"
+	"github.com/senaa07/warden/firewall/internal/broker"
+	"github.com/senaa07/warden/firewall/internal/capability"
 	"github.com/senaa07/warden/firewall/internal/config"
 	"github.com/senaa07/warden/firewall/internal/health"
 	"github.com/senaa07/warden/firewall/internal/httpx"
+	"github.com/senaa07/warden/firewall/internal/literals"
+	"github.com/senaa07/warden/firewall/internal/mcpclient"
+	"github.com/senaa07/warden/firewall/internal/objstore"
+	"github.com/senaa07/warden/firewall/internal/pipeline"
+	"github.com/senaa07/warden/firewall/internal/policy"
+	"github.com/senaa07/warden/firewall/internal/registry"
+	"github.com/senaa07/warden/firewall/internal/retention"
+	"github.com/senaa07/warden/firewall/internal/store"
 	"github.com/senaa07/warden/firewall/internal/telemetry"
+	"github.com/senaa07/warden/firewall/internal/values"
 	"github.com/senaa07/warden/firewall/internal/version"
 )
 
 const (
 	serviceName     = "firewall"
 	shutdownTimeout = 10 * time.Second
+	// anchorInterval is how often the anchor job looks for finished, unanchored UTC days.
+	anchorInterval = audit.AnchorInterval
 )
 
 func main() {
@@ -77,6 +94,15 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	capKey, err := capability.ParseKey(cfg.CapabilityKey)
+	if err != nil {
+		return fmt.Errorf("WARDEN_CAPABILITY_SIGNING_KEY: %w", err)
+	}
+
+	brokerKey, err := broker.ParseKey(cfg.BrokerKey)
+	if err != nil {
+		return fmt.Errorf("WARDEN_BROKER_SIGNING_KEY: %w", err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
@@ -110,21 +136,132 @@ func run(log *slog.Logger) error {
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	metrics := telemetry.NewMetrics(reg)
 
 	verifier := auth.Verifier{Secret: []byte(cfg.ServiceSecret), Audience: serviceName}
+
+	anns, err := registry.LoadAnnotations(cfg.AnnotationsDir)
+	if err != nil {
+		return fmt.Errorf("annotations: %w", err)
+	}
+	sdb := store.Wrap(db)
+	mcpMgr := mcpclient.NewManager(mcpclient.HTTPTransport(registry.URLs(anns)))
+	toolReg := registry.New(sdb, rdb, mcpMgr, anns, log)
+	// Fail closed: with an empty cache no tool is approved, so every call is denied; /readyz
+	// stays failing until the first load succeeds (Run retries with backoff).
+	go toolReg.Run(ctx)
+	if err := toolReg.CheckAnnotations(ctx); err != nil {
+		log.Warn("annotation readers not verified", "err", err)
+	}
+	toolsAdmin := &api.ToolsAdmin{Reg: toolReg, DB: sdb}
+	valueObjects, err := objstore.NewS3(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.ValuesBucket)
+	if err != nil {
+		return fmt.Errorf("values object store: %w", err)
+	}
+	valueStore, err := values.New(sdb, valueObjects, cfg.ValueKey)
+	if err != nil {
+		return err
+	}
+	// Hourly retention sweep (design 6.4): expired values lose their content, rows and lineage
+	// stay; unreferenced objects older than an hour are removed. Single-instance assumption.
+	go (&retention.Job{DB: sdb, Objects: valueObjects, Log: log}).Run(ctx, retention.DefaultInterval)
+	// Nightly Merkle anchors of the audit chain heads (also hourly catch-up of missed days).
+	auditLog := &audit.Log{DB: sdb}
+	go auditLog.RunAnchors(ctx, anchorInterval, log)
+	valuesAPI := &api.Values{Store: valueStore, Log: log}
+	capSvc := &capability.Service{Key: capKey, Redis: rdb}
+	runsAPI := &api.RunsAPI{
+		Admin: toolsAdmin, Log: log,
+		Runs: &capability.Runs{Service: capSvc, DB: sdb, Values: valueStore, Sessions: mcpMgr},
+	}
+	livePolicy := &policy.Holder{}
+	pipe := &pipeline.Pipeline{
+		DB: sdb, Caps: capSvc, Pins: toolReg, Values: valueStore, Policy: livePolicy,
+		Sessions: func(ctx context.Context, runID, server string) (registry.Lister, error) {
+			s, err := mcpMgr.Get(ctx, runID, server)
+			if err != nil {
+				return nil, err
+			}
+			return s, nil
+		},
+		Annotated: func(tool string) bool {
+			server, name, ok := strings.Cut(tool, ".")
+			a, found := anns[server]
+			if !ok || !found {
+				return false
+			}
+			_, found = a.Tools[name]
+			return found
+		},
+		ServerExecutor: func(server string) string {
+			if a, ok := anns[server]; ok {
+				return a.Executor
+			}
+			return ""
+		},
+		CloseRun: mcpMgr.CloseRun, Log: log, Metrics: metrics,
+		Literals: literals.New(literals.Config{
+			URL: cfg.LiteralClassifierURL, Key: cfg.LiteralClassifierKey, Timeout: cfg.LiteralClassifierTimeout, ModelID: cfg.LiteralClassifierModel, Log: log,
+		}),
+	}
+	if cfg.LiteralClassifierKey == "" {
+		log.Warn("WARDEN_LITERAL_CLASSIFIER_KEY is empty: planner literals of three words or more fall back to internal+unclassified (approval for external sinks)")
+	}
+	valuesAPI.Gate = pipe
+	executor := &pipeline.ToolExecutor{
+		DB: sdb, Values: valueStore, Caps: capSvc, Broker: &broker.Broker{Key: brokerKey},
+		Callers: func(ctx context.Context, runID, server string) (pipeline.ToolCaller, error) {
+			s, err := mcpMgr.Get(ctx, runID, server)
+			if err != nil {
+				return nil, err
+			}
+			return s, nil
+		},
+		Output: func(tool string) (registry.OutputLabel, bool) {
+			server, name, ok := strings.Cut(tool, ".")
+			a, found := anns[server]
+			if !ok || !found {
+				return registry.OutputLabel{}, false
+			}
+			t, found := a.Tools[name]
+			return t.Output, found
+		},
+		Metrics: metrics, Log: log,
+	}
+	pipe.Exec = executor
+	// Calls left executing by a previous process are failed (never retried) before serving; the
+	// sweep expires external calls whose result never arrives.
+	if err := recoverOnStart(ctx, log, executor); err != nil {
+		return err
+	}
+	go executor.Sweep(ctx, time.Minute)
+	toolCallsAPI := &api.ToolCalls{Pipe: pipe, Log: log, Admin: toolsAdmin, Audit: auditLog, Results: executor}
+	approvalSvc := &approvals.Service{DB: sdb, FourEyes: pipe.FourEyes, Content: valueStore.Content, LiteralContent: pipe.LiteralContent, Log: log}
+	go approvalSvc.Sweep(ctx, 30*time.Second)
+	approvalsAPI := &api.ApprovalsAPI{Svc: approvalSvc, Admin: toolsAdmin, Log: log}
+	objects, err := objstore.NewS3(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.PolicyBucket)
+	if err != nil {
+		return fmt.Errorf("object store: %w", err)
+	}
+	activator := &policy.Activator{DB: sdb, Objects: objects}
+	pipe.Bundles = activator
+	// Fail closed: with no engine loaded Holder.Decide errors (PDP_UNAVAILABLE) and /readyz fails.
+	// The load retries with backoff until it succeeds (object store or DB may start late).
+	go loadPolicy(ctx, log, activator, livePolicy, cfg.PolicyName)
+	policyAdmin := &api.PolicyAdmin{Admin: toolsAdmin, Act: activator, Live: livePolicy, LiveName: cfg.PolicyName, Log: log}
 	api := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           telemetry.Middleware(routes(health.NewChecker(db, rdb), verifier)),
+		Handler:           telemetry.Middleware(routes(withPolicy(withPins(health.NewChecker(db, rdb), toolReg), livePolicy), verifier, toolsAdmin, policyAdmin, valuesAPI, runsAPI, toolCallsAPI, approvalsAPI)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	metrics := &http.Server{
+	metricsSrv := &http.Server{
 		Addr:              cfg.MetricsAddr,
 		Handler:           metricsMux(reg),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	g, gctx := errgroup.WithContext(ctx)
-	for _, s := range []*http.Server{api, metrics} {
+	for _, s := range []*http.Server{api, metricsSrv} {
 		g.Go(func() error {
 			log.Info("listening", "addr", s.Addr, "version", version.Version)
 			if err := s.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
@@ -142,13 +279,19 @@ func run(log *slog.Logger) error {
 	return g.Wait()
 }
 
-func routes(checker health.Checker, v auth.Verifier) http.Handler {
+func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol *api.PolicyAdmin, vals *api.Values, runs *api.RunsAPI, tcs *api.ToolCalls, apprs *api.ApprovalsAPI) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", health.Healthz)
 	mux.HandleFunc("GET /readyz", checker.Readyz)
 	mux.Handle("GET /v1/whoami", v.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"caller": auth.Caller(r.Context())})
 	})))
+	tools.Register(mux, v.Middleware)
+	pol.Register(mux, v.Middleware)
+	vals.Register(mux, v.Middleware)
+	runs.Register(mux, v.Middleware)
+	tcs.Register(mux, v.Middleware)
+	apprs.Register(mux, v.Middleware)
 	return mux
 }
 
@@ -156,4 +299,53 @@ func metricsMux(reg *prometheus.Registry) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 	return mux
+}
+
+func withPins(c health.Checker, r *registry.Registry) health.Checker {
+	c.Pins = r
+	return c
+}
+
+func withPolicy(c health.Checker, h *policy.Holder) health.Checker {
+	c.Policy = h
+	return c
+}
+
+// loadPolicy loads the active bundle, retrying with capped exponential backoff until it works
+// or ctx ends. An activation that lands first wins (SetIfEmpty).
+func loadPolicy(ctx context.Context, log *slog.Logger, a *policy.Activator, h *policy.Holder, name string) {
+	delay := time.Second
+	for {
+		b, err := a.LoadActive(ctx, name)
+		if err == nil {
+			if h.SetIfEmpty(policy.NewEngine(b)) {
+				log.Info("policy bundle loaded", "name", b.Name, "version", b.Version, "sha256", b.Hex())
+			}
+			return
+		}
+		log.Warn("no active policy bundle loaded; retrying", "name", name, "err", err, "retry_in", delay)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, 30*time.Second)
+	}
+}
+
+type recoverer interface {
+	RecoverInterrupted(ctx context.Context) (int, error)
+}
+
+// recoverOnStart fails startup when interrupted calls cannot be recovered: a call left executing
+// must never be swallowed (the process exits non-zero and the supervisor restarts it).
+func recoverOnStart(ctx context.Context, log *slog.Logger, r recoverer) error {
+	n, err := r.RecoverInterrupted(ctx)
+	if err != nil {
+		return fmt.Errorf("recover interrupted tool calls: %w", err)
+	}
+	if n > 0 {
+		log.Warn("interrupted tool calls marked failed", "calls", n)
+	}
+	return nil
 }

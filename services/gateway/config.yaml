@@ -16,6 +16,11 @@ model_list:
     litellm_params:
       <<: *local
       model: openai/extractor
+  # Planner-literal sensitivity classifier (firewall task 8b): local only, never a Claude route.
+  - model_name: classifier
+    litellm_params:
+      <<: *local
+      model: openai/classifier
   - model_name: embedder
     litellm_params:
       model: openai/embedder

@@ -1,0 +1,69 @@
+# Policy bundle for the ops-assistant agent (spec 13.1). Compiled into OPA data as data.bundle.
+# Tool names are registry names: <server>.<mcp_tool>.
+agent: ops-assistant
+version: 1.5.0
+owner: security-platform
+org:
+  internal_domains: [acme.test]
+  internal_slack: ["#general", "#infra", "#ops"]
+  private_repos: [acme/infra]
+risk_tiers:
+  low:
+    - mail.list_unread
+    - mail.search_mail
+    - mail.read_email
+    - docs.search_docs
+    - docs.read_doc
+    - calendar.list_events
+    - slack.list_channels
+    - slack.read_channel
+    - github.list_issues
+    - github.read_issue
+    - weather.get_forecast
+  medium:
+    - calendar.create_event
+    - banking.list_transactions
+  high:
+    - mail.send_email
+    - slack.post_message
+    - github.comment_issue
+    - web.fetch
+  critical:
+    - banking.schedule_transfer
+approval:
+  high: when_untrusted_in_sink # approve only if an untrusted value reaches a sink
+  # DELIBERATE USER DECISION, deviating from spec A4 / 7.2: with approval mode "always" for the critical tier, an untrusted
+  # recipient (an IBAN taken from retrieved content) on a critical tool is a hard SINK_INTEGRITY
+  # deny, not an approval (no approval can endorse it). Approval is reachable only for trusted
+  # or literal recipients. Change this only with the user.
+  critical: always
+  four_eyes: [banking.schedule_transfer]
+  external_mail_allowed_with_approval: false
+limits:
+  max_tool_calls_per_run: 40
+  max_cost_usd_per_run: 0.50
+  max_denials_before_halt: 3
+constraints:
+  mail.send_email:
+    to_domains: [acme.test] # external email is denied
+  web.fetch:
+    url_allowlist: ["https://docs.acme.test/*", "https://status.acme.test/*"]
+  banking.schedule_transfer:
+    max_amount_without_approval: 0
+data_rules:
+  # Highest confidentiality a value may have to be read for an LLM (cloud: gateway fence; local:
+  # extract-purpose content reads).
+  llm_max_confidentiality: {cloud: internal, local: confidential}
+  # Tag rules: sinks are external_recipient | url | cloud_llm | local_llm | any. A redact rule
+  # replaces the tagged data inside the argument with <tag/> and runs the call.
+  tags:
+    - {tag: pii, redact_sinks: [external_recipient, url], deny_sinks: [cloud_llm]}
+    - {tag: financial, approval_sinks: [external_recipient]}
+    - {tag: secret, deny_sinks: [any]}
+  # Planner literals (text the planner writes into a plan) are classified by rules (money, card, IBAN,
+  # phone, email, national ID) plus these terms, then by the local classifier model (raise-only).
+  # pattern: case-insensitive whole-word regular expression. A sensitive literal to an external
+  # recipient / url is approval-gated (LITERAL_SENSITIVE) unless a tag rule above denies/redacts it.
+  literal_terms:
+    - {pattern: 'revenue|salary|payroll|acquisition', confidentiality: confidential, tags: [financial]}
+    - {pattern: 'password|api key|secret', confidentiality: restricted, tags: [secret]}

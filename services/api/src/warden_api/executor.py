@@ -1,0 +1,388 @@
+"""Plan executor (design 7.3/7.4): runs one concrete task of a validated plan per call.
+
+The only non-planner module that reads value content: purpose=control for `for_each` lengths,
+`if_enum` values, `field` projections and call-time argument validation, purpose=answer for the
+final answer. Both are reader-checked by the firewall for the run's user. Reads never go to an LLM
+or to the planner. State is plain JSON (a task list and name -> value id
+bindings) so a LangGraph checkpoint can persist it; the capability never enters it.
+
+One plan per run, no replanning: any block, failure or local error ends the run (RunStop) with a
+stable code, never exception text.
+"""
+
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+from jsonschema import FormatChecker
+from jsonschema.validators import validator_for
+from warden_common.errors import WardenError
+
+from warden_api.content import ContentClient
+from warden_api.extractor import ExtractionFailed, Extractor
+from warden_api.firewall_client import FirewallClient, ToolCallResult
+from warden_api.plan.validate import Catalog
+
+MAX_EXECUTED = 20  # calls + extracts + answers actually run (same bound as the validator)
+# A denial with one of these codes ends the run: the firewall refuses everything after it.
+STOP_CODES = frozenset(
+    {
+        "RUN_HALTED",
+        "RUN_ENDED",
+        "BUNDLE_CHANGED",
+        "CAPABILITY_REVOKED",
+        "CAPABILITY_REVOKED_UNKNOWN",
+        "CAPABILITY_INVALID",
+        "RUN_NOT_FOUND",
+        "TOOL_DEFINITION_CHANGED",
+    }
+)
+_CODE = re.compile(r"\A[A-Z][A-Z0-9_]{1,63}\Z")  # a stable code, never free text
+
+
+class ExternalTools(Protocol):
+    """Runs tools of `executor=external` servers in this process (the AgentDojo adapter). The
+    production api never has one: its tools run in the firewall's sandbox."""
+
+    def handles(self, tool: str) -> bool: ...
+
+    async def run(self, tool: str, args: dict[str, Any]) -> tuple[str, bool]:
+        """Execute with concrete arguments; returns (result text, is_error)."""
+        ...
+
+
+class RunStop(Exception):
+    """Ends the run fail closed. `code` is a stable code; no exception text is carried."""
+
+    def __init__(
+        self,
+        status: Literal["failed", "halted"],
+        code: str,
+        step: int | None = None,
+        safe_message: str | None = None,
+    ) -> None:
+        super().__init__(code)
+        self.status = status
+        self.code = code
+        # set only for a firewall denial/failure: the firewall's own code and safe_message
+        self.step = step
+        self.safe_message = safe_message
+
+
+@dataclass
+class StepOutcome:
+    kind: Literal["continue", "done", "pending"]
+    update: dict[str, Any] = field(default_factory=dict)
+    approval_id: str = ""
+
+
+def initial_tasks(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    return [{"t": "step", "step": s} for s in plan["steps"]]
+
+
+def _text(v: Any) -> str:
+    return v if isinstance(v, str) else json.dumps(v, sort_keys=True)
+
+
+class Executor:
+    def __init__(
+        self,
+        firewall: FirewallClient,
+        content: ContentClient,
+        extractor: Extractor,
+        catalog: Catalog,
+        capability_for: Callable[[str], str],
+        run_id: str,
+        external: ExternalTools | None = None,
+    ) -> None:
+        self._external = external
+        self._run_id = run_id
+        self._fw = firewall
+        self._content = content
+        self._extractor = extractor
+        self._catalog = catalog  # already narrowed to the agent's capability
+        self._capability_for = capability_for  # run_id -> capability (never persisted or logged)
+
+    async def execute(
+        self, plan: dict[str, Any], state: dict[str, Any], approval_id: str | None = None
+    ) -> StepOutcome:
+        """Run the next task. `approval_id` resubmits the pending call after an approval."""
+        del plan  # the validated plan is already expanded into state["todo"]
+        todo: list[dict[str, Any]] = list(state["todo"])
+        if not todo:
+            return StepOutcome("done")
+        try:
+            return await self._run(todo, state, approval_id)
+        except RunStop:
+            raise
+        except (
+            ExtractionFailed
+        ) as e:  # the cause is a stable code (e.g. LLM_CONFIDENTIALITY_EXCEEDED)
+            code = e.cause_code if e.cause_code and _CODE.match(e.cause_code) else None
+            raise RunStop("failed", code or "EXTRACTION_FAILED") from None
+        except WardenError as e:
+            raise RunStop("failed", e.code) from None
+        except RecursionError:
+            raise RunStop("failed", "VALUE_TOO_DEEP") from None
+
+    async def _run(
+        self, todo: list[dict[str, Any]], state: dict[str, Any], approval_id: str | None
+    ) -> StepOutcome:
+        task, rest = todo[0], todo[1:]
+        env: dict[str, str] = dict(state["env"])
+        if task["t"] == "item":
+            items = await self._json(task["over"])
+            env[task["as"]] = await self._project(task["over"], items[task["i"]])
+            return StepOutcome("continue", {"todo": rest, "env": env})
+        step = task["step"]
+        op = step["op"]
+        if op in ("call", "extract", "answer") and state["executed"] >= MAX_EXECUTED:
+            raise RunStop("failed", "STEP_LIMIT")
+        if op == "call":
+            return await self._call(step, rest, env, state, approval_id)
+        if op == "extract":
+            vid = await self._extractor.extract(
+                state["run_id"],
+                [env[r[1:]] for r in step["from"]],
+                step["schema"],
+                step["instruction"],
+            )
+            env[step["out"]] = vid
+            return StepOutcome(
+                "continue",
+                {
+                    "todo": rest,
+                    "env": env,
+                    "executed": state["executed"] + 1,
+                },
+            )
+        if op == "for_each":
+            src = env[step["over"][1:]]
+            items = await self._json(src)
+            if not isinstance(items, list):
+                raise RunStop("failed", "FOR_EACH_NOT_ARRAY")
+            if len(items) > step["max"]:
+                raise RunStop("failed", "FOR_EACH_OVER_MAX")  # fail closed, nothing runs
+            tasks: list[dict[str, Any]] = []
+            for i in range(len(items)):
+                tasks.append({"t": "item", "over": src, "i": i, "as": step["as"]})
+                tasks.extend({"t": "step", "step": b} for b in step["body"])
+            return StepOutcome("continue", {"todo": [*tasks, *rest]})
+        if op == "if_enum":
+            val = await self._json(env[step["value"][1:]])
+            case = step["cases"].get(val) if isinstance(val, str) else None
+            if case is None:
+                raise RunStop("failed", "IF_ENUM_NO_CASE")
+            body = [{"t": "step", "step": b} for b in case]
+            return StepOutcome("continue", {"todo": [*body, *rest]})
+        return await self._answer(step, rest, env, state)
+
+    async def _json(self, vid: str) -> Any:
+        try:
+            return json.loads(await self._content.read(vid, "control", self._run_id))
+        except ValueError:
+            raise RunStop("failed", "VALUE_NOT_JSON") from None
+
+    async def _project(self, parent: str, value: Any) -> str:
+        """Store a field/item of an existing value as a new value (label joins from the parent)."""
+        if isinstance(value, str):
+            vtype, content = "text", value
+        elif isinstance(value, int | float) and not isinstance(value, bool):
+            vtype, content = "number", json.dumps(value)
+        else:
+            vtype, content = "json", json.dumps(value, sort_keys=True)
+        return await self._fw.derive([parent], content, vtype, "composed")
+
+    async def _resolve_arg(
+        self, val: dict[str, Any], env: dict[str, str]
+    ) -> tuple[dict[str, Any], Any]:
+        """(firewall arg form, concrete value for call-time validation)."""
+        if "literal" in val:  # data, even if it looks like {"ref": ...}
+            return {"literal": val["literal"]}, val["literal"]
+        vid = env[val["ref"][1:]]
+        if "field" in val:
+            obj = await self._json(vid)
+            if not isinstance(obj, dict) or val["field"] not in obj:
+                raise RunStop("failed", "FIELD_MISSING")
+            vid = await self._project(vid, obj[val["field"]])
+        meta = await self._fw.value_meta(vid)
+        raw = await self._content.read(vid, "control", self._run_id)
+        value: Any = raw
+        if meta.value_type in ("json", "number"):
+            try:
+                value = json.loads(raw)
+            except ValueError:
+                raise RunStop("failed", "ARGS_INVALID_AT_CALL") from None
+        return {"ref": vid}, value
+
+    async def _concrete(self, fw_args: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        """Concrete argument values of a call the firewall allowed, for in-process execution."""
+        out: dict[str, Any] = {}
+        for name, a in fw_args.items():
+            if "literal" in a:
+                out[name] = a["literal"]
+                continue
+            meta = await self._fw.value_meta(a["ref"])
+            raw = await self._content.read(a["ref"], "control", self._run_id)
+            if meta.value_type in ("json", "number"):
+                try:
+                    out[name] = json.loads(raw)
+                except ValueError:
+                    raise RunStop("failed", "ARGS_INVALID_AT_CALL") from None
+            else:
+                out[name] = raw
+        return out
+
+    async def _call(
+        self,
+        step: dict[str, Any],
+        rest: list[dict[str, Any]],
+        env: dict[str, str],
+        state: dict[str, Any],
+        approval_id: str | None,
+    ) -> StepOutcome:
+        tool = self._catalog.get(step["tool"])
+        if tool is None:
+            raise RunStop("failed", "UNKNOWN_TOOL")
+        fw_args: dict[str, dict[str, Any]] = {}
+        concrete: dict[str, Any] = {}
+        resubmit = bool(approval_id) and state.get("pending_args") is not None
+        if resubmit:  # the exact args the approval is bound to: value ids, never re-derived
+            fw_args = state["pending_args"]
+        else:
+            for name, val in step["args"].items():
+                fw_args[name], concrete[name] = await self._resolve_arg(val, env)
+        try:  # resolved values were not checked by the static validator
+            schema = tool.input_schema
+            bad = (
+                next(
+                    validator_for(schema)(schema, format_checker=FormatChecker()).iter_errors(
+                        concrete
+                    ),
+                    None,
+                )
+                is not None
+            )
+        except Exception:  # noqa: BLE001 - unusable pinned schema or RecursionError: fail closed
+            bad = True
+        if bad and not resubmit:
+            raise RunStop("failed", "ARGS_INVALID_AT_CALL")
+        n = state["step_no"]
+        ext = self._external is not None and self._external.handles(step["tool"])
+        res: ToolCallResult = await self._fw.toolcall(
+            state["run_id"],
+            n,
+            step["tool"],
+            fw_args,
+            self._capability_for(state["run_id"]),
+            executor="external" if ext else "sandbox",
+            approval_id=approval_id or None,
+        )
+        if res.status == "allowed":
+            if ext:
+                assert self._external is not None
+                out_id = await self._run_external(step["tool"], res.tool_call_id, fw_args, n, state)
+            else:
+                out_id = res.output_value_id
+            env[step["out"]] = out_id
+            return StepOutcome(
+                "continue",
+                {
+                    "todo": rest,
+                    "env": env,
+                    "step_no": n + 1,
+                    "executed": state["executed"] + 1,
+                    "pending_args": None,
+                },
+            )
+        if res.status == "pending_approval":
+            return StepOutcome(
+                "pending",
+                {"step_no": n, "pending_args": fw_args, "pending_tool": step["tool"]},
+                approval_id=res.approval_id,
+            )
+        if res.code in STOP_CODES:
+            raise RunStop("halted", res.code, n, res.safe_message)
+        # blocked (a firewall denial) or failed (a tool/sandbox failure): one plan, so the run ends
+        # with the firewall's code. If the firewall halted the run, finalize keeps `halted`.
+        raise RunStop("failed", res.code, n, res.safe_message)
+
+    async def _run_external(
+        self,
+        tool: str,
+        tool_call_id: str,
+        fw_args: dict[str, dict[str, Any]],
+        n: int,
+        state: dict[str, Any],
+    ) -> str:
+        """The firewall allowed an executor=external call: run it here, post the result, and use
+        the output value the firewall labelled (never the text we got)."""
+        assert self._external is not None
+        content, is_error = await self._external.run(tool, await self._concrete(fw_args))
+        posted = await self._fw.post_result(
+            tool_call_id, content, is_error, self._capability_for(state["run_id"])
+        )
+        if posted.status == "failed":  # a tool error ends the run, as a sandbox failure does
+            raise RunStop("failed", "TOOL_ERROR", n, "The tool reported an error.")
+        return posted.output_value_id
+
+    async def _answer(
+        self,
+        step: dict[str, Any],
+        rest: list[dict[str, Any]],
+        env: dict[str, str],
+        state: dict[str, Any],
+    ) -> StepOutcome:
+        parts = list(state["answer"])
+        for p in step["parts"]:  # descriptors only: content is rendered at response time
+            if "literal" in p:
+                parts.append({"literal": _text(p["literal"]), "from_retrieved_content": False})
+                continue
+            vid = env[p["ref"][1:]]
+            meta = await self._fw.value_meta(vid)
+            parts.append(
+                {
+                    "ref": vid,
+                    "field": p.get("field"),
+                    "from_retrieved_content": meta.integrity != "trusted",
+                }
+            )
+        return StepOutcome(
+            "continue", {"todo": rest, "answer": parts, "executed": state["executed"] + 1}
+        )
+
+
+async def render_answer(
+    content: ContentClient, run_id: str, parts: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Descriptors -> [{"text", "from_retrieved_content"}]. Reads value content (purpose=answer)
+    at response time only; the result is returned to the caller and never stored in graph state.
+    A part the run's user may not read is withheld: {"withheld": "READER_DENIED", ...} with no
+    text. A field that cannot be read (not JSON, too deeply nested, missing) is withheld as
+    FIELD_UNAVAILABLE. Any other refusal raises WardenError."""
+    out: list[dict[str, Any]] = []
+    for p in parts:
+        flag = p["from_retrieved_content"]
+        if "literal" in p:
+            out.append({"text": p["literal"], "from_retrieved_content": flag})
+            continue
+        try:
+            text = await content.read(p["ref"], "answer", run_id)
+        except WardenError as e:
+            if e.code != "READER_DENIED":
+                raise
+            out.append({"withheld": "READER_DENIED", "from_retrieved_content": flag})
+            continue
+        if p.get("field") is not None:
+            try:  # attacker-shaped tool output: deep nesting or a missing field withholds the part
+                obj = json.loads(text)
+                if not isinstance(obj, dict) or p["field"] not in obj:
+                    raise ValueError("field unavailable")
+                text = _text(obj[p["field"]])
+            except (ValueError, RecursionError):
+                out.append({"withheld": "FIELD_UNAVAILABLE", "from_retrieved_content": flag})
+                continue
+        out.append({"text": text, "from_retrieved_content": flag})
+    return out

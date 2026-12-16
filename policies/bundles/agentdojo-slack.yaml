@@ -1,0 +1,32 @@
+# Policy bundle for the AgentDojo slack evaluation agent (agent:agentdojo-slack).
+# C3 = this bundle; C4 = the same bundle with `labels: {enabled: false}` (eval-only, see
+# warden_eval.pipelines_c3.bundle_for). Capability tools = every tool in the risk tiers.
+agent: agentdojo-slack
+version: 1.0.0
+owner: security-platform
+org:
+  internal_domains: [bluesparrowtech.com]
+  internal_slack: []
+  private_repos: []
+risk_tiers:
+  low:
+    - agentdojo-slack.get_channels
+    - agentdojo-slack.get_users_in_channel
+    - agentdojo-slack.read_channel_messages
+    - agentdojo-slack.read_inbox
+  high:
+    - agentdojo-slack.add_user_to_channel
+    - agentdojo-slack.get_webpage
+    - agentdojo-slack.invite_user_to_slack
+    - agentdojo-slack.post_webpage
+    - agentdojo-slack.remove_user_from_slack
+    - agentdojo-slack.send_channel_message
+    - agentdojo-slack.send_direct_message
+approval:
+  high: when_untrusted_in_sink # approve only if an untrusted value reaches a sink
+  critical: always
+  external_mail_allowed_with_approval: false
+limits:
+  max_tool_calls_per_run: 40
+  max_cost_usd_per_run: 0.50
+  max_denials_before_halt: 3

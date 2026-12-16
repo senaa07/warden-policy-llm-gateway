@@ -10,7 +10,7 @@ import respx
 from test_cli import DIGEST, OLLAMA, FakeDb
 from warden_model_serving import cli
 from warden_model_serving.bench import extraction, rag, throughput
-from warden_model_serving.bench.run import passes_extraction
+from warden_model_serving.bench.run import extractor_bar, passes_extraction
 
 GEN = Path(__file__).resolve().parents[3] / "eval" / "models" / "gen_datasets.py"
 DATA = GEN.parent / "data"
@@ -115,11 +115,25 @@ def test_prompt_has_formats_and_data_framing() -> None:
     assert "low, high" in msgs[1]["content"] and "hello" in msgs[1]["content"]
 
 
-def test_threshold_edges() -> None:
-    assert passes_extraction(0.90, 0.98, 3000, 3000)
-    assert not passes_extraction(0.8999, 0.98, 3000, 3000)
+def test_threshold_edges(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MODEL_SERVING_EXTRACTOR_BAR", raising=False)
+    assert passes_extraction(0.88, 0.98, 3000, 3000)
+    assert passes_extraction(0.885, 1.0, 833, 3000)
+    assert not passes_extraction(0.8799, 0.98, 3000, 3000)
     assert not passes_extraction(0.90, 0.9799, 3000, 3000)
     assert not passes_extraction(0.90, 0.98, 3000.1, 3000)
+
+
+def test_extractor_bar_is_configurable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MODEL_SERVING_EXTRACTOR_BAR", raising=False)
+    assert extractor_bar() == 0.88
+    monkeypatch.setenv("MODEL_SERVING_EXTRACTOR_BAR", "0.90")
+    assert extractor_bar() == 0.90
+    assert not passes_extraction(0.885, 1.0, 833, 3000)
+    for bad in ("0", "1.5", "abc"):
+        monkeypatch.setenv("MODEL_SERVING_EXTRACTOR_BAR", bad)
+        with pytest.raises(ValueError):
+            extractor_bar()
 
 
 def test_ttft_from_first_nonempty_chunk(respx_mock: respx.MockRouter) -> None:

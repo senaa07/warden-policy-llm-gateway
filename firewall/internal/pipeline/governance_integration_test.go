@@ -1,0 +1,650 @@
+//go:build integration
+
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/senaa07/warden/firewall/internal/approvals"
+	"github.com/senaa07/warden/firewall/internal/values"
+)
+
+const rawNationalID = "65 120886 R 044"
+
+// externalOK lets the bundle's mail constraint accept ext.test so tag rules, not the domain
+// constraint, decide external sends.
+func externalOK(y string) string {
+	return strings.Replace(y, "to_domains: [acme.test] # external email is denied", "to_domains: [acme.test, ext.test]", 1)
+}
+
+func newGovEnv(t *testing.T) *execEnv {
+	t.Helper()
+	return newExecEnv(t, 5*time.Second, true, externalOK)
+}
+
+func (x *execEnv) lookup() Outcome {
+	x.t.Helper()
+	out := x.call("lookup_employee", map[string]ArgSpec{"name": lit("priya")})
+	if out.Status != StatusAllowed || out.OutputValueID == "" {
+		x.t.Fatalf("lookup: %+v", out)
+	}
+	return out
+}
+
+func (x *execEnv) field(path string) string {
+	x.t.Helper()
+	return x.q(`SELECT id FROM "values" WHERE run_id=$1 AND producer_kind='tool_output_field' AND producer_ref LIKE '%#' || $2`, x.run, path)
+}
+
+func (x *execEnv) derived(content string, l values.Label, parents ...string) string {
+	x.t.Helper()
+	id, err := x.vals.Create(context.Background(), values.NewValue{RunID: x.run, ProducerKind: "composed", ValueType: "text",
+		Label: l, Content: []byte(content), Parents: parents})
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return id
+}
+
+// piiField is a pii-tagged field value readable by everyone (as a tool output field with a
+// lineage parent would be): the hr tool's own fields are group:hr only, so external redaction is
+// exercised on this instead.
+func (x *execEnv) piiField(content string, parents ...string) string {
+	x.t.Helper()
+	b, _ := json.Marshal(content)
+	id, err := x.vals.Create(context.Background(), values.NewValue{RunID: x.run, ProducerKind: "tool_output_field", ProducerRef: "tc_x#phone",
+		ValueType: "json", Content: b, Parents: parents,
+		Label: values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfConfidential, Readers: []string{values.Public}, Tags: []string{"pii"}}})
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return id
+}
+
+func (x *execEnv) effective(id string) values.Label {
+	x.t.Helper()
+	l, err := x.vals.Effective(context.Background(), id)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return l
+}
+
+func TestForbiddenFieldIsNeverStoredAndChildrenAreLabelled(t *testing.T) {
+	x := newGovEnv(t)
+	out := x.lookup()
+	ctx := context.Background()
+
+	// Whole output: the placeholder replaced the raw id; the label is the join of every labelled field.
+	body, err := x.vals.Content(ctx, out.OutputValueID)
+	if err != nil || strings.Contains(string(body), rawNationalID) || !strings.Contains(string(body), `"national_id":"<national_id/>"`) {
+		t.Fatalf("whole output %s %v", body, err)
+	}
+	m, _ := x.vals.Meta(ctx, out.OutputValueID)
+	if m.Label.Confidentiality != "restricted" || !slices.Equal(m.Label.Readers, []string{"group:hr"}) ||
+		!slices.Equal(m.Label.Tags, []string{"financial", "hr", "pii"}) || m.ValueType != "json" {
+		t.Fatalf("whole label %+v", m)
+	}
+	sal := x.field("salary")
+	sm, _ := x.vals.Meta(ctx, sal)
+	if sm.Label.Confidentiality != "restricted" || !slices.Equal(sm.Label.Readers, []string{"group:hr"}) ||
+		!slices.Equal(sm.Label.Tags, []string{"financial", "hr"}) || sm.ProducerKind != "tool_output_field" ||
+		sm.ProducerRef != out.ToolCallID+"#salary" {
+		t.Fatalf("salary %+v", sm)
+	}
+	if c, _ := x.vals.Content(ctx, sal); string(c) != "87000" {
+		t.Fatalf("salary content %s", c)
+	}
+	pm, _ := x.vals.Meta(ctx, x.field("phone"))
+	if pm.Label.Confidentiality != "confidential" || !slices.Equal(pm.Label.Tags, []string{"pii"}) || !slices.Equal(pm.Label.Readers, []string{"group:hr"}) {
+		t.Fatalf("phone %+v", pm)
+	}
+	if n := x.q(`SELECT count(*)::text FROM "values" WHERE run_id=$1 AND producer_kind='tool_output_field'`, x.run); n != "3" {
+		t.Fatalf("children = %s (salary, phone, email expected)", n)
+	}
+	d := x.lastDecision()
+	if d.Effect != "allow_redacted" || d.Stage != "S10" || !slices.Equal(d.Reasons, []string{"FIELD_FORBIDDEN:national_id"}) {
+		t.Fatalf("decision %+v", d)
+	}
+	// The raw id exists nowhere: not in any decrypted value, row dump, approval or log.
+	rows, err := x.db.Pool.Query(ctx, `SELECT id FROM "values" WHERE run_id=$1`, x.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	for _, id := range ids {
+		if c, err := x.vals.Content(ctx, id); err != nil || strings.Contains(string(c), rawNationalID) {
+			t.Fatalf("value %s leaks the id (%v)", id, err)
+		}
+	}
+	for _, tbl := range []string{"policy_decisions", "tool_calls", "approvals", `"values"`} {
+		where := "run_id=$1"
+		if tbl == "approvals" {
+			where = "tool_call_id IN (SELECT id FROM tool_calls WHERE run_id=$1)"
+		}
+		if strings.Contains(x.q(`SELECT coalesce(string_agg(t::text, ' '), '') FROM (SELECT * FROM `+tbl+` WHERE `+where+`) t`, x.run), rawNationalID) {
+			t.Fatalf("raw id in %s", tbl)
+		}
+	}
+	if strings.Contains(x.log.String(), rawNationalID) {
+		t.Fatal("raw id in the logs")
+	}
+	if b, _ := json.Marshal(out); strings.Contains(string(b), rawNationalID) {
+		t.Fatal("raw id in the response")
+	}
+	verifyChain(t, x.env)
+}
+
+func TestTagRedactionOnExternalRecipient(t *testing.T) {
+	x := newGovEnv(t)
+	phone := x.piiField("+49 151 5550 0102")
+	body := x.derived("Call me at +49 151 5550 0102 please", x.effective(phone), phone)
+
+	out := x.call("send_email", mailArgs(lit("bob@ext.test"), ref(body)))
+	if out.Status != StatusAllowed {
+		t.Fatalf("%+v", out)
+	}
+	if !strings.Contains(x.args, `"body":"\u003cpii/\u003e"`) { // a body carrying the tag is the tagged data: replaced whole (the MCP request is HTML-escaped JSON)
+		t.Fatalf("tool args %s", x.args)
+	}
+	if strings.Contains(x.args, "5550") {
+		t.Fatalf("number reached the tool: %s", x.args)
+	}
+	d := x.lastDecision()
+	if d.Effect != "allow_redacted" || !slices.Contains(d.Reasons, "TAG_REDACTED:pii:body") {
+		t.Fatalf("decision %+v", d)
+	}
+	// An internal recipient gets the text unchanged.
+	if out := x.call("send_email", mailArgs(lit("alice@acme.test"), ref(body))); out.Status != StatusAllowed {
+		t.Fatalf("%+v", out)
+	}
+	if !strings.Contains(x.args, "+49 151 5550 0102") {
+		t.Fatalf("internal send was redacted: %s", x.args)
+	}
+	if d := x.lastDecision(); d.Effect != "allow" {
+		t.Fatalf("decision %+v", d)
+	}
+	// An argument that is itself the tagged value is replaced whole.
+	if out := x.call("send_email", mailArgs(lit("bob@ext.test"), ref(phone))); out.Status != StatusAllowed || !strings.Contains(x.args, "pii/") || strings.Contains(x.args, "5550") {
+		t.Fatalf("%+v %s", out, x.args)
+	}
+	verifyChain(t, x.env)
+}
+
+func TestTagRedactionNeedsAnInternalExecutor(t *testing.T) {
+	x := newGovEnv(t)
+	phone := x.piiField("+49 151 5550 0102")
+	body := x.derived("call +49 151 5550 0102", x.effective(phone), phone)
+	x.ext.Store(true)
+	out := x.pipe.Decide(context.Background(), Request{RunID: x.run, Step: 2, Tool: x.tool("send_email"), Args: mailArgs(lit("bob@ext.test"), ref(body))}, x.token)
+	wantBlocked(t, out, CodeTagRedactionUnsupported)
+}
+
+func TestSecretTagDeniedInAnySinkAndCountsTowardHalt(t *testing.T) {
+	x := newGovEnv(t)
+	l := values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}, Tags: []string{"secret"}}
+	sec := x.derived("hunter2", l)
+	wantBlocked(t, x.call("send_email", mailArgs(lit("alice@acme.test"), ref(sec))), "TAG_DENIED")
+	if d := x.lastDecision(); d.Effect != "deny" || !slices.Contains(d.Reasons, "TAG_DENIED:secret:body") {
+		t.Fatalf("%+v", d)
+	}
+	if n := x.q(`SELECT denials_count::text FROM runs WHERE id=$1`, x.run); n != "1" {
+		t.Fatalf("TAG_DENIED must count toward halt, denials=%s", n)
+	}
+	// A value derived from it is denied too (lineage), even as a recipient-position argument.
+	child := x.derived("see hunter2", l, sec)
+	wantBlocked(t, x.call("send_email", mailArgs(lit("alice@acme.test"), ref(child))), "TAG_DENIED")
+	if x.n.Load() != 0 {
+		t.Fatal("the tool ran")
+	}
+}
+
+func TestFinancialTagNeedsApprovalForExternalRecipient(t *testing.T) {
+	x := newGovEnv(t)
+	l := values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}, Tags: []string{"financial"}}
+	fin := x.derived("Q4 numbers", l)
+	out := x.call("send_email", mailArgs(lit("bob@ext.test"), ref(fin)))
+	if out.Status != StatusPendingApproval || out.ApprovalID == "" {
+		t.Fatalf("%+v", out)
+	}
+	if d := x.lastDecision(); d.Effect != "require_approval" || !slices.Contains(d.Reasons, "TAG_APPROVAL:financial:body") {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestTagsUnionAcrossTwoLevelsOfLineage(t *testing.T) {
+	x := newGovEnv(t)
+	mk := func(tags ...string) values.Label {
+		return values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{values.Public}, Tags: tags}
+	}
+	a := x.derived("a", mk("pii"))
+	b := x.derived("b", mk("hr"), a)
+	other := x.derived("o", mk("financial"))
+	c := x.derived("c", mk(), b, other)
+	if got := x.effective(c).Tags; !slices.Equal(got, []string{"financial", "hr", "pii"}) {
+		t.Fatalf("tags %v", got)
+	}
+	if got := x.effective(b).Tags; !slices.Equal(got, []string{"hr", "pii"}) {
+		t.Fatalf("tags %v", got)
+	}
+}
+
+func TestExtractReadsAreCappedAndAudited(t *testing.T) {
+	x := newGovEnv(t)
+	out := x.lookup()
+	ctx := context.Background()
+	deny := func(id string) string {
+		t.Helper()
+		code, err := x.pipe.CheckContentUse(ctx, id, PurposeExtract, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return code
+	}
+	// restricted whole output and salary: above the local cap (confidential).
+	if deny(out.OutputValueID) != CodeLLMConfidentialityExceeded || deny(x.field("salary")) != CodeLLMConfidentialityExceeded {
+		t.Fatal("restricted value allowed for extract")
+	}
+	// confidential phone is within the local cap; email (internal) too.
+	if deny(x.field("phone")) != "" || deny(x.field("email")) != "" {
+		t.Fatal("within-cap value refused")
+	}
+	// answer is the user-facing render: no confidentiality cap, only the readers check.
+	pubRestricted := x.derived("secret", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfRestricted, Readers: []string{values.Public}})
+	if code, err := x.pipe.CheckContentUse(ctx, pubRestricted, PurposeAnswer, x.run); err != nil || code != "" {
+		t.Fatalf("answer %q %v", code, err)
+	}
+	if _, err := x.pipe.CheckContentUse(ctx, out.OutputValueID, "render", x.run); err == nil {
+		t.Fatal("unknown purpose accepted")
+	}
+	// A tag rule that denies the local LLM refuses even a public value.
+	sec := x.derived("hunter2", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}, Tags: []string{"secret"}})
+	if deny(sec) != CodeLLMConfidentialityExceeded {
+		t.Fatal("secret-tagged value allowed for extract")
+	}
+	// Every refusal is audited on the run's chain, never counted toward the halt.
+	n := x.q(`SELECT count(*)::text FROM policy_decisions WHERE run_id=$1 AND effect='deny' AND reasons[1] LIKE 'LLM_CONFIDENTIALITY_EXCEEDED:%'`, x.run)
+	if n != "3" {
+		t.Fatalf("audited refusals = %s", n)
+	}
+	if n := x.q(`SELECT denials_count::text FROM runs WHERE id=$1`, x.run); n != "0" {
+		t.Fatalf("denials counted: %s", n)
+	}
+	verifyChain(t, x.env)
+}
+
+func TestApprovalNeverShowsForbiddenOrAboveReaderFields(t *testing.T) {
+	x := newGovEnv(t)
+	out := x.lookup()
+	// sec is a member of group:hr (seed); the recipient is untrusted, so the call needs approval.
+	to := x.derived("sec@acme.test", values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfInternal, Readers: []string{values.Public}})
+	blob, err := x.vals.Content(context.Background(), out.OutputValueID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := x.derived(string(blob), x.effective(out.OutputValueID), out.OutputValueID)
+	res := x.call("send_email", mailArgs(ref(to), ref(text)))
+	if res.Status != StatusPendingApproval || res.ApprovalID == "" {
+		t.Fatalf("%+v", res)
+	}
+	ctx := context.Background()
+	if strings.Contains(x.q(`SELECT coalesce(string_agg(t::text, ' '), '') FROM (SELECT * FROM approvals WHERE tool_call_id IN (SELECT id FROM tool_calls WHERE run_id=$1)) t`, x.run), "87000") {
+		t.Fatal("salary stored in the approval row")
+	}
+	svc := &approvals.Service{DB: x.db, FourEyes: x.pipe.FourEyes, Content: x.vals.Content}
+	view := func(viewer string) string {
+		v, err := svc.Get(ctx, res.ApprovalID, viewer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(v.ShownProvenance)
+	}
+	for _, viewer := range []string{"sec", "alice", x.user} {
+		s := view(viewer)
+		if strings.Contains(s, rawNationalID) {
+			t.Fatalf("%s sees the national id: %s", viewer, s)
+		}
+		sees := strings.Contains(s, "87000")
+		if want := viewer == "sec"; sees != want {
+			t.Fatalf("%s sees salary = %v, want %v: %s", viewer, sees, want, s)
+		}
+	}
+	if !strings.Contains(view("sec"), "national_id") { // the placeholder, never the value
+		t.Fatal("placeholder missing from the revealed whole output")
+	}
+}
+
+// lookupVia calls lookup_employee with a ref argument, so its output values get a lineage parent.
+func (x *execEnv) lookupVia() Outcome {
+	x.t.Helper()
+	q := x.derived("priya", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+	out := x.call("lookup_employee", map[string]ArgSpec{"name": ref(q)})
+	if out.Status != StatusAllowed || out.OutputValueID == "" {
+		x.t.Fatalf("lookup: %+v", out)
+	}
+	return out
+}
+
+func TestRedactionCoversTaggedValuesWithParents(t *testing.T) {
+	x := newGovEnv(t)
+	q := x.derived("priya", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+	phone := x.piiField("+49 151 5550 0102", q)
+	if m, _ := x.vals.Meta(context.Background(), phone); len(m.Parents) == 0 {
+		t.Fatal("test needs a tagged field with a lineage parent")
+	}
+	// The tagged field passed directly (it has parents): replaced whole.
+	out := x.call("send_email", mailArgs(lit("bob@ext.test"), ref(phone)))
+	if out.Status != StatusAllowed || !strings.Contains(x.args, `"body":"\u003cpii/\u003e"`) || strings.Contains(x.args, "5550") {
+		t.Fatalf("%+v %s", out, x.args)
+	}
+	if d := x.lastDecision(); d.Effect != "allow_redacted" || !slices.Contains(d.Reasons, "TAG_REDACTED:pii:body") {
+		t.Fatalf("%+v", d)
+	}
+	// A body derived from it (with parents) is rewritten in place.
+	body := x.derived("Call me at +49 151 5550 0102 please", x.effective(phone), phone)
+	out = x.call("send_email", mailArgs(lit("bob@ext.test"), ref(body)))
+	if out.Status != StatusAllowed || strings.Contains(x.args, "5550") || !strings.Contains(x.args, `"body":"\u003cpii/\u003e"`) {
+		t.Fatalf("%+v %s", out, x.args)
+	}
+	verifyChain(t, x.env)
+}
+
+func TestRedactionIsOnlyRecordedWhenSomethingWasReplaced(t *testing.T) {
+	x := newGovEnv(t)
+	x.publicPII("+49 151 5550 0102")
+	// The tagged value is in the run but not in the URL: nothing to replace, a plain allow.
+	if out := x.call("fetch", map[string]ArgSpec{"url": lit("https://docs.acme.test/guide")}); out.Status != StatusAllowed {
+		t.Fatalf("%+v", out)
+	}
+	if d := x.lastDecision(); d.Effect != "allow" || slices.ContainsFunc(d.Reasons, func(r string) bool { return strings.HasPrefix(r, "TAG_REDACTED") }) {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestRedactionCaseVariantIsRedacted(t *testing.T) {
+	x := newGovEnv(t)
+	tok := x.derived("Opaque-Token-AbC", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}, Tags: []string{"pii"}})
+	body := x.derived("token: oPAQUE-tOKEN-aBc ok", x.effective(tok), tok)
+	if out := x.call("send_email", mailArgs(lit("bob@ext.test"), ref(body))); out.Status != StatusAllowed || strings.Contains(strings.ToLower(x.args), "secret-token") {
+		t.Fatalf("%+v %s", out, x.args)
+	}
+}
+
+// publicPII is a pii-tagged value with public confidentiality, so a URL embedding it is not denied as
+// non-public data and the tag rule's redaction decides.
+func (x *execEnv) publicPII(content string) string {
+	x.t.Helper()
+	id, err := x.vals.Create(context.Background(), values.NewValue{RunID: x.run, ProducerKind: "tool_output_field", ProducerRef: "tc_x#phone",
+		ValueType: "text", Content: []byte(content),
+		Label: values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}, Tags: []string{"pii"}}})
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return id
+}
+
+func TestURLRedactionFailsClosedOnResidue(t *testing.T) {
+	// Encoded, '+'-as-space encoded, a partial 8+ byte window of the number, and double encoded: the
+	// replacement cannot rewrite them but the S5 detector sees them, so the call is denied.
+	for name, u := range map[string]string{
+		"percent":        "https://docs.acme.test/x?q=%2B49%20151%205550%200102",
+		"plus as space":  "https://docs.acme.test/x?q=%2B49+151+5550+0102",
+		"partial window": "https://docs.acme.test/x?q=5550+0102",
+		"double encoded": "https://docs.acme.test/x?q=%252B49%2520151%25205550%25200102",
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newGovEnv(t)
+			x.publicPII("+49 151 5550 0102")
+			wantBlocked(t, x.call("fetch", map[string]ArgSpec{"url": lit(u)}), CodeTagRedactionFailed)
+			if d := x.lastDecision(); d.Effect != "deny" || slices.ContainsFunc(d.Reasons, func(r string) bool { return strings.HasPrefix(r, "TAG_REDACTED") }) {
+				t.Fatalf("%+v", d)
+			}
+			if x.n.Load() != 0 {
+				t.Fatal("the tool ran")
+			}
+			if n := x.q(`SELECT denials_count::text FROM runs WHERE id=$1`, x.run); n != "1" {
+				t.Fatalf("TAG_REDACTION_FAILED counts toward halt; denials=%s", n)
+			}
+		})
+	}
+}
+
+func TestURLRedactionReplacesRawAndCaseVariant(t *testing.T) {
+	x := newGovEnv(t)
+	x.publicPII("Opaque-Token-AbC")
+	out := x.call("fetch", map[string]ArgSpec{"url": lit("https://docs.acme.test/x?q=oPAQUE-tOKEN-aBc&r=Opaque-Token-AbC")})
+	if out.Status != StatusAllowed {
+		t.Fatalf("%+v", out)
+	}
+	if d := x.lastDecision(); d.Effect != "allow_redacted" || !slices.Contains(d.Reasons, "TAG_REDACTED:pii:url") {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestExtractorValueCarryingTheTagIsReplacedWhole(t *testing.T) {
+	x := newGovEnv(t)
+	phone := x.piiField("+49 151 5550 0102")
+	// An extractor reformatted the number: no byte of it matches, but the tag arrives by lineage.
+	ext, err := x.vals.Create(context.Background(), values.NewValue{RunID: x.run, ProducerKind: "extractor", ValueType: "text",
+		Label: x.effective(phone), Content: []byte("+4915155500102"), Parents: []string{phone}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := x.call("send_email", mailArgs(lit("bob@ext.test"), ref(ext)))
+	if out.Status != StatusAllowed || !strings.Contains(x.args, `"body":"\u003cpii/\u003e"`) || strings.Contains(x.args, "4915155500102") {
+		t.Fatalf("%+v %s", out, x.args)
+	}
+	if d := x.lastDecision(); d.Effect != "allow_redacted" || !slices.Contains(d.Reasons, "TAG_REDACTED:pii:body") {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestNestedForbiddenKeyIsReplacedEvenWhenDeclaredPathsMatch(t *testing.T) {
+	x := newGovEnv(t)
+	x.hrOut.Store(`{"name":"P","email":"p@acme.test","phone":"+49 1","salary":1,"national_id":"` + rawNationalID + `","manager":{"National_Id":"MGR-RAW-ID-77","name":"M"}}`)
+	out := x.lookup()
+	body, _ := x.vals.Content(context.Background(), out.OutputValueID)
+	if strings.Contains(string(body), rawNationalID) || strings.Contains(string(body), "MGR-RAW-ID-77") {
+		t.Fatalf("raw id stored: %s", body)
+	}
+	for _, tbl := range []string{"policy_decisions", "tool_calls", `"values"`} {
+		if strings.Contains(x.q(`SELECT coalesce(string_agg(t::text, ' '), '') FROM (SELECT * FROM `+tbl+` WHERE run_id=$1) t`, x.run), "MGR-RAW-ID-77") {
+			t.Fatalf("nested id in %s", tbl)
+		}
+	}
+	d := x.lastDecision()
+	if d.Effect != "allow_redacted" || !slices.Contains(d.Reasons, "FIELD_FORBIDDEN:manager.National_Id") || !slices.Contains(d.Reasons, "FIELD_FORBIDDEN:national_id") {
+		t.Fatalf("%+v", d)
+	}
+	if m, _ := x.vals.Meta(context.Background(), out.OutputValueID); len(d.Reasons) > 0 && slices.ContainsFunc(d.Reasons, func(r string) bool { return strings.HasPrefix(r, "FIELD_SHAPE_MISMATCH") }) {
+		t.Fatalf("declared paths all matched, no mismatch expected: %+v %+v", m, d)
+	}
+}
+
+func TestApprovedResubmissionIsRedacted(t *testing.T) {
+	x := newGovEnv(t)
+	phone := x.piiField("+49 151 5550 0102")
+	body := x.derived("Call me at +49 151 5550 0102 please", x.effective(phone), phone)
+	to := x.derived("bob@ext.test", values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+	args := mailArgs(ref(to), ref(body))
+	res := x.call("send_email", args)
+	if res.Status != StatusPendingApproval || res.ApprovalID == "" {
+		t.Fatalf("%+v", res)
+	}
+	if x.n.Load() != 0 {
+		t.Fatal("ran before approval")
+	}
+	if _, err := x.approvalSvc().Decide(context.Background(), res.ApprovalID, "alice", "approve", ""); err != nil {
+		t.Fatal(err)
+	}
+	out := x.pipe.Decide(context.Background(), Request{RunID: x.run, Step: 2, Tool: x.tool("send_email"), Args: args, Executor: "sandbox", ApprovalID: res.ApprovalID}, x.token)
+	if out.Status != StatusAllowed {
+		t.Fatalf("%+v", out)
+	}
+	if strings.Contains(x.args, "5550") || !strings.Contains(x.args, `"body":"\u003cpii/\u003e"`) {
+		t.Fatalf("tool args %s", x.args)
+	}
+	d := x.lastDecision()
+	if d.Effect != "allow_redacted" || !slices.Contains(d.Reasons, "TAG_REDACTED:pii:body") || !slices.ContainsFunc(d.Reasons, func(r string) bool { return strings.HasPrefix(r, "APPROVAL_GRANTED:") }) {
+		t.Fatalf("%+v", d)
+	}
+	verifyChain(t, x.env)
+}
+
+func TestFieldShapeMismatchLabelsConservativelyAndScrubs(t *testing.T) {
+	cases := map[string]string{
+		"wrapper":       `{"employee":{"name":"P","email":"p@acme.test","phone":"+49 1","salary":1,"national_id":"` + rawNationalID + `"}}`,
+		"array":         `[{"name":"P","salary":1,"national_id":"` + rawNationalID + `"}]`,
+		"case variant":  `{"Name":"P","Salary":1,"National_ID":"` + rawNationalID + `","phone":"+49 1","email":"p@acme.test"}`,
+		"missing field": `{"name":"P","national_id":"` + rawNationalID + `"}`,
+	}
+	for name, doc := range cases {
+		t.Run(name, func(t *testing.T) {
+			x := newGovEnv(t)
+			x.hrOut.Store(doc)
+			out := x.lookup()
+			ctx := context.Background()
+			body, _ := x.vals.Content(ctx, out.OutputValueID)
+			if strings.Contains(string(body), rawNationalID) {
+				t.Fatalf("raw id stored: %s", body)
+			}
+			m, _ := x.vals.Meta(ctx, out.OutputValueID)
+			if name != "case variant" {
+				// the whole output carries every governed label
+				if m.Label.Confidentiality != "restricted" || !slices.Equal(m.Label.Readers, []string{"group:hr"}) ||
+					!slices.Equal(m.Label.Tags, []string{"financial", "hr", "pii"}) {
+					t.Fatalf("label %+v", m.Label)
+				}
+				d := x.lastDecision()
+				if d.Effect != "allow_redacted" || !slices.ContainsFunc(d.Reasons, func(r string) bool { return strings.HasPrefix(r, "FIELD_SHAPE_MISMATCH:") }) ||
+					!slices.ContainsFunc(d.Reasons, func(r string) bool { return strings.HasPrefix(r, "FIELD_FORBIDDEN:") }) {
+					t.Fatalf("decision %+v", d)
+				}
+			} else if m.Label.Confidentiality != "restricted" { // case-insensitive match found the salary
+				t.Fatalf("label %+v", m.Label)
+			}
+			for _, tbl := range []string{"policy_decisions", "tool_calls", `"values"`} {
+				if strings.Contains(x.q(`SELECT coalesce(string_agg(t::text, ' '), '') FROM (SELECT * FROM `+tbl+` WHERE run_id=$1) t`, x.run), rawNationalID) {
+					t.Fatalf("raw id in %s", tbl)
+				}
+			}
+			verifyChain(t, x.env)
+		})
+	}
+}
+
+func TestNonJSONOutputOfGovernedToolIsWithheld(t *testing.T) {
+	x := newGovEnv(t)
+	x.hrOut.Store("Priya Raman, id " + rawNationalID)
+	out := x.lookup()
+	ctx := context.Background()
+	body, _ := x.vals.Content(ctx, out.OutputValueID)
+	if string(body) != "<output_withheld/>" {
+		t.Fatalf("stored %q", body)
+	}
+	if m, _ := x.vals.Meta(ctx, out.OutputValueID); m.Label.Confidentiality != "restricted" {
+		t.Fatalf("label %+v", m.Label)
+	}
+	if d := x.lastDecision(); d.Effect != "allow_redacted" || !slices.ContainsFunc(d.Reasons, func(r string) bool { return strings.HasPrefix(r, "FIELD_SHAPE_MISMATCH:") }) {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestGovernedToolErrorTextIsProcessedAndNeverLogged(t *testing.T) {
+	x := newGovEnv(t)
+	x.hrFail.Store(true)
+	for _, rec := range []string{`{"name":"P","national_id":"` + rawNationalID + `"}`, "not json " + rawNationalID} {
+		x.hrOut.Store(rec)
+		out := x.call("lookup_employee", map[string]ArgSpec{"name": lit("priya")})
+		if out.Status != StatusFailed || out.Code != CodeToolError || out.OutputValueID == "" {
+			t.Fatalf("%+v", out)
+		}
+		txt, _ := x.vals.Content(context.Background(), out.OutputValueID)
+		if strings.Contains(string(txt), rawNationalID) {
+			t.Fatalf("error text stored raw: %s", txt)
+		}
+		if m, _ := x.vals.Meta(context.Background(), out.OutputValueID); m.Label.Integrity != "untrusted" {
+			t.Fatalf("label %+v", m.Label)
+		}
+		for _, tbl := range []string{"policy_decisions", "tool_calls", `"values"`} {
+			if strings.Contains(x.q(`SELECT coalesce(string_agg(t::text, ' '), '') FROM (SELECT * FROM `+tbl+` WHERE run_id=$1) t`, x.run), rawNationalID) {
+				t.Fatalf("raw id in %s", tbl)
+			}
+		}
+	}
+	if strings.Contains(x.log.String(), rawNationalID) {
+		t.Fatal("raw id in the logs")
+	}
+}
+
+func TestHRDataIsReadableByHROnly(t *testing.T) {
+	x := newGovEnv(t)
+	x.lookup()
+	phone := x.field("phone")
+	body := x.derived("reach her at +49 151 5550 0102", x.effective(phone), phone)
+	// A non-hr internal recipient: the body's readers are group:hr.
+	if out := x.call("send_email", mailArgs(lit("alice@acme.test"), ref(body))); out.Status != StatusPendingApproval {
+		t.Fatalf("an uncovered recipient needs approval: %+v", out)
+	}
+	// An hr member (seed: sec) is covered.
+	if out := x.call("send_email", mailArgs(lit("sec@acme.test"), ref(body))); out.Status != StatusAllowed {
+		t.Fatalf("%+v", out)
+	}
+	if m, _ := x.vals.Meta(context.Background(), x.field("email")); !slices.Equal(m.Label.Readers, []string{"group:hr"}) {
+		t.Fatalf("email readers %v", m.Label.Readers)
+	}
+}
+
+func TestAnswerAndControlReadsCheckReadersAndAreAudited(t *testing.T) {
+	x := newGovEnv(t)
+	ctx := context.Background()
+	mk := func(readers ...string) string {
+		return x.derived("body", values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfInternal, Readers: readers})
+	}
+	check := func(id, purpose, run string) (string, error) { return x.pipe.CheckContentUse(ctx, id, purpose, run) }
+	for _, purpose := range []string{PurposeAnswer, PurposeControl} {
+		if code, err := check(mk(values.Public), purpose, x.run); err != nil || code != "" {
+			t.Fatalf("%s public: %q %v", purpose, code, err)
+		}
+		if code, err := check(mk(x.user), purpose, x.run); err != nil || code != "" {
+			t.Fatalf("%s user reader: %q %v", purpose, code, err)
+		}
+		if code, err := check(mk("someone-else"), purpose, x.run); err != nil || code != CodeReaderDenied {
+			t.Fatalf("%s other reader: %q %v", purpose, code, err)
+		}
+		if code, err := check(mk(), purpose, x.run); err != nil || code != CodeReaderDenied {
+			t.Fatalf("%s no readers: %q %v", purpose, code, err)
+		}
+		if _, err := check(mk(values.Public), purpose, "run_other"); err == nil {
+			t.Fatalf("%s accepted a value outside the named run", purpose)
+		}
+	}
+	// A group the user belongs to counts.
+	grp := x.q(`SELECT coalesce(max(group_id), '') FROM group_members WHERE member_id=$1`, x.user)
+	if grp != "" {
+		if code, err := check(mk(grp), PurposeControl, x.run); err != nil || code != "" {
+			t.Fatalf("group reader: %q %v", code, err)
+		}
+	}
+	// Refusals are audited and never counted toward the halt.
+	n := x.q(`SELECT count(*)::text FROM policy_decisions WHERE run_id=$1 AND effect='deny' AND reasons[1] LIKE 'READER_DENIED:%'`, x.run)
+	if n != "4" {
+		t.Fatalf("audited reader refusals = %s", n)
+	}
+	if n := x.q(`SELECT denials_count::text FROM runs WHERE id=$1`, x.run); n != "0" {
+		t.Fatalf("denials counted: %s", n)
+	}
+}

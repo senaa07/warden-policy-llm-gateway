@@ -16,7 +16,10 @@ warden-tools = { workspace = true }
 warden-eval = { workspace = true }
 
 [tool.pytest.ini_options]
-markers = ["integration: needs the compose stack"]
+markers = [
+    "integration: needs Postgres and Redis (CI integration job)",
+    "live: needs the whole running compose stack (make test-live); never run in CI",
+]
 filterwarnings = [
     "ignore::jwt.warnings.InsecureKeyLengthWarning",
     # M1 keeps the prebuilt ReAct agent on purpose (brief); migrating to langchain.agents is later.
@@ -27,6 +30,33 @@ asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 100
+
+[tool.ruff.lint]
+extend-select = ["TID251"]
+
+# The planner (warden_api.planner) must never reach value content or raw HTTP. The ban is global
+# and the modules that legitimately need it opt out below (planner.py is deliberately not listed).
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"warden_api.content".msg = "value content is read only by modules that opt out in pyproject.toml; never by the planner"
+"warden_api.extractor".msg = "the extractor re-exports the content client; the planner must not import it"
+"httpx".msg = "raw HTTP is not allowed in the planner; call the gateway through warden_api.gateway_chat"
+
+[tool.ruff.lint.per-file-ignores]
+"libs/**" = ["TID251"]
+"scripts/**" = ["TID251"]
+"eval/**" = ["TID251"]
+"tools/**" = ["TID251"]
+"services/model_serving/**" = ["TID251"]
+"services/gateway/**" = ["TID251"]
+"services/api/tests/**" = ["TID251"]
+"services/api/src/warden_api/content.py" = ["TID251"]
+"services/api/src/warden_api/extractor.py" = ["TID251"]
+"services/api/src/warden_api/executor.py" = ["TID251"]
+"services/api/src/warden_api/graph.py" = ["TID251"]  # types only; it reads no content
+"services/api/src/warden_api/runtime.py" = ["TID251"]  # wiring only; it reads no content
+"services/api/src/warden_api/second_round.py" = ["TID251"]  # eval-only C5 round: reads raw content
+"services/api/src/warden_api/firewall_client.py" = ["TID251"]
+"services/api/src/warden_api/gateway_chat.py" = ["TID251"]
 
 [tool.mypy]
 strict = true

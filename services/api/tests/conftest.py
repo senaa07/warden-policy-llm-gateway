@@ -1,6 +1,8 @@
 import base64
 import os
 
+import pytest
+
 # warden_api.main builds the app at import and settings now require a secret.
 os.environ.setdefault("WARDEN_SERVICE_SECRET", "test-secret")
 
@@ -15,3 +17,14 @@ os.environ["TOOLS_DEV_SIGNING_KEY"] = base64.b64encode(
 os.environ["TOOLS_VERIFY_KEY"] = base64.b64encode(
     _priv.public_key().public_bytes(ser.Encoding.Raw, ser.PublicFormat.Raw)
 ).decode()
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Live tests need the running compose stack and can hang without it: run them only when
+    asked for (`pytest -m live`, i.e. `make test-live`), skip them cleanly otherwise."""
+    if "live" in (config.getoption("-m") or ""):
+        return
+    skip = pytest.mark.skip(reason="needs the compose stack: run `make test-live`")
+    for item in items:
+        if "live" in item.keywords:
+            item.add_marker(skip)

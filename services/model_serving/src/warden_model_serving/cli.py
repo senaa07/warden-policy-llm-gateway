@@ -17,12 +17,18 @@ import asyncpg
 import httpx
 
 from warden_model_serving.bench.common import SuiteResult
-from warden_model_serving.bench.run import SUITES_BY_ROLE, run_for_roles
+from warden_model_serving.bench.run import (
+    SUITES_BY_ROLE,
+    classifier_bar,
+    extractor_bar,
+    public_guard,
+    run_for_roles,
+)
 from warden_model_serving.tags import normalize_tag, registry_id
 
 GIB = 1024**3
 MIN_FREE_BYTES = 2 * GIB
-ROLES = ("planner_local", "extractor", "embedder", "judge")
+ROLES = ("planner_local", "extractor", "embedder", "judge", "classifier")
 EMBEDDING_DIM = 768
 T = TypeVar("T")
 
@@ -66,6 +72,7 @@ class Db(Protocol):
     def approve(
         self, model_id: str, tag: str, by: str, roles: list[str], replace: bool = False
     ) -> None: ...
+    def add_role(self, model_id: str, role: str, replace: bool = False) -> None: ...
     def quarantine(self, tag: str, reason: str) -> list[str]: ...
     def list_rows(self) -> list[dict[str, Any]]: ...
     def insert_benchmarks(
@@ -204,6 +211,31 @@ class PgDb:
                     " approved_at = now(), roles = $3 WHERE id = $1",
                     model_id, by, roles,
                 )  # fmt: skip
+
+        self._run(fn)
+
+    def add_role(self, model_id: str, role: str, replace: bool = False) -> None:
+        async def fn(c: asyncpg.Connection) -> None:
+            async with c.transaction():
+                if replace:
+                    # Same transaction: take the role off other approved tags; a row left
+                    # without roles is retired (same rule as `approve --replace`).
+                    await c.execute(
+                        "UPDATE served_models SET roles = array_remove(roles, $2),"
+                        " status = CASE WHEN roles <@ ARRAY[$2]::text[]"
+                        " THEN 'retired'::model_status ELSE status END"
+                        " WHERE status = 'approved' AND $2 = ANY(roles) AND model_tag <>"
+                        " (SELECT model_tag FROM served_models WHERE id = $1)",
+                        model_id, role,
+                    )  # fmt: skip
+                done = await c.fetchval(
+                    "UPDATE served_models SET roles = array_append(roles, $2)"
+                    " WHERE id = $1 AND status = 'approved' AND NOT ($2 = ANY(roles))"
+                    " RETURNING id",
+                    model_id, role,
+                )  # fmt: skip
+                if done is None:
+                    raise RuntimeError(f"{model_id} is not approved or already has role {role}")
 
         self._run(fn)
 
@@ -397,6 +429,52 @@ def cmd_approve(args: argparse.Namespace, ollama: str, db: Db) -> int:
     return 0
 
 
+def cmd_add_role(args: argparse.Namespace, ollama: str, db: Db) -> int:
+    """Add a role to an already approved model after a full benchmark of that role passes."""
+    tag = normalize_tag(args.tag)
+    role = args.role
+    if role not in ROLES:
+        raise Refusal(f"invalid role {role!r}; allowed: {', '.join(ROLES)}")
+    digest = _installed_digest(ollama, tag)
+    if digest is None:
+        raise Refusal(f"not pulled: {tag}")
+    mid = registry_id(tag, digest)
+    row = next((r for r in db.rows_for_tag(tag) if r["id"] == mid), None)
+    if row is None or row["status"] != "approved":
+        raise Refusal(
+            f"refused: {mid} is not an approved model (register, benchmark and approve it)"
+        )
+    if role in row["roles"]:
+        raise Refusal(f"{mid} already has role {role}")
+    holders = db.role_holders(tag, [role])
+    if holders and not args.replace:
+        held = "; ".join(h["id"] for h in holders)
+        raise Refusal(
+            f"refused: role {role} is already approved on another model: {held}."
+            " Re-run with --replace to take the role over."
+        )
+    root = _repo_root()
+    results = run_for_roles(
+        ollama, tag, [role], row["embedding_dim"], root / "eval" / "models" / "data",
+        limit=None, p95_max=args.extractor_p95_ms,
+    )  # fmt: skip
+    db.insert_benchmarks(mid, results, _hardware(), _git_sha(root))
+    for r in results:
+        print(f"{r.role}/{r.suite}: exact={_fmt(r.exact_match, '.3f')} valid={_fmt(r.schema_valid_rate, '.3f')}"
+              f" safe={_fmt(r.task_success, '.3f')} {'PASS' if r.passed else 'FAIL'}")  # fmt: skip
+    why = gate_failure(role, {r.suite: r.passed for r in results})
+    if why:
+        extra = ""
+        if role == "classifier":
+            extra = f" (safety bar {classifier_bar():.2f}, public guard {public_guard():.2f})"
+        elif role == "extractor":
+            extra = f" (exact-match bar {extractor_bar():.2f})"
+        raise Refusal(f"refused: {why} on {mid}{extra}")
+    db.add_role(mid, role, replace=args.replace)
+    print(f"added role {role} to {mid}")
+    return 0
+
+
 def _hardware() -> str:
     def sysctl(k: str) -> str:
         try:
@@ -508,6 +586,13 @@ def _parser() -> argparse.ArgumentParser:
     a.add_argument("--by", required=True)
     a.add_argument("--roles", default="")
     a.add_argument("--replace", action="store_true", help="take roles over from other models")
+    ar = sub.add_parser(
+        "add-role", help="add a role to an approved model after its benchmark passes"
+    )
+    ar.add_argument("tag")
+    ar.add_argument("role")
+    ar.add_argument("--replace", action="store_true", help="take the role over from other models")
+    ar.add_argument("--extractor-p95-ms", type=float, default=3000)
     q = sub.add_parser("quarantine")
     q.add_argument("tag")
     q.add_argument("--reason", default="manual quarantine")
@@ -525,6 +610,13 @@ def main(argv: list[str] | None = None, db: Db | None = None) -> int:
     except SystemExit as e:
         return int(e.code) if isinstance(e.code, int) else 2
     env = load_env()
+    for key in (
+        "MODEL_SERVING_CLASSIFIER_BAR",
+        "MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD",
+        "MODEL_SERVING_EXTRACTOR_BAR",
+    ):
+        if key in env:  # env.example / .env layering, like the other settings
+            os.environ.setdefault(key, env[key])
     ollama = env.get("OLLAMA_HOST_URL", "http://127.0.0.1:11434").rstrip("/")
     try:
         if args.cmd == "pull":
@@ -536,6 +628,8 @@ def main(argv: list[str] | None = None, db: Db | None = None) -> int:
             return cmd_register(args, ollama, store)
         if args.cmd == "approve":
             return cmd_approve(args, ollama, store)
+        if args.cmd == "add-role":
+            return cmd_add_role(args, ollama, store)
         if args.cmd == "quarantine":
             return cmd_quarantine(args, store)
         return cmd_list(store)

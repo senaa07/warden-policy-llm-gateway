@@ -1,0 +1,22 @@
+# Registry annotations for the mail tool server (spec 7.2). Tool names are the MCP names;
+# the registry stores them as mail.<tool>. Mail content is attacker-controlled: untrusted.
+server: mail
+url: http://tools-mail:8200/mcp
+default_risk: high
+tools:
+  list_unread:
+    risk: low
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}
+  search_mail:
+    risk: low
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}
+  read_email:
+    risk: low
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}
+  send_email:
+    risk: high
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+    sinks:
+      - {param: to, kind: recipient, requires_integrity: trusted}
+      - {param: subject, kind: data}
+      - {param: body, kind: data}

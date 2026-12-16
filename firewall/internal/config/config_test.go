@@ -10,6 +10,9 @@ func TestLoad(t *testing.T) {
 	}
 	t.Setenv("WARDEN_DATABASE_URL", "postgres://x")
 	t.Setenv("WARDEN_SERVICE_SECRET", "s")
+	t.Setenv("WARDEN_VALUE_KEY", "k")
+	t.Setenv("WARDEN_CAPABILITY_SIGNING_KEY", "ry5yrOo3Lh1iXwSSnhOZzy85lWTbb1NgfNx3p3RveBQ=")
+	t.Setenv("WARDEN_BROKER_SIGNING_KEY", "IS+z2m2M7xhJFdhVPF9GIylSjCqjm11D0da4WWgcFdw=")
 	t.Setenv("REDIS_URL", "")
 	if _, err := Load(); err == nil {
 		t.Fatal("want error for missing REDIS_URL")
@@ -21,5 +24,9 @@ func TestLoad(t *testing.T) {
 	}
 	if c.ListenAddr != ":8080" || c.MetricsAddr != ":9090" {
 		t.Fatalf("defaults wrong: %+v", c)
+	}
+	t.Setenv("WARDEN_CAPABILITY_SIGNING_KEY", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("want error for missing WARDEN_CAPABILITY_SIGNING_KEY")
 	}
 }

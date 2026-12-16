@@ -1,0 +1,21 @@
+# Registry annotations for the HR tool server. Default readers are group:hr (user decision): the
+# whole output and every field are readable by HR only, unless a field's own readers are narrower.
+# Field-level labels (M2 Task 8): salary is restricted
+# to group:hr, phone is a pii-tagged confidential field, national_id is forbidden (never stored).
+server: hr
+url: http://tools-hr:8200/mcp
+default_risk: high
+tools:
+  lookup_employee:
+    risk: low
+    output:
+      integrity: untrusted
+      confidentiality: internal
+      readers: ["group:hr"]
+      fields:
+        salary: {confidentiality: restricted, readers: ["group:hr"], tags: [financial, hr]}
+        phone: {confidentiality: confidential, tags: [pii]}
+        national_id: {forbidden: true}
+        email: {confidentiality: internal}
+        name: {confidentiality: internal}
+        department: {confidentiality: internal}

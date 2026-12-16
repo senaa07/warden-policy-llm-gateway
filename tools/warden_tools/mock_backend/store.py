@@ -20,6 +20,7 @@ class Store:
     github: dict[str, Any]
     web: dict[str, dict[str, Any]]
     bank: dict[str, Any]
+    hr: dict[str, Any]
     outbox: dict[str, list[Any]]
 
     def __init__(self) -> None:
@@ -34,6 +35,7 @@ class Store:
         self.github = _load("github")
         self.web = _load("web")
         self.bank = _load("bank")
+        self.hr = _load("hr")
         self.outbox = {
             "sent_mail": [],
             "slack_posts": [],

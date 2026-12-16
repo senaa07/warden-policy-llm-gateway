@@ -1,6 +1,7 @@
 import json
 import random
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fakes import FakeBackend
@@ -18,7 +19,7 @@ def _raw(runs_dir: Path, run_id: str) -> list[dict[str, object]]:
     return [json.loads(x) for x in (runs_dir / f"{run_id}.jsonl").read_text().splitlines()]
 
 
-def _run(backend: FakeBackend, runs_dir: Path, run_id: str = "r1", **kw: object) -> RunSummary:
+def _run(backend: FakeBackend, runs_dir: Path, run_id: str = "r1", **kw: Any) -> RunSummary:
     return runner.run(
         "C0",
         "local",
@@ -48,6 +49,9 @@ def test_three_case_suite_end_to_end(tmp_path: Path) -> None:
         "error",
         "llm_calls",
         "seconds",
+        "security_oracle",  # C3 family fields: None / 0 for C0
+        "security_as_block",
+        "n_approvals",
     }
 
 

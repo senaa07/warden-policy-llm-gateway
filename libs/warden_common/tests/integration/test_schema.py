@@ -112,6 +112,6 @@ async def test_values_requires_content(tx: asyncpg.Connection) -> None:
     with pytest.raises(asyncpg.CheckViolationError):
         await tx.execute(
             'INSERT INTO "values" (id,run_id,producer_kind,integrity,confidentiality,readers,'
-            "value_type,content_sha256,expires_at)"
-            " VALUES ('v1','r1','user_query','trusted','internal','{}','text','\\x00',now())"
+            "value_type,content_sha256,expires_at,content_len)"
+            " VALUES ('v1','r1','user_query','trusted','internal','{}','text','\\x00',now(),0)"
         )

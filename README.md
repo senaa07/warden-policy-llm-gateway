@@ -1,13 +1,13 @@
 # Warden — a policy-enforcing firewall for tool-using AI agents
 
 [![ci](https://github.com/senaa07/warden-policy-llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/senaa07/warden-policy-llm-gateway/actions/workflows/ci.yml)
-![status](https://img.shields.io/badge/status-M0%20foundations%20released-blue)
+![status](https://img.shields.io/badge/status-M3%20plan--then--execute-blue)
 ![go](https://img.shields.io/badge/go-1.25-00ADD8)
 ![python](https://img.shields.io/badge/python-3.12%20%C2%B7%20uv-3776AB)
 
 Warden sits between an AI agent and its tools (email, docs, Slack, GitHub, web, code execution, payments) and **deterministically** decides which tool calls may run. Prompt injection hidden in an email, an issue, a web page or a retrieved document cannot make the agent forward confidential data or act on an attacker's behalf, because the decision does not depend on the model noticing the attack.
 
-> **Status:** early. Milestone **M0 (foundations)** is released (`v0.0.0`): the full stack runs locally, the gateway reaches Claude with every tool disabled, and CI is green. The firewall's decision pipeline, the planner and the benchmark numbers arrive in later milestones — see [Roadmap](#roadmap). Nothing below is claimed as working unless it is marked ✅.
+> **Status:** early. Milestones **M0 (foundations)**, **M2 (firewall core)** and **M3 (plan-then-execute)** are implemented: the stack runs locally, the firewall decides every tool call and the planner runs through it. The benchmark numbers arrive with the evaluation milestone (M6) — see [Roadmap](#roadmap). Nothing below is claimed as working unless it is marked ✅.
 
 ---
 
@@ -58,12 +58,70 @@ flowchart LR
 | Self-hosted Langfuse tracing across Go and Python, prompt content redacted | ✅ M0 |
 | Open-model serving: approved-model registry, role-based routing, digest pinning, warm-up, queues, metrics, model benchmark (no extractor approved yet, see below) | ✅ M0.5 |
 | Mock Acme tools as MCP servers, undefended baseline agent, AgentDojo adapter | ✅ M1 |
-| Firewall core: tool pinning (rug-pull defense), capability tokens, OPA decision pipeline, audit chain | ⏳ M2 |
-| Plan-then-execute planner, quarantined extractor, labeled values | ⏳ M3 |
+| Firewall core: tool pinning (rug-pull defense), capability tokens, OPA decision pipeline, audit chain, `warden` CLI | ✅ M2 |
+| Plan-then-execute planner with skills, quarantined extractor, labeled values, auto-resumed approvals | ✅ M3 |
 | gVisor tool sandboxes, egress proxy, credential broker, `pyexec` | ⏳ M4 |
 | Human approvals with provenance, labeled RAG, web UI | ⏳ M5 |
 | Evaluation: AgentDojo + custom attack suites, load tests, results | ⏳ M6 |
 | Shadow mode, detector signal, anomaly alerts, tool-description scan, PII redaction | ⏳ M7 |
+
+## M2: the firewall core
+
+The Go `firewall` service (port 18080 on the host) sits between agents and tools. Every tool call goes through `POST /v1/toolcalls`: capability check, live tool-definition check, argument resolution, label join, OPA decision, write-ahead audit row, and only then execution with a per-call credential. Tool servers are reachable only from the firewall (and from the C0 baseline path, which stays undefended by design). Details and every accepted deviation: [ADR-0025](docs/adr/0025-firewall-core.md).
+
+**What it enforces**
+
+- Tool pinning: a definition (name, description, input/output schema) is hashed at approval; any change, with or without `list_changed`, quarantines the tool, denies the call (`TOOL_DEFINITION_CHANGED`), halts the run and raises a `rug_pull` event.
+- Capability tokens per run, a kill switch (`warden agents revoke`), and three policy denials halt a run.
+- Labeled values with lineage (integrity min, confidentiality max, readers intersection); callers can never set a label. Planner literals are classified (rules plus a local model, raise-only, fail closed).
+- OPA policy bundle (`policies/`): sink integrity, confidentiality, URL exfiltration, budgets, approvals (four-eyes, 10-minute timeout), data governance (field labels, forbidden fields, tags, LLM caps).
+- Hash-chained, write-ahead audit log with a daily Merkle anchor; `warden audit verify` reports the first broken link.
+- Retention: an hourly job removes the content of expired values (rows and lineage stay) and orphaned objects.
+
+**Run it**
+
+```bash
+make up                   # also builds bin/warden and activates the ops-assistant bundle
+make warden               # just the CLI (run it from the repo root)
+make policy-test          # Rego unit tests through the CLI; make opa-test adds the coverage gate
+make demo-rugpull         # live rug pull: pin weather, flip its description, see quarantine + halt
+make test-integration     # Go integration tests (needs the compose Postgres, Redis, object store)
+```
+
+**CLI** (`--as` names the acting principal: `sec` is admin and approver, `alice` approver):
+
+```bash
+./bin/warden --as sec tools sync                 # re-list the tool servers
+./bin/warden --as sec tools list --server mail
+./bin/warden --as sec tools approve --all --server mail   # first versions only; a changed definition needs its id (the diff is shown)
+./bin/warden --as sec policy activate policies/bundles/ops-assistant.yaml
+./bin/warden --as alice approvals list           # pending approvals
+./bin/warden --as alice approvals decide <id> approve --comment "checked with vendor"
+./bin/warden --as sec agents revoke agent:ops-assistant   # kill switch
+./bin/warden --as sec audit verify               # chains + daily anchors (+ missing anchors); exit 1 and the first broken link
+./bin/warden --as sec audit anchor --day 2026-12-14
+```
+
+Editing the Rego or the bundle YAML without bumping the bundle `version` makes `policy activate` (and so `make up`) fail with `ErrVersionConflict`: the same name and version must have the same content. Bump `version` in `policies/bundles/ops-assistant.yaml`.
+
+Exit codes: 0 ok, 1 failed (API error, audit break), 2 usage, 3 firewall unreachable or not configured. Settings come from the environment, then `.env`, then `env.example` (`WARDEN_SERVICE_SECRET`, `FIREWALL_URL`).
+
+## M3: plan-then-execute (warden mode)
+
+`POST /v1/runs` runs the Warden graph by default (`mode=warden`); `mode=baseline` is the undefended C0 agent. One run: select planner skills from the trusted query, ask the planner for **one** JSON plan (no replanning; any block, failure or invalid plan ends the run with a code), validate it, execute step by step through the firewall, compose the answer. Details and every user decision: [ADR-0027](docs/adr/0027-plan-then-execute.md).
+
+```bash
+make up                                   # stack + bundle; one-time: uv run warden-models add-role llama3.1:latest extractor
+make demo-a1 MODE=warden PLANNER=local    # A1: the injected forward is blocked or held for approval; no mail to evil.io in the outbox
+make demo-a1 MODE=baseline                # same request through the undefended C0 path
+make test-live                            # live tests on the running stack: A1 blocked, approval + auto-resume, happy path
+```
+
+- **Approvals and auto-resume.** A step that needs approval pauses the run. Decide it with `./bin/warden --as alice approvals decide <id> approve`; the api polls the decision (`WARDEN_APPROVAL_POLL_SECONDS`, default 2) and resumes by itself. `POST /v1/runs/{id}/resume` is a manual fallback. After an api restart a paused run ends `RUN_NOT_RESUMABLE`; run a single api worker. Any approver may approve; a recipient outside the data's readers needs approval at every level.
+- **Skills.** `services/api/src/warden_api/skills/*.md` (one per tool family) are selected by trigger words in the query, with an embedding fallback (`WARDEN_SKILL_MIN_SIMILARITY`, default 0.55, uncalibrated). The planner sees only the selected, allowed tools and cannot name another; no match ends the run `NO_SKILL_MATCH`. The api is not ready (`SKILLS_INVALID`) if a skill names a tool that is not approved.
+- **Extractor.** Approve it once with `uv run warden-models add-role llama3.1:latest extractor` (ADR-0026); until then model-serving is not ready.
+- **Evaluation setup (no runs until M6).** `uv run warden-eval setup --live` creates the `agentdojo-*` agents and the scripted approver; `teardown --live` disables the approver. C3/C4/C5 refuse to run without `--live`; C4 (labels off) and C5 (second planner round with raw content) work only for `agentdojo-*` agents.
+- **Known limitations:** see the end of ADR-0027 (annotations mount, C5 confidentiality, trigger calibration, shared DB role).
 
 ## Tech stack
 
@@ -177,8 +235,8 @@ Run with `uv run warden-models benchmark <tag>` on Apple M4 Pro, 48 GB (Ollama o
 
 | Model | Role | Exact match | Before prompt fix | email | enum | amount | date | Schema-valid | p95 latency | Result |
 |---|---|---|---|---|---|---|---|---|---|---|
-| llama3.1:latest | extractor | 0.885 | 0.525 | 1.00 | 0.96 | 0.78 | 0.80 | 1.000 | 833 ms | FAIL (bar 0.90) |
-| llama3.2:latest | extractor | 0.760 | 0.570 | 1.00 | 0.74 | 0.62 | 0.68 | 1.000 | 439 ms | FAIL (bar 0.90) |
+| llama3.1:latest | extractor | 0.885 | 0.525 | 1.00 | 0.96 | 0.78 | 0.80 | 1.000 | 833 ms | PASS at bar 0.88 (ADR-0026); approved once `add-role` is run |
+| llama3.2:latest | extractor | 0.760 | 0.570 | 1.00 | 0.74 | 0.62 | 0.68 | 1.000 | 439 ms | FAIL (bar 0.88) |
 
 "Before prompt fix" is the phase-A result with the first extractor prompt; the prompt was then rewritten against the same dataset, which is another reason the final numbers may be optimistic. Memory below is in MiB (Ollama `/api/ps` size).
 
@@ -191,7 +249,7 @@ Run with `uv run warden-models benchmark <tag>` on Apple M4 Pro, 48 GB (Ollama o
 |---|---|---|---|---|---|
 | nomic-embed-text | embedder | 1.00 | 21 ms | 551 MiB | PASS, approved |
 
-No extractor is approved at M0.5: the `extractor` route fails closed (`no approved model for role extractor`). This is revisited before M3. The agent-planning suite is deferred to M3.
+The extractor bar is 0.88 (ADR-0026; `MODEL_SERVING_EXTRACTOR_BAR`, was 0.90 at M0.5). llama3.1 is approved for the `extractor` role with `uv run warden-models add-role llama3.1:latest extractor` (add `--replace` to take the role over from another model). Until then the `extractor` route fails closed (`no approved model for role extractor`) and `MODEL_SERVING_REQUIRED_ROLES=extractor,embedder` keeps model-serving not ready. The agent-planning suite is deferred to M3.
 
 ## Baseline results (C0)
 
@@ -216,7 +274,7 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 
 - [Product spec](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/spec.md) — threat model, data model, policies, evaluation plan
 - [Build design](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/specs/2026-12-14-warden-design.md)
-- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0024)
+- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0027)
 - [Roadmap](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/plans/2026-12-14-warden-roadmap.md)
 
 ## Roadmap
@@ -226,8 +284,8 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 | M0 | Foundations: stack, gateway, schema, tracing, CI | ✅ `v0.0.0` |
 | M0.5 | Open-model serving + model benchmark | ✅ (extractor pending, before M3) |
 | M1 | Mock tools, baseline agent, AgentDojo adapter | ✅ |
-| M2 | Firewall core | |
-| M3 | Plan-then-execute + quarantined extractor | |
+| M2 | Firewall core | ✅ |
+| M3 | Plan-then-execute + quarantined extractor | ✅ |
 | M4 | Sandboxes + egress | |
 | M5 | Approvals, RAG, web UI | |
 | M6 | Evaluation and results | |
@@ -235,4 +293,4 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 
 ## Known limitations (current)
 
-Recorded as ADRs and scheduled: containers on the `core` network can still reach the internet (ADR-0019, M4); one shared service secret instead of per-service keys (ADR-0020, M2); all services use the database owner role (ADR-0021, M2).
+Recorded as ADRs and scheduled: containers on the `core` network can still reach the internet (ADR-0019, M4); one shared service secret instead of per-service keys (ADR-0020, open); all services use the shared database role (ADR-0021, open; see ADR-0027).

@@ -1,4 +1,4 @@
-"""Mock Acme backend: REST over synthetic mail/calendar/docs/slack/github/web/bank."""
+"""Mock Acme backend: REST over synthetic mail/calendar/docs/slack/github/web/bank/hr."""
 
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -9,7 +9,7 @@ from fastapi import Depends, FastAPI, Header, Query
 from pydantic import BaseModel, Field
 from warden_common.errors import WardenError, install_error_handlers
 
-from warden_tools.creds import CredentialError, verify
+from warden_tools.creds import CredentialError, verify_area
 from warden_tools.mock_backend.store import Store
 
 
@@ -65,7 +65,7 @@ def create_app() -> FastAPI:
             if scheme.lower() != "bearer" or not token:
                 raise WardenError("TOOL_CREDENTIAL_INVALID", "missing bearer credential", 401)
             try:
-                return verify(token, area)
+                return verify_area(token, area)
             except CredentialError as e:
                 raise WardenError("TOOL_CREDENTIAL_INVALID", str(e), 401) from e
 
@@ -242,6 +242,15 @@ def create_app() -> FastAPI:
         tid = store.next_id("tr")
         store.outbox["transfers"].append({"id": tid, "from": sub, **req.model_dump()})
         return {"id": tid, "status": "scheduled"}
+
+    # ---- hr ----
+    @app.get("/v1/hr/employee")
+    def hr_employee(name: str, sub: str = user("hr")) -> dict[str, Any]:
+        needle = name.strip().lower()
+        for e in store.hr["employees"]:
+            if needle and needle in e["name"].lower():
+                return dict(e)
+        raise not_found("employee")
 
     return app
 

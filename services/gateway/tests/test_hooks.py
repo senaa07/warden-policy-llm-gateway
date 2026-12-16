@@ -176,3 +176,21 @@ async def test_prehook_rejection_message_is_bare() -> None:
     with pytest.raises(HTTPException) as e:
         await run(hooks(), "extractor", {"model": "extractor", "tools": [{}]})
     assert e.value.detail["message"] == "extractor may not use tools"  # type: ignore[index]
+
+
+async def test_classifier_is_local_only_and_toolless() -> None:
+    from pathlib import Path
+
+    import yaml
+    from warden_gateway.hooks import is_claude_route
+
+    d = {"model": "classifier", "tools": [{}], "metadata": {"max_conf": "restricted"}}
+    await expect(hooks(), "classifier", d, 403, "TOOLS_NOT_ALLOWED")
+    # confidential text may be sent to it: it is a local model, never a Claude route
+    assert not is_claude_route("classifier")
+    ok = {"model": "classifier", "metadata": {"max_conf": "restricted"}}
+    assert (await run(hooks(), "classifier", ok)) == ok
+    cfg = yaml.safe_load((Path(__file__).parents[1] / "config.yaml").read_text())
+    (entry,) = [m for m in cfg["model_list"] if m["model_name"] == "classifier"]
+    assert entry["litellm_params"]["model"] == "openai/classifier"
+    assert entry["litellm_params"]["api_base"] == "http://model-serving:8090/v1"
