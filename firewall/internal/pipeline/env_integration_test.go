@@ -11,6 +11,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -401,7 +402,7 @@ func (e *env) q(sql string, args ...any) string {
 // the live one and returns a loader that still serves the env's own bundle by sha.
 func (e *env) activateOther() *fakeLoader {
 	e.t.Helper()
-	other, err := policy.Compile([]byte(strings.Replace(e.yaml, "version: 1.3.0", "version: 9.9.9", 1)), map[string][]byte{"toolcall.rego": []byte(e.rego)})
+	other, err := policy.Compile([]byte(regexp.MustCompile(`(?m)^version: \S+`).ReplaceAllString(e.yaml, "version: 9.9.9")), map[string][]byte{"toolcall.rego": []byte(e.rego)})
 	if err != nil {
 		e.t.Fatal(err)
 	}

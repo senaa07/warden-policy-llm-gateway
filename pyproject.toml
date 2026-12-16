@@ -16,7 +16,10 @@ warden-tools = { workspace = true }
 warden-eval = { workspace = true }
 
 [tool.pytest.ini_options]
-markers = ["integration: needs the compose stack"]
+markers = [
+    "integration: needs Postgres and Redis (CI integration job)",
+    "live: needs the whole running compose stack (make test-live); never run in CI",
+]
 filterwarnings = [
     "ignore::jwt.warnings.InsecureKeyLengthWarning",
     # M1 keeps the prebuilt ReAct agent on purpose (brief); migrating to langchain.agents is later.

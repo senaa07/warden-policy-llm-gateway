@@ -264,8 +264,10 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
     async def approve(state: RunState) -> dict[str, Any]:
         s = state
         decision = interrupt({"approval_id": s["approval_id"]})
-        if decision not in ("approved", "rejected"):
+        if decision not in ("approved", "rejected", "expired"):
             return _fail("RESUME_INVALID")
+        if decision == "expired":  # the approval timed out before anyone decided it
+            return _fail("APPROVAL_TIMEOUT")
         if decision == "rejected":  # the run ends; the call is not resubmitted
             return _fail("APPROVAL_REJECTED")
         return {"resubmit": True, "route": "execute_step"}
@@ -412,9 +414,33 @@ def _cfg(run_id: str) -> dict[str, Any]:
     return {"configurable": {"thread_id": run_id}}
 
 
-async def run_graph(graph: Any, deps: Deps, inputs: RunState) -> dict[str, Any]:
+Decision = Literal["approved", "rejected", "expired"]
+RUN_TIMEOUT_S = 300.0
+
+
+async def _execute(deps: Deps, run_id: str, work: Awaitable[Any], timeout: float) -> dict[str, Any]:
+    """Await a graph invocation under the run timeout. Whatever goes wrong inside it ends the run
+    (abort_run); the caller must be the one that owns the execution."""
+    try:
+        async with asyncio.timeout(timeout):
+            result = await work
+        return _summary(deps, result)
+    except TimeoutError:
+        return await abort_run(deps, run_id, "RUN_TIMEOUT")
+    except asyncio.CancelledError:  # client gone: still end the run
+        await asyncio.shield(abort_run(deps, run_id, "RUN_CANCELLED"))
+        raise
+    except Exception as e:  # noqa: BLE001 - a failed run is a result; only the class is logged
+        log.error("run %s failed outside the graph: %s", run_id, type(e).__name__)
+        return await abort_run(deps, run_id, "INTERNAL_ERROR")
+
+
+async def run_graph(
+    graph: Any, deps: Deps, inputs: RunState, timeout: float = RUN_TIMEOUT_S
+) -> dict[str, Any]:
     """Start a run; returns a summary (status `waiting_approval` when paused)."""
-    return _summary(deps, await graph.ainvoke(inputs, _cfg(inputs["run_id"])))
+    run_id = inputs["run_id"]
+    return await _execute(deps, run_id, graph.ainvoke(inputs, _cfg(run_id)), timeout)
 
 
 async def resume_graph(
@@ -422,14 +448,21 @@ async def resume_graph(
     deps: Deps,
     run_id: str,
     approval_id: str,
-    decision: Literal["approved", "rejected"],
+    decision: Decision,
+    timeout: float = RUN_TIMEOUT_S,
 ) -> dict[str, Any]:
-    """Resume a paused run (POST /v1/runs/{id}/resume, Task 5). The decision itself was recorded
-    through the firewall's approval API; the call is resubmitted with its approval_id.
+    """Resume a paused run (auto-resume watcher and POST /v1/runs/{id}/resume share this path).
+    The decision itself was recorded by the firewall; the call is resubmitted with its approval_id.
 
-    Only a run paused on exactly `approval_id` can be resumed (409 otherwise, the run untouched);
-    resumes of one run are serialized (per-run lock, then a waiting_approval -> running
-    compare-and-set), so one approval is resubmitted at most once.
+    Only a run paused on exactly `approval_id` can be resumed: every refusal before the
+    compare-and-set raises WardenError (409) and leaves the run untouched, so a duplicate or
+    cancelled caller can never end a run another caller is executing. Only the caller that wins
+    the CAS owns the execution (and its abort on failure).
+
+    Double-resubmit guard: the per-run lock serializes resumes in this process (the second one
+    sees the run ended or paused on another approval), and the firewall consumes an approval once
+    (a second resubmission is APPROVAL_MISMATCH). `_PAUSED` accepting `running` relies on the
+    documented single-api-worker constraint.
     """
     async with deps.locks.setdefault(run_id, asyncio.Lock()):
         snap = await graph.aget_state(_cfg(run_id))
@@ -453,7 +486,9 @@ async def resume_graph(
             raise WardenError("RUN_NOT_RESUMABLE", "the run's capability is lost; run failed", 409)
         if not await _cas_status(deps, run_id, _PAUSED, "running"):
             raise WardenError("RUN_NOT_AWAITING_APPROVAL", "the run is not awaiting approval", 409)
-        return _summary(deps, await graph.ainvoke(Command(resume=decision), _cfg(run_id)))
+        return await _execute(
+            deps, run_id, graph.ainvoke(Command(resume=decision), _cfg(run_id)), timeout
+        )
 
 
 # The firewall itself moves a run waiting_approval -> running when the approval is decided, so a

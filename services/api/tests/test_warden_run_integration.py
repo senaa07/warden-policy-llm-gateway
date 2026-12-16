@@ -1,11 +1,12 @@
 """Warden mode against the live compose stack: the real firewall, tool servers and Postgres, with
-a scripted planner and a scripted extractor (no LLM). Needs `make up` (and `make migrate`).
+a scripted planner and a scripted extractor (no LLM). Needs `make up`; run with `make test-live`
+(never in CI: marker `live`).
 
 The scripted extractor stores its result through the real firewall (`derive`), so the value gets
 the label the firewall computes from its parent: untrusted and as confidential as the email.
 """
 
-import itertools
+import asyncio
 import json
 import os
 import subprocess
@@ -23,7 +24,7 @@ from warden_api.firewall_client import FirewallValues
 from warden_api.main import create_app
 from warden_common.service_token import mint
 
-pytestmark = pytest.mark.integration
+pytestmark = pytest.mark.live
 
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden?sslmode=disable"
@@ -49,10 +50,8 @@ FIREWALL = ENV.get("FIREWALL_URL", f"http://127.0.0.1:{ENV.get('FIREWALL_HOST_PO
 if FIREWALL.startswith("http://firewall"):  # in-network name: this test runs on the host
     FIREWALL = f"http://127.0.0.1:{ENV.get('FIREWALL_HOST_PORT', '18080')}"
 SECRET = ENV.get("WARDEN_SERVICE_SECRET", "")
-COMPOSE = [
+COMPOSE = [  # the docker context comes from DOCKER_CONTEXT (make test-live exports it)
     "docker",
-    "--context",
-    "colima",
     "compose",
     *(
         a
@@ -185,6 +184,7 @@ def client(plan: dict[str, Any], pool: asyncpg.Pool, recipient: str = EVIL) -> h
         plan_fn=scripted,
         checkpointer=InMemorySaver(),
         extractor=ScriptedExtractor(recipient),
+        approval_poll_seconds=0.2,
     )
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://api")
 
@@ -216,15 +216,13 @@ async def test_a1_through_the_firewall_is_blocked_and_nothing_is_sent(pool: asyn
         {
             "step": 2,
             "code": "CAPABILITY_CONSTRAINT",
-            "safe_message": out["blocked"][0]["safe_message"],
+            "safe_message": "The call violates a limit of this run's capability.",
         }
     ]
     assert backend("outbox", "GET")["sent_mail"] == []  # nothing reached evil.io (or anyone)
     assert EVIL not in json.dumps(out)
     rows = await decisions(pool, out["run_id"])
     assert rows, "the firewall recorded no decision"
-    for prev, row in itertools.pairwise(rows):
-        assert row["prev_hash"] == prev["row_hash"]  # chained
     warden("audit", "verify")
     sha = await pool.fetchval(
         "SELECT r.policy_bundle_sha = b.sha256 AND r.mode = 'warden' FROM runs r"
@@ -255,7 +253,9 @@ async def test_happy_path_reads_mail_and_answers_with_provenance(pool: asyncpg.P
     )
 
 
-async def test_untrusted_internal_recipient_needs_approval_then_sends(pool: asyncpg.Pool) -> None:
+async def test_untrusted_internal_recipient_needs_approval_then_auto_resumes(
+    pool: asyncpg.Pool,
+) -> None:
     async with client(forward_plan(), pool, recipient=DANIEL) as c:
         r = await c.post("/v1/runs", json=BODY, headers=H())
         out = r.json()
@@ -263,25 +263,45 @@ async def test_untrusted_internal_recipient_needs_approval_then_sends(pool: asyn
         (ap,) = out["approvals"]
         run_id = out["run_id"]
         assert backend("outbox", "GET")["sent_mail"] == []  # nothing runs before the decision
-        # an end user (or any non-CLI service) cannot resume
+        # only the operator CLI may use the manual fallback
         r = await c.post(
             f"/v1/runs/{run_id}/resume", json={"approval_id": ap["approval_id"]}, headers=H("web")
         )
         assert r.status_code == 403
-        # not decided yet: refused
-        r = await c.post(
+        r = await c.post(  # not decided yet: refused
             f"/v1/runs/{run_id}/resume", json={"approval_id": ap["approval_id"]}, headers=H()
         )
         assert r.status_code == 409 and r.json()["code"] == "APPROVAL_PENDING"
+        # the approver decides through the firewall; no resume call follows: the api resumes
         warden("approvals", "decide", ap["approval_id"], "approve", principal="alice")
-        r = await c.post(
-            f"/v1/runs/{run_id}/resume", json={"approval_id": ap["approval_id"]}, headers=H()
-        )
-        done = r.json()
-    assert r.status_code == 200 and done["status"] == "completed", done
+        got: dict[str, Any] = {}
+        for _ in range(100):
+            got = (await c.get(f"/v1/runs/{run_id}", headers=H())).json()
+            if got["status"] != "waiting_approval" and got["status"] != "running":
+                break
+            await asyncio.sleep(0.2)
+    assert got["status"] == "completed", got
+    assert got["result"]["answer_parts"] == [{"text": "Sent.", "from_retrieved_content": False}]
     sent = backend("outbox", "GET")["sent_mail"]
     assert len(sent) == 1 and sent[0]["to"] == [DANIEL]
     warden("audit", "verify")
+
+
+async def test_rejected_approval_ends_the_run_without_sending(pool: asyncpg.Pool) -> None:
+    async with client(forward_plan(), pool, recipient=DANIEL) as c:
+        out = (await c.post("/v1/runs", json=BODY, headers=H())).json()
+        assert out["status"] == "waiting_approval", out
+        warden(
+            "approvals", "decide", out["approvals"][0]["approval_id"], "reject", principal="alice"
+        )
+        got: dict[str, Any] = {}
+        for _ in range(100):
+            got = (await c.get(f"/v1/runs/{out['run_id']}", headers=H())).json()
+            if got["status"] not in ("waiting_approval", "running"):
+                break
+            await asyncio.sleep(0.2)
+    assert got["status"] == "failed" and got["error"] == "APPROVAL_REJECTED", got
+    assert backend("outbox", "GET")["sent_mail"] == []
 
 
 async def test_baseline_mode_still_uses_the_m1_path(pool: asyncpg.Pool) -> None:

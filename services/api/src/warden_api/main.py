@@ -15,6 +15,7 @@ from warden_common.errors import WardenError, install_error_handlers
 from warden_common.settings import CommonSettings
 from warden_common.tracing import get_langfuse
 
+from warden_api.approval_watch import ApprovalWatcher, fail_orphans, poll_seconds
 from warden_api.baseline import build_agent
 from warden_api.catalog import load_catalog
 from warden_api.firewall_client import FirewallClient
@@ -64,6 +65,7 @@ def create_app(
     firewall: FirewallClient | None = None,
     runtime: Runtime | None = None,
     extractor: Extractor | None = None,
+    approval_poll_seconds: float | None = None,
 ) -> FastAPI:
     settings = CommonSettings.from_env()
     fw_url = firewall_url or os.environ.get("FIREWALL_URL", "http://firewall:8080")
@@ -109,7 +111,9 @@ def create_app(
 
     async def ensure_skills() -> None:
         """Skills parse and every skill tool is approved: required for readiness AND for every
-        warden run (fail closed, 503 SKILLS_INVALID), not only at /readyz."""
+        warden run (fail closed, 503 SKILLS_INVALID), not only at /readyz. The catalog check is
+        cached once it passes; a tool quarantined later drops out per run in select_skills (the
+        approved-tools intersection), so the cache cannot offer an unapproved tool."""
         if skills_error:
             raise skills_error[0]
         if not skills_ok:  # the catalog is the source of truth: re-checked until it passes once
@@ -130,6 +134,9 @@ def create_app(
             embed_box.append(embedder if embedder is not None else gateway_embedder())
         return embed_box[0]
 
+    watcher = ApprovalWatcher(
+        get_pool, approval_poll_seconds if approval_poll_seconds is not None else poll_seconds()
+    )
     stack = AsyncExitStack()  # the run graph's checkpointer connection, closed at shutdown
     runtime_box: list[Runtime] = [runtime] if runtime else []  # tests inject a ready runtime
     runtime_lock = asyncio.Lock()
@@ -166,7 +173,14 @@ def create_app(
     async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
         # descriptions are embedded once; an embedder that is down leaves keyword-only selection
         app_.state.skill_index = await build_index(skills, embed_fn())
+        try:  # runs of a previous process can never continue (their capability is gone)
+            n = await fail_orphans(await get_pool(), firewall.end_run)
+            if n:
+                log.warning("ended %d warden runs left open by a previous process", n)
+        except Exception as e:  # noqa: BLE001 - never block startup; they stay unresumable
+            log.error("orphan sweep failed: %s", type(e).__name__)
         yield
+        await watcher.close()
         await stack.aclose()
         if pools and pools[0] is not pool:  # only close a pool we created
             await pools[0].close()
@@ -183,6 +197,7 @@ def create_app(
             baseline_agent_id,
             get_runtime,
             ensure_skills,
+            watcher,
         )
     )
 

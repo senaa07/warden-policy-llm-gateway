@@ -28,7 +28,7 @@ jobs:
           uv run mypy tools
           uv run mypy eval/agentdojo
           for d in services/*/; do uv run mypy "$d"; done
-      - run: uv run pytest -m "not integration"
+      - run: uv run pytest -m "not integration and not live"
 
   rego:
     runs-on: ubuntu-latest

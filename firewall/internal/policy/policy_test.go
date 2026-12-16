@@ -6,11 +6,22 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 )
 
 const repoPolicies = "../../../policies/"
+
+// repoVersion is the version of the repository bundle, so a version bump needs no test edit.
+func repoVersion(y []byte) string {
+	return regexp.MustCompile(`(?m)^version: (\S+)`).FindStringSubmatch(string(y))[1]
+}
+
+func mustYAML(t testing.TB) []byte {
+	y, _ := loadRepoBundle(t)
+	return y
+}
 
 func loadRepoBundle(t testing.TB) ([]byte, map[string][]byte) {
 	t.Helper()
@@ -58,7 +69,7 @@ func TestCompileDeterministic(t *testing.T) {
 	if bytes.Equal(a.SHA256, c.SHA256) {
 		t.Fatal("rego change did not change sha")
 	}
-	if a.Name != "ops-assistant" || a.Version != "1.3.0" {
+	if a.Name != "ops-assistant" || a.Version != repoVersion(mustYAML(t)) {
 		t.Fatalf("name/version: %s %s", a.Name, a.Version)
 	}
 }
@@ -209,7 +220,7 @@ func TestObjectKeyAndID(t *testing.T) {
 	if k := ObjectKey(b.SHA256); len(k) != len("policy/")+64+len(".tar") || k[:7] != "policy/" {
 		t.Fatalf("key %q", k)
 	}
-	if BundleID(b) != "bundle:ops-assistant:1.3.0" {
+	if BundleID(b) != "bundle:ops-assistant:"+repoVersion(mustYAML(t)) {
 		t.Fatal(BundleID(b))
 	}
 	if _, err := b.DataJSON(); err != nil {

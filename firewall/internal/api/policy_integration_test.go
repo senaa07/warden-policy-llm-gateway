@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -74,7 +75,8 @@ func TestPolicyActivateEndpoint(t *testing.T) {
 	}
 	before := live.Current()
 	// A syntax error is rejected and the previous bundle (and live engine) stay in place.
-	y2 := strings.Replace(y, "version: 1.3.0", "version: 1.4.0", 1)
+	ver := regexp.MustCompile(`(?m)^version: (\S+)`).FindStringSubmatch(y)[1]
+	y2 := strings.Replace(y, "version: "+ver, "version: 99.0.0", 1)
 	if rec := post("sec", name, y2, "package warden.toolcall\nbroken {"); rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad rego: %d %s", rec.Code, rec.Body)
 	}
@@ -82,10 +84,10 @@ func TestPolicyActivateEndpoint(t *testing.T) {
 		t.Fatal("live engine changed after a rejected bundle")
 	}
 	var status, ptr string
-	if err := db.Pool.QueryRow(t.Context(), `SELECT status::text FROM policy_bundles WHERE name=$1 AND version='1.3.0'`, name).Scan(&status); err != nil || status != "active" {
+	if err := db.Pool.QueryRow(t.Context(), `SELECT status::text FROM policy_bundles WHERE name=$1 AND version=$2`, name, ver).Scan(&status); err != nil || status != "active" {
 		t.Fatalf("status %q %v", status, err)
 	}
-	if err := db.Pool.QueryRow(t.Context(), `SELECT policy_bundle_id FROM agents WHERE id=$1`, agentID).Scan(&ptr); err != nil || ptr != "bundle:"+name+":1.3.0" {
+	if err := db.Pool.QueryRow(t.Context(), `SELECT policy_bundle_id FROM agents WHERE id=$1`, agentID).Scan(&ptr); err != nil || ptr != "bundle:"+name+":"+ver {
 		t.Fatalf("pointer %q %v", ptr, err)
 	}
 	if rec := post("sec", "other", y, string(rego)); rec.Code != http.StatusBadRequest {

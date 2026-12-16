@@ -56,7 +56,7 @@ func (f *fixture) compile(t *testing.T, version string, rego map[string][]byte) 
 	t.Helper()
 	y, _ := loadRepoBundle(t)
 	s := strings.Replace(string(y), "agent: ops-assistant", "agent: "+f.name, 1)
-	s = strings.Replace(s, "version: 1.3.0", "version: "+version, 1)
+	s = strings.Replace(s, "version: "+repoVersion(y), "version: "+version, 1)
 	b, err := Compile([]byte(s), rego)
 	if err != nil {
 		t.Fatal(err)
