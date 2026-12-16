@@ -15,6 +15,18 @@ toggle() { # $1 = true|false
 step() { printf '\n== %s\n' "$*"; }
 weather_tools() { "${W[@]}" tools list --server weather; }
 
+# A failure between steps 3 and 6 must not leave weather poisoned (every warden run would then
+# answer SKILLS_INVALID after the next api restart).
+cleanup() {
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "demo failed: switching the weather rug pull off" >&2
+    toggle false || echo "could not switch it off: POST /admin/rugpull {\"on\": false} on tools-weather" >&2
+    echo "re-approve the weather definitions with: make tools-sync && make tools-approve" >&2
+  fi
+}
+trap cleanup EXIT
+
 step "1. weather server clean; sync and pin the current definition"
 toggle false
 "${W[@]}" tools sync --server weather

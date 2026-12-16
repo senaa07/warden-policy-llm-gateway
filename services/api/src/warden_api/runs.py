@@ -160,6 +160,7 @@ def build_router(
         tools = _capability_tools(bundle["data_json"]) if bundle else []
         if bundle is None or not tools:
             raise WardenError("RUN_NOT_RECORDED", "agent or its active bundle is not usable", 503)
+        rt = await get_runtime()  # before the row: a setup failure must not leave a running run
         run_id = f"run_{uuid.uuid4().hex[:16]}"
         # The run is bound to the agent's active bundle now; the firewall refuses a start if it
         # changed meanwhile (BUNDLE_CHANGED). The audit row exists before anything acts.
@@ -171,7 +172,6 @@ def build_router(
             req.user,
             bundle["sha256"],
         )
-        rt = await get_runtime()
         state: RunState = {
             "run_id": run_id,
             "agent_id": agent_id,

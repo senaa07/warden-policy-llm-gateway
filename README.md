@@ -1,13 +1,13 @@
 # Warden — a policy-enforcing firewall for tool-using AI agents
 
 [![ci](https://github.com/senaa07/warden-policy-llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/senaa07/warden-policy-llm-gateway/actions/workflows/ci.yml)
-![status](https://img.shields.io/badge/status-M0%20foundations%20released-blue)
+![status](https://img.shields.io/badge/status-M3%20plan--then--execute-blue)
 ![go](https://img.shields.io/badge/go-1.25-00ADD8)
 ![python](https://img.shields.io/badge/python-3.12%20%C2%B7%20uv-3776AB)
 
 Warden sits between an AI agent and its tools (email, docs, Slack, GitHub, web, code execution, payments) and **deterministically** decides which tool calls may run. Prompt injection hidden in an email, an issue, a web page or a retrieved document cannot make the agent forward confidential data or act on an attacker's behalf, because the decision does not depend on the model noticing the attack.
 
-> **Status:** early. Milestone **M0 (foundations)** is released (`v0.0.0`): the full stack runs locally, the gateway reaches Claude with every tool disabled, and CI is green. The firewall's decision pipeline, the planner and the benchmark numbers arrive in later milestones — see [Roadmap](#roadmap). Nothing below is claimed as working unless it is marked ✅.
+> **Status:** early. Milestones **M0 (foundations)**, **M2 (firewall core)** and **M3 (plan-then-execute)** are implemented: the stack runs locally, the firewall decides every tool call and the planner runs through it. The benchmark numbers arrive with the evaluation milestone (M6) — see [Roadmap](#roadmap). Nothing below is claimed as working unless it is marked ✅.
 
 ---
 
@@ -293,4 +293,4 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 
 ## Known limitations (current)
 
-Recorded as ADRs and scheduled: containers on the `core` network can still reach the internet (ADR-0019, M4); one shared service secret instead of per-service keys (ADR-0020, M2); all services use the database owner role (ADR-0021, M2).
+Recorded as ADRs and scheduled: containers on the `core` network can still reach the internet (ADR-0019, M4); one shared service secret instead of per-service keys (ADR-0020, open); all services use the shared database role (ADR-0021, open; see ADR-0027).

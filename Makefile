@@ -7,7 +7,7 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: test-live warden policy-test activate-policy demo-rugpull opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: test-live warden policy-test activate-policy demo-rugpull tools-sync tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
 	uv run pytest -m "not integration and not live"
@@ -88,6 +88,16 @@ activate-policy: warden
 # tool server, watch the firewall quarantine it and halt the run.
 demo-rugpull: warden
 	./scripts/demo_rugpull.sh
+
+# Registers every tool server's tools as pending_review. Approving them is a human act: tools-approve.
+tools-sync: warden
+	./bin/warden --as sec tools sync
+
+# Lists the pending definitions and approves them only after an interactive y/N.
+tools-approve: warden
+	@./bin/warden --as sec tools list | grep pending_review || { echo "nothing pending"; exit 0; }; \
+	printf 'Approve all pending tool definitions listed above? [y/N] '; read ans; \
+	case "$$ans" in y|Y|yes|YES) ./bin/warden --as sec tools approve --all ;; *) echo "not approved"; exit 1 ;; esac
 
 down:
 	$(COMPOSE) down

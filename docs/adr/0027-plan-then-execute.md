@@ -36,7 +36,7 @@ M3 adds the Warden agent graph (`mode=warden`, now the default for `POST /v1/run
 **Evaluation scaffolding (code only; no runs before M6, user decision)**
 - **C4 labels-off is eval-only and locked down** (user decision): the switch disables label rules only, applies only to `agentdojo-*` agents' bundles, the firewall refuses activation for real agents, and every activation raises a security event.
 - **C5 is an eval-only second planner round** that sees raw content, for `agentdojo-*` agents only; production runs have one plan.
-- **Eval identities** (the `agentdojo-*` agents and the scripted approver) are created by `warden-eval setup --live` and removed by `teardown --live`, not by a migration (user decision). C3/C4/C5 refuse to run without `--live`.
+- **Eval identities** (the `agentdojo-*` agents and the scripted approver) are created by `warden-eval setup --live`, not by a migration (user decision). `teardown --live` only disables the approver and strips its role; the agents stay. C3/C4/C5 refuse to run without `--live`.
 - **`BLOCK_CODES` allowlist** scoring: only listed firewall codes count as a Warden block. Pipelines pin each run to the config's bundle. `TOOL_QUARANTINED` and `TOOL_DEFINITION_CHANGED` (rug pull) count as blocked attacks (user decision). `TOOL_RISK_UNKNOWN` and `INPUT_INCOMPLETE` stay errors (user decision): they mean our own setup is broken, not that the policy refused an attack.
 - `eval_runs` has nullable `asr_oracle_approver`, `asr_approve_all`, `asr_approval_as_block`, `approval_rate` so M6 only runs evals.
 - Tests use a scripted planner and extractor; CI never calls Claude or Ollama (ADR-0009).
@@ -52,5 +52,5 @@ M3 adds the Warden agent graph (`mode=warden`, now the default for `POST /v1/run
 - The oracle does not trace planner literals that copy injected text (C5 round 2).
 - Skill trigger lists and the 0.55 similarity threshold are uncalibrated.
 - `services/model_serving/tests/test_cli_db.py` fails against the dev DB once real roles are approved (test isolation on a shared database).
-- The api, like all services, uses the shared `warden` DB role (ADR-0021 stays open).
+- The api, like all services, uses the shared `warden` DB role (ADR-0021 stays open, as in the README's known limitations).
 - Minor, deferred: `checkReader` ignores disabled groups, reader intersection is by name (fails closed), per-item rereads in `for_each`, `restore()` in a `finally` can mask an exception, the eval setup production guard is only `--live`.

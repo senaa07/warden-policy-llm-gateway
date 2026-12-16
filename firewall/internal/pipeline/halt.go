@@ -61,7 +61,7 @@ var countsTowardHalt = map[string]bool{
 
 // CountsTowardHalt reports whether a stage-level denial with this code counts. A code missing
 // from the table does not count (a new infrastructure code must not halt runs by accident);
-// the table test fails when a code constant is added without an entry.
+// the table test compares the table with a hand-written list, so a new code must be added to both.
 func CountsTowardHalt(code string) bool { return countsTowardHalt[code] }
 
 // countsDenial decides for one persisted deny: an OPA verdict (dn == nil) is always policy;

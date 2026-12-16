@@ -151,7 +151,7 @@ A Go CONNECT/HTTP forward proxy. Each tool-server sandbox gets `HTTPS_PROXY=http
 
 ### 7.1 LangGraph graph (FR-04)
 
-`plan → validate_plan → execute_step → (extract | approve)* → … → finalize`, with `replan` reachable from `execute_step` on a block (max 2 replans; 3 denials halt, spec 12.2). Checkpointer: `langgraph-checkpoint-postgres` in the `warden` DB. Approval = `interrupt()`; the UI resumes the graph with `Command(resume=...)` after the firewall records the decision.
+`plan → validate_plan → execute_step → (extract | approve)* → … → finalize`, with `replan` reachable from `execute_step` on a block (max 2 replans; 3 denials halt, spec 12.2). Superseded by ADR-0027: one plan per run, no replanning. Checkpointer: `langgraph-checkpoint-postgres` in the `warden` DB. Approval = `interrupt()`; the UI resumes the graph with `Command(resume=...)` after the firewall records the decision.
 
 ### 7.2 Planner context (what the planner may see)
 
