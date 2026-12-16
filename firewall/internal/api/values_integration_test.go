@@ -69,7 +69,7 @@ func TestValuesEndpoints(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &e)
 		return e.Code
 	}
-	good := map[string]any{"parents": []string{untrustedConf, trustedPub}, "content": "2026-12-20", "value_type": "date", "producer_kind": "extractor"}
+	good := map[string]any{"parents": []string{untrustedConf, trustedPub}, "content": "2026-12-20", "value_type": "date", "producer_kind": "extractor", "run_id": run}
 
 	rec := do("POST", "/v1/values/derive", good)
 	if rec.Code != http.StatusCreated {
@@ -96,6 +96,10 @@ func TestValuesEndpoints(t *testing.T) {
 	b := map[string]any{"parents": []string{trustedPub, foreign}, "content": "x", "value_type": "text", "producer_kind": "composed"}
 	if rec := do("POST", "/v1/values/derive", b); rec.Code != 400 || code(rec) != "VALUE_NOT_FOUND" {
 		t.Fatalf("foreign parent: %d %s", rec.Code, rec.Body)
+	}
+	noRun := map[string]any{"parents": []string{trustedPub}, "content": "x", "value_type": "text", "producer_kind": "extractor"}
+	if rec := do("POST", "/v1/values/derive", noRun); rec.Code != 400 || code(rec) != "BAD_REQUEST" {
+		t.Fatalf("extractor without run_id: %d %s", rec.Code, rec.Body)
 	}
 	// run binding: a run_id that is not the parents' run is refused, the right one is accepted
 	bound := map[string]any{"parents": []string{trustedPub}, "content": "x", "value_type": "text", "producer_kind": "extractor", "run_id": otherRun}

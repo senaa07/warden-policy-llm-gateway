@@ -110,6 +110,10 @@ func (v *Values) derive(w http.ResponseWriter, r *http.Request) {
 			"parents (non-empty), content, value_type and producer_kind (extractor|composed) are required")
 		return
 	}
+	if req.ProducerKind == "extractor" && req.RunID == "" {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "run_id is required for producer_kind extractor")
+		return
+	}
 	req.Parents = slices.Compact(slices.Sorted(slices.Values(req.Parents)))
 	if len(req.Parents) > maxParents {
 		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "too many parents")

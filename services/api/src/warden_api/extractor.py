@@ -34,7 +34,7 @@ def _reject_constant(name: str) -> Any:
 
 
 def _problem(out: str, validator: jsonschema.protocols.Validator) -> str | None:
-    """Why `out` is unusable, as a path and keyword only: never instance data or raw output
+    """Why `out` is unusable, as a keyword and schema path only: never instance data or raw output
     (it derives from untrusted content and must not reach planner feedback)."""
     if len(out) > MAX_OUTPUT_CHARS:
         return "output too long"
@@ -45,7 +45,10 @@ def _problem(out: str, validator: jsonschema.protocols.Validator) -> str | None:
     err = jsonschema.exceptions.best_match(validator.iter_errors(value))
     if err is None:
         return None
-    return f"output violates the schema: {err.validator} at {err.json_path}"
+    # schema_path is derived from the schema, never from the instance (json_path can carry
+    # model-emitted property names under additionalProperties/patternProperties).
+    where = "/".join(str(x) for x in err.schema_path)
+    return f"output violates the schema: {err.validator} at schema path {where}"
 
 
 class ExtractionFailed(WardenError):
