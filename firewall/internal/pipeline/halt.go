@@ -48,6 +48,7 @@ var countsTowardHalt = map[string]bool{
 	CodeTagRedactionUnsupported:    true,
 	CodeTagRedactionFailed:         true,
 	CodeLLMConfidentialityExceeded: false,
+	CodeReaderDenied:               false, // a verdict on a content read, not a tool call
 
 	// not decisions about this call's content
 	CodeUnauthenticated:   false,

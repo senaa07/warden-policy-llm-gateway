@@ -32,7 +32,7 @@ type Values struct {
 
 // ContentGate is the pipeline's LLM confidentiality gate (pipeline.Pipeline.CheckContentUse).
 type ContentGate interface {
-	CheckContentUse(ctx context.Context, valueID, purpose string) (denyCode string, err error)
+	CheckContentUse(ctx context.Context, valueID, purpose, runID string) (denyCode string, err error)
 }
 
 // Register mounts the routes on mux, wrapped by auth (service-token middleware).
@@ -213,22 +213,38 @@ func (v *Values) content(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	purpose := r.URL.Query().Get("purpose")
-	if purpose != "extract" && purpose != "answer" {
-		httpx.WriteError(w, http.StatusBadRequest, "PURPOSE_REQUIRED", "purpose must be extract (text goes to an LLM) or answer (user-facing render)")
+	if purpose != "extract" && purpose != "answer" && purpose != "control" {
+		httpx.WriteError(w, http.StatusBadRequest, "PURPOSE_REQUIRED", "purpose must be extract (text goes to an LLM), answer (user-facing render) or control (executor structural read)")
 		return
+	}
+	// answer and control reads are on behalf of a run's user: the run must be named and own the value.
+	runID := r.URL.Query().Get("run_id")
+	if purpose != "extract" {
+		if runID == "" {
+			httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "run_id is required for purpose answer and control")
+			return
+		}
+		if runID != m.RunID {
+			httpx.WriteError(w, http.StatusBadRequest, "VALUE_NOT_FOUND", "value does not belong to this run")
+			return
+		}
 	}
 	if v.Gate == nil {
 		v.unavailable(w, "content gate", errors.New("no content gate configured"))
 		return
 	}
-	deny, err := v.Gate.CheckContentUse(r.Context(), id, purpose)
+	deny, err := v.Gate.CheckContentUse(r.Context(), id, purpose, runID)
 	if err != nil {
 		v.unavailable(w, "content gate", err)
 		return
 	}
 	if deny != "" {
 		v.logger().Warn("value content read refused", "caller", caller, "value_id", id, "run_id", m.RunID, "purpose", purpose, "code", deny)
-		httpx.WriteError(w, http.StatusForbidden, deny, "this value may not be read for an LLM")
+		msg := "this value may not be read for an LLM"
+		if deny == "READER_DENIED" {
+			msg = "the run's user is not a reader of this value"
+		}
+		httpx.WriteError(w, http.StatusForbidden, deny, msg)
 		return
 	}
 	// Log before returning content so every read is recorded even if the write to the client fails.

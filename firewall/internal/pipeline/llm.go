@@ -21,7 +21,12 @@ const CodeLLMConfidentialityExceeded = "LLM_CONFIDENTIALITY_EXCEEDED"
 const (
 	PurposeExtract = "extract" // the text goes to an LLM (the extractor)
 	PurposeAnswer  = "answer"  // the user-facing render: no LLM sees it
+	PurposeControl = "control" // the executor's structural reads (loop length, branch, field, arg checks)
 )
+
+// CodeReaderDenied refuses an answer/control read when the run's user is not a reader of the value.
+// Like the LLM refusal it is a verdict on a read, never a tool-call decision: it never counts.
+const CodeReaderDenied = "READER_DENIED"
 
 var errBundleData = fmt.Errorf("bundle data_rules unreadable")
 
@@ -31,10 +36,10 @@ var errBundleData = fmt.Errorf("bundle data_rules unreadable")
 // say never lets non-public data reach an LLM) or a tag rule denies local_llm (or any) for one of
 // its effective tags. A denial is written to the run's audit chain (stage content_read, effect deny,
 // reason LLM_CONFIDENTIALITY_EXCEEDED:<value id>:...) before it is returned; if that write fails
-// the error is returned and the caller must not release the content. purpose=answer is allowed.
-func (p *Pipeline) CheckContentUse(ctx context.Context, valueID, purpose string) (string, error) {
-	if purpose == PurposeAnswer {
-		return "", nil
+// the error is returned and the caller must not release the content. purpose=answer and control have no cap but need the run's user to be a reader (checkReader).
+func (p *Pipeline) CheckContentUse(ctx context.Context, valueID, purpose, runID string) (string, error) {
+	if purpose == PurposeAnswer || purpose == PurposeControl {
+		return p.checkReader(ctx, valueID, purpose, runID)
 	}
 	if purpose != PurposeExtract {
 		return "", fmt.Errorf("unknown purpose %q", purpose)
@@ -115,4 +120,69 @@ func llmDenial(data map[string]any, l values.Label) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// checkReader allows an answer/control read only when the run's user (or a group it belongs to) is
+// among the value's effective readers, or the readers include public. A refusal is audited on the
+// run's chain (stage content_read, effect deny, reason READER_DENIED:<value id>:<purpose>); if that
+// write fails the error is returned and the content is not released.
+func (p *Pipeline) checkReader(ctx context.Context, valueID, purpose, runID string) (string, error) {
+	m, err := p.Values.Meta(ctx, valueID)
+	if err != nil {
+		return "", err
+	}
+	if runID == "" || runID != m.RunID {
+		return "", fmt.Errorf("content read for a value outside run %q", runID)
+	}
+	eff, err := p.Values.Effective(ctx, valueID)
+	if err != nil {
+		return "", err
+	}
+	if slices.Contains(eff.Readers, values.Public) {
+		return "", nil
+	}
+	var sha []byte
+	var user string
+	if err := p.DB.Pool.QueryRow(ctx, `SELECT policy_bundle_sha, user_id FROM runs WHERE id = $1`, m.RunID).Scan(&sha, &user); err != nil {
+		return "", fmt.Errorf("run user: %w", err)
+	}
+	rows, err := p.DB.Pool.Query(ctx, `
+		WITH RECURSIVE g(id) AS (
+			SELECT id FROM principals WHERE id = $1 AND disabled_at IS NULL
+			UNION
+			SELECT gm.group_id FROM group_members gm JOIN g ON gm.member_id = g.id
+		) SELECT id FROM g`, user)
+	if err != nil {
+		return "", fmt.Errorf("run user groups: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return "", fmt.Errorf("run user groups: %w", err)
+		}
+		if slices.Contains(eff.Readers, id) {
+			return "", nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("run user groups: %w", err)
+	}
+	red, err := json.Marshal(map[string]any{"value_id": valueID, "purpose": purpose})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(red)
+	err = p.DB.Tx(ctx, func(tx pgx.Tx) error {
+		_, err := audit.Append(ctx, tx, audit.Decision{
+			RunID: m.RunID, Stage: "content_read", Effect: "deny",
+			Reasons:   []string{CodeReaderDenied + ":" + valueID + ":" + purpose},
+			BundleSHA: sha, InputSHA256: sum[:], InputRedacted: red,
+		})
+		return err
+	})
+	if err != nil {
+		return "", fmt.Errorf("audit reader denial: %w", err)
+	}
+	return CodeReaderDenied, nil
 }

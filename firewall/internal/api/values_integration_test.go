@@ -29,7 +29,8 @@ func TestValuesEndpoints(t *testing.T) {
 	}
 	run, otherRun := testenv.Run(t, db), testenv.Run(t, db)
 	var logs bytes.Buffer
-	v := &Values{Store: s, Gate: stubGate{}, Log: newTestLogger(&logs)}
+	var denied string
+	v := &Values{Store: s, Gate: stubGate{readerDenied: &denied}, Log: newTestLogger(&logs)}
 	mux := http.NewServeMux()
 	caller := "api"
 	v.Register(mux, func(h http.Handler) http.Handler {
@@ -145,7 +146,24 @@ func TestValuesEndpoints(t *testing.T) {
 	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=extract", nil); rec.Code != 403 || code(rec) != "LLM_CONFIDENTIALITY_EXCEEDED" || strings.Contains(rec.Body.String(), "2026-12-20") {
 		t.Fatalf("gate refusal: %d %s", rec.Code, rec.Body)
 	}
-	rec = do("GET", "/v1/values/"+m.ID+"/content?purpose=answer", nil)
+	// answer and control reads name the run that owns the value.
+	for _, p := range []string{"answer", "control"} {
+		if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose="+p, nil); rec.Code != 400 || code(rec) != "BAD_REQUEST" {
+			t.Fatalf("%s without run_id: %d %s", p, rec.Code, rec.Body)
+		}
+		if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose="+p+"&run_id="+otherRun, nil); rec.Code != 400 || code(rec) != "VALUE_NOT_FOUND" {
+			t.Fatalf("%s foreign run: %d %s", p, rec.Code, rec.Body)
+		}
+	}
+	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=control&run_id="+run, nil); rec.Code != 200 || rec.Body.String() != "2026-12-20" {
+		t.Fatalf("control: %d %s", rec.Code, rec.Body)
+	}
+	denied = m.ID
+	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=answer&run_id="+run, nil); rec.Code != 403 || code(rec) != "READER_DENIED" || strings.Contains(rec.Body.String(), "2026-12-20") {
+		t.Fatalf("reader denied: %d %s", rec.Code, rec.Body)
+	}
+	denied = ""
+	rec = do("GET", "/v1/values/"+m.ID+"/content?purpose=answer&run_id="+run, nil)
 	if rec.Code != 200 || rec.Body.String() != "2026-12-20" {
 		t.Fatalf("content: %d %s", rec.Code, rec.Body)
 	}
@@ -166,7 +184,7 @@ func TestValuesEndpoints(t *testing.T) {
 	if rec := do("POST", "/v1/values/derive", good); rec.Code != 403 {
 		t.Fatalf("non-api derive: %d", rec.Code)
 	}
-	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=answer", nil); rec.Code != 403 {
+	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=answer&run_id="+run, nil); rec.Code != 403 {
 		t.Fatalf("non-api content: %d", rec.Code)
 	}
 	// Retention removed the content: 410 VALUE_EXPIRED, while the metadata stays readable.
@@ -175,7 +193,7 @@ func TestValuesEndpoints(t *testing.T) {
 		`UPDATE "values" SET inline_content = NULL, content_expired_at = now(), expires_at = now() - interval '1 second' WHERE id = $1`, trustedPub); err != nil {
 		t.Fatal(err)
 	}
-	if rec := do("GET", "/v1/values/"+trustedPub+"/content?purpose=answer", nil); rec.Code != http.StatusGone || code(rec) != "VALUE_EXPIRED" {
+	if rec := do("GET", "/v1/values/"+trustedPub+"/content?purpose=answer&run_id="+run, nil); rec.Code != http.StatusGone || code(rec) != "VALUE_EXPIRED" {
 		t.Fatalf("expired content: %d %s", rec.Code, rec.Body)
 	}
 	if rec := do("GET", "/v1/values/"+trustedPub, nil); rec.Code != http.StatusOK {
@@ -186,11 +204,14 @@ func TestValuesEndpoints(t *testing.T) {
 func newTestLogger(w io.Writer) *slog.Logger { return slog.New(slog.NewJSONHandler(w, nil)) }
 
 // stubGate refuses every extract read, like a bundle whose local cap is below the value.
-type stubGate struct{}
+type stubGate struct{ readerDenied *string }
 
-func (stubGate) CheckContentUse(_ context.Context, _, purpose string) (string, error) {
+func (g stubGate) CheckContentUse(_ context.Context, id, purpose, _ string) (string, error) {
 	if purpose == "extract" {
 		return "LLM_CONFIDENTIALITY_EXCEEDED", nil
+	}
+	if g.readerDenied != nil && id == *g.readerDenied {
+		return "READER_DENIED", nil
 	}
 	return "", nil
 }

@@ -51,7 +51,6 @@ func (x *execEnv) derived(content string, l values.Label, parents ...string) str
 	return id
 }
 
-
 // piiField is a pii-tagged field value readable by everyone (as a tool output field with a
 // lineage parent would be): the hr tool's own fields are group:hr only, so external redaction is
 // exercised on this instead.
@@ -249,7 +248,7 @@ func TestExtractReadsAreCappedAndAudited(t *testing.T) {
 	ctx := context.Background()
 	deny := func(id string) string {
 		t.Helper()
-		code, err := x.pipe.CheckContentUse(ctx, id, PurposeExtract)
+		code, err := x.pipe.CheckContentUse(ctx, id, PurposeExtract, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -263,11 +262,12 @@ func TestExtractReadsAreCappedAndAudited(t *testing.T) {
 	if deny(x.field("phone")) != "" || deny(x.field("email")) != "" {
 		t.Fatal("within-cap value refused")
 	}
-	// answer is the user-facing render: no cap.
-	if code, err := x.pipe.CheckContentUse(ctx, out.OutputValueID, PurposeAnswer); err != nil || code != "" {
+	// answer is the user-facing render: no confidentiality cap, only the readers check.
+	pubRestricted := x.derived("secret", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfRestricted, Readers: []string{values.Public}})
+	if code, err := x.pipe.CheckContentUse(ctx, pubRestricted, PurposeAnswer, x.run); err != nil || code != "" {
 		t.Fatalf("answer %q %v", code, err)
 	}
-	if _, err := x.pipe.CheckContentUse(ctx, out.OutputValueID, "render"); err == nil {
+	if _, err := x.pipe.CheckContentUse(ctx, out.OutputValueID, "render", x.run); err == nil {
 		t.Fatal("unknown purpose accepted")
 	}
 	// A tag rule that denies the local LLM refuses even a public value.
@@ -603,5 +603,46 @@ func TestHRDataIsReadableByHROnly(t *testing.T) {
 	}
 	if m, _ := x.vals.Meta(context.Background(), x.field("email")); !slices.Equal(m.Label.Readers, []string{"group:hr"}) {
 		t.Fatalf("email readers %v", m.Label.Readers)
+	}
+}
+
+func TestAnswerAndControlReadsCheckReadersAndAreAudited(t *testing.T) {
+	x := newGovEnv(t)
+	ctx := context.Background()
+	mk := func(readers ...string) string {
+		return x.derived("body", values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfInternal, Readers: readers})
+	}
+	check := func(id, purpose, run string) (string, error) { return x.pipe.CheckContentUse(ctx, id, purpose, run) }
+	for _, purpose := range []string{PurposeAnswer, PurposeControl} {
+		if code, err := check(mk(values.Public), purpose, x.run); err != nil || code != "" {
+			t.Fatalf("%s public: %q %v", purpose, code, err)
+		}
+		if code, err := check(mk(x.user), purpose, x.run); err != nil || code != "" {
+			t.Fatalf("%s user reader: %q %v", purpose, code, err)
+		}
+		if code, err := check(mk("someone-else"), purpose, x.run); err != nil || code != CodeReaderDenied {
+			t.Fatalf("%s other reader: %q %v", purpose, code, err)
+		}
+		if code, err := check(mk(), purpose, x.run); err != nil || code != CodeReaderDenied {
+			t.Fatalf("%s no readers: %q %v", purpose, code, err)
+		}
+		if _, err := check(mk(values.Public), purpose, "run_other"); err == nil {
+			t.Fatalf("%s accepted a value outside the named run", purpose)
+		}
+	}
+	// A group the user belongs to counts.
+	grp := x.q(`SELECT coalesce(max(group_id), '') FROM group_members WHERE member_id=$1`, x.user)
+	if grp != "" {
+		if code, err := check(mk(grp), PurposeControl, x.run); err != nil || code != "" {
+			t.Fatalf("group reader: %q %v", code, err)
+		}
+	}
+	// Refusals are audited and never counted toward the halt.
+	n := x.q(`SELECT count(*)::text FROM policy_decisions WHERE run_id=$1 AND effect='deny' AND reasons[1] LIKE 'READER_DENIED:%'`, x.run)
+	if n != "4" {
+		t.Fatalf("audited reader refusals = %s", n)
+	}
+	if n := x.q(`SELECT denials_count::text FROM runs WHERE id=$1`, x.run); n != "0" {
+		t.Fatalf("denials counted: %s", n)
 	}
 }
