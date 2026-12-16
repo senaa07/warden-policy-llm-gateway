@@ -7,7 +7,7 @@ from pathlib import Path
 
 import asyncpg
 import pytest
-from warden_api.rag_search import RagError, search
+from warden_api.rag_search import RagError, principals_of, search
 from warden_rag.ingest import ingest
 
 pytestmark = pytest.mark.integration
@@ -99,3 +99,53 @@ async def test_top5_limit(conn: asyncpg.Connection) -> None:
 
 async def test_punctuation_query_returns_nothing(conn: asyncpg.Connection) -> None:
     assert await search(conn, FakeEmbedder(), "?!... --", "priya") == []
+
+
+class QueryEmbedder:
+    """Documents are embedded as all-ones (see FakeEmbedder). `close` = same direction (distance 0),
+    anything else = orthogonal (distance 1)."""
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        return [[0.5] * 768 if t.startswith("close") else [0.5] * 384 + [-0.5] * 384 for t in texts]
+
+
+async def test_unrelated_query_returns_nothing(conn: asyncpg.Connection) -> None:
+    assert await search(conn, QueryEmbedder(), "zzqx florp", "dana") == []
+
+
+async def test_close_query_returns_hits(conn: asyncpg.Connection) -> None:
+    assert await search(conn, QueryEmbedder(), "close zzqx", "dana") != []
+
+
+async def test_keyword_only_match_is_a_hit(conn: asyncpg.Connection) -> None:
+    hits = await search(conn, QueryEmbedder(), "payroll", "priya")
+    assert {h.title for h in hits} == {"Payroll"}
+
+
+async def test_max_distance_env(conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RAG_MAX_DISTANCE", "1.5")
+    assert await search(conn, QueryEmbedder(), "zzqx florp", "dana") != []
+    monkeypatch.setenv("RAG_MAX_DISTANCE", "abc")
+    with pytest.raises(RagError):
+        await search(conn, QueryEmbedder(), "zzqx", "dana")
+
+
+async def test_missing_or_disabled_user_gets_nothing(conn: asyncpg.Connection) -> None:
+    assert await search(conn, FakeEmbedder(), "budget", "nobody") == []
+    await conn.execute("UPDATE principals SET disabled_at = now() WHERE id = 'priya'")
+    assert await principals_of(conn, "priya") == []
+    assert await search(conn, FakeEmbedder(), "budget", "priya") == []
+
+
+async def test_disabled_group_confers_nothing(conn: asyncpg.Connection) -> None:
+    await conn.execute("UPDATE principals SET disabled_at = now() WHERE id = 'group:finance'")
+    assert "group:finance" not in await principals_of(conn, "priya")
+    assert "Payroll" not in await titles(conn, "priya", "payroll")
+
+
+async def test_query_cap_and_k_clamp(conn: asyncpg.Connection) -> None:
+    with pytest.raises(RagError) as e:
+        await search(conn, FakeEmbedder(), "a" * 1001, "priya")
+    assert e.value.code == "RAG_QUERY_TOO_LONG"
+    assert len(await search(conn, FakeEmbedder(), "budget", "dana", -3)) == 1
+    assert len(await search(conn, FakeEmbedder(), "budget", "dana", 500)) <= 20

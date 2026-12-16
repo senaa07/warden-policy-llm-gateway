@@ -7,6 +7,7 @@ that state the search is refused (RAG_EMBED_MODEL_MISMATCH) instead of silently 
 results. Hits carry no content: the firewall reads content and labels itself.
 """
 
+import os
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -15,6 +16,11 @@ from warden_common.errors import WardenError
 
 CANDIDATES = 20
 RRF_K = 60
+MAX_QUERY_CHARS = 1000
+# Cosine distance (0 = identical) above which a chunk is not a vector candidate. Measured on the
+# real corpus with nomic-embed-text: relevant queries' best hit 0.26-0.47, unrelated queries'
+# best hit 0.54-0.60. A chunk that matches the text query is a candidate whatever its distance.
+DEFAULT_MAX_DISTANCE = 0.50
 
 
 class RagError(WardenError):
@@ -48,14 +54,37 @@ def rrf(rankings: list[list[str]], k: int = RRF_K) -> list[str]:
     return sorted(scores, key=lambda i: -scores[i])  # stable: ties keep first-seen order
 
 
+def max_distance() -> float:
+    raw = os.environ.get("RAG_MAX_DISTANCE", "")
+    if not raw:
+        return DEFAULT_MAX_DISTANCE
+    try:
+        v = float(raw)
+    except ValueError:
+        v = -1.0
+    if not 0.0 <= v <= 2.0:
+        raise RagError("RAG_CONFIG_INVALID", "RAG_MAX_DISTANCE must be a number in [0, 2]", 500)
+    return v
+
+
 async def principals_of(conn: Any, user_id: str) -> list[str]:
-    rows = await conn.fetch("SELECT group_id FROM group_members WHERE member_id = $1", user_id)
+    """The user id plus its enabled groups (one level). A missing or disabled user has none."""
+    if not await conn.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM principals WHERE id = $1 AND disabled_at IS NULL)", user_id
+    ):
+        return []
+    rows = await conn.fetch(
+        "SELECT m.group_id FROM group_members m JOIN principals g ON g.id = m.group_id "
+        "WHERE m.member_id = $1 AND g.disabled_at IS NULL",
+        user_id,
+    )
     return [user_id, *sorted(r["group_id"] for r in rows)]
 
 
 _VECTOR_SQL = """
 SELECT c.id FROM chunks c JOIN documents d ON d.id = c.document_id
 WHERE c.readers && $1::text[] AND d.deleted_at IS NULL AND d.embed_model = $2
+  AND c.embedding <=> $3::vector <= $5
 ORDER BY c.embedding <=> $3::vector, c.id LIMIT $4
 """
 _TEXT_SQL = """
@@ -77,13 +106,22 @@ async def search(
 ) -> list[ChunkHit]:
     if not any(ch.isalnum() for ch in query):  # empty / whitespace / punctuation-only
         return []
-    model = await current_embed_model(conn)
+    if len(query) > MAX_QUERY_CHARS:
+        raise RagError("RAG_QUERY_TOO_LONG", f"query exceeds {MAX_QUERY_CHARS} characters", 400)
+    k = max(1, min(k, CANDIDATES))
+    threshold = max_distance()
     principals = await principals_of(conn, user_id)
+    if not principals:
+        return []
+    model = await current_embed_model(conn)
     if await conn.fetchval(_MISMATCH_SQL, principals, model):
         raise RagError("RAG_EMBED_MODEL_MISMATCH")
     (vec,) = await embedder.embed([query])
     vector = "[" + ",".join(repr(float(x)) for x in vec) + "]"
-    by_vec = [r["id"] for r in await conn.fetch(_VECTOR_SQL, principals, model, vector, CANDIDATES)]
+    by_vec = [
+        r["id"]
+        for r in await conn.fetch(_VECTOR_SQL, principals, model, vector, CANDIDATES, threshold)
+    ]
     by_text = [r["id"] for r in await conn.fetch(_TEXT_SQL, principals, model, query, CANDIDATES)]
     scores = _rrf_scores([by_vec, by_text])
     top = sorted(scores, key=lambda i: -scores[i])[:k]
