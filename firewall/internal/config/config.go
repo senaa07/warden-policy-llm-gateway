@@ -44,7 +44,7 @@ func Load() (Config, error) {
 		ServiceSecret:     os.Getenv("WARDEN_SERVICE_SECRET"),
 		ListenAddr:        getenv("FIREWALL_LISTEN_ADDR", ":8080"),
 		AnnotationsDir:    getenv("WARDEN_ANNOTATIONS_DIR", "/annotations"),
-		MetricsAddr:       getenv("FIREWALL_METRICS_ADDR", ":9090"),
+		MetricsAddr:       getenv("FIREWALL_METRICS_ADDR", "127.0.0.1:9090"),
 		SandboxMgrURL:     getenv("WARDEN_SANDBOXMGR_URL", "http://sandboxmgr:8300"),
 		S3Endpoint:        os.Getenv("S3_ENDPOINT"),
 		S3AccessKey:       os.Getenv("S3_ACCESS_KEY"),

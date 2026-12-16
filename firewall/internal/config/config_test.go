@@ -22,7 +22,7 @@ func TestLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.ListenAddr != ":8080" || c.MetricsAddr != ":9090" {
+	if c.ListenAddr != ":8080" || c.MetricsAddr != "127.0.0.1:9090" {
 		t.Fatalf("defaults wrong: %+v", c)
 	}
 	t.Setenv("WARDEN_CAPABILITY_SIGNING_KEY", "")
