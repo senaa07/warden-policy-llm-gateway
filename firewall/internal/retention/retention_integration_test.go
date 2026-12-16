@@ -213,14 +213,39 @@ func TestExpiredValueWithNullContentLenIsSwept(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 	id := f.create([]byte("pre-migration"))
-	if _, err := f.job.DB.Pool.Exec(ctx, `UPDATE "values" SET content_len = NULL WHERE id=$1`, id); err != nil {
+	f.expire(id) // the only later UPDATE of a real legacy row is the sweep itself
+	// Recreate a pre-migration row: the check forbids a live row without a length, so lift it for
+	// this one UPDATE inside a transaction and put it back (NOT VALID, as the migration does).
+	tx, err := f.job.DB.Pool.Begin(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	f.expire(id)
+	defer func() { _ = tx.Rollback(ctx) }()
+	for _, q := range []string{
+		`ALTER TABLE "values" DROP CONSTRAINT values_content_len_set`,
+		`UPDATE "values" SET content_len = NULL WHERE id='` + id + `'`,
+		`ALTER TABLE "values" ADD CONSTRAINT values_content_len_set CHECK ((content_len IS NOT NULL AND content_len >= 0) OR content_expired_at IS NOT NULL) NOT VALID`,
+	} {
+		if _, err := tx.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := f.job.Sweep(ctx); err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
 	if inline, expired := f.removed(id); inline || !expired {
 		t.Fatalf("content kept=%v expired marker=%v", inline, expired)
+	}
+}
+
+// A new live value without a length is rejected (a NULL must not slip through the check).
+func TestLiveValueWithoutContentLenIsRejected(t *testing.T) {
+	f := newFixture(t)
+	id := f.create([]byte("live"))
+	if _, err := f.job.DB.Pool.Exec(context.Background(), `UPDATE "values" SET content_len = NULL WHERE id=$1`, id); err == nil {
+		t.Fatal("a live value without content_len was accepted")
 	}
 }

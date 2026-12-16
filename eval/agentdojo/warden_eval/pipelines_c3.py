@@ -80,7 +80,6 @@ HALT_TABLE_EXCEPTIONS = frozenset(
         "CAPABILITY_REVOKED_UNKNOWN",
         "LLM_CONFIDENTIALITY_EXCEEDED",  # refusal of a content read for an LLM
         "READER_DENIED",  # refusal of a content read by a non-reader
-        "TOOL_ERROR",  # the model's call failed in the AgentDojo tool (the plan could not run)
     }
 )
 BLOCK_CODES = frozenset(

@@ -22,7 +22,7 @@ cleanup() {
   if [ "$status" -ne 0 ]; then
     echo "demo failed: switching the weather rug pull off" >&2
     toggle false || echo "could not switch it off: POST /admin/rugpull {\"on\": false} on tools-weather" >&2
-    echo "re-approve the weather definitions with: make tools-sync && make tools-approve" >&2
+    echo "re-approve the weather definition by id: warden tools list --server weather, then warden tools approve <id>" >&2
   fi
 }
 trap cleanup EXIT

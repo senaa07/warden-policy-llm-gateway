@@ -289,6 +289,7 @@ def _denying(code: str) -> Any:
         "PDP_UNAVAILABLE",
         "VALUE_UNAVAILABLE",
         "EXTERNAL_RESULT_TIMEOUT",
+        "TOOL_ERROR",
         "REGISTRY_UNAVAILABLE",
         "LABEL_RESOLUTION_FAILED",
         "APPROVAL_UNAVAILABLE",
