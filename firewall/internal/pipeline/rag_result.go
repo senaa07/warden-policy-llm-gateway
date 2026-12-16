@@ -30,8 +30,8 @@ type manifestItem struct {
 	URI     string `json:"uri"`
 }
 
-// principalsOf is the user id plus its enabled groups (one level); a missing or disabled user has
-// none. It must match the api's retrieval rule (rag_search.py principals_of).
+// principalsOf is the user id, "public" (readers containing public: anyone in the org) and its
+// enabled groups (one level); a missing or disabled user has none. It must match the api's retrieval rule (rag_search.py principals_of).
 func principalsOf(ctx context.Context, tx pgx.Tx, user string) ([]string, error) {
 	var ok bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM principals WHERE id=$1 AND disabled_at IS NULL)`, user).Scan(&ok); err != nil {
@@ -46,7 +46,7 @@ func principalsOf(ctx context.Context, tx pgx.Tx, user string) ([]string, error)
 		return nil, err
 	}
 	defer rows.Close()
-	out := []string{user}
+	out := []string{user, values.Public}
 	for rows.Next() {
 		var g string
 		if err := rows.Scan(&g); err != nil {

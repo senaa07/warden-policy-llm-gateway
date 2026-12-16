@@ -248,3 +248,17 @@ func TestRagResultEmpty(t *testing.T) {
 		t.Fatalf("%s %+v", body, m)
 	}
 }
+
+func TestRagResultPublicChunkReadableByAnyEnabledUser(t *testing.T) {
+	x := newRagEnv(t)
+	c := x.chunk("press kit", "public", "trusted", []string{"public"}, false)
+	var re *ResultError
+	x.q(`UPDATE principals SET disabled_at=now() WHERE id=$1 RETURNING id`, x.user)
+	if _, err := x.post(c); !errors.As(err, &re) || re.Code != "CHUNK_NOT_READABLE" {
+		t.Fatalf("disabled user: %v", err)
+	}
+	x.q(`UPDATE principals SET disabled_at=NULL WHERE id=$1 RETURNING id`, x.user)
+	if out, err := x.post(c); err != nil || out.Status != "succeeded" {
+		t.Fatalf("%+v %v", out, err)
+	}
+}

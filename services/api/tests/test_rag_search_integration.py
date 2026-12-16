@@ -50,6 +50,7 @@ async def conn(tmp_path: Path) -> AsyncIterator[asyncpg.Connection]:
         "all3.md": ("Expenses", "expenses budget rules", "[group:all-staff]"),
         "all4.md": ("Travel", "travel budget rules", "[group:all-staff]"),
         "ctr1.md": ("Contractor guide", "contractor onboarding budget", "[group:contractors]"),
+        "pub1.md": ("Public FAQ", "public faq budget answers", "[public]"),
     }
     for name, (t, b, r) in docs.items():
         (tmp_path / name).write_text(md(t, b, r))
@@ -74,7 +75,24 @@ async def test_non_reader_gets_nothing(conn: asyncpg.Connection) -> None:
 
 async def test_kofi_no_all_staff_docs(conn: asyncpg.Connection) -> None:
     got = await titles(conn, "kofi", "budget holiday handbook")
-    assert got == {"Contractor guide"}
+    assert got == {"Contractor guide", "Public FAQ"}
+
+
+async def test_public_doc_readable_by_any_enabled_user(conn: asyncpg.Connection) -> None:
+    for user in ("kofi", "bob", "priya"):
+        assert "public" in await principals_of(conn, user)
+        assert "Public FAQ" in await titles(conn, user, "public faq")
+    await conn.execute("UPDATE principals SET disabled_at = now() WHERE id = 'kofi'")
+    assert await search(conn, FakeEmbedder(), "public faq", "kofi") == []
+
+
+async def test_corpus_public_docs_retrievable(conn: asyncpg.Connection) -> None:
+    await ingest(conn, Path(__file__).parents[3] / "rag" / "corpus", FakeEmbedder())
+    n = await conn.fetchval(
+        "SELECT count(*) FROM documents WHERE readers = '{public}' AND deleted_at IS NULL"
+    )
+    assert n >= 3
+    assert "Pricing" in await titles(conn, "kofi", "pricing")
 
 
 async def test_soft_deleted_never_returned(conn: asyncpg.Connection) -> None:
@@ -88,7 +106,7 @@ async def test_model_mismatch_refused(conn: asyncpg.Connection) -> None:
         await search(conn, FakeEmbedder(), "payroll", "priya")
     assert e.value.code == "RAG_EMBED_MODEL_MISMATCH"
     # a mismatched document the user cannot read does not affect them
-    assert await titles(conn, "kofi", "budget") == {"Contractor guide"}
+    assert await titles(conn, "kofi", "budget") == {"Contractor guide", "Public FAQ"}
 
 
 async def test_top5_limit(conn: asyncpg.Connection) -> None:

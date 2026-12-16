@@ -68,7 +68,8 @@ def max_distance() -> float:
 
 
 async def principals_of(conn: Any, user_id: str) -> list[str]:
-    """The user id plus its enabled groups (one level). A missing or disabled user has none."""
+    """The user id, `public` (readers containing public: anyone in the org) and its enabled groups
+    (one level). A missing or disabled user has none."""
     if not await conn.fetchval(
         "SELECT EXISTS (SELECT 1 FROM principals WHERE id = $1 AND disabled_at IS NULL)", user_id
     ):
@@ -78,7 +79,7 @@ async def principals_of(conn: Any, user_id: str) -> list[str]:
         "WHERE m.member_id = $1 AND g.disabled_at IS NULL",
         user_id,
     )
-    return [user_id, *sorted(r["group_id"] for r in rows)]
+    return [user_id, "public", *sorted(r["group_id"] for r in rows)]
 
 
 _VECTOR_SQL = """
