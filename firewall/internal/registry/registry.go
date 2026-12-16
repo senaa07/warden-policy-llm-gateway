@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -61,6 +62,10 @@ type Definition struct {
 	Status       string           `json:"status"`
 	ApprovedBy   *string          `json:"approved_by,omitempty"`
 	Sinks        []SinkAnnotation `json:"sinks"` // filled by List only
+	// Annotation is the canonical annotation block the definition was reviewed with; AnnotationHash is
+	// its sha256 (nil on rows from before the column existed).
+	Annotation     json.RawMessage `json:"annotation,omitempty"`
+	AnnotationHash []byte          `json:"-"`
 }
 
 // SyncReport lists what a sync did, as registry tool names.
@@ -150,7 +155,7 @@ func (r *Registry) Pinned(toolName string) (*Definition, bool) {
 func (r *Registry) LoadPins(ctx context.Context) error {
 	rows, err := r.db.Pool.Query(ctx, `
 		SELECT id, server_id, tool_name, version, description, input_schema, definition_sha256,
-		       risk::text, output_confidentiality::text, status::text, approved_by
+		       risk::text, output_confidentiality::text, status::text, approved_by, annotation, annotation_sha256
 		FROM tool_definitions WHERE status IN ('approved','quarantined')`)
 	if err != nil {
 		return fmt.Errorf("registry: load pins: %w", err)
@@ -201,7 +206,7 @@ func (r *Registry) Listen(ctx context.Context) {
 func scanDef(row pgx.Row) (*Definition, error) {
 	var d Definition
 	if err := row.Scan(&d.ID, &d.Server, &d.ToolName, &d.Version, &d.Description, &d.InputSchema, &d.Hash,
-		&d.Risk, &d.Confidential, &d.Status, &d.ApprovedBy); err != nil {
+		&d.Risk, &d.Confidential, &d.Status, &d.ApprovedBy, &d.Annotation, &d.AnnotationHash); err != nil {
 		return nil, fmt.Errorf("registry: scan definition: %w", err)
 	}
 	d.HashHex = fmt.Sprintf("%x", d.Hash)
@@ -212,7 +217,7 @@ func scanDef(row pgx.Row) (*Definition, error) {
 func (r *Registry) List(ctx context.Context, server string) ([]*Definition, error) {
 	rows, err := r.db.Pool.Query(ctx, `
 		SELECT id, server_id, tool_name, version, description, input_schema, definition_sha256,
-		       risk::text, output_confidentiality::text, status::text, approved_by
+		       risk::text, output_confidentiality::text, status::text, approved_by, annotation, annotation_sha256
 		FROM tool_definitions WHERE ($1 = '' OR server_id = $1) ORDER BY tool_name, version`, server)
 	if err != nil {
 		return nil, fmt.Errorf("registry: list: %w", err)
@@ -302,6 +307,18 @@ func (r *Registry) CheckLive(ctx context.Context, sess Lister, toolName string) 
 	matchesPin := func() bool {
 		pin, ok := r.Pinned(toolName)
 		return ok && liveHash != nil && bytes.Equal(liveHash, pin.Hash)
+	}
+	// The annotation the pipeline reads (output labels, executor, ...) must be the reviewed one: a
+	// changed annotation never takes effect before a sync has put it through review.
+	if pin, ok := r.Pinned(toolName); ok && pin.AnnotationHash != nil {
+		tool := strings.TrimPrefix(toolName, server+".")
+		cur, err := r.AnnotationHash(server, tool)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(cur, pin.AnnotationHash) {
+			return ErrDefinitionChanged
+		}
 	}
 	// Fast path: live definition equals the cached pin; nothing to write.
 	if matchesPin() {

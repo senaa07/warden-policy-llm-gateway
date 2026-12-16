@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/senaa07/warden/firewall/internal/canon"
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
 )
 
@@ -164,7 +165,7 @@ func (r *Registry) reconcileTool(ctx context.Context, tx pgx.Tx, server string, 
 			"old_sha256": fmt.Sprintf("%x", cur.hash), "new_sha256": fmt.Sprintf("%x", hash),
 		}
 		if drift != nil { // same definition, changed security settings
-			m["reason"], m["old_settings"], m["new_settings"] = "annotation_settings_changed", drift.old, drift.new
+			m["reason"], m["old_annotation"], m["new_annotation"] = "annotation_settings_changed", drift.old, drift.new
 		}
 		details, _ := json.Marshal(m)
 		if _, err := tx.Exec(ctx, `
@@ -183,11 +184,15 @@ func (r *Registry) insertDefinition(ctx context.Context, tx pgx.Tx, server, name
 		out = d.OutputSchema
 	}
 	id := newID()
+	block, err := r.annotationBlock(server, d.Name)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO tool_definitions (id, server_id, tool_name, version, description, input_schema, output_schema,
-		                              definition_sha256, risk, output_confidentiality, status)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending_review')`,
-		id, server, name, version, d.Description, d.InputSchema, out, hash, risk, conf); err != nil {
+		                              definition_sha256, risk, output_confidentiality, status, annotation, annotation_sha256)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending_review',$11,$12)`,
+		id, server, name, version, d.Description, d.InputSchema, out, hash, risk, conf, block, canon.SHA256(block)); err != nil {
 		return fmt.Errorf("registry: insert %s v%d: %w", name, version, err)
 	}
 	return insertSinks(ctx, tx, id, name, sinks)
@@ -208,14 +213,12 @@ func insertSinks(ctx context.Context, tx pgx.Tx, id, name string, sinks []SinkAn
 	return nil
 }
 
-// settings is everything an annotation contributes to a tool definition row.
+// settings is what an annotation contributes to the dedicated columns of a definition row.
 type settings struct {
 	Risk            string           `json:"risk"`
 	Confidentiality string           `json:"output_confidentiality"`
 	Sinks           []SinkAnnotation `json:"sinks"`
 }
-
-type settingsDrift struct{ old, new settings }
 
 // settingsOf is the annotation's settings for a tool (the defaults for an unannotated one).
 func (r *Registry) settingsOf(server, tool string) (risk, conf string, sinks []SinkAnnotation) {
@@ -229,15 +232,45 @@ func (r *Registry) settingsOf(server, tool string) (risk, conf string, sinks []S
 	return risk, conf, sinks
 }
 
+// annotationBlock is the canonical JSON of everything the pipeline reads from the annotations for
+// one tool: its per-tool block (risk, output integrity/confidentiality/readers/tags/fields, sinks)
+// and the server-level default risk, executor, profile, image and egress allowlist.
+func (r *Registry) annotationBlock(server, tool string) ([]byte, error) {
+	a := r.anns[server]
+	if a == nil {
+		return canon.JCS(map[string]any{"server": nil, "tool": nil})
+	}
+	var t any
+	if ta, ok := a.Tools[tool]; ok {
+		t = ta
+	}
+	return canon.JCS(map[string]any{
+		"server": map[string]any{
+			"default_risk": a.DefaultRisk, "executor": a.Executor, "profile": a.Profile,
+			"image": a.Image, "egress_allowlist": a.EgressAllowlist,
+		},
+		"tool": t,
+	})
+}
+
+// AnnotationHash is sha256 of annotationBlock; it changes whenever a reviewed setting does.
+func (r *Registry) AnnotationHash(server, tool string) ([]byte, error) {
+	b, err := r.annotationBlock(server, tool)
+	if err != nil {
+		return nil, fmt.Errorf("registry: annotation of %s.%s: %w", server, tool, err)
+	}
+	return canon.SHA256(b), nil
+}
+
 type queryer interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }
 
-// sinksOf reads a definition's sinks, ordered by parameter.
+// sinksOf reads a definition's sinks, sorted by parameter in Go (not by the database collation).
 func sinksOf(ctx context.Context, q queryer, id string) ([]SinkAnnotation, error) {
 	rows, err := q.Query(ctx, `
 		SELECT param_path, sink_kind, COALESCE(requires_integrity::text, '')
-		FROM tool_sinks WHERE tool_definition_id=$1 ORDER BY param_path`, id)
+		FROM tool_sinks WHERE tool_definition_id=$1`, id)
 	if err != nil {
 		return nil, fmt.Errorf("registry: sinks of %s: %w", id, err)
 	}
@@ -250,34 +283,67 @@ func sinksOf(ctx context.Context, q queryer, id string) ([]SinkAnnotation, error
 		}
 		out = append(out, s)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sortSinks(out)
+	return out, nil
 }
 
-// settingsDrift compares the annotation's settings with those stored for definition id.
+func sortSinks(s []SinkAnnotation) {
+	sort.Slice(s, func(i, j int) bool { return s[i].Param < s[j].Param })
+}
+
+// settingsDrift is a change of the annotation of a stored definition.
+type settingsDrift struct{ old, new json.RawMessage }
+
+// settingsDrift compares the annotation hash stored on definition id with the current annotation.
+// A row from before the hash existed (NULL) adopts the current annotation when its dedicated
+// columns (risk, output confidentiality, sinks) already match it; otherwise that is drift.
 func (r *Registry) settingsDrift(ctx context.Context, tx pgx.Tx, server string, d mcpclient.ToolDef, id string) (*settingsDrift, error) {
+	block, err := r.annotationBlock(server, d.Name)
+	if err != nil {
+		return nil, err
+	}
+	hash := canon.SHA256(block)
+	var oldHash, oldBlock []byte
 	var old settings
-	if err := tx.QueryRow(ctx, `SELECT risk::text, output_confidentiality::text FROM tool_definitions WHERE id=$1`, id).
-		Scan(&old.Risk, &old.Confidentiality); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT annotation_sha256, annotation, risk::text, output_confidentiality::text FROM tool_definitions WHERE id=$1`, id).
+		Scan(&oldHash, &oldBlock, &old.Risk, &old.Confidentiality); err != nil {
 		return nil, fmt.Errorf("registry: settings of %s: %w", id, err)
 	}
-	var err error
+	if oldHash != nil {
+		if bytes.Equal(oldHash, hash) {
+			return nil, nil
+		}
+		return &settingsDrift{old: oldBlock, new: block}, nil
+	}
 	if old.Sinks, err = sinksOf(ctx, tx, id); err != nil {
 		return nil, err
 	}
 	risk, conf, sinks := r.settingsOf(server, d.Name)
 	want := settings{Risk: risk, Confidentiality: conf, Sinks: append([]SinkAnnotation{}, sinks...)}
-	sort.Slice(want.Sinks, func(i, j int) bool { return want.Sinks[i].Param < want.Sinks[j].Param })
+	sortSinks(want.Sinks)
 	if reflect.DeepEqual(old, want) {
+		if _, err := tx.Exec(ctx, `UPDATE tool_definitions SET annotation=$2, annotation_sha256=$3 WHERE id=$1`, id, block, hash); err != nil {
+			return nil, fmt.Errorf("registry: baseline annotation of %s: %w", id, err)
+		}
 		return nil, nil
 	}
-	return &settingsDrift{old: old, new: want}, nil
+	old2, _ := json.Marshal(old)
+	return &settingsDrift{old: old2, new: block}, nil
 }
 
 // rewriteSettings overwrites the settings of a pending_review definition in place.
 func (r *Registry) rewriteSettings(ctx context.Context, tx pgx.Tx, server string, d mcpclient.ToolDef, id string) error {
 	risk, conf, sinks := r.settingsOf(server, d.Name)
+	block, err := r.annotationBlock(server, d.Name)
+	if err != nil {
+		return err
+	}
 	name := server + "." + d.Name
-	if _, err := tx.Exec(ctx, `UPDATE tool_definitions SET risk=$2, output_confidentiality=$3 WHERE id=$1`, id, risk, conf); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE tool_definitions SET risk=$2, output_confidentiality=$3, annotation=$4, annotation_sha256=$5 WHERE id=$1`,
+		id, risk, conf, block, canon.SHA256(block)); err != nil {
 		return fmt.Errorf("registry: update %s: %w", name, err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM tool_sinks WHERE tool_definition_id=$1`, id); err != nil {

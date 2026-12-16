@@ -27,6 +27,7 @@ type toolDef struct {
 	Risk        string          `json:"risk"`
 	OutputConf  string          `json:"output_confidentiality"`
 	Sinks       json.RawMessage `json:"sinks"`
+	Annotation  json.RawMessage `json:"annotation"`
 	Hash        string          `json:"definition_sha256"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"input_schema"`
@@ -220,6 +221,11 @@ func (a *app) showChange(d toolDef, all []toolDef) {
 		a.outf("sinks:\n  - %s\n  + %s\n", compactJSON(prev.Sinks), compactJSON(d.Sinks))
 	} else {
 		a.outln("sinks: unchanged")
+	}
+	if string(compactJSON(prev.Annotation)) != string(compactJSON(d.Annotation)) {
+		a.outf("annotation (output labels, fields, sinks, executor, profile, egress):\n  - %s\n  + %s\n", compactJSON(prev.Annotation), compactJSON(d.Annotation))
+	} else {
+		a.outln("annotation: unchanged")
 	}
 	a.outf("definition_sha256: %s -> %s\n", prev.Hash, d.Hash)
 }

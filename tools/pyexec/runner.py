@@ -104,25 +104,34 @@ def run(code: str, work: str = "/work", in_dir: str = "/in") -> dict[str, Any]:
     )
     cap_out.start()
     cap_err.start()
-    child = subprocess.Popen(
-        [sys.executable, code],
-        cwd=work,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=out_w,
-        stderr=err_w,
-        start_new_session=True,  # its own process group: stragglers are killed with it
-    )
-    os.close(out_w)
-    os.close(err_w)
-    exit_code = child.wait()
-    # Processes the code left behind (a fork bomb's children, a background job) would hold the
-    # pipes open forever: end them, then the readers see EOF.
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(child.pid, signal.SIGKILL)
+    start_error = b""
+    exit_code = 1
+    try:
+        child = subprocess.Popen(
+            [sys.executable, code],
+            cwd=work,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=out_w,
+            stderr=err_w,
+            start_new_session=True,  # its own process group: stragglers are killed with it
+        )
+    except OSError as e:  # e.g. EAGAIN at the process limit: report a crash, do not hang
+        start_error = f"sandbox runner could not start the code: {e}\n".encode()
+        child = None
+    finally:
+        # The readers see EOF only when every write end is closed.
+        os.close(out_w)
+        os.close(err_w)
+    if child is not None:
+        exit_code = child.wait()
+        # Processes the code left behind (a fork bomb's children, a background job) would hold the
+        # pipes open forever: end them, then the readers see EOF.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(child.pid, signal.SIGKILL)
     cap_out.join()
     cap_err.join()
-    stderr = bytes(cap_err.buf)
+    stderr = bytes(cap_err.buf) + start_error
     pids = exit_code != 0 and any(s.encode() in stderr for s in _PIDS_SIGNS)
     if pids:
         stderr += f"\n{PIDS_MARKER}\n".encode()

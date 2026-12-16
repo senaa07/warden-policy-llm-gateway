@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -504,5 +505,79 @@ func TestSyncAnnotationSettingsChange(t *testing.T) {
 	f.setSinks("critical", SinkAnnotation{Param: "msg", Kind: "data"})
 	if rep := sync(); len(rep.Quarantined) != 1 {
 		t.Fatalf("risk change: %+v", rep)
+	}
+}
+
+func (f *fixture) setOutputIntegrity(v string) {
+	a := f.reg.anns[f.name]
+	t := a.Tools["echo"]
+	t.Output.Integrity = v
+	a.Tools["echo"] = t
+}
+
+// Output labels are read live from the annotations by the pipeline: flipping one must not take
+// effect unreviewed, neither before a sync (calls refused) nor after (back to pending_review).
+func TestAnnotationOutputIntegrityChangeNeedsReview(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, true)
+	tool := f.name + ".echo"
+	if _, err := f.reg.Sync(ctx, f.name); err != nil {
+		t.Fatal(err)
+	}
+	f.approveLatest()
+	sess := liveSession(t, f)
+	// Unchanged: untouched.
+	if err := f.reg.CheckLive(ctx, sess, tool); err != nil {
+		t.Fatalf("unchanged: %v", err)
+	}
+	if rep, err := f.reg.Sync(ctx, f.name); err != nil || len(rep.Unchanged) != 1 || len(f.defs()) != 1 || f.defs()[0].Status != "approved" {
+		t.Fatalf("unchanged sync: %+v %v", rep, err)
+	}
+	// Flip untrusted -> trusted, no sync yet: the call is refused.
+	f.setOutputIntegrity("trusted")
+	if err := f.reg.CheckLive(ctx, sess, tool); !errors.Is(err, ErrDefinitionChanged) {
+		t.Fatalf("before sync: %v", err)
+	}
+	if f.defs()[0].Status != "approved" {
+		t.Fatal("the check alone must not rewrite state")
+	}
+	// Sync: old version quarantined, new one pending, event with the annotations.
+	rep, err := f.reg.Sync(ctx, f.name)
+	if err != nil || len(rep.Quarantined) != 1 {
+		t.Fatalf("sync: %+v %v", rep, err)
+	}
+	d := f.defs()
+	if len(d) != 2 || d[0].Status != "quarantined" || d[1].Status != "pending_review" ||
+		!strings.Contains(string(d[0].Annotation), `"untrusted"`) || !strings.Contains(string(d[1].Annotation), `"trusted"`) {
+		t.Fatalf("defs: %+v", d)
+	}
+	if n := f.count(`SELECT count(*) FROM security_events WHERE tool_server_id=$1 AND details->>'reason'='annotation_settings_changed' AND details->'new_annotation' IS NOT NULL`, f.name); n != 1 {
+		t.Error("no annotation_settings_changed event")
+	}
+	if err := f.reg.CheckLive(ctx, sess, tool); err == nil {
+		t.Fatal("quarantined tool must not run")
+	}
+}
+
+// Rows from before the annotation hash existed adopt the current annotation when nothing drifted;
+// sinks that sort differently in the database and in Go do not cause drift.
+func TestAnnotationBaselineAndSinkOrder(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, true)
+	f.setSinks("low", SinkAnnotation{Param: "b", Kind: "data"}, SinkAnnotation{Param: "A", Kind: "data"}, SinkAnnotation{Param: "_c", Kind: "data"})
+	if _, err := f.reg.Sync(ctx, f.name); err != nil {
+		t.Fatal(err)
+	}
+	f.approveLatest()
+	if _, err := f.reg.db.Pool.Exec(ctx, `UPDATE tool_definitions SET annotation=NULL, annotation_sha256=NULL WHERE server_id=$1`, f.name); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if rep, err := f.reg.Sync(ctx, f.name); err != nil || len(rep.Unchanged) != 1 {
+			t.Fatalf("sync %d: %+v %v", i, rep, err)
+		}
+	}
+	if d := f.defs(); len(d) != 1 || d[0].Status != "approved" || d[0].AnnotationHash == nil {
+		t.Fatalf("baseline not adopted: %+v", d)
 	}
 }

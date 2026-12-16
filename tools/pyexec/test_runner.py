@@ -110,3 +110,19 @@ def test_forbid_proc_access_clears_dumpable_flag() -> None:
         "assert libc.prctl(3, 0, 0, 0, 0) == 0\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_runner_reports_a_crash_when_the_code_cannot_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*a: Any, **k: Any) -> None:
+        raise OSError(11, "Resource temporarily unavailable")
+
+    monkeypatch.setattr(runner.subprocess, "Popen", boom)
+    code = tmp_path / "c.py"
+    code.write_text("print(1)")
+    start = time.monotonic()
+    res = runner.run(str(code), str(tmp_path / "work"), str(tmp_path))
+    assert time.monotonic() - start < 5  # no hang until the wall clock
+    assert res["exit_code"] == 1
+    assert b"could not start" in base64.b64decode(res["stderr_b64"])
