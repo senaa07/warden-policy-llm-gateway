@@ -206,3 +206,21 @@ func (failingObjects) Delete(context.Context, string) error { return errors.New(
 func (failingObjects) List(context.Context, string) ([]objstore.Object, error) {
 	return nil, errors.New("s3 down")
 }
+
+// A value stored before the content_len migration has content_len NULL; the sweep must still
+// remove its content (the content_len check once rejected that UPDATE).
+func TestExpiredValueWithNullContentLenIsSwept(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	id := f.create([]byte("pre-migration"))
+	if _, err := f.job.DB.Pool.Exec(ctx, `UPDATE "values" SET content_len = NULL WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	f.expire(id)
+	if _, err := f.job.Sweep(ctx); err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if inline, expired := f.removed(id); inline || !expired {
+		t.Fatalf("content kept=%v expired marker=%v", inline, expired)
+	}
+}
