@@ -141,11 +141,12 @@ class ApprovalWatcher:
 
 
 async def fail_orphans(pool: Any, end_run: Callable[[str], Awaitable[None]]) -> int:
-    """At startup: warden runs still open belong to a previous process whose capability is gone;
+    """At startup: warden runs this api drives (driver 'api'; the eval harness owns its own) that are
+    still open belong to a previous process whose capability is gone;
     they can never continue. End them RUN_NOT_RESUMABLE (firewall run ended too)."""
     rows = await pool.fetch(
         "UPDATE runs SET status = 'failed', error = 'RUN_NOT_RESUMABLE', ended_at = now()"
-        " WHERE mode = 'warden' AND status IN ('running', 'waiting_approval') RETURNING id"
+        " WHERE mode = 'warden' AND driver = 'api' AND status IN ('running', 'waiting_approval') RETURNING id"
     )
     for r in rows:
         try:

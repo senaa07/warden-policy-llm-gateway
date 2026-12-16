@@ -337,8 +337,8 @@ async def new_pinned_run(pool: Any, suite: str, expected_sha: str | None) -> str
         raise C3RunError("BUNDLE_MISMATCH")
     run_id = f"run_{uuid.uuid4().hex[:16]}"
     await pool.execute(
-        "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode)"
-        " VALUES ($1, $2, $3, $4, 'warden')",
+        "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode, driver)"
+        " VALUES ($1, $2, $3, $4, 'warden', 'eval')",
         run_id,
         agent,
         EVAL_USER,
