@@ -17,7 +17,10 @@ Overrides: `COLIMA_CPU` (8), `COLIMA_MEMORY` (24, GiB), `COLIMA_DISK` (60, GiB).
 The setup script restores your previous default docker context. Warden scripts and the Makefile select Colima via `DOCKER_CONTEXT=colima` / `--context colima`.
 
 ## Ollama address
-Containers reach host Ollama at `http://host.lima.internal:11434` (verified; env `OLLAMA_BASE_URL`, see `env.example`).
+The Docker network `core` is internal, so services cannot reach the host. The `edge` relay forwards `http://edge:11434` to host Ollama at `host.lima.internal:11434` (`OLLAMA_BASE_URL=http://edge:11434` in `env.example`; a value in your own local env file overrides it, so update it there). `make check-runtime` probes `host.lima.internal` directly from a plain container.
+
+## Sandbox images
+Tool sandboxes use locally built images pinned by sha256 ID; the manager never pulls. After `make tools-sync` run `make images` (`make up` does it once tool servers exist). Re-run it after changing any tool server or `tools/pyexec`. `scripts/check_topology.sh` verifies the network split.
 
 ## Switch back to Docker Desktop
 ```

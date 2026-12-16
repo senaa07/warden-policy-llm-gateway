@@ -1,6 +1,6 @@
 # ADR-0019: network topology in M0
 
-Status: Accepted (interim; revised in M4)
+Status: Superseded by [ADR-0028](0028-sandboxes-and-egress.md)
 
 ## Context
 The gateway must reach Anthropic, and model-serving must reach Ollama on the host. The design wants an internal-only core network.

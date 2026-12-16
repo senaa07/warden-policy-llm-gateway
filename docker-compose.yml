@@ -10,8 +10,6 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
-    ports:
-      - "127.0.0.1:5432:5432"
     networks: [core]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U warden -d warden"]
@@ -23,8 +21,6 @@ services:
     image: redis:7-alpine
     volumes:
       - redisdata:/data
-    ports:
-      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"  # host-side integration tests (go test -tags integration)
     networks: [core]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -41,8 +37,6 @@ services:
       AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
     volumes:
       - objectdata:/data
-    ports:
-      - "127.0.0.1:8333:8333"
     networks: [core]
     healthcheck:
       # Any HTTP answer from the S3 gateway (403 for anonymous) proves it is serving.
@@ -117,8 +111,6 @@ services:
         condition: service_healthy
       objectstore-init:
         condition: service_completed_successfully
-    ports:
-      - "127.0.0.1:${FIREWALL_HOST_PORT:-18080}:8080"
     # Warden-mode tools run in per-run sandboxes the manager attaches to the firewall; the fixed
     # toolnet containers are baseline-only (the C0 agent calls them directly, not via the firewall).
     networks: [core]
@@ -140,6 +132,7 @@ services:
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       FIREWALL_URL: http://firewall:8080
+      LANGSMITH_TRACING: "false"  # nothing in the stack sends traces out (ADR-0028)
       # C0 baseline agent (M1): LLM via the gateway, tools called directly on toolnet.
       GATEWAY_URL: http://gateway:4000
       LITELLM_KEY_BASELINE: ${LITELLM_KEY_BASELINE:-}  # from .env.local (make bootstrap-gateway)
@@ -163,8 +156,6 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    ports:
-      - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
     networks: [core, toolnet]  # temporary: the firewall fronts tools from M2
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
@@ -231,6 +222,28 @@ services:
       timeout: 3s
       retries: 10
 
+  # edge (ADR-0028): the one bridge between the internal core network and the host. HAProxy in TCP
+  # mode publishes the dev host ports and relays model-serving to host Ollama. It only has fixed
+  # backends; it can itself reach the internet (accepted residual).
+  edge:
+    image: haproxy:3.2-alpine@sha256:0d7a196ecfba0196463fcee7a78127f6f48947f44706c5c0ae9249225377325a
+    user: haproxy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    extra_hosts: ["host.lima.internal:host-gateway"]
+    volumes:
+      - ./infra/edge/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - "127.0.0.1:${FIREWALL_HOST_PORT:-18080}:18080"
+      - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
+      - "127.0.0.1:${MODEL_SERVING_HOST_PORT:-8090}:8090"
+      - "127.0.0.1:${LANGFUSE_HOST_PORT:-13000}:13000"
+      - "127.0.0.1:8333:8333"
+      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"  # host-side integration tests (go test -tags integration)
+    networks: [core, edge-net]
+
   model-serving:
     build:
       context: .
@@ -248,8 +261,6 @@ services:
         condition: service_completed_successfully
       postgres:
         condition: service_healthy
-    ports:
-      - "127.0.0.1:${MODEL_SERVING_HOST_PORT:-8090}:8090"
     networks: [core]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8090/healthz', timeout=3)"]
@@ -433,8 +444,6 @@ services:
       LANGFUSE_INIT_USER_NAME: admin
       LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD}
     depends_on: *langfuse-depends-on
-    ports:
-      - "127.0.0.1:${LANGFUSE_HOST_PORT:-13000}:3000"
     networks: [core]
     healthcheck:
       test: ["CMD-SHELL", "wget -qO /dev/null http://$$(hostname):3000/api/public/health || exit 1"]
@@ -477,7 +486,7 @@ services:
       - ./services/gateway/config.yaml:/app/config.yaml:ro
     ports:
       - "127.0.0.1:${GATEWAY_HOST_PORT:-4000}:4000"
-    networks: [core, egress]
+    networks: [core, llm-egress]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3)"]
       interval: 10s
@@ -486,7 +495,9 @@ services:
       start_period: 40s
 
 networks:
+  # No route out: only the gateway (llm-egress) reaches the internet. Host ports still publish.
   core:
+    internal: true
   toolnet:
     internal: true
   # The fake internet: egress, mock-backend (acme.test aliases) and evil-io. Fixed subnet so the
@@ -496,7 +507,10 @@ networks:
     ipam:
       config:
         - subnet: 10.231.77.0/24
-  egress:
+  # The gateway's route to the LLM provider; attached to nothing else (ADR-0028).
+  llm-egress:
+  # edge's route to the host; carries only the published dev ports.
+  edge-net:
 
 volumes:
   pgdata:

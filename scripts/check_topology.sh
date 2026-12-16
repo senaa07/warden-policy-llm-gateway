@@ -39,10 +39,18 @@ else
   echo "gateway: FAIL (cannot reach $URL)" >&2; fail=1
 fi
 
+# Host Ollama is reached only through the edge relay (http://edge:11434).
 ms=$(cid model-serving)
-if [ -n "$ms" ] && $D run --rm --network "container:$ms" "$IMAGE" wget -q -T 5 -O - http://host.lima.internal:11434/api/version 2>/dev/null | grep -q '"version"'; then
-  echo "model-serving -> host ollama: ok"
+if [ -n "$ms" ] && $D run --rm --network "container:$ms" "$IMAGE" wget -q -T 5 -O - http://edge:11434/api/version 2>/dev/null | grep -q '"version"'; then
+  echo "model-serving -> edge -> host ollama: ok"
 else
-  echo "model-serving -> host ollama: FAIL" >&2; fail=1
+  echo "model-serving -> edge -> host ollama: FAIL" >&2; fail=1
+fi
+# edge is the accepted residual (ADR-0028): HAProxy with fixed backends, not required to be offline.
+ed=$(cid edge)
+if [ -n "$ed" ] && probe --network "container:$ed" "$URL"; then
+  echo "edge: note (can reach the internet; accepted residual, fixed HAProxy backends only)"
+else
+  echo "edge: note (no internet)"
 fi
 exit "$fail"
