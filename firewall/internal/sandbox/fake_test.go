@@ -1,0 +1,228 @@
+package sandbox
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sync"
+)
+
+// fakeDocker is an in-memory Docker.
+type fakeDocker struct {
+	mu         sync.Mutex
+	runtimes   []string
+	images     map[string]bool
+	containers map[string]*fakeCtr
+	networks   map[string]*NetworkInfo
+	own        map[string]string
+	creates    int
+	pulls      int
+	seq        int
+}
+
+type fakeCtr struct {
+	ContainerInfo
+	Spec    ContainerSpec
+	Started bool
+	Nets    map[string][]string
+}
+
+func newFakeDocker() *fakeDocker {
+	f := &fakeDocker{
+		runtimes: []string{"runc", "runsc"}, images: map[string]bool{"sha256:tools": true},
+		containers: map[string]*fakeCtr{}, networks: map[string]*NetworkInfo{},
+		own: map[string]string{composeProject: "warden"},
+	}
+	f.addService("firewall")
+	f.addService("mock-backend")
+	f.addService("egress")
+	return f
+}
+
+func (f *fakeDocker) addService(name string) {
+	f.seq++
+	id := fmt.Sprintf("svc%d", f.seq)
+	f.containers[id] = &fakeCtr{ContainerInfo: ContainerInfo{ID: id, Name: name,
+		Labels: map[string]string{composeService: name, composeProject: "warden"}}, Nets: map[string][]string{}}
+}
+
+func (f *fakeDocker) Runtimes(context.Context) ([]string, error) { return f.runtimes, nil }
+
+func (f *fakeDocker) ImageExists(_ context.Context, ref string) (bool, error) {
+	return f.images[ref], nil
+}
+
+func (f *fakeDocker) CreateNetwork(_ context.Context, name string, labels map[string]string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.networks[name]; ok {
+		return fmt.Errorf("network %s exists", name)
+	}
+	f.networks[name] = &NetworkInfo{ID: "n-" + name, Name: name, Labels: labels}
+	return nil
+}
+
+func (f *fakeDocker) RemoveNetwork(_ context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.networks, name)
+	for _, c := range f.containers {
+		delete(c.Nets, name)
+	}
+	return nil
+}
+
+func matches(have, want map[string]string) bool {
+	for k, v := range want {
+		if have[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *fakeDocker) ListNetworks(_ context.Context, labels map[string]string) ([]NetworkInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []NetworkInfo
+	for _, n := range f.networks {
+		if matches(n.Labels, labels) {
+			out = append(out, *n)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeDocker) CreateContainer(_ context.Context, s ContainerSpec) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.creates++
+	f.seq++
+	id := fmt.Sprintf("ctr%d", f.seq)
+	f.containers[id] = &fakeCtr{ContainerInfo: ContainerInfo{ID: id, Name: s.Name, Labels: s.Labels}, Spec: s,
+		Nets: map[string][]string{s.Network: s.Aliases}}
+	return id, nil
+}
+
+func (f *fakeDocker) StartContainer(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.containers[id].Started = true
+	return nil
+}
+
+func (f *fakeDocker) ConnectNetwork(_ context.Context, n, id string, aliases []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.containers[id].Nets[n] = aliases
+	return nil
+}
+
+func (f *fakeDocker) RemoveContainer(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.containers, id)
+	return nil
+}
+
+func (f *fakeDocker) ListContainers(_ context.Context, labels map[string]string) ([]ContainerInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []ContainerInfo
+	for _, c := range f.containers {
+		if matches(c.Labels, labels) {
+			out = append(out, c.ContainerInfo)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeDocker) ContainerLabels(context.Context, string) (map[string]string, error) {
+	return f.own, nil
+}
+
+// sandboxes returns the managed containers' ids, sorted.
+func (f *fakeDocker) sandboxes() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var ids []string
+	for id, c := range f.containers {
+		if c.Labels[labelManaged] == "1" {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// fakeStore is an in-memory Store.
+type fakeStore struct {
+	mu      sync.Mutex
+	servers map[string]ServerInfo
+	rows    map[string]*fakeRow
+}
+
+type fakeRow struct {
+	Row
+	Closed bool
+	Reason string
+}
+
+func newFakeStore() *fakeStore {
+	ro := Profile{ID: "tool-readonly", Runtime: "runsc", CPUMillicores: 500, MemoryMB: 256, PidsLimit: 64, TimeoutMS: 10000, NetworkMode: "none", ReadonlyRootfs: true}
+	return &fakeStore{servers: map[string]ServerInfo{
+		"weather": {ImageDigest: "sha256:tools", Profile: ro},
+		"docs":    {ImageDigest: "sha256:tools", Profile: ro},
+	}, rows: map[string]*fakeRow{}}
+}
+
+func (s *fakeStore) Server(_ context.Context, n string) (ServerInfo, bool, error) {
+	i, ok := s.servers[n]
+	return i, ok, nil
+}
+
+func (s *fakeStore) sel(pred func(*fakeRow) bool) []Row {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Row
+	for _, r := range s.rows {
+		if !r.Closed && pred(r) {
+			out = append(out, r.Row)
+		}
+	}
+	return out
+}
+
+func (s *fakeStore) Open(_ context.Context, run, server string) (*Row, error) {
+	rs := s.sel(func(r *fakeRow) bool { return r.RunID == run && r.Server == server })
+	if len(rs) == 0 {
+		return nil, nil
+	}
+	return &rs[0], nil
+}
+
+func (s *fakeStore) OpenByRun(_ context.Context, run string) ([]Row, error) {
+	return s.sel(func(r *fakeRow) bool { return r.RunID == run }), nil
+}
+
+func (s *fakeStore) OpenAll(context.Context) ([]Row, error) {
+	return s.sel(func(*fakeRow) bool { return true }), nil
+}
+
+func (s *fakeStore) Idle(context.Context, int) ([]Row, error) { return nil, nil }
+
+func (s *fakeStore) Insert(_ context.Context, r Row) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rows[r.ID] = &fakeRow{Row: r}
+	return nil
+}
+
+func (s *fakeStore) Touch(context.Context, string) error { return nil }
+
+func (s *fakeStore) Close(_ context.Context, id, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rows[id].Closed, s.rows[id].Reason = true, reason
+	return nil
+}

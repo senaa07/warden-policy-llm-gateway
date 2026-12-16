@@ -169,6 +169,37 @@ services:
       timeout: 4s
       retries: 10
 
+  # Sandbox manager (M4): the one intentionally privileged component and the only holder of the
+  # Docker socket. No published port; core only. Runs non-root and reaches the socket through the
+  # socket's group (DOCKER_SOCK_GID; on Colima the VM's docker group is 991) rather than as root.
+  sandboxmgr:
+    build:
+      context: ./firewall
+      args:
+        GIT_SHA: ${GIT_SHA:-dev}
+    entrypoint: ["/sandboxmgr"]
+    environment:
+      WARDEN_SANDBOXMGR_DATABASE_URL: ${WARDEN_SANDBOXMGR_DATABASE_URL}
+      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET}
+      WARDEN_DEV_ALLOW_RUNC: ${WARDEN_DEV_ALLOW_RUNC:-}
+      DOCKER_HOST: unix:///var/run/docker.sock
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    group_add: ["${DOCKER_SOCK_GID:-991}"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    networks: [core]
+    healthcheck:
+      test: ["CMD", "/sandboxmgr", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   model-serving:
     build:
       context: .

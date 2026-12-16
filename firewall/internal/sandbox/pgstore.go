@@ -1,0 +1,100 @@
+package sandbox
+
+import (
+	"context"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/senaa07/warden/firewall/internal/store"
+)
+
+// PG is the Store over the warden_sandboxmgr database role.
+type PG struct{ DB *store.DB }
+
+const rowCols = `id, profile_id, container_id, image_digest, run_id, server, network, proxy_secret_hash`
+
+func scanRows(rows pgx.Rows) ([]Row, error) {
+	defer rows.Close()
+	var out []Row
+	for rows.Next() {
+		var r Row
+		if err := rows.Scan(&r.ID, &r.ProfileID, &r.ContainerID, &r.ImageDigest, &r.RunID, &r.Server, &r.Network, &r.SecretHash); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// Server implements Store.
+func (p PG) Server(ctx context.Context, server string) (ServerInfo, bool, error) {
+	var si ServerInfo
+	err := p.DB.Pool.QueryRow(ctx, `
+		SELECT s.image_digest, f.id, f.runtime, f.cpu_millicores, f.memory_mb, f.pids_limit, f.timeout_ms,
+		       f.network_mode, f.readonly_rootfs, f.per_call
+		FROM tool_servers s JOIN sandbox_profiles f ON f.id = s.sandbox_profile_id
+		WHERE s.name = $1`, server).Scan(&si.ImageDigest, &si.Profile.ID, &si.Profile.Runtime,
+		&si.Profile.CPUMillicores, &si.Profile.MemoryMB, &si.Profile.PidsLimit, &si.Profile.TimeoutMS,
+		&si.Profile.NetworkMode, &si.Profile.ReadonlyRootfs, &si.Profile.PerCall)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ServerInfo{}, false, nil
+	}
+	return si, err == nil, err
+}
+
+// Open implements Store.
+func (p PG) Open(ctx context.Context, run, server string) (*Row, error) {
+	rows, err := p.DB.Pool.Query(ctx, `SELECT `+rowCols+` FROM sandbox_executions
+		WHERE run_id = $1 AND server = $2 AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1`, run, server)
+	if err != nil {
+		return nil, err
+	}
+	rs, err := scanRows(rows)
+	if err != nil || len(rs) == 0 {
+		return nil, err
+	}
+	return &rs[0], nil
+}
+
+func (p PG) query(ctx context.Context, where string, args ...any) ([]Row, error) {
+	rows, err := p.DB.Pool.Query(ctx, `SELECT `+rowCols+` FROM sandbox_executions WHERE ended_at IS NULL AND run_id IS NOT NULL AND server IS NOT NULL `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	return scanRows(rows)
+}
+
+// OpenByRun implements Store.
+func (p PG) OpenByRun(ctx context.Context, run string) ([]Row, error) {
+	return p.query(ctx, `AND run_id = $1`, run)
+}
+
+// OpenAll implements Store.
+func (p PG) OpenAll(ctx context.Context) ([]Row, error) { return p.query(ctx, ``) }
+
+// Idle implements Store.
+func (p PG) Idle(ctx context.Context, minutes int) ([]Row, error) {
+	return p.query(ctx, `AND last_used_at < now() - make_interval(mins => $1)`, minutes)
+}
+
+// Insert implements Store.
+func (p PG) Insert(ctx context.Context, r Row) error {
+	_, err := p.DB.Pool.Exec(ctx, `
+		INSERT INTO sandbox_executions (id, profile_id, container_id, image_digest, started_at, last_used_at, run_id, server, network, proxy_secret_hash)
+		VALUES ($1,$2,$3,$4, now(), now(), $5,$6,$7,$8)`,
+		r.ID, r.ProfileID, r.ContainerID, r.ImageDigest, r.RunID, r.Server, r.Network, r.SecretHash)
+	return err
+}
+
+// Touch implements Store.
+func (p PG) Touch(ctx context.Context, id string) error {
+	_, err := p.DB.Pool.Exec(ctx, `UPDATE sandbox_executions SET last_used_at = now() WHERE id = $1`, id)
+	return err
+}
+
+// Close implements Store.
+func (p PG) Close(ctx context.Context, id, killedReason string) error {
+	_, err := p.DB.Pool.Exec(ctx, `UPDATE sandbox_executions SET ended_at = now(), killed_reason = NULLIF($2,'') WHERE id = $1 AND ended_at IS NULL`, id, killedReason)
+	return err
+}

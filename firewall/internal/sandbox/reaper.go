@@ -1,0 +1,111 @@
+package sandbox
+
+import (
+	"context"
+	"time"
+)
+
+const (
+	// IdleMinutes is how long a sandbox may sit unused before the reaper destroys it.
+	IdleMinutes = 15
+	// ReapInterval is the reaper period.
+	ReapInterval = 60 * time.Second
+)
+
+// Reap destroys sandboxes idle longer than IdleMinutes.
+func (m *Manager) Reap(ctx context.Context) error {
+	rows, err := m.Store.Idle(ctx, IdleMinutes)
+	if err != nil {
+		return err
+	}
+	var first error
+	for _, r := range rows {
+		l := m.lockFor(r.RunID + "\x00" + r.Server)
+		l.Lock()
+		err := m.destroy(ctx, r, "")
+		l.Unlock()
+		if err != nil {
+			m.log().Error("reap sandbox", "sandbox", r.ID, "err", err)
+			if first == nil {
+				first = err
+			}
+			continue
+		}
+		m.log().Info("sandbox reaped (idle)", "sandbox", r.ID, "run", r.RunID, "server", r.Server)
+	}
+	return first
+}
+
+// RunReaper reaps every ReapInterval until ctx ends.
+func (m *Manager) RunReaper(ctx context.Context) {
+	t := time.NewTicker(ReapInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if err := m.Reap(ctx); err != nil {
+				m.log().Warn("reaper pass failed", "err", err)
+			}
+		}
+	}
+}
+
+// ReapOrphans runs at start: it closes open rows whose container is gone (killed_reason policy),
+// removes every managed container that has no open row, and removes managed networks that no
+// surviving sandbox uses. Sandboxes with an open row and a live container are kept.
+func (m *Manager) ReapOrphans(ctx context.Context) error {
+	managed := map[string]string{labelManaged: "1"}
+	containers, err := m.Docker.ListContainers(ctx, managed)
+	if err != nil {
+		return err
+	}
+	rows, err := m.Store.OpenAll(ctx)
+	if err != nil {
+		return err
+	}
+	live := map[string]bool{}
+	for _, c := range containers {
+		live[c.ID] = true
+	}
+	keptNet := map[string]bool{}
+	keptCtr := map[string]bool{}
+	for _, r := range rows {
+		if live[r.ContainerID] {
+			keptCtr[r.ContainerID] = true
+			keptNet[r.Network] = true
+			continue
+		}
+		if err := m.Docker.RemoveNetwork(ctx, r.Network); err != nil {
+			return err
+		}
+		if err := m.Store.Close(ctx, r.ID, "policy"); err != nil {
+			return err
+		}
+		m.log().Warn("sandbox row closed: container gone", "sandbox", r.ID)
+	}
+	for _, c := range containers {
+		if keptCtr[c.ID] {
+			continue
+		}
+		if err := m.Docker.RemoveContainer(ctx, c.ID); err != nil {
+			return err
+		}
+		m.log().Warn("orphan container removed", "container", c.ID, "name", c.Name)
+	}
+	nets, err := m.Docker.ListNetworks(ctx, managed)
+	if err != nil {
+		return err
+	}
+	for _, n := range nets {
+		if keptNet[n.Name] {
+			continue
+		}
+		if err := m.Docker.RemoveNetwork(ctx, n.Name); err != nil {
+			return err
+		}
+		m.log().Warn("orphan network removed", "network", n.Name)
+	}
+	return nil
+}

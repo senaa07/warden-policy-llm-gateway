@@ -1,0 +1,227 @@
+// Package sandbox is the sandbox manager: the only component that talks to the Docker daemon.
+// It starts hardened, per-run tool-server containers from pinned local images and nothing else.
+package sandbox
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/filters"
+	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/client"
+)
+
+// Docker is the narrow slice of the Docker daemon API the manager uses. The manager depends only
+// on this interface; the SDK implementation is SDK and tests use an in-memory fake.
+type Docker interface {
+	// Runtimes lists the OCI runtimes the daemon has registered (for example runc, runsc).
+	Runtimes(ctx context.Context) ([]string, error)
+	// ImageExists reports whether a local image with this ID or reference exists. Never pulls.
+	ImageExists(ctx context.Context, ref string) (bool, error)
+	CreateNetwork(ctx context.Context, name string, labels map[string]string) error
+	// RemoveNetwork force-disconnects every endpoint, then removes the network. Missing is not an error.
+	RemoveNetwork(ctx context.Context, name string) error
+	ListNetworks(ctx context.Context, labels map[string]string) ([]NetworkInfo, error)
+	CreateContainer(ctx context.Context, spec ContainerSpec) (string, error)
+	StartContainer(ctx context.Context, id string) error
+	// ConnectNetwork attaches an existing container to a network under the given DNS aliases.
+	ConnectNetwork(ctx context.Context, networkName, containerID string, aliases []string) error
+	// RemoveContainer force-removes a container. Missing is not an error.
+	RemoveContainer(ctx context.Context, id string) error
+	ListContainers(ctx context.Context, labels map[string]string) ([]ContainerInfo, error)
+	// ContainerLabels returns the labels of the container with this ID (or ID prefix).
+	ContainerLabels(ctx context.Context, id string) (map[string]string, error)
+}
+
+// ContainerSpec is everything the manager sets on a container; callers of the HTTP API set none of it.
+type ContainerSpec struct {
+	Name       string
+	Image      string
+	User       string
+	Cmd        []string
+	Env        []string
+	Labels     map[string]string
+	HostConfig map[string]any // Docker HostConfig JSON, see HostConfig
+	Network    string         // primary network; HostConfig.NetworkMode is set to it
+	Aliases    []string       // DNS aliases on the primary network
+}
+
+// ContainerInfo is a listed container.
+type ContainerInfo struct {
+	ID     string
+	Name   string
+	Labels map[string]string
+}
+
+// NetworkInfo is a listed network.
+type NetworkInfo struct {
+	ID     string
+	Name   string
+	Labels map[string]string
+}
+
+// ErrNotFound is returned by Docker implementations for a missing image or container.
+var ErrNotFound = errors.New("not found")
+
+// SDK implements Docker over the official Docker Go SDK.
+type SDK struct{ C *client.Client }
+
+// NewSDK connects to host (for example unix:///var/run/docker.sock); the connection is lazy.
+func NewSDK(host string) (*SDK, error) {
+	c, err := client.NewClientWithOpts(client.WithHost(host), client.WithAPIVersionNegotiation())
+	if err != nil {
+		return nil, fmt.Errorf("docker client: %w", err)
+	}
+	return &SDK{C: c}, nil
+}
+
+func labelFilter(labels map[string]string) filters.Args {
+	f := filters.NewArgs()
+	for k, v := range labels {
+		f.Add("label", k+"="+v)
+	}
+	return f
+}
+
+// Runtimes implements Docker.
+func (s *SDK) Runtimes(ctx context.Context) ([]string, error) {
+	info, err := s.C.Info(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(info.Runtimes))
+	for name := range info.Runtimes {
+		out = append(out, name)
+	}
+	return out, nil
+}
+
+// ImageExists implements Docker.
+func (s *SDK) ImageExists(ctx context.Context, ref string) (bool, error) {
+	_, err := s.C.ImageInspect(ctx, ref)
+	if err == nil {
+		return true, nil
+	}
+	if cerrdefs.IsNotFound(err) {
+		return false, nil
+	}
+	return false, err
+}
+
+// CreateNetwork implements Docker: always an internal network (no route out of the daemon).
+func (s *SDK) CreateNetwork(ctx context.Context, name string, labels map[string]string) error {
+	_, err := s.C.NetworkCreate(ctx, name, network.CreateOptions{Driver: "bridge", Internal: true, Labels: labels})
+	return err
+}
+
+// RemoveNetwork implements Docker.
+func (s *SDK) RemoveNetwork(ctx context.Context, name string) error {
+	n, err := s.C.NetworkInspect(ctx, name, network.InspectOptions{})
+	if cerrdefs.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for id := range n.Containers {
+		if err := s.C.NetworkDisconnect(ctx, n.ID, id, true); err != nil && !cerrdefs.IsNotFound(err) {
+			return err
+		}
+	}
+	if err := s.C.NetworkRemove(ctx, n.ID); err != nil && !cerrdefs.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+// ListNetworks implements Docker.
+func (s *SDK) ListNetworks(ctx context.Context, labels map[string]string) ([]NetworkInfo, error) {
+	list, err := s.C.NetworkList(ctx, network.ListOptions{Filters: labelFilter(labels)})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]NetworkInfo, 0, len(list))
+	for _, n := range list {
+		out = append(out, NetworkInfo{ID: n.ID, Name: n.Name, Labels: n.Labels})
+	}
+	return out, nil
+}
+
+// CreateContainer implements Docker. HostConfig travels as JSON so the pure HostConfig builder
+// stays the single source of the hardening.
+func (s *SDK) CreateContainer(ctx context.Context, spec ContainerSpec) (string, error) {
+	raw, err := json.Marshal(spec.HostConfig)
+	if err != nil {
+		return "", err
+	}
+	var hc container.HostConfig
+	if err := json.Unmarshal(raw, &hc); err != nil {
+		return "", fmt.Errorf("host config: %w", err)
+	}
+	hc.NetworkMode = container.NetworkMode(spec.Network)
+	cfg := &container.Config{Image: spec.Image, User: spec.User, Cmd: spec.Cmd, Env: spec.Env, Labels: spec.Labels}
+	nc := &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{
+		spec.Network: {Aliases: spec.Aliases},
+	}}
+	resp, err := s.C.ContainerCreate(ctx, cfg, &hc, nc, nil, spec.Name)
+	if err != nil {
+		return "", err
+	}
+	return resp.ID, nil
+}
+
+// StartContainer implements Docker.
+func (s *SDK) StartContainer(ctx context.Context, id string) error {
+	return s.C.ContainerStart(ctx, id, container.StartOptions{})
+}
+
+// ConnectNetwork implements Docker.
+func (s *SDK) ConnectNetwork(ctx context.Context, networkName, containerID string, aliases []string) error {
+	return s.C.NetworkConnect(ctx, networkName, containerID, &network.EndpointSettings{Aliases: aliases})
+}
+
+// RemoveContainer implements Docker.
+func (s *SDK) RemoveContainer(ctx context.Context, id string) error {
+	err := s.C.ContainerRemove(ctx, id, container.RemoveOptions{Force: true, RemoveVolumes: true})
+	if err != nil && !cerrdefs.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+// ListContainers implements Docker (running and stopped).
+func (s *SDK) ListContainers(ctx context.Context, labels map[string]string) ([]ContainerInfo, error) {
+	list, err := s.C.ContainerList(ctx, container.ListOptions{All: true, Filters: labelFilter(labels)})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ContainerInfo, 0, len(list))
+	for _, c := range list {
+		name := ""
+		if len(c.Names) > 0 {
+			name = strings.TrimPrefix(c.Names[0], "/")
+		}
+		out = append(out, ContainerInfo{ID: c.ID, Name: name, Labels: c.Labels})
+	}
+	return out, nil
+}
+
+// ContainerLabels implements Docker.
+func (s *SDK) ContainerLabels(ctx context.Context, id string) (map[string]string, error) {
+	c, err := s.C.ContainerInspect(ctx, id)
+	if cerrdefs.IsNotFound(err) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if c.Config == nil {
+		return nil, ErrNotFound
+	}
+	return c.Config.Labels, nil
+}
