@@ -76,6 +76,7 @@ def test_dev_runtime_run_writes_neither_db_nor_langsmith(
     monkeypatch.setattr(sinks, "_write_db", boom)
     monkeypatch.setattr(sinks, "log_langsmith", boom)
     path = sinks.write(s, env={"LANGSMITH_API_KEY": "x"}, results_dir=tmp_path)
+    assert path.parent == tmp_path / "dev"
     assert '"dev_runtime": true' in path.read_text()
 
 

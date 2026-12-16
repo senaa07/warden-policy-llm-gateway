@@ -148,10 +148,9 @@ def write(
     """
     env = env if env is not None else load_env()
     sha = git_sha()
-    if (
-        s.dev_runtime
-    ):  # runc dev run: a local, marked JSON file only; no eval_runs row, no LangSmith
-        return write_json(s, results_dir, {"git_sha": sha})
+    if s.dev_runtime:
+        # runc dev run: a marked JSON file in a gitignored subfolder; no eval_runs row, no LangSmith
+        return write_json(s, results_dir / "dev", {"git_sha": sha})
     write_json(s, results_dir, {"git_sha": sha})
     model = asyncio.run(_write_db(s, sha, env))
     experiment: str | None = None
