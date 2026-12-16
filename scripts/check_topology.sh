@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Live check of the network split (ADR-0028): only the gateway reaches the internet.
+# Probes run from a throwaway alpine sharing each service's network namespace (the firewall image
+# is distroless), so they see exactly what that service sees.
+set -uo pipefail
+
+CTX="${DOCKER_CONTEXT:-colima}"
+D="docker --context $CTX"
+PROJECT="${COMPOSE_PROJECT_NAME:-warden}"
+IMAGE="alpine:3.20"
+URL="https://example.com"
+fail=0
+
+cid() { $D ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.service=$1" | head -1; }
+probe() { # <netns target args...> -- <url>
+  $D run --rm "${@:1:$#-1}" "$IMAGE" wget -q -T 5 -O /dev/null "${@: -1}" >/dev/null 2>&1
+}
+check_blocked() { # <label> <docker network args...>
+  local label="$1"; shift
+  if probe "$@" "$URL"; then echo "$label: FAIL (reached $URL)" >&2; fail=1; else echo "$label: ok (no internet)"; fi
+}
+
+for svc in firewall api model-serving; do
+  id=$(cid "$svc")
+  if [ -z "$id" ]; then echo "$svc: FAIL (container not running)" >&2; fail=1; continue; fi
+  check_blocked "$svc" --network "container:$id"
+done
+
+# A tool sandbox: a runsc container on a fresh internal network, as the manager creates them.
+net="warden-topology-check-$$"
+$D network create --internal "$net" >/dev/null
+check_blocked "tool-sandbox" --runtime runsc --network "$net"
+$D network rm "$net" >/dev/null
+
+gw=$(cid gateway)
+if [ -n "$gw" ] && probe --network "container:$gw" "$URL"; then
+  echo "gateway: ok (reaches internet)"
+else
+  echo "gateway: FAIL (cannot reach $URL)" >&2; fail=1
+fi
+
+ms=$(cid model-serving)
+if [ -n "$ms" ] && $D run --rm --network "container:$ms" "$IMAGE" wget -q -T 5 -O - http://host.lima.internal:11434/api/version 2>/dev/null | grep -q '"version"'; then
+  echo "model-serving -> host ollama: ok"
+else
+  echo "model-serving -> host ollama: FAIL" >&2; fail=1
+fi
+exit "$fail"
