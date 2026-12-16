@@ -209,3 +209,41 @@ func TestTransportWaitsForSandboxToListen(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestExec(t *testing.T) {
+	var got map[string]any
+	var auth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth = r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_ = json.NewEncoder(w).Encode(sandboxclient.ExecResult{ExitCode: 0, StdoutB64: "b2s=", Files: []sandboxclient.ExecFile{{Name: "a.txt", B64: "QQ=="}}, KilledReason: "oom"})
+	}))
+	defer srv.Close()
+	c := &sandboxclient.Client{BaseURL: srv.URL, Mint: func() (string, error) { return "tok", nil }}
+	res, err := c.Exec(t.Context(), "run1", "tc1", "print(1)", []sandboxclient.ExecInput{{Name: "v_a", B64: "aGk="}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auth != "Bearer tok" || got["run_id"] != "run1" || got["call_id"] != "tc1" || got["code"] != "print(1)" {
+		t.Errorf("request: auth=%q body=%v", auth, got)
+	}
+	if res.StdoutB64 != "b2s=" || len(res.Files) != 1 || res.KilledReason != "oom" {
+		t.Errorf("res = %+v", res)
+	}
+}
+
+func TestExecErrorsAreUnavailable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"code":"IMAGE_NOT_PINNED"}`))
+	}))
+	defer srv.Close()
+	c := &sandboxclient.Client{BaseURL: srv.URL, Mint: func() (string, error) { return "tok", nil }}
+	if _, err := c.Exec(t.Context(), "r", "c", "1", nil); !errors.Is(err, sandboxclient.ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable, got %v", err)
+	}
+	dead := &sandboxclient.Client{BaseURL: "http://127.0.0.1:1", Mint: func() (string, error) { return "tok", nil }}
+	if _, err := dead.Exec(t.Context(), "r", "c", "1", nil); !errors.Is(err, sandboxclient.ErrUnavailable) {
+		t.Fatalf("manager down: want ErrUnavailable, got %v", err)
+	}
+}

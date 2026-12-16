@@ -2,7 +2,9 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"sync"
 )
@@ -18,8 +20,18 @@ type fakeDocker struct {
 	networks   map[string]*NetworkInfo
 	own        map[string]string
 	creates    int
-	pulls      int
-	seq        int
+	volumes    map[string]map[string]string
+	specs      []ContainerSpec // every container ever created, in order
+	removed    []string        // names of removed containers
+	removedVol []string
+	copies     map[string][]byte // container name -> tar copied in
+	// exec scripting
+	exit   ExitState
+	hang   bool   // WaitExit blocks until ctx ends
+	logOut []byte // the code container's stdout
+	logErr []byte
+	pulls  int
+	seq    int
 }
 
 type fakeCtr struct {
@@ -33,6 +45,7 @@ func newFakeDocker() *fakeDocker {
 	f := &fakeDocker{
 		runtimes: []string{"runc", "runsc"}, images: map[string]bool{testImage: true},
 		containers: map[string]*fakeCtr{}, networks: map[string]*NetworkInfo{},
+		volumes: map[string]map[string]string{}, copies: map[string][]byte{},
 		own: map[string]string{composeProject: "warden"},
 	}
 	f.addService("firewall")
@@ -99,6 +112,7 @@ func (f *fakeDocker) CreateContainer(_ context.Context, s ContainerSpec) (string
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.creates++
+	f.specs = append(f.specs, s)
 	f.seq++
 	id := fmt.Sprintf("ctr%d", f.seq)
 	f.containers[id] = &fakeCtr{ContainerInfo: ContainerInfo{ID: id, Name: s.Name, Labels: s.Labels}, Spec: s,
@@ -132,6 +146,9 @@ func (f *fakeDocker) ConnectNetwork(_ context.Context, n, id string, aliases []s
 func (f *fakeDocker) RemoveContainer(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if c, ok := f.containers[id]; ok {
+		f.removed = append(f.removed, c.Name)
+	}
 	delete(f.containers, id)
 	return nil
 }
@@ -154,6 +171,61 @@ func (f *fakeDocker) ContainerLabels(context.Context, string) (map[string]string
 	return f.own, nil
 }
 
+func (f *fakeDocker) CreateVolume(_ context.Context, name string, labels map[string]string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.volumes[name] = labels
+	return nil
+}
+
+func (f *fakeDocker) RemoveVolume(_ context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.volumes[name]; ok {
+		f.removedVol = append(f.removedVol, name)
+	}
+	delete(f.volumes, name)
+	return nil
+}
+
+func (f *fakeDocker) ListVolumes(_ context.Context, labels map[string]string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for n, l := range f.volumes {
+		if matches(l, labels) {
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeDocker) CopyToContainer(_ context.Context, id, _ string, r io.Reader) error {
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.copies[f.containers[id].Name] = b
+	return nil
+}
+
+func (f *fakeDocker) WaitExit(ctx context.Context, _ string) (ExitState, error) {
+	if f.hang {
+		<-ctx.Done()
+		return ExitState{}, ctx.Err()
+	}
+	return f.exit, nil
+}
+
+func (f *fakeDocker) Logs(context.Context, string, int64) ([]byte, []byte, error) {
+	if f.logOut == nil && f.logErr == nil {
+		return nil, nil, errors.New("no logs scripted")
+	}
+	return f.logOut, f.logErr, nil
+}
+
 // sandboxes returns the managed containers' ids, sorted.
 func (f *fakeDocker) sandboxes() []string {
 	f.mu.Lock()
@@ -173,6 +245,14 @@ type fakeStore struct {
 	mu      sync.Mutex
 	servers map[string]ServerInfo
 	rows    map[string]*fakeRow
+	execs   []*fakeExec
+}
+
+type fakeExec struct {
+	Row
+	Ended  bool
+	Exit   int
+	Reason string
 }
 
 type fakeRow struct {
@@ -186,6 +266,7 @@ func newFakeStore() *fakeStore {
 	return &fakeStore{servers: map[string]ServerInfo{
 		"weather": {ImageDigest: testImage, Profile: ro},
 		"docs":    {ImageDigest: testImage, Profile: ro},
+		"pyexec":  {ImageDigest: testImage, Profile: Profile{ID: "code-exec", Runtime: "runsc", CPUMillicores: 1000, MemoryMB: 1024, PidsLimit: 64, TimeoutMS: 60000, NetworkMode: "none", ReadonlyRootfs: true, PerCall: true}},
 	}, rows: map[string]*fakeRow{}}
 }
 
@@ -230,6 +311,26 @@ func (s *fakeStore) Insert(_ context.Context, r Row) error {
 	s.rows[r.ID] = &fakeRow{Row: r}
 	return nil
 }
+
+func (s *fakeStore) ExecStart(_ context.Context, r Row) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.execs = append(s.execs, &fakeExec{Row: r, Exit: -2})
+	return nil
+}
+
+func (s *fakeStore) ExecEnd(_ context.Context, id string, exit int, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range s.execs {
+		if e.ID == id {
+			e.Ended, e.Exit, e.Reason = true, exit, reason
+		}
+	}
+	return nil
+}
+
+func (s *fakeStore) CloseOpenExecs(context.Context) error { return nil }
 
 func (s *fakeStore) Touch(context.Context, string) error { return nil }
 

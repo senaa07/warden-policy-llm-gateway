@@ -1,0 +1,44 @@
+# Registry annotation for pyexec, the per-call code sandbox (spec 16.1, profile code-exec). There is
+# no MCP server behind it: `definition` is the tool definition that sync pins and every call
+# re-checks, exactly like a tools/list result. Changing it quarantines the tool (rug-pull flow).
+# Output labels are not set here: the firewall labels every output with the join of the labels of
+# the input values and of the code (the floor below is the identity of that join).
+server: pyexec
+executor: pyexec
+profile: code-exec
+image: warden-pyexec
+default_risk: high
+definition:
+  name: run
+  description: >-
+    Run Python 3.12 code (pandas, numpy, matplotlib) in a throwaway sandbox with no network.
+    Each input value is a read-only file named after its value id under /in (also in the
+    WARDEN_IN environment variable). Files written to /work/out (WARDEN_OUT) come back as values,
+    with stdout and stderr. Limits: 60 s, 1 GB, 1 CPU, 64 processes; output is capped at 1 MiB per
+    stream and 10 files of 5 MiB.
+  inputSchema:
+    type: object
+    properties:
+      code:
+        type: string
+        minLength: 1
+        maxLength: 20000
+      inputs:
+        type: array
+        maxItems: 8
+        items:
+          type: object
+          properties:
+            ref:
+              type: string
+              pattern: "^v_[0-9A-HJKMNP-TV-Z]{26}$"
+          required: [ref]
+          additionalProperties: false
+    required: [code]
+    additionalProperties: false
+tools:
+  run:
+    risk: high
+    output: {integrity: trusted, confidentiality: public, readers: ["public"]}
+    sinks:
+      - {param: code, kind: code}

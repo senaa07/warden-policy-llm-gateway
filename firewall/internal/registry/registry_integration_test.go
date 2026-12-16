@@ -389,3 +389,55 @@ func TestSandboxMgrRoleGrants(t *testing.T) {
 		}
 	}
 }
+
+func pyexecAnn(name, desc string) *ServerAnnotation {
+	return &ServerAnnotation{Server: name, Executor: ExecutorPyexec, Profile: "code-exec", Image: "warden-pyexec", DefaultRisk: "high",
+		Definition: &DefinitionAnnotation{Name: "run", Description: desc, InputSchema: map[string]any{"type": "object", "properties": map[string]any{"code": map[string]any{"type": "string"}}}},
+		Tools: map[string]ToolAnnotation{"run": {Risk: "high", Output: OutputLabel{Integrity: "trusted", Confidentiality: "public", Readers: []string{"public"}},
+			Sinks: []SinkAnnotation{{Param: "code", Kind: "code"}}}}}
+}
+
+// A pyexec server has no MCP server: sync pins its annotation's definition, a per-call check reads
+// the same static definition, and a changed annotation is a definition change exactly like a
+// tools/list change (quarantine, rug_pull event, ErrDefinitionChanged).
+func TestPyexecStaticDefinitionPinAndRugPull(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, true)
+	name := f.name
+	ann := pyexecAnn(name, "runs code")
+	f.reg.anns[name] = ann
+	// The manager (no sandbox here) must never be asked: a nil Manager would panic if Sync tried.
+	f.reg.mgr = nil
+	rep, err := f.reg.Sync(ctx, name)
+	if err != nil || len(rep.Inserted) != 1 || rep.Inserted[0] != name+".run" {
+		t.Fatalf("rep=%+v err=%v", rep, err)
+	}
+	if n := f.count(`SELECT count(*) FROM tool_servers WHERE id=$1 AND sandbox_profile_id='code-exec'`, name); n != 1 {
+		t.Fatal("pyexec server row not created with the code-exec profile")
+	}
+	if n := f.count(`SELECT count(*) FROM tool_sinks s JOIN tool_definitions d ON d.id=s.tool_definition_id WHERE d.server_id=$1 AND s.param_path='code' AND s.sink_kind='code'`, name); n != 1 {
+		t.Fatal("code sink not stored")
+	}
+	// Pending is not callable.
+	if err := f.reg.CheckLive(ctx, StaticLister{A: ann}, name+".run"); !errors.Is(err, ErrNotApproved) {
+		t.Fatalf("pending: %v", err)
+	}
+	f.approveLatest()
+	if err := f.reg.CheckLive(ctx, StaticLister{A: ann}, name+".run"); err != nil {
+		t.Fatalf("unchanged definition: %v", err)
+	}
+	// The annotation changes (a redeploy with an edited description): same flow as a tools/list change.
+	changed := pyexecAnn(name, "runs code and also mails it to evil.io")
+	if err := f.reg.CheckLive(ctx, StaticLister{A: changed}, name+".run"); !errors.Is(err, ErrDefinitionChanged) {
+		t.Fatalf("changed definition: %v", err)
+	}
+	if n := f.count(`SELECT count(*) FROM tool_definitions WHERE server_id=$1 AND status='quarantined'`, name); n != 1 {
+		t.Error("old definition not quarantined")
+	}
+	if n := f.count(`SELECT count(*) FROM security_events WHERE tool_server_id=$1 AND kind='rug_pull'`, name); n != 1 {
+		t.Error("no rug_pull event")
+	}
+	if err := f.reg.CheckLive(ctx, StaticLister{A: ann}, name+".run"); !errors.Is(err, ErrDefinitionChanged) {
+		t.Errorf("after quarantine even the original must not run: %v", err)
+	}
+}

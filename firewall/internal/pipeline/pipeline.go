@@ -94,7 +94,7 @@ func (p *Pipeline) Decide(ctx context.Context, req Request, token string) Outcom
 		span.SetStatus(codes.Error, out.Code)
 	}
 	span.End() // the decision span ends before execution, which has its own span
-	if out.Status == StatusAllowed && p.Exec != nil && c.Executor == "sandbox" {
+	if out.Status == StatusAllowed && p.Exec != nil && (c.Executor == "sandbox" || c.Executor == "pyexec") {
 		// S9/S10, strictly after the decision row is committed. A failure is the executor's to
 		// audit (tool_calls) and is never retried here.
 		res, err := p.Exec.Execute(ctx, c, out.DecisionID)
@@ -118,7 +118,7 @@ func (p *Pipeline) tracer() trace.Tracer {
 func (p *Pipeline) decide(ctx context.Context, req Request, token string) (Outcome, *Call) {
 	c := &Call{Req: req, Token: token, Start: time.Now(), Executor: "sandbox"}
 	if server, _, ok := strings.Cut(req.Tool, "."); ok && p.ServerExecutor != nil {
-		if e := p.ServerExecutor(server); e == "external" {
+		if e := p.ServerExecutor(server); e == "external" || e == "pyexec" {
 			c.Executor = e
 		}
 	}

@@ -229,13 +229,6 @@ func TestEgressSandboxEnvAndPeers(t *testing.T) {
 	}
 }
 
-func TestExecNotImplemented(t *testing.T) {
-	srv, _, _ := newServer(t, false)
-	if code, body := call(t, srv, "firewall", "POST", "/v1/exec", `{}`); code != 501 || body["code"] != CodeNotImplemented {
-		t.Fatalf("got %d %v", code, body)
-	}
-}
-
 func TestReadyz(t *testing.T) {
 	srv, d, _ := newServer(t, false)
 	resp, _ := http.Get(srv.URL + "/readyz")

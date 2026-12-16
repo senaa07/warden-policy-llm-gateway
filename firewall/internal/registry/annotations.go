@@ -2,6 +2,7 @@ package registry
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/senaa07/warden/firewall/internal/governance"
+	"github.com/senaa07/warden/firewall/internal/mcpclient"
 	"github.com/senaa07/warden/firewall/internal/values"
 )
 
@@ -52,6 +54,15 @@ type ToolAnnotation struct {
 	Sinks  []SinkAnnotation `yaml:"sinks"`
 }
 
+// DefinitionAnnotation is the static tool definition of a server that has no MCP server to list
+// (executor pyexec). Sync pins it exactly like a tools/list result, and every call re-checks it
+// the same way, so changing it is a definition change (quarantine, rug_pull event).
+type DefinitionAnnotation struct {
+	Name        string         `yaml:"name"`
+	Description string         `yaml:"description"`
+	InputSchema map[string]any `yaml:"inputSchema"`
+}
+
 // ServerAnnotation is one tools/annotations/<server>.yaml file.
 type ServerAnnotation struct {
 	Server      string `yaml:"server"`
@@ -59,7 +70,10 @@ type ServerAnnotation struct {
 	DefaultRisk string `yaml:"default_risk"`
 	// Executor is who runs the server's tools: "sandbox" (the firewall over MCP, default) or
 	// "external" (the caller runs them and posts the result). It is a registry property.
-	Executor string `yaml:"executor"`
+	// A third executor, "pyexec", runs code in a per-call sandbox (no MCP server): it takes its tool
+	// definition from Definition.
+	Executor   string                `yaml:"executor"`
+	Definition *DefinitionAnnotation `yaml:"definition"`
 	// Image is the local image the sandbox manager runs (pinned by `make images`); Profile is the
 	// sandbox profile (tool-readonly | tool-egress | code-exec); EgressAllowlist holds host:port
 	// entries and is set iff Profile is tool-egress. External servers run nothing, so take none.
@@ -135,16 +149,19 @@ func (r *Registry) CheckAnnotations(ctx context.Context) error {
 }
 
 func (a *ServerAnnotation) validate() error {
-	if a.Server == "" || a.URL == "" {
+	if a.Server == "" || (a.URL == "" && a.Executor != ExecutorPyexec) {
 		return fmt.Errorf("annotations: server and url are required")
 	}
 	if !risks[a.DefaultRisk] {
 		return fmt.Errorf("annotations %s: bad default_risk %q", a.Server, a.DefaultRisk)
 	}
-	if a.Executor != "" && a.Executor != "sandbox" && a.Executor != "external" {
+	if a.Executor != "" && a.Executor != "sandbox" && a.Executor != "external" && a.Executor != ExecutorPyexec {
 		return fmt.Errorf("annotations %s: bad executor %q", a.Server, a.Executor)
 	}
 	if err := a.validateSandbox(); err != nil {
+		return err
+	}
+	if err := a.validateDefinition(); err != nil {
 		return err
 	}
 	for name, t := range a.Tools {
@@ -164,6 +181,49 @@ func (a *ServerAnnotation) validate() error {
 		}
 	}
 	return nil
+}
+
+// ExecutorPyexec is the executor of the per-call code sandbox.
+const ExecutorPyexec = "pyexec"
+
+func (a *ServerAnnotation) validateDefinition() error {
+	if a.Executor != ExecutorPyexec {
+		if a.Definition != nil {
+			return fmt.Errorf("annotations %s: definition is only for executor pyexec", a.Server)
+		}
+		return nil
+	}
+	d := a.Definition
+	if d == nil || d.Name == "" || d.Description == "" || len(d.InputSchema) == 0 {
+		return fmt.Errorf("annotations %s: executor pyexec needs a definition with name, description and inputSchema", a.Server)
+	}
+	if a.Profile != "code-exec" || a.URL != "" {
+		return fmt.Errorf("annotations %s: executor pyexec runs profile code-exec and has no url", a.Server)
+	}
+	if _, ok := a.Tools[d.Name]; !ok || len(a.Tools) != 1 {
+		return fmt.Errorf("annotations %s: executor pyexec has exactly one tool, named like its definition (%q)", a.Server, d.Name)
+	}
+	return nil
+}
+
+// StaticLister lists the one tool of a pyexec server from its annotation. It is the pyexec
+// counterpart of an MCP session's tools/list.
+type StaticLister struct{ A *ServerAnnotation }
+
+// Server implements Lister.
+func (l StaticLister) Server() string { return l.A.Server }
+
+// ListTools implements Lister.
+func (l StaticLister) ListTools(context.Context) ([]mcpclient.ToolDef, error) {
+	d := l.A.Definition
+	if d == nil {
+		return nil, fmt.Errorf("registry: server %s has no static definition", l.A.Server)
+	}
+	schema, err := json.Marshal(d.InputSchema)
+	if err != nil {
+		return nil, fmt.Errorf("registry: definition of %s: %w", l.A.Server, err)
+	}
+	return []mcpclient.ToolDef{{Name: d.Name, Description: d.Description, InputSchema: schema}}, nil
 }
 
 var sandboxProfiles = map[string]bool{"tool-readonly": true, "tool-egress": true, "code-exec": true}

@@ -91,6 +91,13 @@ type Store interface {
 	Touch(ctx context.Context, id string) error
 	// Close sets ended_at; killedReason may be empty (normal end).
 	Close(ctx context.Context, id, killedReason string) error
+	// ExecStart records a per-call code sandbox. Such rows have no server or network, so the
+	// tool-server queries (Open, OpenByRun, OpenAll, Idle) never return them.
+	ExecStart(ctx context.Context, r Row) error
+	// ExecEnd closes the row with the exit code and killed reason (empty: none).
+	ExecEnd(ctx context.Context, id string, exitCode int, killedReason string) error
+	// CloseOpenExecs closes per-call rows a dead manager left open (killed_reason policy).
+	CloseOpenExecs(ctx context.Context) error
 }
 
 // Manager creates and destroys sandboxes. It holds the only Docker handle in the system.
@@ -281,18 +288,25 @@ func (m *Manager) Create(ctx context.Context, run, server string) (*Result, *Err
 		}
 	}
 
-	// Pin check: the row's digest must be a local image. Never pulls.
-	if !imageIDRe.MatchString(info.ImageDigest) {
-		return nil, newErr(409, CodeImageNotPinned, "server %q has no pinned image ID (want sha256:<64 hex>)", server)
-	}
-	gotID, present, ierr := m.Docker.ImageID(ctx, info.ImageDigest)
-	if ierr != nil {
-		return nil, dockerErr(ierr)
-	}
-	if !present || gotID != info.ImageDigest {
-		return nil, newErr(409, CodeImageNotPinned, "pinned image of %q is not present locally (run make images)", server)
+	if e := m.checkPin(ctx, server, info); e != nil {
+		return nil, e
 	}
 	return m.start(ctx, run, server, info, runtime)
+}
+
+// checkPin requires the server's digest to be a full image ID that is present locally. Never pulls.
+func (m *Manager) checkPin(ctx context.Context, server string, info ServerInfo) *Error {
+	if !imageIDRe.MatchString(info.ImageDigest) {
+		return newErr(409, CodeImageNotPinned, "server %q has no pinned image ID (want sha256:<64 hex>)", server)
+	}
+	gotID, present, err := m.Docker.ImageID(ctx, info.ImageDigest)
+	if err != nil {
+		return dockerErr(err)
+	}
+	if !present || gotID != info.ImageDigest {
+		return newErr(409, CodeImageNotPinned, "pinned image of %q is not present locally (run make images)", server)
+	}
+	return nil
 }
 
 // endpoint is per sandbox: the firewall joins every run network, so a shared alias could resolve

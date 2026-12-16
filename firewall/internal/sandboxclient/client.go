@@ -25,6 +25,8 @@ var ErrUnavailable = errors.New("sandboxclient: sandbox unavailable")
 
 const (
 	maxBody        = 1 << 20
+	maxExecBody    = 96 << 20 // exec answers: 2 MiB of streams and 10 files of 5 MiB, base64
+	execTimeout    = 150 * time.Second
 	defaultTimeout = 60 * time.Second // a sandbox start can take a while
 )
 
@@ -36,6 +38,11 @@ type Client struct {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body any) (int, []byte, error) {
+	return c.doWith(ctx, method, path, body, maxBody, defaultTimeout)
+}
+
+// doWith is do with its own response limit and timeout (exec answers carry files; the code runs up to a minute).
+func (c *Client) doWith(ctx context.Context, method, path string, body any, limit int64, timeout time.Duration) (int, []byte, error) {
 	var rdr io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -58,16 +65,19 @@ func (c *Client) do(ctx context.Context, method, path string, body any) (int, []
 	}
 	hc := c.HTTP
 	if hc == nil {
-		hc = &http.Client{Timeout: defaultTimeout}
+		hc = &http.Client{Timeout: timeout}
 	}
 	resp, err := hc.Do(req) //nolint:gosec // G704: BaseURL is operator configuration (WARDEN_SANDBOXMGR_URL)
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w: read response: %w", ErrUnavailable, err)
+	}
+	if int64(len(b)) > limit {
+		return 0, nil, fmt.Errorf("%w: response larger than %d bytes", ErrUnavailable, limit)
 	}
 	return resp.StatusCode, b, nil
 }
@@ -173,4 +183,47 @@ func waitListening(ctx context.Context, endpoint string) error {
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
+}
+
+// ExecInput is one input value passed to the code sandbox (bytes, base64).
+type ExecInput struct {
+	Name string `json:"name"`
+	B64  string `json:"b64"`
+}
+
+// ExecFile is a file the code wrote to /work/out.
+type ExecFile struct {
+	Name string `json:"name"`
+	B64  string `json:"b64"`
+}
+
+// ExecResult is the answer of an exec call. KilledReason is "", "timeout", "oom" or "pids".
+type ExecResult struct {
+	ExitCode     int        `json:"exit_code"`
+	StdoutB64    string     `json:"stdout_b64"`
+	StderrB64    string     `json:"stderr_b64"`
+	Files        []ExecFile `json:"files"`
+	Truncated    bool       `json:"truncated"`
+	KilledReason string     `json:"killed_reason"`
+}
+
+// Exec runs code in a per-call sandbox with inputs at /in. The manager passes the bytes through;
+// it never stores or logs them. Any manager error wraps ErrUnavailable.
+func (c *Client) Exec(ctx context.Context, runID, callID, code string, inputs []ExecInput) (*ExecResult, error) {
+	if inputs == nil {
+		inputs = []ExecInput{}
+	}
+	status, b, err := c.doWith(ctx, http.MethodPost, "/v1/exec",
+		map[string]any{"run_id": runID, "call_id": callID, "code": code, "inputs": inputs}, maxExecBody, execTimeout)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErr(status, b)
+	}
+	var out ExecResult
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, fmt.Errorf("%w: malformed exec response", ErrUnavailable)
+	}
+	return &out, nil
 }

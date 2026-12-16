@@ -189,6 +189,10 @@ func run(log *slog.Logger) error {
 	pipe := &pipeline.Pipeline{
 		DB: sdb, Caps: capSvc, Pins: toolReg, Values: valueStore, Policy: livePolicy,
 		Sessions: func(ctx context.Context, runID, server string) (registry.Lister, error) {
+			if a, ok := anns[server]; ok && a.Executor == registry.ExecutorPyexec {
+				// No MCP server: the annotation's definition is what the per-call check compares.
+				return registry.StaticLister{A: a}, nil
+			}
 			s, err := mcpMgr.Get(ctx, runID, server)
 			if err != nil {
 				return nil, err
@@ -220,7 +224,7 @@ func run(log *slog.Logger) error {
 	}
 	valuesAPI.Gate = pipe
 	executor := &pipeline.ToolExecutor{
-		DB: sdb, Values: valueStore, Caps: capSvc, Broker: &broker.Broker{Key: brokerKey},
+		DB: sdb, Values: valueStore, Caps: capSvc, Broker: &broker.Broker{Key: brokerKey}, Code: sbx,
 		Callers: func(ctx context.Context, runID, server string) (pipeline.ToolCaller, error) {
 			s, err := mcpMgr.Get(ctx, runID, server)
 			if err != nil {
@@ -338,7 +342,8 @@ func serverTransport(anns map[string]*registry.ServerAnnotation, sandboxed mcpcl
 		if _, ok := external[server]; ok {
 			return direct(ctx, runID, server)
 		}
-		if _, ok := anns[server]; !ok {
+		a, ok := anns[server]
+		if !ok || a.Executor == registry.ExecutorPyexec { // pyexec has no MCP server to dial
 			return nil, fmt.Errorf("%w %q", mcpclient.ErrUnknownServer, server)
 		}
 		return sandboxed(ctx, runID, server)

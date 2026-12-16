@@ -94,6 +94,20 @@ func (m *Manager) ReapOrphans(ctx context.Context) error {
 		}
 		m.log().Warn("orphan container removed", "container", c.ID, "name", c.Name)
 	}
+	// Per-call code sandboxes do not outlive the manager: their rows and volumes go too.
+	if err := m.Store.CloseOpenExecs(ctx); err != nil {
+		return err
+	}
+	vols, err := m.Docker.ListVolumes(ctx, managed)
+	if err != nil {
+		return err
+	}
+	for _, v := range vols {
+		if err := m.Docker.RemoveVolume(ctx, v); err != nil {
+			return err
+		}
+		m.log().Warn("orphan volume removed", "volume", v)
+	}
 	nets, err := m.Docker.ListNetworks(ctx, managed)
 	if err != nil {
 		return err

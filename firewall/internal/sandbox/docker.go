@@ -8,13 +8,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
+	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/api/types/volume"
 	"github.com/docker/docker/client"
+	"github.com/docker/docker/pkg/stdcopy"
 )
 
 // Docker is the narrow slice of the Docker daemon API the manager uses. The manager depends only
@@ -39,6 +43,31 @@ type Docker interface {
 	ListContainers(ctx context.Context, labels map[string]string) ([]ContainerInfo, error)
 	// ContainerLabels returns the labels of the container with this ID (or ID prefix).
 	ContainerLabels(ctx context.Context, id string) (map[string]string, error)
+
+	// CreateVolume creates a named local volume (pyexec inputs). RemoveVolume force-removes it;
+	// missing is not an error.
+	CreateVolume(ctx context.Context, name string, labels map[string]string) error
+	RemoveVolume(ctx context.Context, name string) error
+	ListVolumes(ctx context.Context, labels map[string]string) ([]string, error)
+	// CopyToContainer extracts a tar archive at dir inside a (possibly not started) container.
+	CopyToContainer(ctx context.Context, id, dir string, tarData io.Reader) error
+	// WaitExit blocks until the container exits or ctx ends.
+	WaitExit(ctx context.Context, id string) (ExitState, error)
+	// Logs returns at most limit bytes of each of the container's stdout and stderr.
+	Logs(ctx context.Context, id string, limit int64) (stdout, stderr []byte, err error)
+}
+
+// ExitState is how a container ended.
+type ExitState struct {
+	ExitCode  int
+	OOMKilled bool
+}
+
+// VolumeMount is a named volume mounted into a container. Bind mounts are never expressible.
+type VolumeMount struct {
+	Name     string
+	Target   string
+	ReadOnly bool
 }
 
 // ContainerSpec is everything the manager sets on a container; callers of the HTTP API set none of it.
@@ -55,6 +84,9 @@ type ContainerSpec struct {
 	// ExtraHosts are /etc/hosts entries ("name:ip"). Sandboxes have no working DNS (runsc cannot
 	// reach Docker's embedded resolver), so every peer they must reach is listed here.
 	ExtraHosts []string
+	// Volumes are named volumes (never host paths). WorkDir is the working directory.
+	Volumes []VolumeMount
+	WorkDir string
 }
 
 // ContainerInfo is a listed container.
@@ -182,12 +214,20 @@ func (s *SDK) CreateContainer(ctx context.Context, spec ContainerSpec) (string, 
 	if err != nil {
 		return "", err
 	}
-	hc.NetworkMode = container.NetworkMode(spec.Network)
 	hc.ExtraHosts = spec.ExtraHosts
-	cfg := &container.Config{Image: spec.Image, User: spec.User, Cmd: spec.Cmd, Env: spec.Env, Labels: spec.Labels}
-	nc := &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{
-		spec.Network: {Aliases: spec.Aliases},
-	}}
+	for _, v := range spec.Volumes {
+		hc.Mounts = append(hc.Mounts, mount.Mount{Type: mount.TypeVolume, Source: v.Name, Target: v.Target, ReadOnly: v.ReadOnly})
+	}
+	cfg := &container.Config{Image: spec.Image, User: spec.User, Cmd: spec.Cmd, Env: spec.Env, Labels: spec.Labels, WorkingDir: spec.WorkDir}
+	var nc *network.NetworkingConfig
+	if spec.Network == "" {
+		hc.NetworkMode = "none" // a per-call sandbox has no network at all
+	} else {
+		hc.NetworkMode = container.NetworkMode(spec.Network)
+		nc = &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{
+			spec.Network: {Aliases: spec.Aliases},
+		}}
+	}
 	resp, err := s.C.ContainerCreate(ctx, cfg, &hc, nc, nil, spec.Name)
 	if err != nil {
 		return "", err
@@ -257,4 +297,85 @@ func (s *SDK) ContainerLabels(ctx context.Context, id string) (map[string]string
 		return nil, ErrNotFound
 	}
 	return c.Config.Labels, nil
+}
+
+// CreateVolume implements Docker.
+func (s *SDK) CreateVolume(ctx context.Context, name string, labels map[string]string) error {
+	_, err := s.C.VolumeCreate(ctx, volume.CreateOptions{Name: name, Labels: labels})
+	return err
+}
+
+// RemoveVolume implements Docker.
+func (s *SDK) RemoveVolume(ctx context.Context, name string) error {
+	err := s.C.VolumeRemove(ctx, name, true)
+	if err != nil && !cerrdefs.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+// ListVolumes implements Docker.
+func (s *SDK) ListVolumes(ctx context.Context, labels map[string]string) ([]string, error) {
+	resp, err := s.C.VolumeList(ctx, volume.ListOptions{Filters: labelFilter(labels)})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(resp.Volumes))
+	for _, v := range resp.Volumes {
+		out = append(out, v.Name)
+	}
+	return out, nil
+}
+
+// CopyToContainer implements Docker.
+func (s *SDK) CopyToContainer(ctx context.Context, id, dir string, tarData io.Reader) error {
+	return s.C.CopyToContainer(ctx, id, dir, tarData, container.CopyToContainerOptions{})
+}
+
+// WaitExit implements Docker.
+func (s *SDK) WaitExit(ctx context.Context, id string) (ExitState, error) {
+	waitC, errC := s.C.ContainerWait(ctx, id, container.WaitConditionNotRunning)
+	select {
+	case <-ctx.Done():
+		return ExitState{}, ctx.Err()
+	case err := <-errC:
+		return ExitState{}, err
+	case w := <-waitC:
+		st := ExitState{ExitCode: int(w.StatusCode)}
+		if info, err := s.C.ContainerInspect(context.WithoutCancel(ctx), id); err == nil && info.State != nil {
+			st.OOMKilled = info.State.OOMKilled
+		}
+		return st, nil
+	}
+}
+
+// Logs implements Docker: at most limit bytes of each stream.
+func (s *SDK) Logs(ctx context.Context, id string, limit int64) ([]byte, []byte, error) {
+	rc, err := s.C.ContainerLogs(ctx, id, container.LogsOptions{ShowStdout: true, ShowStderr: true})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = rc.Close() }()
+	var o, e bytes.Buffer
+	if _, err := stdcopy.StdCopy(&limitWriter{w: &o, n: limit}, &limitWriter{w: &e, n: limit}, rc); err != nil {
+		return nil, nil, err
+	}
+	return o.Bytes(), e.Bytes(), nil
+}
+
+// limitWriter keeps the first n bytes and discards the rest (it never fails, so the stream drains).
+type limitWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (l *limitWriter) Write(p []byte) (int, error) {
+	if l.n > 0 {
+		k := min(int64(len(p)), l.n)
+		if _, err := l.w.Write(p[:k]); err != nil {
+			return 0, err
+		}
+		l.n -= k
+	}
+	return len(p), nil
 }

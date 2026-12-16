@@ -98,3 +98,25 @@ func (p PG) Close(ctx context.Context, id, killedReason string) error {
 	_, err := p.DB.Pool.Exec(ctx, `UPDATE sandbox_executions SET ended_at = now(), killed_reason = NULLIF($2,'') WHERE id = $1 AND ended_at IS NULL`, id, killedReason)
 	return err
 }
+
+// ExecStart implements Store. server and network stay NULL: the row is not a tool-server sandbox.
+func (p PG) ExecStart(ctx context.Context, r Row) error {
+	_, err := p.DB.Pool.Exec(ctx, `
+		INSERT INTO sandbox_executions (id, profile_id, container_id, image_digest, started_at, last_used_at, run_id)
+		VALUES ($1,$2,$3,$4, now(), now(), $5)`, r.ID, r.ProfileID, r.ContainerID, r.ImageDigest, r.RunID)
+	return err
+}
+
+// ExecEnd implements Store.
+func (p PG) ExecEnd(ctx context.Context, id string, exitCode int, killedReason string) error {
+	_, err := p.DB.Pool.Exec(ctx, `UPDATE sandbox_executions SET ended_at = now(), exit_code = $2, killed_reason = NULLIF($3,'')
+		WHERE id = $1 AND ended_at IS NULL`, id, exitCode, killedReason)
+	return err
+}
+
+// CloseOpenExecs implements Store.
+func (p PG) CloseOpenExecs(ctx context.Context) error {
+	_, err := p.DB.Pool.Exec(ctx, `UPDATE sandbox_executions SET ended_at = now(), killed_reason = 'policy'
+		WHERE server IS NULL AND run_id IS NOT NULL AND tool_call_id IS NULL AND ended_at IS NULL`)
+	return err
+}

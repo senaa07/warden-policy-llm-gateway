@@ -243,6 +243,14 @@ func (r *Registry) Sync(ctx context.Context, server string) (SyncReport, error) 
 	if err := r.CheckAnnotations(ctx); err != nil {
 		return SyncReport{}, err
 	}
+	if a := r.anns[server]; a.Executor == ExecutorPyexec {
+		// No MCP server to list: the annotation's definition is the source.
+		defs, err := StaticLister{A: a}.ListTools(ctx)
+		if err != nil {
+			return SyncReport{}, err
+		}
+		return r.reconcile(ctx, server, defs, true)
+	}
 	// A sandboxed server is listed through a throwaway run: its sandbox is released after.
 	syncRun := "sync-" + uuid.NewString()
 	defer r.mgr.CloseRun(syncRun)

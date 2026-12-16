@@ -21,9 +21,7 @@ func (a *API) Register(mux *http.ServeMux, authn func(http.Handler) http.Handler
 	guard := func(h http.HandlerFunc) http.Handler { return authn(onlyFirewall(h)) }
 	mux.Handle("POST /v1/sandboxes", guard(a.create))
 	mux.Handle("DELETE /v1/runs/{run_id}", guard(a.deleteRun))
-	mux.Handle("POST /v1/exec", guard(func(w http.ResponseWriter, _ *http.Request) {
-		httpx.WriteError(w, http.StatusNotImplemented, CodeNotImplemented, "exec arrives with pyexec")
-	}))
+	mux.Handle("POST /v1/exec", guard(a.exec))
 	mux.Handle("GET /readyz", guard(a.readyz))
 }
 
@@ -77,4 +75,20 @@ func (a *API) readyz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, body)
+}
+
+func (a *API) exec(w http.ResponseWriter, r *http.Request) {
+	var req ExecRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxExecBody))
+	dec.DisallowUnknownFields() // requests never carry Docker flags
+	if err := dec.Decode(&req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, CodeBadRequest, "body must be {run_id, call_id, code, inputs[{name, b64}]} within the size limit")
+		return
+	}
+	res, e := a.M.Exec(r.Context(), req)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, res)
 }
