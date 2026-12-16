@@ -20,7 +20,7 @@ The setup script restores your previous default docker context. Warden scripts a
 The Docker network `core` is internal, so services cannot reach the host. The `edge` relay forwards `http://edge:11434` to host Ollama at `host.lima.internal:11434` (`OLLAMA_BASE_URL=http://edge:11434` in `env.example`; a value in your own local env file overrides it, so update it there). `make check-runtime` probes `host.lima.internal` directly from a plain container.
 
 ## Sandbox images
-Tool sandboxes use locally built images pinned by sha256 ID; the manager never pulls. After `make tools-sync` run `make images` (`make up` does it once tool servers exist). Re-run it after changing any tool server or `tools/pyexec`. `scripts/check_topology.sh` verifies the network split.
+Tool sandboxes use locally built images pinned by sha256 ID; the manager never pulls. Order on a fresh clone: `make up` (the firewall registers the tool servers), `make images` (pins the images; `make up` repeats it once all are pinned), then `make tools-sync`. Re-run it after changing any tool server or `tools/pyexec`. `scripts/check_topology.sh` verifies the network split.
 
 ## Switch back to Docker Desktop
 ```

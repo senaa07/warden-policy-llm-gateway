@@ -67,7 +67,7 @@ flowchart LR
 
 ## M2: the firewall core
 
-The Go `firewall` service (port 18080 on the host) sits between agents and tools. Every tool call goes through `POST /v1/toolcalls`: capability check, live tool-definition check, argument resolution, label join, OPA decision, write-ahead audit row, and only then execution with a per-call credential. Tool servers are reachable only from the firewall (and from the C0 baseline path, which stays undefended by design). Details and every accepted deviation: [ADR-0025](docs/adr/0025-firewall-core.md).
+The Go `firewall` service (port 18080 on the host) sits between agents and tools. Every tool call goes through `POST /v1/toolcalls`: capability check, live tool-definition check, argument resolution, label join, OPA decision, write-ahead audit row, and only then execution with a per-call credential. Warden-mode tools run in per-run sandboxes the firewall reaches (M4); the fixed `tools-*` containers are reachable only from the api, for the C0 baseline path (undefended by design). Details and every accepted deviation: [ADR-0025](docs/adr/0025-firewall-core.md).
 
 **What it enforces**
 
@@ -84,7 +84,7 @@ The Go `firewall` service (port 18080 on the host) sits between agents and tools
 make up                   # also builds bin/warden and activates the ops-assistant bundle
 make warden               # just the CLI (run it from the repo root)
 make policy-test          # Rego unit tests through the CLI; make opa-test adds the coverage gate
-make demo-rugpull         # live rug pull: pin weather, flip its description, see quarantine + halt
+make demo-rugpull         # poisoned image update: re-pin weather to a poisoned build, see quarantine + halt (needs weather approved; approves nothing)
 make test-integration     # Go integration tests (needs the compose Postgres, Redis, object store)
 ```
 
@@ -282,15 +282,16 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 Warden-mode tools run only in hardened per-run gVisor (`runsc`) sandboxes started by a separate `sandboxmgr` service, the only holder of the Docker socket. Tool network traffic leaves through a Go allowlisting `egress` proxy, `pyexec.run` runs model-written Python per call with no network, and the `core` network is `internal: true`. Design, every user decision and the known limitations: [ADR-0028](docs/adr/0028-sandboxes-and-egress.md).
 
 ```bash
-make up                     # stack; prints a hint when no tool servers are registered yet
-make tools-sync             # register tool definitions as pending_review (approving is a human act)
-make images                 # build sandbox images, pin their local sha256 IDs (`make up` runs it once servers exist)
+make up                     # stack; the firewall registers the tool servers, sandboxmgr gets its DB password
+make images                 # build sandbox images, pin their local sha256 IDs (`make up` repeats it once all are pinned)
+make tools-sync             # list tools through the sandboxes: definitions become pending_review (approving is a human act)
 scripts/check_topology.sh   # live: only the gateway (and the edge relay) reaches the internet
 ```
 
 - **Sandboxes.** Per (run, server): `runsc`, read-only root, non-root, no capabilities, no Docker socket or host mounts, image pinned by local ID; destroyed at run end or after 15 minutes idle. A sandbox that cannot start denies the call `SANDBOX_UNAVAILABLE` (infrastructure, no halt).
 - **Egress.** The proxy reports every attempt to the firewall, which records `egress_events`; a policy denial halts the run (`egress_blocked`).
 - **pyexec.** `pyexec.run` is in the high risk tier; inputs are value references so OPA sees their labels; output sizes are capped.
+- **Fresh clone order.** `make up`, then `make images`, then `make tools-sync`, then approve (`make tools-approve`). Tool servers are registered at firewall start so images can be pinned before the first sync.
 - **Tool changes.** Sync hashes the whole annotation; a changed setting sends an approved tool back to `pending_review`.
 - **Network.** Only the gateway reaches the internet (`llm-egress`). The `edge` HAProxy relay publishes the dev host ports and forwards model-serving to host Ollama (`OLLAMA_BASE_URL=http://edge:11434`; a local env file that overrides it must be updated). LangSmith tracing is off.
 - **Evals.** `warden-eval` refuses C3/C4/C5 live runs unless the firewall reports `sandbox_runtime: runsc` (`WARDEN_DEV_ALLOW_RUNC=1` allows runc for dev, marked `dev_runtime`, never published).

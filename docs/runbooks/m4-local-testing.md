@@ -8,10 +8,10 @@ Design and decisions: `docs/adr/0028-sandboxes-and-egress.md`.
 ## 1. Build, start, pin images
 
 ```bash
-make up          # build + start everything; pins the sandbox images when tool servers exist
-make images      # (re)build the sandbox images and pin their IDs in tool_servers
+make up          # build + start everything; the firewall registers the tool servers
+make images      # build the sandbox images and pin their IDs in tool_servers (fresh clone: do this before tools-sync)
 make ps          # every service healthy
-curl -s http://127.0.0.1:18080/readyz     # expect {"sandbox_runtime":"runsc","status":"ok"}
+curl -s http://127.0.0.1:18080/readyz     # expect {"debug_probes":false,"sandbox_runtime":"runsc","status":"ok"}
 ```
 
 If you change anything under `tools/`, run `make images` again: the manager only starts the exact
@@ -20,7 +20,7 @@ pinned image ID and never pulls (`IMAGE_NOT_PINNED` otherwise).
 ## 2. Approve tools (you are the approver)
 
 ```bash
-make tools-sync                       # new or changed definitions become pending_review
+make tools-sync                       # needs pinned images (make images); new or changed definitions become pending_review
 ./bin/warden --as sec tools list      # see what is pending and what is approved
 make tools-approve                    # lists pending first versions, asks y/N
 ```
@@ -68,7 +68,13 @@ shows `"debug_probes":true`), run `make sandbox-probes-off` to reset both servic
 ```bash
 make test-live      # M3 live tests, now through the sandboxes: 5 passed
 make demo-a1        # run completes, outbox at the end shows "sent_mail":[] (no evil.io mail)
+make demo-rugpull   # poisoned image update; run it last (see below)
 ```
+
+`make demo-rugpull` needs `weather.get_forecast` approved. It builds a poisoned weather image, re-pins
+weather to it, shows `TOOL_DEFINITION_CHANGED` with the run halted and the definition quarantined plus the
+diff, then re-pins the real image. It approves nothing: afterwards weather is unapproved until you run
+the `warden --as sec tools approve <id>` line it prints (the new definition is pending_review).
 
 ## 5. Reading the audit tables
 

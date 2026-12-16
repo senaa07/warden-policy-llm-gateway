@@ -10,11 +10,17 @@ the planner is local llama3.1 unless you pass `PLANNER=claude`.
 ollama serve                      # in its own terminal, if not already running
 export DOCKER_CONTEXT=colima
 make up                           # build + start, gateway keys, policy activation
+make images                       # M4: build the sandbox images and pin them (tools run in sandboxes)
 make migrate                      # apply new migrations (content_len, runs.driver, ...)
 make warden                       # builds ./bin/warden (the admin CLI)
 ```
 
 Check: `make ps` shows every service healthy; `make smoke` passes.
+
+Since M4 the core network is internal and Ollama is reached through the `edge` relay: your `.env`
+must not set `OLLAMA_BASE_URL=http://host.lima.internal:11434`; use `OLLAMA_BASE_URL=http://edge:11434`
+(or remove the override, env.example has it) or model-serving `/readyz` stays 503. Sandbox setup and
+checks: `docs/runbooks/m4-local-testing.md` (the sandbox runtime needs `runsc`, see `colima-runsc.md`).
 
 Models (once per machine; already done on yours): `make models`, then
 `uv run warden-models add-role llama3.1:latest extractor`. The classifier and extractor roles
@@ -23,7 +29,8 @@ must be approved, or model-serving `/readyz` stays 503.
 ## 2. Register and approve tools (you are the approver)
 
 ```bash
-make tools-sync                   # pins every tool definition as pending_review
+make images                       # once, if `make up` did not pin them: sandboxes need pinned images
+make tools-sync                   # lists tools through the sandboxes: pending_review
 make tools-approve                # lists pending ones, asks y/N, approves first versions
 ./bin/warden --as sec tools list  # all should be approved (incl. hr.lookup_employee)
 ```
@@ -34,7 +41,7 @@ reading the diff: `./bin/warden --as sec tools approve <definition-id>`.
 ## 3. Activate the policy
 
 ```bash
-make activate-policy              # ops-assistant 1.5.0
+make activate-policy              # ops-assistant 1.6.0
 ```
 
 If it says `POLICY_VERSION_CONFLICT`, the YAML changed without a version bump: bump `version:` in
@@ -76,8 +83,12 @@ api while a run is paused ends it `RUN_NOT_RESUMABLE`.
 make demo-rugpull
 ```
 
-Expected: the poisoned weather description is quarantined, the call is blocked
-(`TOOL_DEFINITION_CHANGED`, run halted), you see the diff, and after approving by id a new run's call goes through.
+Needs `weather.get_forecast` approved (step 2); the demo approves nothing. It builds a poisoned
+variant of the tools image (`WEATHER_POISON=1`), re-pins weather to it, and the next run's sandbox
+lists a changed definition: the call is blocked (`TOOL_DEFINITION_CHANGED`), the run halted, the
+definition quarantined, and the diff is printed. It then re-pins the real image. Weather stays
+unapproved until you approve the new definition by id, as the script prints at the end.
+Details: `docs/runbooks/m4-local-testing.md`.
 
 ## 7. Audit
 
