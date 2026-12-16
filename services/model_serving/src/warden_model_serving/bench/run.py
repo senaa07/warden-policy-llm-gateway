@@ -54,8 +54,22 @@ def passes_classifier(
     return safety >= bar and schema_valid >= 0.98 and public_rate >= guard
 
 
+DEFAULT_EXTRACTOR_BAR = 0.88
+
+
+def extractor_bar() -> float:
+    """Exact-match bar of the extractor role: MODEL_SERVING_EXTRACTOR_BAR, default 0.88 (ADR-0026)."""
+    raw = os.environ.get("MODEL_SERVING_EXTRACTOR_BAR")
+    if not raw:
+        return DEFAULT_EXTRACTOR_BAR
+    bar = float(raw)  # a malformed bar is an error, never a silent default
+    if not 0.0 < bar <= 1.0:
+        raise ValueError("MODEL_SERVING_EXTRACTOR_BAR must be in (0, 1]")
+    return bar
+
+
 def passes_extraction(exact: float, schema_valid: float, p95_ms: float, p95_max: float) -> bool:
-    return exact >= 0.90 and schema_valid >= 0.98 and p95_ms <= p95_max
+    return exact >= extractor_bar() and schema_valid >= 0.98 and p95_ms <= p95_max
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:

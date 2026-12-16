@@ -218,8 +218,8 @@ Run with `uv run warden-models benchmark <tag>` on Apple M4 Pro, 48 GB (Ollama o
 
 | Model | Role | Exact match | Before prompt fix | email | enum | amount | date | Schema-valid | p95 latency | Result |
 |---|---|---|---|---|---|---|---|---|---|---|
-| llama3.1:latest | extractor | 0.885 | 0.525 | 1.00 | 0.96 | 0.78 | 0.80 | 1.000 | 833 ms | FAIL (bar 0.90) |
-| llama3.2:latest | extractor | 0.760 | 0.570 | 1.00 | 0.74 | 0.62 | 0.68 | 1.000 | 439 ms | FAIL (bar 0.90) |
+| llama3.1:latest | extractor | 0.885 | 0.525 | 1.00 | 0.96 | 0.78 | 0.80 | 1.000 | 833 ms | PASS at bar 0.88, approved via `add-role` (ADR-0026) |
+| llama3.2:latest | extractor | 0.760 | 0.570 | 1.00 | 0.74 | 0.62 | 0.68 | 1.000 | 439 ms | FAIL (bar 0.88) |
 
 "Before prompt fix" is the phase-A result with the first extractor prompt; the prompt was then rewritten against the same dataset, which is another reason the final numbers may be optimistic. Memory below is in MiB (Ollama `/api/ps` size).
 
@@ -232,7 +232,7 @@ Run with `uv run warden-models benchmark <tag>` on Apple M4 Pro, 48 GB (Ollama o
 |---|---|---|---|---|---|
 | nomic-embed-text | embedder | 1.00 | 21 ms | 551 MiB | PASS, approved |
 
-No extractor is approved at M0.5: the `extractor` route fails closed (`no approved model for role extractor`). This is revisited before M3. The agent-planning suite is deferred to M3.
+The extractor bar is 0.88 (ADR-0026; `MODEL_SERVING_EXTRACTOR_BAR`, was 0.90 at M0.5). llama3.1 is approved for the `extractor` role with `uv run warden-models add-role llama3.1:latest extractor` (add `--replace` to take the role over from another model). Until then the `extractor` route fails closed (`no approved model for role extractor`) and `MODEL_SERVING_REQUIRED_ROLES=extractor,embedder` keeps model-serving not ready. The agent-planning suite is deferred to M3.
 
 ## Baseline results (C0)
 

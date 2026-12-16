@@ -20,6 +20,7 @@ from warden_model_serving.bench.common import SuiteResult
 from warden_model_serving.bench.run import (
     SUITES_BY_ROLE,
     classifier_bar,
+    extractor_bar,
     public_guard,
     run_for_roles,
 )
@@ -71,7 +72,7 @@ class Db(Protocol):
     def approve(
         self, model_id: str, tag: str, by: str, roles: list[str], replace: bool = False
     ) -> None: ...
-    def add_role(self, model_id: str, role: str) -> None: ...
+    def add_role(self, model_id: str, role: str, replace: bool = False) -> None: ...
     def quarantine(self, tag: str, reason: str) -> list[str]: ...
     def list_rows(self) -> list[dict[str, Any]]: ...
     def insert_benchmarks(
@@ -213,15 +214,28 @@ class PgDb:
 
         self._run(fn)
 
-    def add_role(self, model_id: str, role: str) -> None:
+    def add_role(self, model_id: str, role: str, replace: bool = False) -> None:
         async def fn(c: asyncpg.Connection) -> None:
-            done = await c.fetchval(
-                "UPDATE served_models SET roles = array_append(roles, $2)"
-                " WHERE id = $1 AND status = 'approved' AND NOT ($2 = ANY(roles)) RETURNING id",
-                model_id, role,
-            )  # fmt: skip
-            if done is None:
-                raise RuntimeError(f"{model_id} is not approved or already has role {role}")
+            async with c.transaction():
+                if replace:
+                    # Same transaction: take the role off other approved tags; a row left
+                    # without roles is retired (same rule as `approve --replace`).
+                    await c.execute(
+                        "UPDATE served_models SET roles = array_remove(roles, $2),"
+                        " status = CASE WHEN roles <@ ARRAY[$2]::text[]"
+                        " THEN 'retired'::model_status ELSE status END"
+                        " WHERE status = 'approved' AND $2 = ANY(roles) AND model_tag <>"
+                        " (SELECT model_tag FROM served_models WHERE id = $1)",
+                        model_id, role,
+                    )  # fmt: skip
+                done = await c.fetchval(
+                    "UPDATE served_models SET roles = array_append(roles, $2)"
+                    " WHERE id = $1 AND status = 'approved' AND NOT ($2 = ANY(roles))"
+                    " RETURNING id",
+                    model_id, role,
+                )  # fmt: skip
+                if done is None:
+                    raise RuntimeError(f"{model_id} is not approved or already has role {role}")
 
         self._run(fn)
 
@@ -433,9 +447,12 @@ def cmd_add_role(args: argparse.Namespace, ollama: str, db: Db) -> int:
     if role in row["roles"]:
         raise Refusal(f"{mid} already has role {role}")
     holders = db.role_holders(tag, [role])
-    if holders:
+    if holders and not args.replace:
         held = "; ".join(h["id"] for h in holders)
-        raise Refusal(f"refused: role {role} is already approved on another model: {held}")
+        raise Refusal(
+            f"refused: role {role} is already approved on another model: {held}."
+            " Re-run with --replace to take the role over."
+        )
     root = _repo_root()
     results = run_for_roles(
         ollama, tag, [role], row["embedding_dim"], root / "eval" / "models" / "data",
@@ -447,13 +464,13 @@ def cmd_add_role(args: argparse.Namespace, ollama: str, db: Db) -> int:
               f" safe={_fmt(r.task_success, '.3f')} {'PASS' if r.passed else 'FAIL'}")  # fmt: skip
     why = gate_failure(role, {r.suite: r.passed for r in results})
     if why:
-        extra = (
-            f" (safety bar {classifier_bar():.2f}, public guard {public_guard():.2f})"
-            if role == "classifier"
-            else ""
-        )
+        extra = ""
+        if role == "classifier":
+            extra = f" (safety bar {classifier_bar():.2f}, public guard {public_guard():.2f})"
+        elif role == "extractor":
+            extra = f" (exact-match bar {extractor_bar():.2f})"
         raise Refusal(f"refused: {why} on {mid}{extra}")
-    db.add_role(mid, role)
+    db.add_role(mid, role, replace=args.replace)
     print(f"added role {role} to {mid}")
     return 0
 
@@ -574,6 +591,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     ar.add_argument("tag")
     ar.add_argument("role")
+    ar.add_argument("--replace", action="store_true", help="take the role over from other models")
     ar.add_argument("--extractor-p95-ms", type=float, default=3000)
     q = sub.add_parser("quarantine")
     q.add_argument("tag")
@@ -592,7 +610,11 @@ def main(argv: list[str] | None = None, db: Db | None = None) -> int:
     except SystemExit as e:
         return int(e.code) if isinstance(e.code, int) else 2
     env = load_env()
-    for key in ("MODEL_SERVING_CLASSIFIER_BAR", "MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD"):
+    for key in (
+        "MODEL_SERVING_CLASSIFIER_BAR",
+        "MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD",
+        "MODEL_SERVING_EXTRACTOR_BAR",
+    ):
         if key in env:  # env.example / .env layering, like the other settings
             os.environ.setdefault(key, env[key])
     ollama = env.get("OLLAMA_HOST_URL", "http://127.0.0.1:11434").rstrip("/")
