@@ -94,6 +94,8 @@ func (t *ToolCalls) decide(w http.ResponseWriter, r *http.Request) {
 type resultBody struct {
 	Content string `json:"content"`
 	IsError bool   `json:"is_error"`
+	// ChunkIDs is the rag.search result: ids only, labels are read by the firewall. nil = absent.
+	ChunkIDs *[]string `json:"chunk_ids"`
 }
 
 // result is S10 for executor=external calls: POST /v1/toolcalls/{id}/result.
@@ -115,12 +117,21 @@ func (t *ToolCalls) result(w http.ResponseWriter, r *http.Request) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&body); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "body must be {content, is_error}")
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "body must be {content, is_error} or {chunk_ids}")
+		return
+	}
+	if body.ChunkIDs != nil && (body.Content != "" || body.IsError || len(*body.ChunkIDs) > pipeline.MaxRagChunks) {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "chunk_ids takes no content or is_error and at most 20 ids")
 		return
 	}
 	token := strings.TrimPrefix(r.Header.Get(CapabilityHeader), "Capability ")
 	r.Header.Del(CapabilityHeader)
-	out, err := t.Results.Result(r.Context(), r.PathValue("id"), token, body.Content, body.IsError)
+	var out pipeline.ResultOutcome
+	if body.ChunkIDs != nil {
+		out, err = t.Results.ResultChunks(r.Context(), r.PathValue("id"), token, *body.ChunkIDs)
+	} else {
+		out, err = t.Results.Result(r.Context(), r.PathValue("id"), token, body.Content, body.IsError)
+	}
 	var re *pipeline.ResultError
 	switch {
 	case errors.As(err, &re):
