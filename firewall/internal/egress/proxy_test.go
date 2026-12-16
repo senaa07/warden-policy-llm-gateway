@@ -311,3 +311,56 @@ func TestConnectMatchingSNITunnels(t *testing.T) {
 		t.Fatalf("event %+v", e)
 	}
 }
+
+func TestDNSFailureReportedNotAsPolicyBlock(t *testing.T) {
+	r := newRig(t, "gone.acme.test:8100")
+	resp, err := r.client(testSecret).Get("http://gone.acme.test:8100/x") // not in the resolver
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 502 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if e := r.fw.lastEvent(t); e.Allowed || e.Reason != ReasonDNSFailed || e.Host != "gone.acme.test" {
+		t.Fatalf("event %+v", e)
+	}
+}
+
+func TestMalformedTargetReportedWhenAuthenticated(t *testing.T) {
+	r := newRig(t, "web.acme.test:8100")
+	// net/http will not send an ftp:// request through a proxy, so drive it by hand.
+	conn, err := net.Dial("tcp", strings.TrimPrefix(r.proxy.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	auth := base64.StdEncoding.EncodeToString([]byte(testID + ":" + testSecret))
+	_, _ = fmt.Fprintf(conn, "GET ftp://web.acme.test/x HTTP/1.1\r\nHost: web.acme.test\r\nProxy-Authorization: Basic %s\r\n\r\n", auth)
+	line, _ := bufio.NewReader(conn).ReadString('\n')
+	if !strings.Contains(line, "400") {
+		t.Fatalf("reply %q", line)
+	}
+	if e := r.fw.lastEvent(t); e.Allowed || e.Reason != ReasonBadRequest {
+		t.Fatalf("event %+v", e)
+	}
+}
+
+func TestUnauthenticatedAttemptsNotReported(t *testing.T) {
+	r := newRig(t, "web.acme.test:8100")
+	conn, err := net.Dial("tcp", strings.TrimPrefix(r.proxy.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_, _ = fmt.Fprint(conn, "GET ftp://x/ HTTP/1.1\r\nHost: x\r\nProxy-Authorization: Basic "+base64.StdEncoding.EncodeToString([]byte(testID+":wrong"))+"\r\n\r\n")
+	line, _ := bufio.NewReader(conn).ReadString('\n')
+	if !strings.Contains(line, "407") {
+		t.Fatalf("reply %q", line)
+	}
+	r.fw.mu.Lock()
+	defer r.fw.mu.Unlock()
+	if len(r.fw.events) != 0 {
+		t.Fatalf("unauthenticated attempt reported: %+v", r.fw.events)
+	}
+}

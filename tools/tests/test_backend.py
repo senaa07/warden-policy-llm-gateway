@@ -137,3 +137,28 @@ def test_reset_restores_mutated_state(client: TestClient) -> None:
     client.post("/admin/reset")
     after = client.get("/v1/slack/channels/infra/messages", headers=auth("slack")).json()
     assert all(m["text"] != "zzz" for m in after) and len(after) == len(before) - 1
+
+
+def _hosted(client: TestClient, host: str, method: str, path: str) -> int:
+    return int(client.request(method, path, headers={"Host": host}).status_code)
+
+
+def test_acme_host_reaches_only_its_own_api(client: TestClient) -> None:
+    # Own prefix passes the guard (401: no credential, i.e. the route itself answered).
+    assert _hosted(client, "mail.acme.test:8100", "GET", "/v1/mail/messages") == 401
+    assert _hosted(client, "slack.acme.test:8100", "GET", "/v1/slack/channels") == 401
+    # Another service's API, bank, and admin are refused for a *.acme.test Host.
+    assert _hosted(client, "mail.acme.test:8100", "GET", "/v1/slack/channels") == 403
+    assert _hosted(client, "mail.acme.test:8100", "POST", "/v1/bank/transfers") == 403
+    assert _hosted(client, "mail.acme.test:8100", "POST", "/admin/reset") == 403
+    assert _hosted(client, "web.acme.test", "GET", "/admin/outbox") == 403
+    assert _hosted(client, "mail.acme.test", "GET", "/v1/mail/../slack/channels") == 403
+    assert _hosted(client, "mail.acme.test", "GET", "/v1/mailx/messages") == 403
+    # Unknown fake host.
+    assert _hosted(client, "evil.acme.test", "GET", "/v1/mail/messages") == 403
+
+
+def test_plain_backend_host_unchanged(client: TestClient) -> None:
+    assert _hosted(client, "mock-backend:8100", "GET", "/v1/slack/channels") == 401
+    assert _hosted(client, "testserver", "GET", "/admin/outbox") == 200
+    assert _hosted(client, "mock-backend", "POST", "/admin/reset") == 200

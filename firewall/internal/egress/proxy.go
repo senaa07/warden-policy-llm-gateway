@@ -184,7 +184,7 @@ func (p *Proxy) check(ctx context.Context, id, secret, host string, port int) ve
 		}
 		addrs, err = resolve(ctx, host)
 		if err != nil || len(addrs) == 0 {
-			v.status, v.reason = http.StatusBadGateway, "dns_failed"
+			v.status, v.reason = http.StatusBadGateway, ReasonDNSFailed
 			return v
 		}
 	}
@@ -197,10 +197,17 @@ func (p *Proxy) check(ctx context.Context, id, secret, host string, port int) ve
 	return v
 }
 
-// deny answers a failed check. A 407 or 502 is not a policy block, so only a 403 is reported
-// (and halts the run).
+// Reasons the firewall treats as infrastructure or malformed input, never as exfiltration: it
+// records them but does not halt the run. Every other denied reason is a policy block.
+const (
+	ReasonDNSFailed  = "dns_failed"
+	ReasonBadRequest = "bad_request"
+)
+
+// deny answers a failed check. Authenticated denials are reported (a 403 policy block halts the
+// run; dns_failed is recorded only). An unauthenticated 407 cannot be attributed and is not.
 func (p *Proxy) deny(ctx context.Context, w http.ResponseWriter, v verdict) {
-	if v.status == http.StatusForbidden {
+	if v.status == http.StatusForbidden || v.reason == ReasonDNSFailed {
 		p.report(ctx, Event{SandboxID: v.id, Host: v.host, Port: v.port, Allowed: false, Reason: v.reason})
 	}
 	if v.status == http.StatusProxyAuthRequired {
@@ -247,14 +254,28 @@ func (c *countReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
+// badRequest answers a malformed target. The credentials are verified first (with the raw target
+// as the host) so only an authenticated sandbox can leave an event; the event never halts.
+func (p *Proxy) badRequest(w http.ResponseWriter, r *http.Request, id, secret, raw string) {
+	if _, err := p.authorize(r.Context(), id, secret, "-", 0); errors.Is(err, ErrBadCredentials) {
+		p.deny(r.Context(), w, verdict{status: http.StatusProxyAuthRequired, reason: "bad_credentials"})
+		return
+	}
+	if len(raw) > 255 {
+		raw = raw[:255]
+	}
+	p.report(r.Context(), Event{SandboxID: id, Host: raw, Port: 0, Allowed: false, Reason: ReasonBadRequest})
+	http.Error(w, ReasonBadRequest, http.StatusBadRequest)
+}
+
 func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, id, secret string) {
 	if r.URL.Host == "" || r.URL.Scheme != "http" {
-		http.Error(w, "absolute http URL required", http.StatusBadRequest)
+		p.badRequest(w, r, id, secret, r.URL.Scheme+"://"+r.URL.Host)
 		return
 	}
 	host, port, err := splitTarget(r.URL.Host, "80")
 	if err != nil {
-		http.Error(w, "bad target", http.StatusBadRequest)
+		p.badRequest(w, r, id, secret, r.URL.Host)
 		return
 	}
 	v := p.check(r.Context(), id, secret, host, port)
@@ -292,7 +313,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, id, secret strin
 func (p *Proxy) connect(w http.ResponseWriter, r *http.Request, id, secret string) {
 	host, port, err := splitTarget(r.Host, "443")
 	if err != nil {
-		http.Error(w, "bad target", http.StatusBadRequest)
+		p.badRequest(w, r, id, secret, r.Host)
 		return
 	}
 	v := p.check(r.Context(), id, secret, host, port)

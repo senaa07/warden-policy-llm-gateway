@@ -23,17 +23,23 @@ func TestEgressBlockHaltsRun(t *testing.T) {
 	sandbox := "sbx-egress-" + run
 	secret := "0123456789abcdef"
 	sum := sha256.Sum256([]byte(secret))
-	var list []string
-	var raw []byte
-	if err := db.Pool.QueryRow(ctx, `SELECT egress_allowlist FROM tool_servers WHERE name = 'mail'`).Scan(&raw); err != nil {
-		t.Fatalf("mail tool server must exist (make tools-sync): %v", err)
+	// Own tool server so the test needs no `make tools-sync` (CI starts from a fresh database).
+	srv := "srv_" + run
+	list := []string{"mail.acme.test:8100", "mail.acme.test:8200"}
+	rawList, _ := json.Marshal(list)
+	if _, err := db.Pool.Exec(ctx, `
+		INSERT INTO tool_servers (id, name, transport, image_digest, sandbox_profile_id, owner_id, egress_allowlist)
+		VALUES ($1, $1, 'streamable_http', 'sha256:x', 'tool-egress', 'sec', $2)`, srv, rawList); err != nil {
+		t.Fatal(err)
 	}
-	if err := json.Unmarshal(raw, &list); err != nil || len(list) == 0 {
-		t.Fatalf("mail allowlist %q: %v", raw, err)
-	}
+	t.Cleanup(func() {
+		if _, err := db.Pool.Exec(ctx, `DELETE FROM tool_servers WHERE id = $1`, srv); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	if _, err := db.Pool.Exec(ctx, `
 		INSERT INTO sandbox_executions (id, profile_id, container_id, image_digest, started_at, run_id, server, network, proxy_secret_hash)
-		VALUES ($1, 'tool-egress', 'c', 'sha256:x', now(), $2, 'mail', 'n', $3)`, sandbox, run, sum[:]); err != nil {
+		VALUES ($1, 'tool-egress', 'c', 'sha256:x', now(), $2, $4, 'n', $3)`, sandbox, run, sum[:], srv); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -99,7 +105,20 @@ func TestEgressBlockHaltsRun(t *testing.T) {
 		t.Fatalf("allowed event halted the run: %s %v", status, halted)
 	}
 
-	// A blocked event halts the run and writes the security event.
+	// Infrastructure and malformed-input denials are recorded but never halt the run.
+	for _, reason := range []string{"dns_failed", "bad_request"} {
+		if rec = post("/v1/egress/events", map[string]any{"sandbox_id": sandbox, "host": "mail.acme.test", "port": 8100, "allowed": false, "reason": reason}); rec.Code != 204 {
+			t.Fatalf("%s event: %d %s", reason, rec.Code, rec.Body)
+		}
+	}
+	_ = db.Pool.QueryRow(ctx, `SELECT status FROM runs WHERE id = $1`, run).Scan(&status)
+	var secEvents int
+	_ = db.Pool.QueryRow(ctx, `SELECT count(*) FROM security_events WHERE run_id = $1`, run).Scan(&secEvents)
+	if status != "running" || len(halted) != 0 || secEvents != 0 {
+		t.Fatalf("non-policy denial halted the run: %s %v security_events=%d", status, halted, secEvents)
+	}
+
+	// A policy denial halts the run and writes the security event.
 	if rec = post("/v1/egress/events", map[string]any{"sandbox_id": sandbox, "host": "evil.io", "port": 80, "allowed": false, "reason": "not_allowlisted"}); rec.Code != 204 {
 		t.Fatalf("blocked event: %d %s", rec.Code, rec.Body)
 	}
@@ -113,7 +132,7 @@ func TestEgressBlockHaltsRun(t *testing.T) {
 		t.Fatalf("EGRESS_BLOCKED rows: %d", n)
 	}
 	_ = db.Pool.QueryRow(ctx, `SELECT count(*) FROM egress_events WHERE sandbox_execution_id = $1`, sandbox).Scan(&n)
-	if n != 2 {
+	if n != 4 {
 		t.Fatalf("egress_events rows: %d", n)
 	}
 	_ = db.Pool.QueryRow(ctx, `SELECT count(*) FROM egress_events WHERE sandbox_execution_id = $1 AND NOT allowed AND dest_host = 'evil.io'`, sandbox).Scan(&n)

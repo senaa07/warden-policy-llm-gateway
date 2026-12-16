@@ -1,16 +1,25 @@
 """Mock Acme backend: REST over synthetic mail/calendar/docs/slack/github/web/bank/hr."""
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, Header, Query
+from fastapi import Depends, FastAPI, Header, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from warden_common.errors import WardenError, install_error_handlers
 
 from warden_tools.creds import CredentialError, verify_area
 from warden_tools.mock_backend.store import Store
+
+# Fake-internet hostnames (compose aliases of this container) and the one API each may reach.
+ACME_HOSTS = {
+    "mail": "/v1/mail",
+    "slack": "/v1/slack",
+    "github": "/v1/github",
+    "web": "/v1/web",
+}
 
 
 def not_found(what: str) -> WardenError:
@@ -73,6 +82,25 @@ def create_app() -> FastAPI:
 
     def user(area: str) -> Any:
         return Depends(need(area))
+
+    @app.middleware("http")
+    async def host_guard(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        """Per-service isolation in the fake internet: `<server>.acme.test` reaches only that
+        server's own API. Admin and every other prefix stay on the plain `mock-backend` name."""
+        host = request.headers.get("host", "").split(":", 1)[0].lower()
+        if host.endswith(".acme.test"):
+            prefix = ACME_HOSTS.get(host.removesuffix(".acme.test"))
+            path = request.url.path
+            allowed = (
+                path == "/healthz"
+                or (prefix is not None and path.startswith(prefix + "/") and ".." not in path)
+            )
+            if not allowed:
+                return JSONResponse(
+                    {"code": "HOST_FORBIDDEN", "message": f"{host} may not reach {path}"},
+                    status_code=403,
+                )
+        return await call_next(request)
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:

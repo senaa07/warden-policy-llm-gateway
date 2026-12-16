@@ -20,6 +20,10 @@ import (
 
 const maxEgressBody = 64 << 10
 
+// nonHaltingReasons are denials caused by infrastructure or malformed requests, not by a
+// destination the policy refused. Any other denied reason halts the run (fail closed).
+var nonHaltingReasons = []string{"dns_failed", "bad_request"}
+
 // Egress serves the egress proxy's /v1/egress routes. Only the `egress` service may call them.
 type Egress struct {
 	DB *store.DB
@@ -129,7 +133,7 @@ func (e *Egress) events(w http.ResponseWriter, r *http.Request) {
 			req.SandboxID, req.Host, req.Port, req.Allowed, req.BytesOut); err != nil {
 			return fmt.Errorf("egress event: %w", err)
 		}
-		if req.Allowed || runID == nil {
+		if req.Allowed || runID == nil || slices.Contains(nonHaltingReasons, req.Reason) {
 			return nil
 		}
 		details, err := json.Marshal(map[string]any{"sandbox_id": req.SandboxID, "host": req.Host, "port": req.Port, "reason": req.Reason})
