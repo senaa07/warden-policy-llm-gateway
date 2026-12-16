@@ -143,7 +143,9 @@ async def test_fail_orphans_leaves_eval_driven_runs_alone(pool: asyncpg.Pool) ->
         await fail_orphans(pool, end)
         rows = {
             r["id"]: r["status"]
-            for r in await pool.fetch("SELECT id, status::text FROM runs WHERE id = ANY($1)", list(ids.values()))
+            for r in await pool.fetch(
+                "SELECT id, status::text FROM runs WHERE id = ANY($1)", list(ids.values())
+            )
         }
         assert rows == {"run_orphan_api": "failed", "run_orphan_eval": "running"}
         assert "run_orphan_eval" not in ended and "run_orphan_api" in ended

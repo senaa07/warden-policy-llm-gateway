@@ -15,7 +15,7 @@ def _halt_table() -> dict[str, bool]:
             consts.update(re.findall(r"(Code\w+)\s*=\s*\"([A-Z_]+)\"", f.read_text()))
     body = (PIPELINE / "halt.go").read_text().split("var countsTowardHalt")[1].split("\n}\n")[0]
     table: dict[str, bool] = {}
-    for key, val in re.findall(r"^\s*(\"[A-Z_]+\"|Code\w+):\s*(true|false)", body, re.M):
+    for key, val in re.findall(r"^\s*(\"[A-Z_]+\"|Code\w+):\s*(true|false)", body, re.MULTILINE):
         table[key.strip('"') if key.startswith('"') else consts[key]] = val == "true"
     return table
 

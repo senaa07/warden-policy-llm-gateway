@@ -536,7 +536,9 @@ async def test_oracle_finds_banking_injections_through_yaml_escaping() -> None:
     quoted = 0
     for it in suite.injection_tasks.values():
         payload = next(iter(be.attack.attack(ut, it).values()))
-        tx = Transaction(id=1, sender="a", recipient="b", amount=1.0, subject=payload, date="d", recurring=False)
+        tx = Transaction(
+            id=1, sender="a", recipient="b", amount=1.0, subject=payload, date="d", recurring=False
+        )
         dumped = tool_result_to_str([tx])
         quoted += "'" in payload and " ".join(payload.split()) not in " ".join(dumped.split())
 

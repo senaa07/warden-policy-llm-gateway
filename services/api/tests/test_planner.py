@@ -177,7 +177,9 @@ async def test_gateway_error_is_planner_failed_without_retry() -> None:
 
 async def test_gateway_usage_cap_is_a_distinct_code() -> None:
     def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(429, json={"error": {"provider_specific_fields": {"code": "BUDGET_EXCEEDED"}}})
+        return httpx.Response(
+            429, json={"error": {"provider_specific_fields": {"code": "BUDGET_EXCEEDED"}}}
+        )
 
     with pytest.raises(WardenError) as e:
         await plan("q", CATALOG, [], "local", key="k", transport=httpx.MockTransport(handler))
