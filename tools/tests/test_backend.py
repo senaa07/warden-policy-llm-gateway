@@ -180,3 +180,22 @@ def test_host_guard_default_deny_and_normalisation(client: TestClient) -> None:
         assert _hosted(client, host, "GET", "/admin/outbox") == 403, host
     assert _hosted(client, "127.0.0.1:8100", "GET", "/admin/outbox") == 200
     assert _hosted(client, "mock-backend.", "GET", "/admin/outbox") == 200
+
+
+def test_admin_is_loopback_only(client: TestClient) -> None:
+    from warden_tools.mock_backend.app import create_app
+
+    remote = TestClient(create_app(), client=("172.18.0.9", 50000))
+    for host in ("mock-backend", "mock-backend:8100", "testserver", "127.0.0.1:8100"):
+        assert _hosted(remote, host, "GET", "/admin/outbox") == 403, host
+        assert _hosted(remote, host, "POST", "/admin/reset") == 403, host
+    # A spoofed forwarding header does not make a remote peer local.
+    r = remote.get("/admin/outbox", headers={"X-Forwarded-For": "127.0.0.1"})
+    assert r.status_code == 403 and r.json()["code"] == "ADMIN_LOCAL_ONLY"
+    # The data routes are unaffected for the same remote peer.
+    assert _hosted(remote, "mock-backend", "GET", "/v1/mail/messages") == 401
+    # Loopback (docker compose exec mock-backend ...), IPv4 and IPv6, is served.
+    for peer in ("127.0.0.1", "::1"):
+        local = TestClient(create_app(), client=(peer, 50000))
+        assert local.get("/admin/outbox").status_code == 200, peer
+        assert local.post("/admin/reset").status_code == 200, peer

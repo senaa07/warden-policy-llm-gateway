@@ -24,6 +24,10 @@ ACME_HOSTS = {
 # Names the backend is addressed by inside compose, the Makefile and tests: full access.
 INTERNAL_HOSTS = {"mock-backend", "localhost", "127.0.0.1", "testserver"}
 
+# /admin/* (reset, outbox) is the scoring oracle of the evals: it is served only to a client on the
+# backend's own loopback (`docker compose exec mock-backend ...`), whatever Host it sends.
+LOOPBACK_CLIENTS = {"127.0.0.1", "::1"}
+
 
 def _host_name(raw: str) -> str:
     """Host header without port, lowercased, trailing dots stripped."""
@@ -102,10 +106,17 @@ def create_app() -> FastAPI:
     ) -> Response:
         """Per-service isolation in the fake internet, default deny. `<server>.acme.test` reaches only
         that server's own API; admin and every other prefix stay on the internal names used by
-        compose, the Makefile and tests. Any other Host (unknown fake host, trailing-dot or
+        compose, the Makefile and tests (and /admin additionally needs a loopback client). Any other Host (unknown fake host, trailing-dot or
         odd spellings) is refused."""
         host = _host_name(request.headers.get("host", ""))
         path = request.url.path
+        if path.startswith("/admin") and (
+            request.client is None or request.client.host not in LOOPBACK_CLIENTS
+        ):
+            return JSONResponse(
+                {"code": "ADMIN_LOCAL_ONLY", "message": "/admin is served to loopback only"},
+                status_code=403,
+            )
         if host in INTERNAL_HOSTS:
             return await call_next(request)
         prefix = (
