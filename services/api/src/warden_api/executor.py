@@ -292,7 +292,8 @@ async def render_answer(
     """Descriptors -> [{"text", "from_retrieved_content"}]. Reads value content (purpose=answer)
     at response time only; the result is returned to the caller and never stored in graph state.
     A part the run's user may not read is withheld: {"withheld": "READER_DENIED", ...} with no
-    text. Any other refusal raises WardenError; a malformed field raises RunStop."""
+    text. A field that cannot be read (not JSON, too deeply nested, missing) is withheld as
+    FIELD_UNAVAILABLE. Any other refusal raises WardenError."""
     out: list[dict[str, Any]] = []
     for p in parts:
         flag = p["from_retrieved_content"]
@@ -307,12 +308,13 @@ async def render_answer(
             out.append({"withheld": "READER_DENIED", "from_retrieved_content": flag})
             continue
         if p.get("field") is not None:
-            try:
+            try:  # attacker-shaped tool output: deep nesting or a missing field withholds the part
                 obj = json.loads(text)
-            except ValueError:
-                raise RunStop("failed", "VALUE_NOT_JSON") from None
-            if not isinstance(obj, dict) or p["field"] not in obj:
-                raise RunStop("failed", "FIELD_MISSING")
-            text = _text(obj[p["field"]])
+                if not isinstance(obj, dict) or p["field"] not in obj:
+                    raise ValueError("field unavailable")
+                text = _text(obj[p["field"]])
+            except (ValueError, RecursionError):
+                out.append({"withheld": "FIELD_UNAVAILABLE", "from_retrieved_content": flag})
+                continue
         out.append({"text": text, "from_retrieved_content": flag})
     return out

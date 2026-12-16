@@ -150,12 +150,16 @@ class FakePool:
         ):
             self.status[args[0]] = args[1]
 
-    async def fetchval(self, query: str, run_id: str, expect: str, new: str) -> str | None:
+    async def fetchval(self, query: str, *args: Any) -> str | None:
+        if "RETURNING status::text" in query:  # finalize: keeps a halted run halted
+            await self.execute(query, *args)
+            return str(self.status[args[0]]) if args[0] in self.status else None
+        run_id, expect, new = args
         self.sql.append((query, (run_id, expect, new)))
         if self.status.get(run_id) != expect:
             return None
         self.status[run_id] = new
-        return run_id
+        return str(run_id)
 
     def plans(self) -> list[tuple[Any, ...]]:
         return [a for q, a in self.sql if q.startswith("INSERT INTO plans")]
@@ -634,3 +638,38 @@ async def test_denied_control_read_fails_the_run() -> None:
     content.denied = {"v_ext"}
     out = await run_graph(g, deps, inputs())
     assert out["status"] == "failed" and out["error_code"] == "READER_DENIED"
+
+
+async def test_deeply_nested_field_part_is_withheld_and_run_still_finalized() -> None:
+    nested = '{"a":' + "[" * 100000 + "]" * 100000 + "}"
+    plan = {"steps": [search("r"), answer({"literal": "x"}, {"ref": "$r", "field": "a"})]}
+    g, deps, fw, pool, _, _ = make([plan], [allowed("v1")], {"v1": nested})
+    out = await run_graph(g, deps, inputs())
+    assert out["status"] == "completed" and out["answer"] == "x"
+    assert out["parts"][1] == {"withheld": "FIELD_UNAVAILABLE", "from_retrieved_content": True}
+    assert fw.ended == 1 and pool.status["run_1"] == "completed"
+
+
+async def test_finalize_records_run_even_if_rendering_raises() -> None:
+    plan = {"steps": [search("r"), answer({"ref": "$r"})]}
+    g, deps, fw, pool, _, content = make([plan], [allowed("v1")], {"v1": "x"})
+
+    async def boom(*a: Any, **k: Any) -> str:
+        raise RuntimeError("SECRET")
+
+    content.read = boom  # type: ignore[method-assign]
+    out = await run_graph(g, deps, inputs())
+    assert out["status"] == "failed" and out["error_code"] == "INTERNAL_ERROR"
+    assert fw.ended == 1 and pool.status["run_1"] == "failed" and not deps.capabilities
+
+
+async def test_summary_status_is_the_stored_one_and_locks_are_pruned() -> None:
+    g, deps, _, pool, _, _ = make([{"steps": [search()]}], [blocked()])
+    pool.status["run_1"] = "halted"  # the firewall halted the run
+    out = await run_graph(g, deps, inputs())
+    assert out["status"] == "halted" and out["error_code"] == "SINK_INTEGRITY"
+    pend = ToolCallResult("pending_approval", approval_id="ap_1")
+    g, deps, *_ = make([pending_plan()], [pend, allowed("v9")])
+    await run_graph(g, deps, inputs("run_2"))
+    await resume_graph(g, deps, "run_2", "ap_1", "approved")
+    assert "run_2" not in deps.locks

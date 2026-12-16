@@ -222,10 +222,11 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             if status == "completed" and s.get("answer"):
                 try:  # content is read for the response only; it never enters graph state
                     deps.rendered[run_id] = await render_answer(deps.content, run_id, s["answer"])
-                except RunStop as e:
+                except (RunStop, WardenError) as e:
                     status, code = "failed", e.code
-                except WardenError as e:
-                    status, code = "failed", e.code
+                except Exception as e:  # noqa: BLE001 - still end the run below
+                    log.error("render %s failed: %s", run_id, type(e).__name__)
+                    status, code = "failed", "INTERNAL_ERROR"
             if s.get("started"):
                 try:
                     await deps.firewall.end_run(run_id)
@@ -237,16 +238,21 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                     log.error("end_run %s failed: %s", run_id, type(e).__name__)
                     if status == "completed":
                         status, code = "failed", "INTERNAL_ERROR"
-        finally:
+        finally:  # whatever happened above, the run is recorded and the capability dropped
             deps.capabilities.pop(run_id, None)
-        await deps.pool.execute(
-            "UPDATE runs SET status = CASE WHEN status = 'halted' THEN status ELSE $2::run_status END,"
-            " error = $3, ended_at = now() WHERE id = $1",
-            run_id,
-            status,
-            code or None,
-        )
-        if status != "completed":
+            if status != "completed":
+                deps.rendered.pop(run_id, None)
+            # `halted` set by the firewall is kept, and the returned status is the stored one.
+            stored = await deps.pool.fetchval(
+                "UPDATE runs SET status = CASE WHEN status = 'halted' THEN status"
+                " ELSE $2::run_status END, error = $3, ended_at = now() WHERE id = $1"
+                " RETURNING status::text",
+                run_id,
+                status,
+                code or None,
+            )
+        if stored is not None and stored != status:
+            status = str(stored)
             deps.rendered.pop(run_id, None)
         return {"status": status, "error_code": code, "route": "end"}
 
@@ -282,6 +288,8 @@ def _summary(deps: Deps, result: dict[str, Any]) -> dict[str, Any]:
     pending = result.get("__interrupt__")
     status = "waiting_approval" if pending else result.get("status", "failed")
     parts = deps.rendered.pop(result["run_id"], []) if status == "completed" else []
+    if status != "waiting_approval":
+        deps.locks.pop(result["run_id"], None)  # terminal: nothing left to serialize
     out: dict[str, Any] = {
         "run_id": result["run_id"],
         "status": status,
