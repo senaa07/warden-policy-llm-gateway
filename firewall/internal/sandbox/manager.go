@@ -361,18 +361,24 @@ func (m *Manager) start(ctx context.Context, run, server string, info ServerInfo
 	if err := m.Docker.CreateNetwork(ctx, netName, labels); err != nil {
 		return nil, dockerErr(err)
 	}
-	cid, err = m.Docker.CreateContainer(ctx, ContainerSpec{
-		Name: "warden-" + id, Image: info.ImageDigest, User: ToolUser,
-		Cmd: []string{"serve", server}, Env: env, Labels: labels, HostConfig: hc,
-		Network: netName, Aliases: []string{id},
-	})
-	if err != nil {
-		return nil, dockerErr(err)
-	}
 	if err := m.Docker.ConnectNetwork(ctx, netName, fw, []string{"firewall"}); err != nil {
 		return nil, dockerErr(err)
 	}
 	if err := m.Docker.ConnectNetwork(ctx, netName, peerID, []string{peerAlias}); err != nil {
+		return nil, dockerErr(err)
+	}
+	// The sandbox has no working DNS under runsc, so the one peer it must reach gets a fixed
+	// /etc/hosts entry with its address on this run network.
+	peerIP, err := m.Docker.ContainerIP(ctx, netName, peerID)
+	if err != nil {
+		return nil, dockerErr(err)
+	}
+	cid, err = m.Docker.CreateContainer(ctx, ContainerSpec{
+		Name: "warden-" + id, Image: info.ImageDigest, User: ToolUser,
+		Cmd: []string{"serve", server}, Env: env, Labels: labels, HostConfig: hc,
+		Network: netName, Aliases: []string{id}, ExtraHosts: []string{peerAlias + ":" + peerIP},
+	})
+	if err != nil {
 		return nil, dockerErr(err)
 	}
 	if err := m.Docker.StartContainer(ctx, cid); err != nil {

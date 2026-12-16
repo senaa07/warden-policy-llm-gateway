@@ -106,6 +106,15 @@ func (f *fakeDocker) CreateContainer(_ context.Context, s ContainerSpec) (string
 	return id, nil
 }
 
+func (f *fakeDocker) ContainerIP(_ context.Context, n, id string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.containers[id].Nets[n]; !ok {
+		return "", fmt.Errorf("%s not on %s", id, n)
+	}
+	return "10.9.0." + id[len(id)-1:], nil // deterministic and distinct per container
+}
+
 func (f *fakeDocker) StartContainer(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -138,7 +138,7 @@ func (e *Egress) events(w http.ResponseWriter, r *http.Request) {
 		}
 		if _, err := tx.Exec(r.Context(), `
 			INSERT INTO security_events (kind, severity, run_id, tool_server_id, details)
-			VALUES ('EGRESS_BLOCKED', 'high', $1, (SELECT id FROM tool_servers WHERE name = $2), $3)`, *runID, server, details); err != nil {
+			VALUES ('egress_blocked', 'high', $1, (SELECT id FROM tool_servers WHERE name = $2), $3)`, *runID, server, details); err != nil {
 			return fmt.Errorf("security event: %w", err)
 		}
 		if _, err := tx.Exec(r.Context(), `UPDATE runs SET status = 'halted' WHERE id = $1 AND status IN ('running', 'waiting_approval')`, *runID); err != nil {

@@ -32,6 +32,8 @@ type Docker interface {
 	StartContainer(ctx context.Context, id string) error
 	// ConnectNetwork attaches an existing container to a network under the given DNS aliases.
 	ConnectNetwork(ctx context.Context, networkName, containerID string, aliases []string) error
+	// ContainerIP returns the container's IPv4 address on a network.
+	ContainerIP(ctx context.Context, networkName, containerID string) (string, error)
 	// RemoveContainer force-removes a container. Missing is not an error.
 	RemoveContainer(ctx context.Context, id string) error
 	ListContainers(ctx context.Context, labels map[string]string) ([]ContainerInfo, error)
@@ -50,6 +52,9 @@ type ContainerSpec struct {
 	HostConfig map[string]any // Docker HostConfig JSON, see HostConfig
 	Network    string         // primary network; HostConfig.NetworkMode is set to it
 	Aliases    []string       // DNS aliases on the primary network
+	// ExtraHosts are /etc/hosts entries ("name:ip"). Sandboxes have no working DNS (runsc cannot
+	// reach Docker's embedded resolver), so every peer they must reach is listed here.
+	ExtraHosts []string
 }
 
 // ContainerInfo is a listed container.
@@ -178,6 +183,7 @@ func (s *SDK) CreateContainer(ctx context.Context, spec ContainerSpec) (string, 
 		return "", err
 	}
 	hc.NetworkMode = container.NetworkMode(spec.Network)
+	hc.ExtraHosts = spec.ExtraHosts
 	cfg := &container.Config{Image: spec.Image, User: spec.User, Cmd: spec.Cmd, Env: spec.Env, Labels: spec.Labels}
 	nc := &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{
 		spec.Network: {Aliases: spec.Aliases},
@@ -192,6 +198,19 @@ func (s *SDK) CreateContainer(ctx context.Context, spec ContainerSpec) (string, 
 // StartContainer implements Docker.
 func (s *SDK) StartContainer(ctx context.Context, id string) error {
 	return s.C.ContainerStart(ctx, id, container.StartOptions{})
+}
+
+// ContainerIP implements Docker.
+func (s *SDK) ContainerIP(ctx context.Context, networkName, containerID string) (string, error) {
+	info, err := s.C.ContainerInspect(ctx, containerID)
+	if err != nil {
+		return "", err
+	}
+	ep := info.NetworkSettings.Networks[networkName]
+	if ep == nil || ep.IPAddress == "" {
+		return "", fmt.Errorf("container %s has no address on network %s", containerID, networkName)
+	}
+	return ep.IPAddress, nil
 }
 
 // ConnectNetwork implements Docker.

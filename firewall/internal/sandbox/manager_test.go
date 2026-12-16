@@ -2,10 +2,12 @@ package sandbox
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -318,5 +320,33 @@ func TestDeadSandboxReplaced(t *testing.T) {
 	old := s.rows[a["sandbox_id"].(string)]
 	if !old.Closed || old.Reason != "policy" {
 		t.Fatalf("old row: %+v", old)
+	}
+}
+
+// Sandboxes have no working DNS under runsc (Docker's embedded resolver is unreachable), so the
+// manager pins the one peer each profile needs in /etc/hosts, with its address on the run network.
+func TestSandboxExtraHostsPinPeer(t *testing.T) {
+	for profile, peer := range map[string]string{"tool-egress": "egress", "tool-readonly": "mock-backend"} {
+		srv, d, s := newServer(t, false)
+		info := s.servers["weather"]
+		info.Profile.ID = profile
+		s.servers["weather"] = info
+		create(t, srv, "r1", "weather")
+		var c *fakeCtr
+		for _, id := range d.sandboxes() {
+			c = d.containers[id]
+		}
+		var peerIP string
+		for _, ctr := range d.containers {
+			if ctr.Name == peer {
+				peerIP, _ = d.ContainerIP(context.Background(), NetworkName("r1", "weather"), ctr.ID)
+			}
+		}
+		if peerIP == "" {
+			t.Fatalf("%s: peer %s has no address on the run network", profile, peer)
+		}
+		if want := []string{peer + ":" + peerIP}; !slices.Equal(c.Spec.ExtraHosts, want) {
+			t.Errorf("%s: ExtraHosts %v, want %v", profile, c.Spec.ExtraHosts, want)
+		}
 	}
 }

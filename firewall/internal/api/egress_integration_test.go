@@ -108,7 +108,7 @@ func TestEgressBlockHaltsRun(t *testing.T) {
 		t.Fatalf("run not halted: %s %v", status, halted)
 	}
 	var n int
-	_ = db.Pool.QueryRow(ctx, `SELECT count(*) FROM security_events WHERE run_id = $1 AND kind = 'EGRESS_BLOCKED'`, run).Scan(&n)
+	_ = db.Pool.QueryRow(ctx, `SELECT count(*) FROM security_events WHERE run_id = $1 AND kind = 'egress_blocked'`, run).Scan(&n)
 	if n != 1 {
 		t.Fatalf("EGRESS_BLOCKED rows: %d", n)
 	}
