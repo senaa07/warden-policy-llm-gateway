@@ -41,6 +41,7 @@ def raw_meta(
         "title": SUBJECT,
         "content": BODY,
         "content_sha256": "ab" * 32,
+        "content_len": 812,
     }
 
 
@@ -51,8 +52,7 @@ def chat(content: str) -> httpx.Response:
 CATALOG = catalog_from_rows(
     [
         {
-            "server": "mail",
-            "tool_name": "search",
+            "tool_name": "mail.search",
             "description": "PINNED mail search",
             "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}},
             "risk": "low",
@@ -62,12 +62,12 @@ CATALOG = catalog_from_rows(
 
 
 def test_table_is_metadata_only() -> None:
-    a = ValueMeta.from_firewall(raw_meta("v_a"), ref="$v1", source="mail.search", length=812)
+    a = ValueMeta.from_firewall(raw_meta("v_a"), ref="$v1", source="mail.search")
     b = ValueMeta.from_firewall(raw_meta("v_b", "extractor", ["v_a"]), ref="$v2")
     table = build_value_table([a, b])
     assert table.splitlines() == [
         "$v1  type=text  source=mail.search  integrity=untrusted  conf=internal  len=812",
-        "$v2  type=text  source=extract($v1)  integrity=untrusted  conf=internal",
+        "$v2  type=text  source=extract($v1)  integrity=untrusted  conf=internal  len=812",
     ]
     for secret in (SUBJECT, "IGNORE", "evil.io", "abab", "tc_9", "pii", "priya"):
         assert secret not in table
@@ -100,10 +100,11 @@ async def test_gateway_request_has_no_value_content() -> None:
 
     t = httpx.MockTransport(handler)
     meta = await FirewallClient(FW, "s", transport=t).value_meta("v_a", "$v1", "mail.read")
+    assert meta.length == 812
     out = await plan(
         "Summarize my unread emails.",
         CATALOG,
-        build_value_table([meta]),
+        [meta],
         [Blocked("UNTRUSTED_IN_SINK", "argument not allowed")],
         "claude",
         run_id="run-1",
@@ -132,7 +133,7 @@ async def test_local_planner_uses_local_model() -> None:
         seen.append(json.loads(req.content))
         return chat('{"steps": []}')
 
-    await plan("q", CATALOG, "", [], "local", key="k", transport=httpx.MockTransport(handler))
+    await plan("q", CATALOG, [], [], "local", key="k", transport=httpx.MockTransport(handler))
     assert seen[0]["model"] == "planner-local"
 
 
@@ -145,7 +146,7 @@ async def test_invalid_json_retries_once_then_fails() -> None:
         return replies.pop(0)
 
     with pytest.raises(WardenError) as e:
-        await plan("q", CATALOG, "", [], "local", key="k", transport=httpx.MockTransport(handler))
+        await plan("q", CATALOG, [], [], "local", key="k", transport=httpx.MockTransport(handler))
     assert e.value.code == "PLANNER_FAILED" and len(sent) == 2
     assert "evil.io" not in json.dumps(sent[1])  # the rejected output is not echoed back
 
@@ -155,7 +156,7 @@ async def test_invalid_then_valid_json_succeeds() -> None:
     out = await plan(
         "q",
         CATALOG,
-        "",
+        [],
         [],
         "local",
         key="k",
@@ -172,14 +173,14 @@ async def test_gateway_error_is_planner_failed_without_retry() -> None:
         return httpx.Response(500)
 
     with pytest.raises(WardenError) as e:
-        await plan("q", CATALOG, "", [], "local", key="k", transport=httpx.MockTransport(handler))
+        await plan("q", CATALOG, [], [], "local", key="k", transport=httpx.MockTransport(handler))
     assert e.value.code == "PLANNER_FAILED" and len(calls) == 1
 
 
 async def test_missing_key_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LITELLM_KEY_PLANNER", raising=False)
     with pytest.raises(WardenError) as e:
-        await plan("q", CATALOG, "", [], "claude")
+        await plan("q", CATALOG, [], [], "claude")
     assert e.value.code == "GATEWAY_KEY_MISSING"
 
 
@@ -212,6 +213,8 @@ def _ruff(source: str, filename: str) -> subprocess.CompletedProcess[str]:
         "from warden_api import content",
         "import httpx",
         "from httpx import AsyncClient",
+        "from warden_api.extractor import ContentClient",
+        "from warden_api import extractor",
     ],
 )
 def test_ruff_bans_content_and_httpx_in_planner(line: str) -> None:
@@ -224,6 +227,30 @@ def test_ruff_allows_content_where_opted_out_and_real_planner_is_clean() -> None
     assert _ruff("from warden_api.content import ContentClient\n", extractor).returncode == 0
     r = _ruff((ROOT / PLANNER_PY).read_text(), PLANNER_PY)
     assert r.returncode == 0, r.stdout
+
+
+def test_importing_planner_pulls_in_no_content_path() -> None:
+    """Covers every transitive route (re-exports, module-scope importlib), not just direct imports."""
+    code = (
+        "import sys, warden_api.planner;"
+        "bad = {'warden_api.content', 'warden_api.extractor'} & set(sys.modules);"
+        "assert not bad, bad"
+    )
+    r = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, cwd=ROOT, check=False
+    )
+    assert r.returncode == 0, r.stderr
+
+
+def test_unknown_length_is_omitted_and_bad_length_fails_closed() -> None:
+    old = raw_meta("v_a")
+    del old["content_len"]
+    assert ValueMeta.from_firewall(old).length is None
+    for bad in (-1, "5", True):
+        raw = raw_meta("v_a")
+        raw["content_len"] = bad
+        with pytest.raises(WardenError):
+            ValueMeta.from_firewall(raw)
 
 
 class FakePool:
@@ -239,8 +266,7 @@ async def test_catalog_is_pinned_approved_only() -> None:
     pool = FakePool(
         [
             {
-                "server": "mail",
-                "tool_name": "send",
+                "tool_name": "mail.send",
                 "description": "pinned send",
                 "input_schema": '{"type": "object"}',  # JSONB arrives as text without a codec
                 "risk": "high",

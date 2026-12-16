@@ -35,6 +35,7 @@ extend-select = ["TID251"]
 # and the modules that legitimately need it opt out below (planner.py is deliberately not listed).
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "warden_api.content".msg = "value content is read only by modules that opt out in pyproject.toml; never by the planner"
+"warden_api.extractor".msg = "the extractor re-exports the content client; the planner must not import it"
 "httpx".msg = "raw HTTP is not allowed in the planner; call the gateway through warden_api.gateway_chat"
 
 [tool.ruff.lint.per-file-ignores]
@@ -49,7 +50,6 @@ extend-select = ["TID251"]
 "services/api/src/warden_api/extractor.py" = ["TID251"]
 "services/api/src/warden_api/firewall_client.py" = ["TID251"]
 "services/api/src/warden_api/gateway_chat.py" = ["TID251"]
-"services/api/src/warden_api/main.py" = ["TID251"]
 
 [tool.mypy]
 strict = true

@@ -53,15 +53,17 @@ type NewValue struct {
 
 // Meta is a value's metadata (never its content).
 type Meta struct {
-	ID           string    `json:"id"`
-	RunID        string    `json:"run_id"`
-	ProducerKind string    `json:"producer_kind"`
-	ProducerRef  string    `json:"producer_ref,omitempty"`
-	Label        Label     `json:"label"`
-	ValueType    string    `json:"value_type"`
-	Parents      []string  `json:"parents"`
-	CreatedAt    time.Time `json:"created_at"`
-	ExpiresAt    time.Time `json:"expires_at"`
+	ID           string `json:"id"`
+	RunID        string `json:"run_id"`
+	ProducerKind string `json:"producer_kind"`
+	ProducerRef  string `json:"producer_ref,omitempty"`
+	Label        Label  `json:"label"`
+	ValueType    string `json:"value_type"`
+	// ContentLen is the plaintext size in bytes (nil only for values stored before the column existed).
+	ContentLen *int64    `json:"content_len,omitempty"`
+	Parents    []string  `json:"parents"`
+	CreatedAt  time.Time `json:"created_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
 }
 
 // Store reads and writes values. Value and lineage rows are immutable (nothing updates a row after
@@ -194,10 +196,10 @@ func (s *Store) Put(ctx context.Context, tx pgx.Tx, v NewValue) (string, error) 
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO "values" (id, run_id, producer_kind, producer_ref, integrity, confidentiality, readers,
-		                      value_type, inline_content, content_uri, content_sha256, created_at, expires_at, tags)
-		VALUES ($1,$2,$3,$4,$5::integrity_level,$6::conf_level,$7,$8,$9,$10,$11,$12,$13,$14)`,
+		                      value_type, inline_content, content_uri, content_sha256, created_at, expires_at, tags, content_len)
+		VALUES ($1,$2,$3,$4,$5::integrity_level,$6::conf_level,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
 		id, v.RunID, v.ProducerKind, ref, v.Label.Integrity, v.Label.Confidentiality, readers,
-		v.ValueType, inline, uri, sum[:], now, now.Add(Retention), tags); err != nil {
+		v.ValueType, inline, uri, sum[:], now, now.Add(Retention), tags, int64(len(v.Content))); err != nil {
 		return "", fmt.Errorf("values: insert: %w", err)
 	}
 	for _, p := range parents {
@@ -224,9 +226,9 @@ func (s *Store) Meta(ctx context.Context, id string) (Meta, error) {
 	var ref *string
 	err := s.DB.Pool.QueryRow(ctx, `
 		SELECT run_id, producer_kind, producer_ref, integrity::text, confidentiality::text, readers,
-		       value_type, created_at, expires_at, tags
+		       value_type, created_at, expires_at, tags, content_len
 		FROM "values" WHERE id = $1`, id).Scan(&m.RunID, &m.ProducerKind, &ref, &m.Label.Integrity,
-		&m.Label.Confidentiality, &m.Label.Readers, &m.ValueType, &m.CreatedAt, &m.ExpiresAt, &m.Label.Tags)
+		&m.Label.Confidentiality, &m.Label.Readers, &m.ValueType, &m.CreatedAt, &m.ExpiresAt, &m.Label.Tags, &m.ContentLen)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Meta{}, ErrNotFound
 	}

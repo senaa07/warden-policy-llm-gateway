@@ -27,6 +27,7 @@ async def test_start_and_end_run() -> None:
     c = client(httpx.Response(201, json={"capability": "CAP", "query_value_id": "v_q"}), seen)
     rs = await c.start_run("run-1", "agent:a", "priya", "hi")
     assert (rs.capability, rs.query_value_id) == ("CAP", "v_q")
+    assert "CAP" not in repr(rs)
     assert json.loads(seen[0].content) == {"agent_id": "agent:a", "user_id": "priya", "query": "hi"}
     assert seen[0].headers["authorization"].startswith("Bearer ")
     await client(httpx.Response(200, json={"status": "ended"})).end_run("run-1")
@@ -84,6 +85,9 @@ async def test_toolcall_pending_blocked_failed() -> None:
         httpx.Response(403, json={"status": "allowed", "output_value_id": "v1"}),
         httpx.Response(200, json={"status": "pending_approval"}),
         httpx.Response(200, content=b"not json"),
+        httpx.Response(403, json={"status": "blocked", "code": None}),
+        httpx.Response(403, json={"status": "blocked", "code": "X", "decision_id": "7"}),
+        httpx.Response(200, json={"status": "allowed", "output_value_id": 5}),
     ],
 )
 async def test_toolcall_unknown_or_inconsistent_outcome_fails_closed(reply: httpx.Response) -> None:

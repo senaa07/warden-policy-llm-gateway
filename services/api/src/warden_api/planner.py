@@ -8,13 +8,16 @@ unit test checks it.
 
 import json
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from warden_common.errors import WardenError
 
+from warden_api.firewall_client import ValueMeta
 from warden_api.gateway_chat import Transport, complete
 from warden_api.plan.validate import Catalog
+from warden_api.value_table import build_value_table
 
 GATEWAY_URL = "http://gateway:4000"
 # planner -> (gateway model, env var holding the gateway virtual key)
@@ -78,7 +81,7 @@ def _parse(raw: str) -> dict[str, Any] | None:
 async def plan(
     query: str,
     catalog: Catalog,
-    table: str,
+    values: Sequence[ValueMeta],
     feedback: list[Blocked],
     planner: Literal["claude", "local"],
     run_id: str | None = None,
@@ -101,7 +104,10 @@ async def plan(
         metadata["run_id"] = run_id
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": build_prompt(query, catalog, table, feedback)},
+        {
+            "role": "user",
+            "content": build_prompt(query, catalog, build_value_table(values), feedback),
+        },
     ]
     for attempt in range(ATTEMPTS):
         if attempt:  # a fixed note: the rejected output is never echoed back

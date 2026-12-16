@@ -82,6 +82,16 @@ func TestValuesEndpoints(t *testing.T) {
 	if m.RunID != run || m.Label.Integrity != "untrusted" || m.Label.Confidentiality != "confidential" || !slices.Equal(m.Label.Readers, []string{"alice", "bob"}) {
 		t.Fatalf("derived label %+v", m)
 	}
+	if m.ContentLen == nil || *m.ContentLen != int64(len("2026-12-20")) {
+		t.Fatalf("derive content_len %v", m.ContentLen)
+	}
+	var view struct {
+		ContentLen *int64 `json:"content_len"`
+	}
+	got := do("GET", "/v1/values/"+m.ID, nil)
+	if err := json.Unmarshal(got.Body.Bytes(), &view); err != nil || view.ContentLen == nil || *view.ContentLen != 10 {
+		t.Fatalf("get content_len %v %v %s", view.ContentLen, err, got.Body)
+	}
 
 	for _, k := range []string{"Label", "READERS", "label", "integrity", "confidentiality", "readers", "endorsed", "tags"} {
 		b := map[string]any{}

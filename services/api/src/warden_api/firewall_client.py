@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import httpx
@@ -14,7 +14,7 @@ Executor = Literal["sandbox", "external"]
 
 @dataclass(frozen=True)
 class RunStart:
-    capability: str
+    capability: str = field(repr=False)  # a bearer secret: never in a repr, log or trace
     query_value_id: str
 
 
@@ -24,7 +24,8 @@ class ValueMeta:
 
     No content, no content hash, no titles. `ref` is the name the plan uses for the value
     (default `$<value id>`); `source` names the producing tool for tool outputs (the executor
-    knows it; the firewall stores only the call id); `length` is shown only when known.
+    knows it; the firewall stores only the call id); `length` is the firewall-computed content
+    size in bytes (absent only for values stored before the column existed).
     """
 
     id: str
@@ -43,10 +44,12 @@ class ValueMeta:
         raw: dict[str, Any],
         ref: str | None = None,
         source: str | None = None,
-        length: int | None = None,
     ) -> "ValueMeta":
         """Parse GET /v1/values/{id}; reads the effective label only, ignores everything else.
         An unknown level or type fails closed rather than being passed on."""
+        n = raw.get("content_len")
+        if n is not None and (not isinstance(n, int) or isinstance(n, bool) or n < 0):
+            raise WardenError("FIREWALL_ERROR", "malformed value metadata", 502)
         try:
             label = raw["effective_label"]
             vid = str(raw["id"])
@@ -59,7 +62,7 @@ class ValueMeta:
                 parents=tuple(str(p) for p in raw.get("parents") or ()),
                 ref=ref or f"${vid}",
                 source=source,
-                length=length,
+                length=n,
             )
         except (KeyError, TypeError) as e:
             raise WardenError("FIREWALL_ERROR", "malformed value metadata", 502) from e
@@ -99,15 +102,16 @@ def _parse_outcome(r: httpx.Response) -> ToolCallResult:
         raise WardenError("FIREWALL_ERROR", "firewall returned an unknown call status", 502)
     if (status == "blocked") == (r.status_code == 200):  # only blocked is a non-200 outcome
         raise WardenError("FIREWALL_ERROR", "firewall status and HTTP status disagree", 502)
-    res = ToolCallResult(
-        status=status,
-        tool_call_id=str(body.get("tool_call_id", "")),
-        output_value_id=str(body.get("output_value_id", "")),
-        approval_id=str(body.get("approval_id", "")),
-        code=str(body.get("code", "")),
-        safe_message=str(body.get("safe_message", "")),
-        decision_id=int(body.get("decision_id", 0) or 0),
-    )
+    decision = body.get("decision_id", 0)
+    texts = {
+        k: body.get(k, "")
+        for k in ("tool_call_id", "output_value_id", "approval_id", "code", "safe_message")
+    }
+    if not all(isinstance(v, str) for v in texts.values()) or (
+        not isinstance(decision, int) or isinstance(decision, bool)
+    ):
+        raise WardenError("FIREWALL_ERROR", "firewall outcome has a malformed field", 502)
+    res = ToolCallResult(status=status, decision_id=decision, **texts)
     missing = (
         (status == "allowed" and not res.output_value_id)
         or (status == "pending_approval" and not res.approval_id)
@@ -206,9 +210,8 @@ class FirewallClient:
         value_id: str,
         ref: str | None = None,
         source: str | None = None,
-        length: int | None = None,
     ) -> ValueMeta:
-        return ValueMeta.from_firewall(await self._values.meta(value_id), ref, source, length)
+        return ValueMeta.from_firewall(await self._values.meta(value_id), ref, source)
 
     async def ready(self) -> bool:
         try:

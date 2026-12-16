@@ -61,6 +61,10 @@ func TestRoundTripEncryptedAtRest(t *testing.T) {
 	if err != nil || string(got) != "hello secret" {
 		t.Fatalf("content %q %v", got, err)
 	}
+	meta, err := s.Meta(t.Context(), id)
+	if err != nil || meta.ContentLen == nil || *meta.ContentLen != int64(len("hello secret")) {
+		t.Fatalf("content_len %v %v", meta.ContentLen, err)
+	}
 	var raw []byte
 	if err := db.Pool.QueryRow(t.Context(), `SELECT inline_content FROM "values" WHERE id=$1`, id).Scan(&raw); err != nil {
 		t.Fatal(err)
@@ -94,6 +98,9 @@ func TestLargeValueGoesToObjectStore(t *testing.T) {
 	got, err := s.Content(t.Context(), id)
 	if err != nil || !bytes.Equal(got, v.Content) {
 		t.Fatalf("round trip: %v", err)
+	}
+	if m, err := s.Meta(t.Context(), id); err != nil || m.ContentLen == nil || *m.ContentLen != int64(len(v.Content)) {
+		t.Fatalf("large content_len %v %v", m.ContentLen, err)
 	}
 	// Tampered object: flip a byte.
 	blob[len(blob)-1] ^= 1
@@ -207,8 +214,8 @@ func TestExpiredAndMissingObjectAre404Style(t *testing.T) {
 		t.Fatalf("expired: %v", err)
 	}
 	// Large value whose object disappeared.
-	if _, err := db.Pool.Exec(t.Context(), `INSERT INTO "values" (id, run_id, producer_kind, integrity, confidentiality, readers, value_type, content_uri, content_sha256, expires_at)
-		VALUES ($1,$2,'tool_output','trusted','public','{public}','text','values/`+run+`/gone','\x00', now()+interval '1 day')`, "v_gone"+run, run); err != nil {
+	if _, err := db.Pool.Exec(t.Context(), `INSERT INTO "values" (id, run_id, producer_kind, integrity, confidentiality, readers, value_type, content_uri, content_sha256, expires_at, content_len)
+		VALUES ($1,$2,'tool_output','trusted','public','{public}','text','values/`+run+`/gone','\x00', now()+interval '1 day', 1)`, "v_gone"+run, run); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Content(t.Context(), "v_gone"+run); !errors.Is(err, values.ErrNotFound) {
