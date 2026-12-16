@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"time"
@@ -137,6 +138,39 @@ func (c *Client) Transport() mcpclient.TransportFunc {
 		if err != nil {
 			return nil, err
 		}
+		if err := waitListening(ctx, ep); err != nil {
+			return nil, err
+		}
 		return &mcp.StreamableClientTransport{Endpoint: ep}, nil
+	}
+}
+
+// listenWait bounds how long a freshly started sandbox may take to accept connections: the
+// manager returns once the container runs, which is before the tool server inside listens.
+const listenWait = 20 * time.Second
+
+func waitListening(ctx context.Context, endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("%w: bad endpoint %q", ErrUnavailable, endpoint)
+	}
+	host := u.Host
+	if u.Port() == "" {
+		host = net.JoinHostPort(u.Hostname(), "80")
+	}
+	ctx, cancel := context.WithTimeout(ctx, listenWait)
+	defer cancel()
+	var d net.Dialer
+	for {
+		conn, err := d.DialContext(ctx, "tcp", host)
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: sandbox did not start listening: %w", ErrUnavailable, err)
+		case <-time.After(150 * time.Millisecond):
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -181,5 +182,30 @@ func TestReady(t *testing.T) {
 	rt, ok, err := f.client().Ready(context.Background())
 	if err != nil || rt != "runsc" || !ok {
 		t.Fatal(rt, ok, err)
+	}
+}
+
+// The manager answers once the container runs; the tool server inside may listen a moment later.
+func TestTransportWaitsForSandboxToListen(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close() // port is closed now; reopen it after the POST has answered
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"endpoint": "http://" + addr + "/mcp"})
+	}))
+	defer srv.Close()
+	c := &sandboxclient.Client{BaseURL: srv.URL, Mint: func() (string, error) { return "t", nil }}
+	go func() {
+		time.Sleep(600 * time.Millisecond)
+		if l2, err := net.Listen("tcp", addr); err == nil {
+			time.Sleep(3 * time.Second)
+			_ = l2.Close()
+		}
+	}()
+	if _, err := c.Transport()(context.Background(), "r", "mail"); err != nil {
+		t.Fatal(err)
 	}
 }
