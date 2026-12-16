@@ -596,7 +596,9 @@ func TestHRDataIsReadableByHROnly(t *testing.T) {
 	phone := x.field("phone")
 	body := x.derived("reach her at +49 151 5550 0102", x.effective(phone), phone)
 	// A non-hr internal recipient: the body's readers are group:hr.
-	wantBlocked(t, x.call("send_email", mailArgs(lit("alice@acme.test"), ref(body))), "CONFIDENTIALITY_EXCEEDS_READERS")
+	if out := x.call("send_email", mailArgs(lit("alice@acme.test"), ref(body))); out.Status != StatusPendingApproval {
+		t.Fatalf("an uncovered recipient needs approval: %+v", out)
+	}
 	// An hr member (seed: sec) is covered.
 	if out := x.call("send_email", mailArgs(lit("sec@acme.test"), ref(body))); out.Status != StatusAllowed {
 		t.Fatalf("%+v", out)

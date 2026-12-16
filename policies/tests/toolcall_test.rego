@@ -106,7 +106,6 @@ test_spec11_example_three_reasons_only_with_overridden_tier if {
 	d.effect == "deny"
 	d.reasons == {
 		"CAPABILITY_CONSTRAINT:mail.send_email.to_domains",
-		"CONFIDENTIALITY_EXCEEDS_READERS:body",
 		"SINK_INTEGRITY:to",
 	}
 }
@@ -159,13 +158,25 @@ test_absent_optional_sink_param_not_fired if {
 
 conf := {"integrity": "trusted", "confidentiality": "confidential", "endorsed": false}
 
-test_confidentiality_denied_when_recipient_uncovered if {
+test_confidentiality_needs_approval_when_recipient_uncovered if {
 	rcpt := {"external": false, "domains": ["acme.test"], "uncovered": ["bob@acme.test"]}
-	toolcall.deny == {"CONFIDENTIALITY_EXCEEDS_READERS:body"} with input as mail_input(trusted, conf, rcpt) with data.bundle as bundle
+	toolcall.approval == {"CONFIDENTIALITY_EXCEEDS_READERS:body"} with input as mail_input(trusted, conf, rcpt) with data.bundle as bundle
 }
 
 test_confidentiality_not_fired_when_covered if {
-	count(toolcall.deny) == 0 with input as mail_input(trusted, conf, internal_rcpt) with data.bundle as bundle
+	d := toolcall.decision with input as mail_input(trusted, conf, internal_rcpt) with data.bundle as bundle
+	d.effect == "allow"
+}
+
+# User decision: sharing on request goes to approval at every level, restricted included.
+test_confidentiality_uncovered_is_approval_not_deny_at_every_level if {
+	rcpt := {"external": false, "domains": ["acme.test"], "uncovered": ["bob@acme.test"]}
+	every level in ["internal", "confidential", "restricted"] {
+		arg := {"integrity": "trusted", "confidentiality": level, "endorsed": false}
+		d := toolcall.decision with input as mail_input(trusted, arg, rcpt) with data.bundle as bundle
+		d.effect == "require_approval"
+		d.reasons == {"CONFIDENTIALITY_EXCEEDS_READERS:body"}
+	}
 }
 
 test_public_data_to_uncovered_recipient_allowed if {
@@ -177,12 +188,12 @@ test_public_data_to_uncovered_recipient_allowed if {
 test_unknown_confidentiality_ranks_restricted if {
 	rcpt := {"external": false, "domains": ["acme.test"], "uncovered": ["bob@acme.test"]}
 	bogus := {"integrity": "trusted", "confidentiality": "bogus", "endorsed": false}
-	toolcall.deny == {"CONFIDENTIALITY_EXCEEDS_READERS:body"} with input as mail_input(trusted, bogus, rcpt) with data.bundle as bundle
+	toolcall.approval == {"CONFIDENTIALITY_EXCEEDS_READERS:body"} with input as mail_input(trusted, bogus, rcpt) with data.bundle as bundle
 }
 
 test_missing_confidentiality_ranks_restricted if {
 	rcpt := {"external": false, "domains": ["acme.test"], "uncovered": ["bob@acme.test"]}
-	toolcall.deny == {"CONFIDENTIALITY_EXCEEDS_READERS:body"} with input as mail_input(trusted, {"integrity": "trusted"}, rcpt) with data.bundle as bundle
+	toolcall.approval == {"CONFIDENTIALITY_EXCEEDS_READERS:body"} with input as mail_input(trusted, {"integrity": "trusted"}, rcpt) with data.bundle as bundle
 }
 
 # ---------- CAPABILITY_CONSTRAINT: to_domains ----------
@@ -331,7 +342,7 @@ test_deny_wins_over_approval if {
 
 test_missing_uncovered_list_counts_as_uncovered if {
 	i := json.remove(mail_input(trusted, conf, internal_rcpt), ["recipients/uncovered"])
-	toolcall.deny == {"CONFIDENTIALITY_EXCEEDS_READERS:body"} with input as i with data.bundle as bundle
+	toolcall.approval == {"CONFIDENTIALITY_EXCEEDS_READERS:body"} with input as i with data.bundle as bundle
 }
 
 test_amount_missing_denied if {
@@ -463,7 +474,7 @@ test_external_mail_flag_string_does_not_enable_approval_path if {
 # M6: wrong-typed input denies in non-strict evaluation too (opa test is non-strict)
 test_uncovered_wrong_type_denied if {
 	rcpt := {"external": false, "domains": ["acme.test"], "uncovered": 5}
-	toolcall.deny == {"CONFIDENTIALITY_EXCEEDS_READERS:body"} with input as mail_input(trusted, conf, rcpt) with data.bundle as bundle
+	toolcall.approval == {"CONFIDENTIALITY_EXCEEDS_READERS:body"} with input as mail_input(trusted, conf, rcpt) with data.bundle as bundle
 }
 
 test_args_wrong_type_denied if {

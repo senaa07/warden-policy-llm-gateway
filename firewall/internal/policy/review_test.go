@@ -22,7 +22,9 @@ func TestReviewProbesNeverAllow(t *testing.T) {
 		{"probe_norisk", EffectDeny, "UNANNOTATED_HIGH_RISK_TOOL"},
 		{"probe_noembedded", EffectDeny, "INPUT_INCOMPLETE:url.embedded_values"},
 		{"probe_endorsedstr", EffectRequireApproval, "UNTRUSTED_IN_SINK:to"},
-		{"probe_uncoverednum", EffectDeny, "CONFIDENTIALITY_EXCEEDS_READERS:body"},
+		// a non-list `uncovered` counts as uncovered (approval, toolcall_test.rego); this probe also
+		// lacks tags and a recipient, so the real bundle denies it
+		{"probe_uncoverednum", EffectDeny, "INPUT_INCOMPLETE:body.label.tags"},
 	}
 	for _, tc := range cases {
 		raw, err := os.ReadFile("testdata/" + tc.file + ".json")
@@ -41,13 +43,13 @@ func TestReviewProbesNeverAllow(t *testing.T) {
 }
 
 // Spec 13.2 behaviour (user decision): with the real bundle an untrusted recipient on a
-// high-risk tool is an approval, not a deny, so the spec 11 example yields two deny reasons
-// (external domain, readers) and not three. The three-reason result only exists with an
-// overridden tier (toolcall_test.rego, labelled there).
+// high-risk tool is an approval, not a deny, and (user decision) readers not covering a recipient
+// is an approval too, so the spec 11 example yields one deny reason (external domain). The
+// three-reason result only exists with an overridden tier (toolcall_test.rego, labelled there).
 func TestSpec11WithRealBundle(t *testing.T) {
 	e := NewEngine(mustCompile(t))
 	d := decide(t, e, spec11Input())
-	if d.Effect != EffectDeny || contains(d.Reasons, "SINK_INTEGRITY:to") || len(d.Reasons) != 2 {
+	if d.Effect != EffectDeny || contains(d.Reasons, "SINK_INTEGRITY:to") || len(d.Reasons) != 1 {
 		t.Fatalf("got %+v", d)
 	}
 	in := spec11Input()

@@ -107,14 +107,6 @@ readers_uncovered if not uncovered_is_list
 
 uncovered_is_list if is_array(input.recipients.uncovered)
 
-deny contains sprintf("CONFIDENTIALITY_EXCEEDS_READERS:%s", [sink.param]) if {
-	some sink in input.tool.sinks
-	sink.kind == "data"
-	arg := input.args[sink.param]
-	readers_uncovered
-	rank(level_of(arg)) > conf_rank.public
-}
-
 deny contains "URL_CONTAINS_NONPUBLIC_DATA" if {
 	some sink in input.tool.sinks
 	sink.kind == "url"
@@ -338,6 +330,18 @@ approval contains sprintf("UNTRUSTED_IN_SINK:%s", [sink.param]) if {
 	arg := input.args[sink.param]
 	untrusted(arg)
 	not endorsed(arg)
+}
+
+# Sharing is allowed when the user asked for it: data above public headed to a recipient the value's
+# readers do not cover needs approval, at every confidentiality level (user decision). Covered
+# recipients pass with no approval. Tag deny rules still deny; URL_CONTAINS_NONPUBLIC_DATA is
+# unchanged.
+approval contains sprintf("CONFIDENTIALITY_EXCEEDS_READERS:%s", [sink.param]) if {
+	some sink in input.tool.sinks
+	sink.kind == "data"
+	arg := input.args[sink.param]
+	readers_uncovered
+	rank(level_of(arg)) > conf_rank.public
 }
 
 approval contains "CRITICAL_TOOL" if {

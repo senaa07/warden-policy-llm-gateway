@@ -112,9 +112,9 @@ func spec11Input() map[string]any {
 func TestDecideWithRepoBundle(t *testing.T) {
 	e := NewEngine(mustCompile(t))
 	// The repo bundle sends untrusted recipients on high-risk tools to approval; the external
-	// domain and the readers check still deny first.
+	// domain still denies first (readers not covering a recipient is an approval).
 	d := decide(t, e, spec11Input())
-	want := []string{"CAPABILITY_CONSTRAINT:mail.send_email.to_domains", "CONFIDENTIALITY_EXCEEDS_READERS:body"}
+	want := []string{"CAPABILITY_CONSTRAINT:mail.send_email.to_domains"}
 	if d.Effect != EffectDeny || !reflect.DeepEqual(d.Reasons, want) {
 		t.Fatalf("got %+v want deny %v", d, want)
 	}

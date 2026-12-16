@@ -242,7 +242,7 @@ func TestNonFourEyesToolMayBeDecidedByTheRunUser(t *testing.T) {
 	}
 }
 
-func TestApprovalNeverOverridesADeny(t *testing.T) {
+func TestApprovalDoesNotCoverAChangedDecision(t *testing.T) {
 	e := newEnv(t, envOpts{})
 	secret := e.val("quarterly numbers SECRET-BODY", "text", values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfConfidential, Readers: []string{e.user}})
 	e.q(`UPDATE principals SET attributes = attributes || jsonb_build_object('email', $2::text) WHERE id=$1 RETURNING id`, e.user, "me@acme.test")
@@ -255,11 +255,13 @@ func TestApprovalNeverOverridesADeny(t *testing.T) {
 	if _, err := e.approvalSvc().Decide(context.Background(), out.ApprovalID, "alice", "approve", ""); err != nil {
 		t.Fatal(err)
 	}
-	// The policy input changes after approval (the recipient is no longer a reader of the body):
-	// the approval must not turn the resulting deny into an allow, and is not consumed.
+	// The policy input changes after approval (the recipient is no longer a reader of the body, so
+	// a readers approval is now needed too): the approval granted for the earlier decision must not
+	// let the call through, and is not consumed. (The readers rule is an approval, not a deny, since
+	// the sharing decision; approvals never override a deny: TestThirdDenialHaltsRunAndRevokes.)
 	e.q(`UPDATE principals SET attributes = attributes - 'email' WHERE id=$1 RETURNING id`, e.user)
 	o := e.resubmit("send_email", out.ApprovalID, args)
-	if o.Status != StatusBlocked || o.Code != "CONFIDENTIALITY_EXCEEDS_READERS" {
+	if o.Status != StatusBlocked || o.Code != CodeApprovalMismatch {
 		t.Fatalf("%+v", o)
 	}
 	if e.exec.n.Load() != 0 {
