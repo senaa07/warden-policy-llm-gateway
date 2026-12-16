@@ -203,6 +203,34 @@ services:
       timeout: 3s
       retries: 10
 
+  # Egress proxy (M4): the only route out of tool-egress sandboxes. It authorizes each sandbox with
+  # the firewall (core) and reaches only the fake internet (fakenet); the manager attaches it to a
+  # sandbox's per-run network. No published port.
+  egress:
+    build:
+      context: ./firewall
+      args:
+        GIT_SHA: ${GIT_SHA:-dev}
+    entrypoint: ["/egress"]
+    environment:
+      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET}
+      WARDEN_FIREWALL_URL: http://firewall:8080
+      # fakenet's fixed subnet: addresses here are the fake internet, not private infrastructure.
+      EGRESS_FAKE_WORLD_CIDR: 10.231.77.0/24
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      firewall:
+        condition: service_healthy
+      mock-backend:
+        condition: service_healthy
+    networks: [core, fakenet]
+    healthcheck:
+      test: ["CMD", "/egress", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   model-serving:
     build:
       context: .
@@ -236,9 +264,28 @@ services:
       dockerfile: tools/Dockerfile
     environment:
       TOOLS_VERIFY_KEY: ${TOOLS_VERIFY_KEY}
-    networks: [toolnet]
+    networks:
+      toolnet: {}
+      fakenet:
+        aliases: [mail.acme.test, slack.acme.test, github.acme.test, web.acme.test]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8100/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+
+  # Fake evil.io (M4): records every request body to its log and answers 200. It exists so a blocked
+  # exfiltration can be demonstrated; nothing is meant to reach it.
+  evil-io:
+    build:
+      context: .
+      dockerfile: tools/Dockerfile
+    command: ["fakeinet"]
+    networks:
+      fakenet:
+        aliases: [evil.io]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:80/healthz', timeout=3)"]
       interval: 5s
       timeout: 4s
       retries: 10
@@ -442,6 +489,13 @@ networks:
   core:
   toolnet:
     internal: true
+  # The fake internet: egress, mock-backend (acme.test aliases) and evil-io. Fixed subnet so the
+  # proxy can tell it from real private ranges.
+  fakenet:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.231.77.0/24
   egress:
 
 volumes:

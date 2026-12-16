@@ -249,6 +249,7 @@ func run(log *slog.Logger) error {
 	toolCallsAPI := &api.ToolCalls{Pipe: pipe, Log: log, Admin: toolsAdmin, Audit: auditLog, Results: executor}
 	approvalSvc := &approvals.Service{DB: sdb, FourEyes: pipe.FourEyes, Content: valueStore.Content, LiteralContent: pipe.LiteralContent, Log: log}
 	go approvalSvc.Sweep(ctx, 30*time.Second)
+	egressAPI := &api.Egress{DB: sdb, Halt: pipe.HaltRun, Log: log}
 	approvalsAPI := &api.ApprovalsAPI{Svc: approvalSvc, Admin: toolsAdmin, Log: log}
 	objects, err := objstore.NewS3(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.PolicyBucket)
 	if err != nil {
@@ -262,7 +263,7 @@ func run(log *slog.Logger) error {
 	policyAdmin := &api.PolicyAdmin{Admin: toolsAdmin, Act: activator, Live: livePolicy, LiveName: cfg.PolicyName, Log: log}
 	api := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           telemetry.Middleware(routes(withPolicy(withSandbox(withPins(health.NewChecker(db, rdb), toolReg), sbx), livePolicy), verifier, toolsAdmin, policyAdmin, valuesAPI, runsAPI, toolCallsAPI, approvalsAPI)),
+		Handler:           telemetry.Middleware(routes(withPolicy(withSandbox(withPins(health.NewChecker(db, rdb), toolReg), sbx), livePolicy), verifier, toolsAdmin, policyAdmin, valuesAPI, runsAPI, toolCallsAPI, approvalsAPI, egressAPI)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	metricsSrv := &http.Server{
@@ -290,7 +291,7 @@ func run(log *slog.Logger) error {
 	return g.Wait()
 }
 
-func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol *api.PolicyAdmin, vals *api.Values, runs *api.RunsAPI, tcs *api.ToolCalls, apprs *api.ApprovalsAPI) http.Handler {
+func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol *api.PolicyAdmin, vals *api.Values, runs *api.RunsAPI, tcs *api.ToolCalls, apprs *api.ApprovalsAPI, eg *api.Egress) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", health.Healthz)
 	mux.HandleFunc("GET /readyz", checker.Readyz)
@@ -303,6 +304,7 @@ func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol 
 	runs.Register(mux, v.Middleware)
 	tcs.Register(mux, v.Middleware)
 	apprs.Register(mux, v.Middleware)
+	eg.Register(mux, v.Middleware)
 	return mux
 }
 

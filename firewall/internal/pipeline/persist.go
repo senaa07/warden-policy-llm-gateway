@@ -373,6 +373,10 @@ func (p *Pipeline) halt(ctx context.Context, runID string) {
 	}
 }
 
+// HaltRun runs the halt side effects (capability revocation, session and sandbox release) for a
+// run whose status was already set to halted by the caller (egress block).
+func (p *Pipeline) HaltRun(ctx context.Context, runID string) { p.halt(ctx, runID) }
+
 // approvalDigest binds an approval to the exact call: HMAC (key derived from the value key, salted
 // with the run id) over sha256(JCS(arg refs)). Approvers can read the stored digest; with a plain
 // hash a planner literal in the call could be confirmed by guessing.

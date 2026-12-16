@@ -78,7 +78,7 @@ def _track_tools(mcp: MCPServer[Any]) -> None:
 
 
 def make_backend(transport: httpx.AsyncBaseTransport | None = None, server: str = "") -> Backend:
-    base_url = os.environ.get("MOCK_BACKEND_URL", DEFAULT_BACKEND_URL)
+    base_url = os.environ.get("WARDEN_BACKEND_URL", DEFAULT_BACKEND_URL)
 
     async def call(
         ctx: Context[Any, Any],
