@@ -111,8 +111,7 @@ async def test_injected_property_name_never_reaches_the_error() -> None:
         "properties": {"a": {"type": "string"}},
         "additionalProperties": False,
     }
-    patterned = {"type": "object", "patternProperties": {".*": {"type": "integer"}}}
-    for schema in (strict, patterned):
+    for schema in (strict,):
         raw = json.dumps({evil: "x"})
         wire = Wire([chat(raw), chat(raw)])
         with pytest.raises(ExtractionFailed) as e:
@@ -210,3 +209,18 @@ def test_compose_passes_the_extractor_key_to_the_api() -> None:
     api = api.split("    depends_on:", 1)[0]
     assert "LITELLM_KEY_EXTRACTOR: ${LITELLM_KEY_EXTRACTOR:-}" in api
     assert "GATEWAY_URL: http://gateway:4000" in api
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "object", "patternProperties": {".*": {"type": "integer"}}},
+        {"$ref": "#"},
+        {"type": "string", "pattern": "(a+)+$"},
+    ],
+)
+async def test_schema_outside_allowlist_is_refused_before_any_call(schema: dict[str, Any]) -> None:
+    wire = Wire([chat("{}")])
+    with pytest.raises(ExtractionFailed):
+        await make(wire).extract("run-1", ["v1"], schema, "x")
+    assert wire.requests == []

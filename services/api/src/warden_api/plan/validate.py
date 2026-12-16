@@ -36,6 +36,8 @@ import jsonschema
 from jsonschema.exceptions import best_match
 from jsonschema.validators import validator_for
 
+from warden_api.plan.extract_schema import schema_problem
+
 SCHEMA = "SCHEMA"
 UNKNOWN_TOOL = "UNKNOWN_TOOL"
 TOOL_NOT_IN_CAPABILITY = "TOOL_NOT_IN_CAPABILITY"
@@ -101,17 +103,6 @@ def _sub(base: str, *parts: str | int) -> str:
 class _Bound:
     kind: str  # call | extract | loop
     schema: Mapping[str, Any] | None = None  # extract output schema
-
-
-def _has_remote_ref(node: Any) -> bool:
-    if isinstance(node, dict):
-        ref = node.get("$ref")
-        if isinstance(ref, str) and not ref.startswith("#"):
-            return True
-        return any(_has_remote_ref(v) for v in node.values())
-    if isinstance(node, list):
-        return any(_has_remote_ref(v) for v in node)
-    return False
 
 
 def _bounds_errors(plan: Any) -> list[ValidationError]:
@@ -298,13 +289,14 @@ class _Validator:
         for i, ref in enumerate(step["from"]):
             self.lookup(ref, scope, _sub(path, "from", i))
         schema = step["schema"]
-        try:
-            jsonschema.Draft202012Validator.check_schema(schema)
-            ok = not _has_remote_ref(schema)
-        except jsonschema.SchemaError:
-            ok = False
-        if not ok:
-            self.err(SCHEMA, _sub(path, "schema"), "extract schema is not a valid local schema")
+        problem = schema_problem(schema)
+        if problem is None:
+            try:
+                jsonschema.Draft202012Validator.check_schema(schema)
+            except jsonschema.SchemaError:
+                problem = "extract schema is not a valid JSON schema"
+        if problem is not None:
+            self.err(SCHEMA, _sub(path, "schema"), problem)
         self.bind(step["out"], _Bound("extract", schema), scope, _sub(path, "out"))
 
     def for_each(self, step: dict[str, Any], scope: dict[str, _Bound], path: str) -> int:

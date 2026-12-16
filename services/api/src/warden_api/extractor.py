@@ -17,6 +17,7 @@ from warden_common.errors import WardenError
 
 from warden_api.content import ContentClient
 from warden_api.firewall_client import FirewallValues
+from warden_api.plan.extract_schema import schema_problem
 
 GATEWAY_URL = "http://gateway:4000"
 KEY_VAR = "LITELLM_KEY_EXTRACTOR"
@@ -80,6 +81,8 @@ class Extractor:
         """Returns the id of the new (untrusted) value."""
         if not self._key:
             raise ExtractionFailed(f"{KEY_VAR} is not set (make bootstrap-gateway)")
+        if (problem := schema_problem(schema)) is not None:  # same allowlist as plan validation
+            raise ExtractionFailed(problem)
         try:
             validator_cls = jsonschema.validators.validator_for(
                 schema, default=jsonschema.Draft202012Validator
