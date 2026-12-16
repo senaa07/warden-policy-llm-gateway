@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://warden.local/schemas/plan.json",
+  "title": "Warden plan DSL (design 7.3)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["steps"],
+  "properties": {
+    "steps": {"$ref": "#/$defs/steps"}
+  },
+  "$defs": {
+    "name": {"type": "string", "pattern": "\\A[A-Za-z_][A-Za-z0-9_]*\\Z", "maxLength": 64},
+    "refname": {"type": "string", "pattern": "\\A\\$[A-Za-z_][A-Za-z0-9_]*\\Z", "maxLength": 65},
+    "label": {
+      "description": "Argument names, field names and if_enum case labels: no whitespace or control characters.",
+      "type": "string",
+      "pattern": "\\A[A-Za-z0-9_.:\\-]{1,64}\\Z"
+    },
+    "stepid": {"type": "string", "pattern": "\\A[A-Za-z0-9_]+\\Z", "maxLength": 64},
+    "value": {
+      "description": "Exactly one form: literal data (never interpreted as a ref), a ref, or a ref with a field.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["literal"],
+          "properties": {"literal": true}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ref"],
+          "properties": {"ref": {"$ref": "#/$defs/refname"}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ref", "field"],
+          "properties": {
+            "ref": {"$ref": "#/$defs/refname"},
+            "field": {"$ref": "#/$defs/label"}
+          }
+        }
+      ]
+    },
+    "steps": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"$ref": "#/$defs/step"}},
+    "step": {
+      "oneOf": [
+        {"$ref": "#/$defs/call"},
+        {"$ref": "#/$defs/extract"},
+        {"$ref": "#/$defs/for_each"},
+        {"$ref": "#/$defs/if_enum"},
+        {"$ref": "#/$defs/answer"}
+      ]
+    },
+    "call": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "op", "tool", "args", "out"],
+      "properties": {
+        "id": {"$ref": "#/$defs/stepid"},
+        "op": {"const": "call"},
+        "tool": {"type": "string", "minLength": 1, "maxLength": 200},
+        "args": {
+          "type": "object",
+          "maxProperties": 50,
+          "propertyNames": {"$ref": "#/$defs/label"},
+          "additionalProperties": {"$ref": "#/$defs/value"}
+        },
+        "out": {"$ref": "#/$defs/name"}
+      }
+    },
+    "extract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "op", "from", "schema", "instruction", "out"],
+      "properties": {
+        "id": {"$ref": "#/$defs/stepid"},
+        "op": {"const": "extract"},
+        "from": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"$ref": "#/$defs/refname"}},
+        "schema": {"type": "object"},
+        "instruction": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "out": {"$ref": "#/$defs/name"}
+      }
+    },
+    "for_each": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "op", "over", "as", "body", "max"],
+      "properties": {
+        "id": {"$ref": "#/$defs/stepid"},
+        "op": {"const": "for_each"},
+        "over": {"$ref": "#/$defs/refname"},
+        "as": {"$ref": "#/$defs/name"},
+        "body": {"$ref": "#/$defs/steps"},
+        "max": {"type": "integer", "minimum": 1, "maximum": 20}
+      }
+    },
+    "if_enum": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "op", "value", "cases"],
+      "properties": {
+        "id": {"$ref": "#/$defs/stepid"},
+        "op": {"const": "if_enum"},
+        "value": {"$ref": "#/$defs/refname"},
+        "cases": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 50,
+          "propertyNames": {"$ref": "#/$defs/label"},
+          "additionalProperties": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {"$ref": "#/$defs/step"}
+          }
+        }
+      }
+    },
+    "answer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "op", "parts"],
+      "properties": {
+        "id": {"$ref": "#/$defs/stepid"},
+        "op": {"const": "answer"},
+        "parts": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"$ref": "#/$defs/value"}}
+      }
+    }
+  }
+}

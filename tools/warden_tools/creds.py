@@ -36,8 +36,35 @@ def mint(user: str, scope: str, *, ttl_s: int = 60, key: str | None = None) -> s
     return jwt.encode(claims, private_key(k), algorithm="EdDSA")
 
 
+def scope_of(token: str) -> str:
+    """The token's `scope` claim WITHOUT verifying the signature (tool servers use it to refuse a
+    credential minted for another tool; the mock backend then verifies the signature)."""
+    try:
+        claims = jwt.decode(token, options={"verify_signature": False})
+    except jwt.PyJWTError as e:
+        raise CredentialError(f"invalid credential: {e}") from e
+    scope = claims.get("scope")
+    if not isinstance(scope, str):
+        raise CredentialError("credential has no scope")
+    return scope
+
+
+def verify_area(token: str, area: str, *, key: str | None = None) -> str:
+    """Verify a credential for a backend area (`mail`): scope is the tool server (`mail`, the C0
+    baseline) or one of its tools (`mail.send_email`, minted by the firewall). The tool server has
+    already matched the exact tool; the backend cannot know which tool called it."""
+    sub = verify(token, scope_of(token), key=key)  # signature + expiry + required claims
+    scope = scope_of(token)
+    if scope != area and not scope.startswith(area + "."):
+        raise CredentialError("credential scope mismatch")
+    return sub
+
+
 def verify(token: str, scope: str, *, key: str | None = None) -> str:
-    """Return the token's `sub`; raise CredentialError on any problem."""
+    """Return the token's `sub`; raise CredentialError on any problem.
+
+    Deliberate user decision: no `jti` replay registry. A credential may be reused within its
+    60 s TTL; scope (exact tool) and expiry are the limits."""
     k = key or os.environ.get("TOOLS_VERIFY_KEY", "")
     if not k:
         raise CredentialError("verify key not configured")

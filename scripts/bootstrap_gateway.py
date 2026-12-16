@@ -33,6 +33,7 @@ ROLES: dict[str, list[str]] = {
     "planner-local": ["planner-local"],
     "extractor": ["extractor"],
     "embedder": ["embedder"],
+    "classifier": ["classifier"],  # the firewall's planner-literal classifier (local model only)
     "judge": ["judge"],
     "baseline": ["baseline"],
 }

@@ -1,0 +1,1 @@
+{"tool":{"name":"web.fetch","risk":"high","annotated":true,"sinks":[{"param":"url","kind":"url","requires_integrity":"trusted"}]},"capability":{"tools":["web.fetch"]},"args":{"url":{"label":{"integrity":"trusted","confidentiality":"confidential"},"literal":"https://docs.acme.test/?q=secret"}},"recipients":{"uncovered":[]}}

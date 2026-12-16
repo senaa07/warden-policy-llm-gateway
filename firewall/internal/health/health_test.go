@@ -70,3 +70,27 @@ func TestReadyzNilRedisClient(t *testing.T) {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
 	}
 }
+
+type fakePins bool
+
+func (f fakePins) Ready() bool { return bool(f) }
+
+func TestReadyzPinsNotLoaded(t *testing.T) {
+	for ready, want := range map[bool]int{false: http.StatusServiceUnavailable, true: http.StatusOK} {
+		rec := httptest.NewRecorder()
+		Checker{DB: fakeDB{}, Redis: fakeRedis{}, Pins: fakePins(ready)}.Readyz(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		if rec.Code != want || (!ready && !strings.Contains(rec.Body.String(), "REGISTRY_NOT_LOADED")) {
+			t.Fatalf("ready=%v status=%d body=%s", ready, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestReadyzPolicyNotLoaded(t *testing.T) {
+	for ready, want := range map[bool]int{false: http.StatusServiceUnavailable, true: http.StatusOK} {
+		rec := httptest.NewRecorder()
+		Checker{DB: fakeDB{}, Redis: fakeRedis{}, Policy: fakePins(ready)}.Readyz(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		if rec.Code != want || (!ready && !strings.Contains(rec.Body.String(), "POLICY_NOT_LOADED")) {
+			t.Fatalf("ready=%v status=%d body=%s", ready, rec.Code, rec.Body)
+		}
+	}
+}

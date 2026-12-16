@@ -1,0 +1,13 @@
+server: calendar
+url: http://tools-calendar:8200/mcp
+default_risk: high
+tools:
+  list_events:
+    risk: low
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+  create_event:
+    risk: medium
+    output: {integrity: untrusted, confidentiality: internal, readers: ["$user"]}
+    sinks:
+      - {param: attendees, kind: recipient, requires_integrity: trusted}
+      - {param: title, kind: data}

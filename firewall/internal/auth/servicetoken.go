@@ -89,3 +89,9 @@ func Caller(ctx context.Context) string {
 	s, _ := ctx.Value(ctxKey{}).(string)
 	return s
 }
+
+// WithCaller returns ctx carrying caller, as Middleware does after verifying a token (for tests
+// that mount handlers without the middleware).
+func WithCaller(ctx context.Context, caller string) context.Context {
+	return context.WithValue(ctx, ctxKey{}, caller)
+}

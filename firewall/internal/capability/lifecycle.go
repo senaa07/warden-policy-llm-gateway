@@ -1,0 +1,317 @@
+package capability
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/senaa07/warden/firewall/internal/store"
+	"github.com/senaa07/warden/firewall/internal/values"
+)
+
+// Lifecycle errors; handlers map them to HTTP statuses.
+var (
+	ErrRunNotFound     = errors.New("capability: run not found")
+	ErrRunMismatch     = errors.New("capability: run does not belong to this agent and user")
+	ErrRunNotRunning   = errors.New("capability: run is not running")
+	ErrAgentSuspended  = errors.New("capability: agent is suspended")
+	ErrAlreadyStarted  = errors.New("capability: run already started")
+	ErrRunEnded        = errors.New("capability: run has ended")
+	ErrBundleChanged   = errors.New("capability: run was created under a policy bundle that is no longer the agent's active bundle")
+	ErrNoPolicy        = errors.New("capability: run's policy bundle has no tools or limits")
+	ErrAgentNotFound   = errors.New("capability: agent not found")
+	ErrInvalidArgument = errors.New("capability: invalid argument")
+)
+
+// SessionCloser closes a run's MCP sessions (mcpclient.Manager).
+type SessionCloser interface{ CloseRun(runID string) }
+
+// Runs implements run start/end and the kill switch on top of a Service.
+type Runs struct {
+	*Service
+	DB       *store.DB
+	Values   *values.Store
+	Sessions SessionCloser
+}
+
+// StartResult is what POST /v1/runs/{id}/start returns.
+type StartResult struct {
+	Capability   string `json:"capability"`
+	QueryValueID string `json:"query_value_id"`
+}
+
+// Start mints the run's capability token from its policy bundle, stores the trusted query value
+// and links it to the run, all in one transaction. Nothing is persisted on any failure.
+//
+// Consequences of the user-confirmed design (for the ADR):
+//   - Start is single-use per run. A lost response means the token is unrecoverable, so the api
+//     must create a new run rather than retry start.
+//   - Tokens live 15 minutes and there is no refresh, so a run longer than that loses its
+//     capability (fail closed).
+//   - A run is pinned to the bundle recorded in runs.policy_bundle_sha: activating a new bundle
+//     mid-run never changes a started run. Start itself refuses (BUNDLE_CHANGED) when that bundle
+//     is no longer the agent's active one, so a stale run cannot be started with looser claims.
+//
+// Locking: the run row is locked FOR UPDATE and the agent row FOR SHARE, and suspension is
+// re-read under that lock. RevokeAgent updates the agent row first, so it either waits for an
+// in-flight Start and then sees (and revokes) its token, or Start sees the suspension.
+func (r *Runs) Start(ctx context.Context, runID, agentID, userID, query string) (StartResult, error) {
+	if runID == "" || agentID == "" || userID == "" || query == "" {
+		return StartResult{}, fmt.Errorf("%w: run, agent, user and query are required", ErrInvalidArgument)
+	}
+	var res StartResult
+	err := r.DB.Tx(ctx, func(tx pgx.Tx) error {
+		var dbAgent, dbUser, status string
+		var queryValue *string
+		var sha []byte
+		var endedAt *time.Time
+		err := tx.QueryRow(ctx, `
+			SELECT agent_id, user_id, status::text, query_value_id, policy_bundle_sha, ended_at
+			FROM runs WHERE id = $1 FOR UPDATE`, runID).
+			Scan(&dbAgent, &dbUser, &status, &queryValue, &sha, &endedAt)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return ErrRunNotFound
+		case err != nil:
+			return fmt.Errorf("capability: load run: %w", err)
+		case dbAgent != agentID || dbUser != userID:
+			return ErrRunMismatch
+		}
+		var suspended bool
+		var bundleID string
+		if err := tx.QueryRow(ctx, `SELECT suspended_at IS NOT NULL, policy_bundle_id FROM agents WHERE id = $1 FOR SHARE`,
+			agentID).Scan(&suspended, &bundleID); err != nil {
+			return fmt.Errorf("capability: load agent: %w", err)
+		}
+		switch {
+		case suspended:
+			return ErrAgentSuspended
+		case endedAt != nil:
+			return ErrRunEnded // End on a never-started run: it can never start afterwards
+		case status != "running":
+			return ErrRunNotRunning
+		case queryValue != nil:
+			return ErrAlreadyStarted
+		}
+		claims, err := r.claimsFromBundle(ctx, tx, bundleID, sha)
+		if err != nil {
+			return err
+		}
+		claims.RunID, claims.AgentID, claims.UserID = runID, agentID, userID
+		token, claims, err := r.Mint(claims)
+		if err != nil {
+			return err
+		}
+		qid, err := r.Values.Put(ctx, tx, values.NewValue{
+			RunID: runID, ProducerKind: "user_query", ValueType: "text", Content: []byte(query),
+			Label: values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{userID}},
+		})
+		if err != nil {
+			return fmt.Errorf("capability: store query: %w", err)
+		}
+		cj, err := json.Marshal(claims)
+		if err != nil {
+			return fmt.Errorf("capability: marshal claims: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO capability_tokens (jti, run_id, agent_id, claims, issued_at, expires_at)
+			VALUES ($1,$2,$3,$4,$5,$6)`,
+			claims.ID, runID, agentID, cj, claims.IssuedAt.Time, claims.ExpiresAt.Time); err != nil {
+			return fmt.Errorf("capability: insert token: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE runs SET query_value_id = $2 WHERE id = $1`, runID, qid); err != nil {
+			return fmt.Errorf("capability: link query value: %w", err)
+		}
+		res = StartResult{Capability: token, QueryValueID: qid}
+		return nil
+	})
+	if err != nil {
+		return StartResult{}, err
+	}
+	return res, nil
+}
+
+// claimsFromBundle derives tools, constraints and limits from the agent's bundle row, which must
+// be the bundle the run was created under (sha equals runs.policy_bundle_sha). A bundle without
+// limits or tools fails closed.
+func (r *Runs) claimsFromBundle(ctx context.Context, tx pgx.Tx, bundleID string, sha []byte) (Claims, error) {
+	var raw, active []byte
+	err := tx.QueryRow(ctx, `SELECT data_json, sha256 FROM policy_bundles WHERE id = $1`, bundleID).Scan(&raw, &active)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Claims{}, fmt.Errorf("%w: bundle not found", ErrNoPolicy)
+	}
+	if err != nil {
+		return Claims{}, fmt.Errorf("capability: load bundle: %w", err)
+	}
+	if !bytes.Equal(active, sha) {
+		return Claims{}, ErrBundleChanged
+	}
+	var data struct {
+		RiskTiers   map[string][]string `json:"risk_tiers"`
+		Constraints map[string]any      `json:"constraints"`
+		Limits      struct {
+			MaxToolCalls *int     `json:"max_tool_calls_per_run"`
+			MaxCostUSD   *float64 `json:"max_cost_usd_per_run"`
+		} `json:"limits"`
+	}
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return Claims{}, fmt.Errorf("capability: bundle data: %w", err)
+	}
+	var tools []string
+	for _, names := range data.RiskTiers {
+		tools = append(tools, names...)
+	}
+	slices.Sort(tools)
+	tools = slices.Compact(tools)
+	if len(tools) == 0 || data.Limits.MaxToolCalls == nil || *data.Limits.MaxToolCalls <= 0 || data.Limits.MaxCostUSD == nil {
+		return Claims{}, ErrNoPolicy
+	}
+	if data.Constraints == nil {
+		data.Constraints = map[string]any{}
+	}
+	return Claims{
+		Tools: tools, Constraints: data.Constraints,
+		MaxToolCalls: *data.Limits.MaxToolCalls, MaxCostUSD: *data.Limits.MaxCostUSD,
+		BundleSHA: fmt.Sprintf("%x", sha),
+	}, nil
+}
+
+// End revokes the run's tokens (reason run_end), closes its MCP sessions and is idempotent. The
+// run row is locked so a concurrent Start either finishes first (and is revoked here) or runs
+// after End. End sets runs.ended_at, so a Start after End (even on a never-started run) is
+// refused with ErrRunEnded (409 RUN_ENDED).
+func (r *Runs) End(ctx context.Context, runID string) error {
+	err := r.DB.Tx(ctx, func(tx pgx.Tx) error {
+		var locked string
+		switch err := tx.QueryRow(ctx, `SELECT id FROM runs WHERE id = $1 FOR UPDATE`, runID).Scan(&locked); {
+		case errors.Is(err, pgx.ErrNoRows):
+			return ErrRunNotFound
+		case err != nil:
+			return fmt.Errorf("capability: load run: %w", err)
+		}
+		// ended_at is the marker that stops a later Start of a run that never started.
+		if _, err := tx.Exec(ctx, `UPDATE runs SET ended_at = COALESCE(ended_at, now()) WHERE id = $1`, runID); err != nil {
+			return fmt.Errorf("capability: mark ended: %w", err)
+		}
+		rows, err := tx.Query(ctx, `SELECT jti, expires_at FROM capability_tokens WHERE revoked_at IS NULL AND run_id = $1`, runID)
+		if err != nil {
+			return fmt.Errorf("capability: list tokens: %w", err)
+		}
+		jtis, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Revoked])
+		if err != nil {
+			return fmt.Errorf("capability: list tokens: %w", err)
+		}
+		// Redis first, inside the tx: a failure rolls back, so the DB never says "revoked"
+		// while Redis still honors the token.
+		if err := r.Revoke(ctx, jtis); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE capability_tokens SET revoked_at = now(), revoked_reason = 'run_end'
+			WHERE run_id = $1 AND revoked_at IS NULL`, runID); err != nil {
+			return fmt.Errorf("capability: mark revoked: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	r.Sessions.CloseRun(runID)
+	return nil
+}
+
+// RevokeResult summarizes a kill switch activation.
+type RevokeResult struct {
+	RevokedJTIs int      `json:"revoked_jtis"`
+	Runs        []string `json:"runs"`
+}
+
+// RevokeAgent is the kill switch. In one transaction it suspends the agent first (taking the
+// agent row lock, which serializes against Start), then lists every unexpired unrevoked token,
+// adds the agent and those jtis to the Redis revocation sets, marks the tokens revoked and writes
+// a kill_switch security event. The agent-level Redis key makes S1 deny every token of the agent
+// regardless of enumeration. If Redis fails the suspension and the event are still committed
+// (tokens stay unmarked in the DB so a retry finds them) and the error is returned for a retry.
+// Afterwards the MCP sessions of all the agent's live runs are closed.
+func (r *Runs) RevokeAgent(ctx context.Context, agentID, principal string) (RevokeResult, error) {
+	var res RevokeResult
+	var redisErr error
+	err := r.DB.Tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE agents SET suspended_at = COALESCE(suspended_at, now()) WHERE id = $1`, agentID)
+		if err != nil {
+			return fmt.Errorf("capability: suspend agent: %w", err)
+		}
+		if tag.RowsAffected() != 1 {
+			return ErrAgentNotFound
+		}
+		rows, err := tx.Query(ctx, `
+			SELECT jti, expires_at FROM capability_tokens
+			WHERE agent_id = $1 AND revoked_at IS NULL AND expires_at > now()`, agentID)
+		if err != nil {
+			return fmt.Errorf("capability: list tokens: %w", err)
+		}
+		jtis, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Revoked])
+		if err != nil {
+			return fmt.Errorf("capability: list tokens: %w", err)
+		}
+		// Runs whose sessions must close: every live run of the agent, token or not.
+		rrows, err := tx.Query(ctx, `
+			SELECT id FROM runs WHERE agent_id = $1 AND status IN ('running', 'waiting_approval')
+			UNION SELECT run_id FROM capability_tokens WHERE jti = ANY($2)`, agentID, jtiList(jtis))
+		if err != nil {
+			return fmt.Errorf("capability: list runs: %w", err)
+		}
+		runs, err := pgx.CollectRows(rrows, pgx.RowTo[string])
+		if err != nil {
+			return fmt.Errorf("capability: list runs: %w", err)
+		}
+		slices.Sort(runs)
+		if runs == nil {
+			runs = []string{}
+		}
+		redisErr = errors.Join(r.RevokeAgentKey(ctx, agentID), r.Revoke(ctx, jtis))
+		if redisErr == nil {
+			if _, err := tx.Exec(ctx, `
+				UPDATE capability_tokens SET revoked_at = now(), revoked_reason = 'kill_switch'
+				WHERE jti = ANY($1) AND revoked_at IS NULL`, jtiList(jtis)); err != nil {
+				return fmt.Errorf("capability: mark revoked: %w", err)
+			}
+		}
+		details, err := json.Marshal(map[string]any{
+			"agent_id": agentID, "revoked_jtis": len(jtis), "runs": runs, "by": principal, "redis_ok": redisErr == nil,
+		})
+		if err != nil {
+			return fmt.Errorf("capability: event details: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO security_events (kind, severity, details) VALUES ('kill_switch', 'critical', $1)`, details); err != nil {
+			return fmt.Errorf("capability: security event: %w", err)
+		}
+		res = RevokeResult{RevokedJTIs: len(jtis), Runs: runs}
+		return nil
+	})
+	if err != nil {
+		return RevokeResult{}, err
+	}
+	for _, run := range res.Runs {
+		r.Sessions.CloseRun(run)
+	}
+	if redisErr != nil {
+		return RevokeResult{}, redisErr
+	}
+	return res, nil
+}
+
+func jtiList(tokens []Revoked) []string {
+	out := make([]string, len(tokens))
+	for i, t := range tokens {
+		out[i] = t.JTI
+	}
+	return out
+}

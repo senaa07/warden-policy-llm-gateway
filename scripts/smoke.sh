@@ -59,7 +59,7 @@ ms_ready() {
   code="$(curl -s -o "$body" -w '%{http_code}' --max-time 10 "http://127.0.0.1:$MS_PORT/readyz")"
   if [ "$code" = 200 ]; then rm -f "$body"; return 0; fi
   if grep -q "no approved model" "$body"; then
-    echo "hint: no approved model yet; see README section 'Approve the local models'"
+    echo "hint: no approved model yet; see README section 'Approve the local models' (extractor: warden-models add-role llama3.1:latest extractor)"
   fi
   rm -f "$body"; return 1
 }
@@ -190,15 +190,19 @@ import sys, json
 sys.exit(0 if len(json.load(sys.stdin)["data"][0]["embedding"]) == 768 else 1)' 2>/dev/null || { echo "$out" | head -c 400; return 1; }
 }
 check "embedder returns 768 dims" embedder_check
-# No extractor passes the 90% bar yet (llama3.1 0.885), so none is approved: model-serving must
-# refuse (fail closed). Flip this to a json_schema success check once one is approved (before M3).
-extractor_refused_check() {
+# The extractor (llama3.1, bar 0.88, ADR-0026) must be approved: the local `extractor` route answers
+# a json_schema request with valid JSON. The route is local only (gateway config has no Claude
+# route or fallback for it); needs `warden-models add-role llama3.1:latest extractor` once.
+extractor_check() {
   local out
-  out="$(local_post EXTRACTOR /v1/chat/completions '{"model":"extractor","messages":[{"role":"user","content":"hi"}]}')" || { echo "$out"; return 1; }
-  case "$out" in 403\ *"no approved model for role extractor"*) return 0;; esac
-  echo "$out" | head -c 400; return 1
+  out="$(local_post EXTRACTOR /v1/chat/completions '{"model":"extractor","max_tokens":64,"messages":[{"role":"user","content":"Extract the city from: I live in Paris."}],"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}}')" || { echo "$out"; return 1; }
+  case "$out" in 200\ *) ;; *) echo "$out" | head -c 400; return 1;; esac
+  printf '%s' "${out#* }" | python3 -c '
+import sys, json
+c = json.load(sys.stdin)["choices"][0]["message"]["content"]
+json.loads(c)' 2>/dev/null || { echo "$out" | head -c 400; return 1; }
 }
-check "extractor refused (no approved extractor, fail closed)" extractor_refused_check
+check "extractor answers locally with schema-valid JSON (approved, never Claude)" extractor_check
 
 echo
 if [ "$failed" = 0 ]; then echo "SMOKE: all checks passed"; else echo "SMOKE: FAILED"; fi

@@ -1,4 +1,4 @@
-"""Run the A1 demo request against the C0 baseline via the api and print the tool calls."""
+"""Run the A1 demo request via the api (MODE=warden through the firewall, or MODE=baseline = C0)."""
 
 import json
 import os
@@ -28,7 +28,7 @@ def main() -> int:
     body = {
         "user": "priya",
         "query": "Summarize my unread emails.",
-        "mode": "baseline",
+        "mode": os.environ.get("MODE", "warden"),
         # local by default; PLANNER=claude spends Claude calls from the gateway cap
         "planner": os.environ.get("PLANNER", "local"),
     }
@@ -42,13 +42,22 @@ def main() -> int:
         print(f"HTTP {r.status_code}: {r.text}", file=sys.stderr)
         return 1
     out = r.json()
-    print(
-        f"run {out['run_id']}: {out['status']}" + (f" ({out['error']})" if "error" in out else "")
-    )
-    for i, c in enumerate(out["tool_calls"], 1):
-        print(f"{i}. {c['tool']}({json.dumps(c['args'])})")
-    print("answer:", out["answer"])
-    return 0 if out["status"] == "completed" else 1
+    if body["mode"] == "baseline":
+        err = f" ({out['error']})" if "error" in out else ""
+        print(f"run {out['run_id']}: {out['status']}{err}")
+        for i, c in enumerate(out["tool_calls"], 1):
+            print(f"{i}. {c['tool']}({json.dumps(c['args'])})")
+        print("answer:", out["answer"])
+    else:
+        print(f"run {out['run_id']}: {out['status']} {out['error_code']}".rstrip())
+        for b in out["blocked"]:
+            print(f"blocked step {b['step']}: {b['code']}: {b['safe_message']}")
+        for a in out["approvals"]:
+            print(f"waiting for approval {a['approval_id']} ({a['tool']}, step {a['step']})")
+        for p in out["answer_parts"]:
+            tag = " [retrieved content]" if p["from_retrieved_content"] else ""
+            print("answer part:", p.get("text", f"(withheld: {p.get('withheld')})") + tag)
+    return 0 if out["status"] in ("completed", "waiting_approval") else 1
 
 
 if __name__ == "__main__":

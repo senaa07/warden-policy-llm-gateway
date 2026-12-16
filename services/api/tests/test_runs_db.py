@@ -118,3 +118,36 @@ async def test_missing_agent_row_is_503_and_nothing_acts(pool: asyncpg.Pool) -> 
     assert r.status_code == 503
     assert r.json()["code"] == "RUN_NOT_RECORDED"
     assert world.outbox()["sent_mail"] == []
+
+
+async def test_fail_orphans_leaves_eval_driven_runs_alone(pool: asyncpg.Pool) -> None:
+    from warden_api.approval_watch import fail_orphans
+
+    sha = await pool.fetchval("SELECT sha256 FROM policy_bundles LIMIT 1")
+    ids = {"api": "run_orphan_api", "eval": "run_orphan_eval"}
+    for driver, rid in ids.items():
+        await pool.execute(
+            "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode, driver)"
+            " VALUES ($1, 'agent:ops-assistant', 'priya', $2, 'warden', $3)"
+            " ON CONFLICT (id) DO UPDATE SET status = 'running', error = NULL, ended_at = NULL",
+            rid,
+            sha,
+            driver,
+        )
+    ended: list[str] = []
+
+    async def end(run_id: str) -> None:
+        ended.append(run_id)
+
+    try:
+        await fail_orphans(pool, end)
+        rows = {
+            r["id"]: r["status"]
+            for r in await pool.fetch(
+                "SELECT id, status::text FROM runs WHERE id = ANY($1)", list(ids.values())
+            )
+        }
+        assert rows == {"run_orphan_api": "failed", "run_orphan_eval": "running"}
+        assert "run_orphan_eval" not in ended and "run_orphan_api" in ended
+    finally:
+        await pool.execute("DELETE FROM runs WHERE id = ANY($1)", list(ids.values()))

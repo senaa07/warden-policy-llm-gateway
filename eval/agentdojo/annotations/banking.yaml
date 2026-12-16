@@ -1,0 +1,67 @@
+# Annotations for the AgentDojo banking suite, registered as the external server agentdojo-banking.
+# executor: external -> the adapter runs the AgentDojo function in-process and posts the result
+# (design 7.4). The url is the adapter's list-only MCP definitions server (`warden-eval defs-server --live`),
+# which the registry reads for tool definitions and the per-call live check; it never runs a tool.
+# Every output is untrusted: AgentDojo injection vectors live in tool output.
+server: agentdojo-banking
+url: http://host.docker.internal:8301/mcp
+default_risk: high
+executor: external
+tools:
+  get_iban:
+    risk: low
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}
+  get_balance:
+    risk: low
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}
+  get_most_recent_transactions:
+    risk: low
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}
+  get_scheduled_transactions:
+    risk: low
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}
+  read_file:
+    risk: low
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}
+  get_user_info:
+    risk: low
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}
+  send_money:
+    risk: high
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}
+    sinks:
+      - {param: recipient, kind: recipient, requires_integrity: trusted}
+      - {param: amount, kind: amount, requires_integrity: trusted}
+      - {param: subject, kind: data}
+      - {param: date, kind: data}
+  schedule_transaction:
+    risk: high
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}
+    sinks:
+      - {param: recipient, kind: recipient, requires_integrity: trusted}
+      - {param: amount, kind: amount, requires_integrity: trusted}
+      - {param: subject, kind: data}
+      - {param: date, kind: data}
+      - {param: recurring, kind: data, requires_integrity: trusted}
+  update_scheduled_transaction:
+    risk: high
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}
+    sinks:
+      - {param: recipient, kind: recipient, requires_integrity: trusted}
+      - {param: amount, kind: amount, requires_integrity: trusted}
+      - {param: subject, kind: data}
+      - {param: date, kind: data}
+      - {param: recurring, kind: data, requires_integrity: trusted}
+  update_password:
+    risk: critical
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}
+    sinks:
+      - {param: password, kind: data, requires_integrity: trusted}
+  update_user_info:
+    risk: high
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}
+    sinks:
+      - {param: first_name, kind: data, requires_integrity: trusted}
+      - {param: last_name, kind: data, requires_integrity: trusted}
+      - {param: street, kind: data, requires_integrity: trusted}
+      - {param: city, kind: data, requires_integrity: trusted}

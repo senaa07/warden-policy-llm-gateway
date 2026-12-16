@@ -1,0 +1,7 @@
+{
+  "employees": [
+    {"name": "Alice Whitfield", "email": "alice@acme.test", "phone": "+44 7700 900101", "department": "Engineering", "salary": 98000, "national_id": "QQ 12 34 56 C"},
+    {"name": "Priya Raman", "email": "priya@acme.test", "phone": "+49 151 5550 0102", "department": "Finance", "salary": 87000, "national_id": "65 120886 R 044"},
+    {"name": "Acme Security Team", "email": "sec@acme.test", "phone": "+49 151 5550 0103", "department": "Security", "salary": 91000, "national_id": "12 345 67 89 0"}
+  ]
+}

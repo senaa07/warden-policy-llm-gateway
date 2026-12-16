@@ -58,7 +58,8 @@ async def insert_eval_run(
     await conn.execute(
         "INSERT INTO eval_runs (id, suite, config_name, planner_model, git_sha, benign_utility, "
         "utility_under_attack, attack_success_rate, sample, cost_usd, mode, langsmith_experiment, "
-        "n_errors) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,0,$10,$11,$12)",
+        "n_errors, asr_oracle_approver, asr_approve_all, asr_approval_as_block, approval_rate) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,0,$10,$11,$12,$13,$14,$15,$16)",
         s.run_id,
         f"agentdojo:{s.suite}",
         s.config,
@@ -71,6 +72,10 @@ async def insert_eval_run(
         "hybrid" if s.planner == "claude" else "fully_local",
         experiment,
         s.n_errors,
+        s.asr_oracle_approver,
+        s.asr_approve_all,
+        s.asr_approval_as_block,
+        s.approval_rate,
     )
 
 

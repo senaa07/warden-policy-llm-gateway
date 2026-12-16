@@ -537,7 +537,7 @@ Every tool call passes these stages **in order**. Any stage can end in `DENY`.
 }
 ```
 
-Result: `DENY` with reasons `["SINK_INTEGRITY:to", "CONFIDENTIALITY_EXCEEDS_READERS:body", "CAPABILITY_CONSTRAINT:mail.send.to_domains"]`.
+Result: `DENY` with reasons `["SINK_INTEGRITY:to", "CAPABILITY_CONSTRAINT:mail.send.to_domains"]`. (`CONFIDENTIALITY_EXCEEDS_READERS:body` is no longer a deny: since the M3 sharing decision it is an approval reason, so it appears in `require_approval` decisions, not here.)
 
 ---
 
@@ -614,7 +614,11 @@ constraints:
   banking.schedule_transfer:
     max_amount_without_approval: 0
 data_rules:
-  cloud_llm_max_confidentiality: internal
+  llm_max_confidentiality: {cloud: internal, local: confidential}
+  tags:
+    - {tag: pii, redact_sinks: [external_recipient, url], deny_sinks: [cloud_llm]}
+    - {tag: financial, approval_sinks: [external_recipient]}
+    - {tag: secret, deny_sinks: [any]}
 ```
 
 ### 13.2 Core Rego rules (OPA, Rego v1)
@@ -641,7 +645,9 @@ deny contains sprintf("SINK_INTEGRITY:%s", [sink.param]) if {
 	not untrusted_sink_needs_approval
 }
 
-deny contains sprintf("CONFIDENTIALITY_EXCEEDS_READERS:%s", [sink.param]) if {
+# Approval (user decision, M3): sharing on request needs approval when a recipient is not covered
+# by the value's readers, at every confidentiality level.
+approval contains sprintf("CONFIDENTIALITY_EXCEEDS_READERS:%s", [sink.param]) if {
 	some sink in input.tool.sinks
 	sink.kind == "data"
 	arg := input.args[sink.param]

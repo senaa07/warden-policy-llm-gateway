@@ -1,0 +1,10 @@
+server: docs
+url: http://tools-docs:8200/mcp
+default_risk: high
+tools:
+  search_docs:
+    risk: low
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}
+  read_doc:
+    risk: low
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}

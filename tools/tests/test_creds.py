@@ -54,3 +54,13 @@ def test_env_example_dev_pair_round_trips() -> None:
             env[k] = v
     token = mint(USER, "mail", key=env["TOOLS_DEV_SIGNING_KEY"])
     assert verify(token, "mail", key=env["TOOLS_VERIFY_KEY"]) == USER
+
+
+def test_verify_area_accepts_server_or_tool_scope_only() -> None:
+    from warden_tools.creds import verify_area
+
+    assert verify_area(mint(USER, "mail"), "mail") == USER
+    assert verify_area(mint(USER, "mail.send_email"), "mail") == USER
+    for bad in ("banking.schedule_transfer", "mailx", "banking"):
+        with pytest.raises(CredentialError):
+            verify_area(mint(USER, bad), "mail")

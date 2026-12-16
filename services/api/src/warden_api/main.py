@@ -1,20 +1,53 @@
+import asyncio
+import functools
+import logging
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
+from contextlib import AsyncExitStack, asynccontextmanager
+from typing import Any
 
 import asyncpg
 import redis.asyncio as aioredis
 from fastapi import FastAPI
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from opentelemetry import propagate
 from warden_common.errors import WardenError, install_error_handlers
 from warden_common.settings import CommonSettings
 from warden_common.tracing import get_langfuse
 
+from warden_api.approval_watch import ApprovalWatcher, fail_orphans, poll_seconds
 from warden_api.baseline import build_agent
+from warden_api.catalog import load_catalog
 from warden_api.firewall_client import FirewallClient
+from warden_api.gateway_chat import embed as gateway_embed
+from warden_api.graph import PlanFn, build_graph, postgres_checkpointer
 from warden_api.runs import BASELINE_AGENT, AgentFactory, build_router
+from warden_api.runtime import Extractor, Runtime, make_deps
+from warden_api.skills import (
+    Embed,
+    Selection,
+    Skill,
+    SkillIndex,
+    build_index,
+    check_skills,
+    load_skills,
+    select_skills,
+)
 
+log = logging.getLogger(__name__)
 Check = Callable[[], Awaitable[None]]
+SkillsCheck = Callable[[list[Skill]], Awaitable[None]]
+
+
+def gateway_embedder() -> Embed | None:
+    """The gateway `embedder` key (local model); None (logged) when the key is not set."""
+    key = os.environ.get("LITELLM_KEY_EMBEDDER", "")
+    if not key:
+        log.error("LITELLM_KEY_EMBEDDER is not set (make bootstrap-gateway)")
+        return None
+    return functools.partial(
+        gateway_embed, os.environ.get("GATEWAY_URL", "http://gateway:4000"), key
+    )
 
 
 def create_app(
@@ -25,12 +58,19 @@ def create_app(
     pool: asyncpg.Pool | None = None,
     agent_factory: AgentFactory | None = None,
     baseline_agent_id: str = BASELINE_AGENT,
+    check_skills_fn: SkillsCheck | None = None,
+    embedder: Embed | None = None,
+    plan_fn: PlanFn | None = None,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    firewall: FirewallClient | None = None,
+    runtime: Runtime | None = None,
+    extractor: Extractor | None = None,
+    approval_poll_seconds: float | None = None,
 ) -> FastAPI:
     settings = CommonSettings.from_env()
-    firewall = FirewallClient(
-        firewall_url or os.environ.get("FIREWALL_URL", "http://firewall:8080"),
-        secret if secret is not None else settings.service_secret.get_secret_value(),
-    )
+    fw_url = firewall_url or os.environ.get("FIREWALL_URL", "http://firewall:8080")
+    svc_secret = secret if secret is not None else settings.service_secret.get_secret_value()
+    firewall = firewall or FirewallClient(fw_url, svc_secret)
 
     async def pg_check() -> None:
         conn = await asyncpg.connect(settings.database_url, timeout=3)
@@ -56,20 +96,109 @@ def create_app(
             pools.append(await asyncpg.create_pool(settings.database_url, min_size=1, max_size=4))
         return pools[0]
 
+    skills: list[Skill] = []
+    skills_error: list[WardenError] = []  # a skill file that does not parse: never ready
+    try:
+        skills = load_skills()
+    except WardenError as e:
+        skills_error.append(e)
+    skills_ok: list[bool] = []  # cached once every skill tool is approved
+
+    async def skills_check(loaded: list[Skill]) -> None:
+        check_skills(loaded, await load_catalog(await get_pool()))
+
+    skills_fn = check_skills_fn or skills_check
+
+    async def ensure_skills() -> None:
+        """Skills parse and every skill tool is approved: required for readiness AND for every
+        warden run (fail closed, 503 SKILLS_INVALID), not only at /readyz. The catalog check is
+        cached once it passes; a tool quarantined later drops out per run in select_skills (the
+        approved-tools intersection), so the cache cannot offer an unapproved tool."""
+        if skills_error:
+            raise skills_error[0]
+        if not skills_ok:  # the catalog is the source of truth: re-checked until it passes once
+            try:
+                await skills_fn(skills)
+            except WardenError as e:
+                raise WardenError("SKILLS_INVALID", e.message, 503) from e
+            except Exception as e:
+                raise WardenError(
+                    "SKILLS_INVALID", "skills could not be checked against the catalog", 503
+                ) from e
+            skills_ok.append(True)
+
+    embed_box: list[Embed | None] = []
+
+    def embed_fn() -> Embed | None:
+        if not embed_box:
+            embed_box.append(embedder if embedder is not None else gateway_embedder())
+        return embed_box[0]
+
+    watcher = ApprovalWatcher(
+        get_pool, approval_poll_seconds if approval_poll_seconds is not None else poll_seconds()
+    )
+    stack = AsyncExitStack()  # the run graph's checkpointer connection, closed at shutdown
+    runtime_box: list[Runtime] = [runtime] if runtime else []  # tests inject a ready runtime
+    runtime_lock = asyncio.Lock()
+
+    async def select_fn(
+        query: str, capability: Collection[str], approved: Collection[str]
+    ) -> Selection:
+        return await select_skills(query, app.state.skill_index, capability, approved, embed_fn())
+
+    async def get_runtime() -> Runtime:
+        async with runtime_lock:
+            if not runtime_box:
+                saver: BaseCheckpointSaver[Any] = (
+                    checkpointer
+                    if checkpointer is not None
+                    else await stack.enter_async_context(
+                        postgres_checkpointer(settings.database_url)
+                    )
+                )
+                deps = make_deps(
+                    firewall=firewall,
+                    firewall_url=fw_url,
+                    secret=svc_secret,
+                    pool=await get_pool(),
+                    skills={k.name: k for k in skills},
+                    select_fn=select_fn,
+                    plan_fn=plan_fn,
+                    extractor=extractor,
+                )
+                runtime_box.append(Runtime(build_graph(deps, saver), deps))
+            return runtime_box[0]
+
     @asynccontextmanager
-    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
+        # descriptions are embedded once; an embedder that is down leaves keyword-only selection
+        app_.state.skill_index = await build_index(skills, embed_fn())
+        try:  # runs of a previous process can never continue (their capability is gone)
+            n = await fail_orphans(await get_pool(), firewall.end_run)
+            if n:
+                log.warning("ended %d warden runs left open by a previous process", n)
+        except Exception as e:  # noqa: BLE001 - never block startup; they stay unresumable
+            log.error("orphan sweep failed: %s", type(e).__name__)
         yield
+        await watcher.close()
+        await stack.aclose()
         if pools and pools[0] is not pool:  # only close a pool we created
             await pools[0].close()
 
     app = FastAPI(title="warden-api", lifespan=lifespan)
+    app.state.skills = skills
+    app.state.watcher = watcher
+    app.state.skill_index = SkillIndex(skills)
     install_error_handlers(app)
     app.include_router(
         build_router(
-            secret if secret is not None else settings.service_secret.get_secret_value(),
+            svc_secret,
             get_pool,
             agent_factory or build_agent,
             baseline_agent_id,
+            get_runtime,
+            ensure_skills,
+            watcher,
         )
     )
 
@@ -86,7 +215,10 @@ def create_app(
                 raise WardenError(f"{name}_UNAVAILABLE", f"{name.lower()} not ready", 503) from e
         if not await firewall.ready():
             raise WardenError("FIREWALL_UNAVAILABLE", "firewall not ready", 503)
-        return {"status": "ready"}
+        await ensure_skills()
+        # degraded, not failed: without vectors a query without a trigger ends NO_SKILL_MATCH
+        fallback = "on" if app.state.skill_index.vectors is not None else "off"
+        return {"status": "ready", "skill_fallback": fallback}
 
     @app.post("/v1/debug/trace")
     async def debug_trace() -> dict[str, str]:

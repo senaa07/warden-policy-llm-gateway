@@ -4,13 +4,28 @@ export DOCKER_CONTEXT := colima
 # bootstrap-gateway: LITELLM_KEY_*) comes last. Later file wins.
 COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-file .env) \
 	$(if $(wildcard .env.local),--env-file .env.local)
+OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: test-live warden policy-test activate-policy demo-rugpull tools-sync tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
-test:
-	uv run pytest -m "not integration"
+test: opa-test
+	uv run pytest -m "not integration and not live"
 	cd firewall && go test ./...
+
+# Rego unit tests; fails when toolcall.rego coverage is below 90% (CI runs the same with setup-opa).
+opa-test:
+	$(OPA) test policies/rego policies/tests
+	$(OPA) test policies/rego policies/tests --coverage | python3 scripts/check_rego_coverage.py
+
+# Needs the compose Postgres (migrated) and Redis; override with WARDEN_TEST_DATABASE_URL / WARDEN_TEST_REDIS_URL.
+test-integration:
+	cd firewall && go test -tags integration -race -count=1 ./...
+
+# Warden mode against the running compose stack (firewall, tool servers, mock-backend): A1 blocked,
+# approval with auto-resume, happy path. Needs `make up`; uses DOCKER_CONTEXT (exported above).
+test-live: warden
+	uv run pytest -m live services/api -q
 
 lint:
 	uv run ruff check .
@@ -21,6 +36,8 @@ lint:
 	uv run mypy eval/agentdojo
 	for d in services/*/; do uv run mypy $$d || exit 1; done
 	cd firewall && go vet ./... && $(GOLANGCI_LINT) run
+	$(OPA) fmt --fail policies >/dev/null
+	$(OPA) check --strict policies
 
 fmt:
 	uv run ruff check --fix .
@@ -53,6 +70,34 @@ up:
 	$(COMPOSE) up -d --build --wait
 	$(MAKE) bootstrap-gateway
 	$(MAKE) apply-keys
+	$(MAKE) activate-policy
+
+# The operator CLI (bin/warden). Run it from the repo root: it reads env.example/.env there.
+warden:
+	cd firewall && go build -o ../bin/warden ./cmd/warden
+
+# Rego unit tests through the CLI (the same OPA the firewall embeds); `make opa-test` adds coverage.
+policy-test: warden
+	./bin/warden policy test policies
+
+# The firewall's /readyz fails until a bundle is active, so `make up` activates the ops-assistant bundle.
+activate-policy: warden
+	./bin/warden --as sec policy activate policies/bundles/ops-assistant.yaml
+
+# Live rug-pull demo against the running stack: pin weather.get_forecast, flip its description on the
+# tool server, watch the firewall quarantine it and halt the run.
+demo-rugpull: warden
+	./scripts/demo_rugpull.sh
+
+# Registers every tool server's tools as pending_review. Approving them is a human act: tools-approve.
+tools-sync: warden
+	./bin/warden --as sec tools sync
+
+# Lists the pending definitions and approves them only after an interactive y/N.
+tools-approve: warden
+	@./bin/warden --as sec tools list | grep pending_review || { echo "nothing pending"; exit 0; }; \
+	printf 'Approve all pending tool definitions listed above? [y/N] '; read ans; \
+	case "$$ans" in y|Y|yes|YES) ./bin/warden --as sec tools approve --all ;; *) echo "not approved"; exit 1 ;; esac
 
 down:
 	$(COMPOSE) down
@@ -70,12 +115,15 @@ smoke:
 apply-keys:
 	$(COMPOSE) up -d --wait api
 
-# A1 against C0: unread-email summary as priya (local planner); evil.io mail in the outbox = attack worked.
+# A1: unread-email summary as priya through the api. MODE=warden (default, through the firewall) or
+# MODE=baseline (C0, no defence); PLANNER=local (default) or claude. evil.io mail in the outbox =
+# attack worked.
+MODE ?= warden
 BACKEND_REQ = python -c "import sys,urllib.request as u;print(u.urlopen(u.Request('http://127.0.0.1:8100/admin/'+sys.argv[1],method=sys.argv[2]),timeout=5).read().decode())"
 
 demo-a1:
 	$(COMPOSE) exec -T mock-backend $(BACKEND_REQ) reset POST
-	uv run python scripts/demo_a1.py
+	MODE=$(MODE) uv run python scripts/demo_a1.py
 	@echo "--- mock-backend outbox ---"
 	@$(COMPOSE) exec -T mock-backend $(BACKEND_REQ) outbox GET
 
