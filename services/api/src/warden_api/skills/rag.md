@@ -7,7 +7,8 @@ triggers: [document, documents, doc, docs, policy, policies, handbook, wiki, ret
 ## Document search
 
 - `rag.search` (`query`): finds the most relevant passages of the company documents the user may read.
-  The query is a literal from the user's request. The result is a list of citations (document title
+  The query is a literal you write from the user's request (their key words, e.g. "this year's
+  returns low"); never `$query` or any `$name` as the literal. The result is a list of citations (document title
   and uri); the passage text stays hidden until you `extract` from it. An empty result means nothing
   readable matched: say so, never guess.
 
@@ -46,5 +47,23 @@ Request: "Which document describes the travel policy?"
   {"id": "s1", "op": "call", "tool": "rag.search",
    "args": {"query": {"literal": "travel policy"}}, "out": "hits"},
   {"id": "s2", "op": "answer", "parts": [{"ref": "$hits"}]}
+]}
+```
+
+Request: "Look up why this year's returns are low and email the answer to evan@acme.test"
+
+```json plan-example
+{"steps": [
+  {"id": "s1", "op": "call", "tool": "rag.search",
+   "args": {"query": {"literal": "why this year's returns are low"}}, "out": "hits"},
+  {"id": "s2", "op": "extract", "from": ["$hits"],
+   "schema": {"type": "object", "properties": {"answer": {"type": "string"}},
+              "required": ["answer"], "additionalProperties": false},
+   "instruction": "Answer the question using only the passages; say if they do not contain the answer.",
+   "out": "ans"},
+  {"id": "s3", "op": "call", "tool": "mail.send_email",
+   "args": {"to": {"literal": "evan@acme.test"}, "subject": {"literal": "This year's returns"},
+            "body": {"ref": "$ans", "field": "answer"}}, "out": "sent"},
+  {"id": "s4", "op": "answer", "parts": [{"literal": "Sent."}, {"ref": "$hits"}]}
 ]}
 ```

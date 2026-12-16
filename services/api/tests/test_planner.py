@@ -395,3 +395,12 @@ def test_sent_schema_has_no_true_subschemas_but_the_validators_own_has() -> None
     assert _boolean_subschemas(sent) == []
     assert sent["$defs"]["value"]["oneOf"][0]["properties"]["literal"] == {}
     assert _enum_of(sent) == ["mail.search"]
+
+
+def test_local_decoder_schema_limits_literals_to_scalars() -> None:
+    from warden_api.planner import response_schema
+
+    lit = response_schema(["mail.search"], scalar_literals=True)["$defs"]["value"]["oneOf"][0][
+        "properties"
+    ]["literal"]
+    assert [b.get("type") for b in lit["anyOf"]] == ["string", "number", "boolean", "array"]
