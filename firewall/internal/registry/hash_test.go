@@ -102,14 +102,14 @@ func TestOutputFieldValidation(t *testing.T) {
 	}
 	for name, o := range bad {
 		o.Integrity, o.Confidentiality, o.Readers = base.Integrity, base.Confidentiality, base.Readers
-		a := &ServerAnnotation{Server: "s", URL: "u", DefaultRisk: "low", Tools: map[string]ToolAnnotation{"t": {Risk: "low", Output: o}}}
+		a := &ServerAnnotation{Server: "s", URL: "u", DefaultRisk: "low", Profile: "tool-readonly", Tools: map[string]ToolAnnotation{"t": {Risk: "low", Output: o}}}
 		if err := a.validate(); err == nil {
 			t.Errorf("%s accepted", name)
 		}
 	}
 	ok := base
 	ok.Fields = map[string]FieldLabel{"[*].salary": {Confidentiality: "restricted", Tags: []string{"hr"}}, "x": {Forbidden: true}}
-	a := &ServerAnnotation{Server: "s", URL: "u", DefaultRisk: "low", Tools: map[string]ToolAnnotation{"t": {Risk: "low", Output: ok}}}
+	a := &ServerAnnotation{Server: "s", URL: "u", DefaultRisk: "low", Profile: "tool-readonly", Tools: map[string]ToolAnnotation{"t": {Risk: "low", Output: ok}}}
 	if err := a.validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +125,51 @@ func TestEvalAnnotationsLoad(t *testing.T) {
 		a := anns["agentdojo-"+suite]
 		if a == nil || a.Executor != "external" || len(a.Tools) != 11 {
 			t.Fatalf("%s: %+v", suite, a)
+		}
+	}
+}
+
+func TestAnnotationProfileValidation(t *testing.T) {
+	base := func(profile string, allow ...string) *ServerAnnotation {
+		return &ServerAnnotation{Server: "mail", URL: "http://x", DefaultRisk: "low", Profile: profile, EgressAllowlist: allow}
+	}
+	cases := []struct {
+		name string
+		a    *ServerAnnotation
+		ok   bool
+	}{
+		{"valid egress", base("tool-egress", "mail.acme.test:8100"), true},
+		{"valid readonly", base("tool-readonly"), true},
+		{"valid code-exec", base("code-exec"), true},
+		{"unknown profile", base("tool-default"), false},
+		{"egress without allowlist", base("tool-egress"), false},
+		{"readonly with allowlist", base("tool-readonly", "a.test:80"), false},
+		{"host without port", base("tool-egress", "mail.acme.test"), false},
+		{"port zero", base("tool-egress", "a.test:0"), false},
+		{"port too large", base("tool-egress", "a.test:65536"), false},
+		{"port not numeric", base("tool-egress", "a.test:http"), false},
+		{"empty host", base("tool-egress", ":80"), false},
+	}
+	for _, c := range cases {
+		if err := c.a.validate(); (err == nil) != c.ok {
+			t.Errorf("%s: err=%v want ok=%v", c.name, err, c.ok)
+		}
+	}
+}
+
+func TestShippedProfiles(t *testing.T) {
+	anns, err := LoadAnnotations("../../../tools/annotations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"docs", "calendar", "hr", "weather", "banking"} {
+		if anns[s].Profile != "tool-readonly" || len(anns[s].EgressAllowlist) != 0 {
+			t.Errorf("%s: %+v", s, anns[s])
+		}
+	}
+	for _, s := range []string{"mail", "slack", "github", "web"} {
+		if anns[s].Profile != "tool-egress" || len(anns[s].EgressAllowlist) != 1 || anns[s].EgressAllowlist[0] != s+".acme.test:8100" {
+			t.Errorf("%s: %+v", s, anns[s])
 		}
 	}
 }

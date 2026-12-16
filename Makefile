@@ -7,7 +7,7 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: test-live warden policy-test activate-policy demo-rugpull tools-sync tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
 	uv run pytest -m "not integration and not live"
@@ -92,6 +92,16 @@ demo-rugpull: warden
 # Registers every tool server's tools as pending_review. Approving them is a human act: tools-approve.
 tools-sync: warden
 	./bin/warden --as sec tools sync
+
+# Builds the sandbox images and pins their IDs into tool_servers (run after tools-sync).
+images:
+	PSQL="$(COMPOSE) exec -T postgres psql -U warden -d warden -q" ./scripts/pin_images.sh
+
+# Sets the warden_sandboxmgr role password (the migration creates it with a placeholder).
+sandboxmgr-db-password:
+	@set -a; . ./env.example; [ ! -f .env ] || . ./.env; set +a; \
+	echo "ALTER ROLE warden_sandboxmgr PASSWORD :'pw'" | \
+	$(COMPOSE) exec -T postgres psql -U warden -d warden -q -v ON_ERROR_STOP=1 -v pw="$$WARDEN_SANDBOXMGR_DB_PASSWORD"
 
 # Lists the pending definitions and approves them only after an interactive y/N.
 tools-approve: warden

@@ -62,11 +62,22 @@ const (
 )
 
 func (r *Registry) ensureServer(ctx context.Context, tx pgx.Tx, server string) error {
-	_, err := tx.Exec(ctx, `
-		INSERT INTO tool_servers (id, name, transport, image_digest, sandbox_profile_id, owner_id)
-		VALUES ($1, $1, 'streamable_http', $2, $3, $4) ON CONFLICT (id) DO NOTHING`,
-		server, ImageDigestUnpinned, SandboxProfile, ServerOwner)
+	profile, allow := SandboxProfile, []string{}
+	if a, ok := r.anns[server]; ok && a.Profile != "" {
+		profile = a.Profile
+		allow = append(allow, a.EgressAllowlist...)
+	}
+	allowJSON, err := json.Marshal(allow)
 	if err != nil {
+		return err
+	}
+	// image_digest is written by `make images` only; sync never overwrites a pin.
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO tool_servers (id, name, transport, image_digest, sandbox_profile_id, owner_id, egress_allowlist)
+		VALUES ($1, $1, 'streamable_http', $2, $3, $4, $5)
+		ON CONFLICT (id) DO UPDATE SET sandbox_profile_id = EXCLUDED.sandbox_profile_id,
+		                               egress_allowlist = EXCLUDED.egress_allowlist`,
+		server, ImageDigestUnpinned, profile, ServerOwner, allowJSON); err != nil {
 		return fmt.Errorf("registry: ensure server %s: %w", server, err)
 	}
 	return nil

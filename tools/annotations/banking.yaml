@@ -1,6 +1,8 @@
 server: banking
 url: http://tools-banking:8200/mcp
 default_risk: high
+image: warden-tools:m4
+profile: tool-readonly
 tools:
   list_transactions:
     risk: medium

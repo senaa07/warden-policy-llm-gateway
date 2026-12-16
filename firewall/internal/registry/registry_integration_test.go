@@ -331,3 +331,29 @@ func TestCheckLiveUnapprovedAndGone(t *testing.T) {
 		t.Fatalf("tool removed from server must fail closed with ErrDefinitionChanged, got %v", err)
 	}
 }
+
+func TestSyncWritesSandboxFields(t *testing.T) {
+	f := newFixture(t, true)
+	a := f.reg.anns[f.name]
+	a.Profile, a.EgressAllowlist = "tool-egress", []string{"mail.acme.test:8100"}
+	ctx := context.Background()
+	if _, err := f.reg.Sync(ctx, f.name); err != nil {
+		t.Fatal(err)
+	}
+	pool := f.reg.db.Pool
+	// A pin written by `make images` must survive a later sync.
+	if _, err := pool.Exec(ctx, `UPDATE tool_servers SET image_digest='sha256:abc' WHERE id=$1`, f.name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.reg.Sync(ctx, f.name); err != nil {
+		t.Fatal(err)
+	}
+	var profile, allow, digest string
+	if err := pool.QueryRow(ctx, `SELECT sandbox_profile_id, egress_allowlist::text, image_digest FROM tool_servers WHERE id=$1`, f.name).
+		Scan(&profile, &allow, &digest); err != nil {
+		t.Fatal(err)
+	}
+	if profile != "tool-egress" || allow != `["mail.acme.test:8100"]` || digest != "sha256:abc" {
+		t.Errorf("got %s %s %s", profile, allow, digest)
+	}
+}

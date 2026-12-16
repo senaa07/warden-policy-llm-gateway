@@ -5,6 +5,8 @@
 server: hr
 url: http://tools-hr:8200/mcp
 default_risk: high
+image: warden-tools:m4
+profile: tool-readonly
 tools:
   lookup_employee:
     risk: low

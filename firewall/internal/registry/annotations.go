@@ -3,10 +3,12 @@ package registry
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -57,8 +59,14 @@ type ServerAnnotation struct {
 	DefaultRisk string `yaml:"default_risk"`
 	// Executor is who runs the server's tools: "sandbox" (the firewall over MCP, default) or
 	// "external" (the caller runs them and posts the result). It is a registry property.
-	Executor string                    `yaml:"executor"`
-	Tools    map[string]ToolAnnotation `yaml:"tools"`
+	Executor string `yaml:"executor"`
+	// Image is the local image the sandbox manager runs (pinned by `make images`); Profile is the
+	// sandbox profile (tool-readonly | tool-egress | code-exec); EgressAllowlist holds host:port
+	// entries and is set iff Profile is tool-egress. External servers run nothing, so take none.
+	Image           string                    `yaml:"image"`
+	Profile         string                    `yaml:"profile"`
+	EgressAllowlist []string                  `yaml:"egress_allowlist"`
+	Tools           map[string]ToolAnnotation `yaml:"tools"`
 }
 
 var (
@@ -136,6 +144,9 @@ func (a *ServerAnnotation) validate() error {
 	if a.Executor != "" && a.Executor != "sandbox" && a.Executor != "external" {
 		return fmt.Errorf("annotations %s: bad executor %q", a.Server, a.Executor)
 	}
+	if err := a.validateSandbox(); err != nil {
+		return err
+	}
 	for name, t := range a.Tools {
 		if !risks[t.Risk] || !integrity[t.Output.Integrity] || !confLevels[t.Output.Confidentiality] {
 			return fmt.Errorf("annotations %s.%s: bad risk/output label", a.Server, name)
@@ -150,6 +161,33 @@ func (a *ServerAnnotation) validate() error {
 			if s.Param == "" || !sinkKinds[s.Kind] || (s.RequiresIntegrity != "" && !integrity[s.RequiresIntegrity]) {
 				return fmt.Errorf("annotations %s.%s: bad sink %q", a.Server, name, s.Param)
 			}
+		}
+	}
+	return nil
+}
+
+var sandboxProfiles = map[string]bool{"tool-readonly": true, "tool-egress": true, "code-exec": true}
+
+func (a *ServerAnnotation) validateSandbox() error {
+	if a.Executor == "external" {
+		if a.Image != "" || a.Profile != "" || len(a.EgressAllowlist) > 0 {
+			return fmt.Errorf("annotations %s: an external server takes no image, profile or egress_allowlist", a.Server)
+		}
+		return nil
+	}
+	if !sandboxProfiles[a.Profile] {
+		return fmt.Errorf("annotations %s: bad profile %q (want tool-readonly, tool-egress or code-exec)", a.Server, a.Profile)
+	}
+	if (a.Profile == "tool-egress") != (len(a.EgressAllowlist) > 0) {
+		return fmt.Errorf("annotations %s: egress_allowlist must be set exactly when profile is tool-egress", a.Server)
+	}
+	for _, e := range a.EgressAllowlist {
+		host, port, err := net.SplitHostPort(e)
+		if err != nil || host == "" {
+			return fmt.Errorf("annotations %s: bad egress_allowlist entry %q (want host:port)", a.Server, e)
+		}
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("annotations %s: bad port in egress_allowlist entry %q", a.Server, e)
 		}
 	}
 	return nil
