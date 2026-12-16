@@ -132,6 +132,10 @@ func TestEgressBlockHaltsRun(t *testing.T) {
 	if status != "halted" || !slices.Equal(halted, []string{run}) {
 		t.Fatalf("run not halted: %s %v", status, halted)
 	}
+	// A halted run keeps no egress, even while its sandbox row is still open.
+	if rec = post("/v1/egress/authorize", map[string]any{"sandbox_id": sandbox, "secret": secret, "host": "mail.acme.test", "port": 8100}); rec.Code != 401 {
+		t.Fatalf("halted run still authorized: %d %s", rec.Code, rec.Body)
+	}
 	var n int
 	_ = db.Pool.QueryRow(ctx, `SELECT count(*) FROM security_events WHERE run_id = $1 AND kind = 'egress_blocked'`, run).Scan(&n)
 	if n != 1 {
@@ -144,5 +148,70 @@ func TestEgressBlockHaltsRun(t *testing.T) {
 	_ = db.Pool.QueryRow(ctx, `SELECT count(*) FROM egress_events WHERE sandbox_execution_id = $1 AND NOT allowed AND dest_host = 'evil.io'`, sandbox).Scan(&n)
 	if n != 1 {
 		t.Fatalf("blocked egress_events rows: %d", n)
+	}
+}
+
+// A sandbox started by a registry sync has run id "sync-<uuid>", which is not a runs row. It must
+// never get egress, and a block it causes is still recorded (without the run foreign key).
+func TestEgressSyncSandbox(t *testing.T) {
+	db := testenv.DB(t)
+	ctx := context.Background()
+	id := testenv.Run(t, db) // unique suffix only; the sandbox row below uses its own sync-style run id
+	syncRun := "sync-" + id
+	sandbox := "sbx-sync-" + id
+	secret := "0123456789abcdef"
+	sum := sha256.Sum256([]byte(secret))
+	srv := "srv_" + id
+	rawList, _ := json.Marshal([]string{"mail.acme.test:8100"})
+	if _, err := db.Pool.Exec(ctx, `
+		INSERT INTO tool_servers (id, name, transport, image_digest, sandbox_profile_id, owner_id, egress_allowlist)
+		VALUES ($1, $1, 'streamable_http', 'sha256:x', 'tool-egress', 'sec', $2)`, srv, rawList); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Pool.Exec(ctx, `
+		INSERT INTO sandbox_executions (id, profile_id, container_id, image_digest, started_at, run_id, server, network, proxy_secret_hash)
+		VALUES ($1, 'tool-egress', 'c', 'sha256:x', now(), $2, $3, 'n', $4)`, sandbox, syncRun, srv, sum[:]); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, q := range []string{
+			`DELETE FROM egress_events WHERE sandbox_execution_id = '` + sandbox + `'`,
+			`DELETE FROM security_events WHERE details->>'run' = '` + syncRun + `'`,
+			`DELETE FROM sandbox_executions WHERE id = '` + sandbox + `'`,
+			`DELETE FROM tool_servers WHERE id = '` + srv + `'`,
+		} {
+			if _, err := db.Pool.Exec(ctx, q); err != nil {
+				t.Errorf("cleanup: %v", err)
+			}
+		}
+	})
+	var halted []string
+	e := &Egress{DB: db, Halt: func(_ context.Context, r string) { halted = append(halted, r) }}
+	mux := http.NewServeMux()
+	e.Register(mux, func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h.ServeHTTP(w, r.WithContext(auth.WithCaller(r.Context(), "egress")))
+		})
+	})
+	post := func(path string, body any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(body)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest("POST", path, bytes.NewReader(b)))
+		return rec
+	}
+	if rec := post("/v1/egress/authorize", map[string]any{"sandbox_id": sandbox, "secret": secret, "host": "mail.acme.test", "port": 8100}); rec.Code != 401 {
+		t.Fatalf("sync sandbox authorized: %d %s", rec.Code, rec.Body)
+	}
+	if rec := post("/v1/egress/events", map[string]any{"sandbox_id": sandbox, "host": "evil.io", "port": 80, "allowed": false, "reason": "not_allowlisted"}); rec.Code != 204 {
+		t.Fatalf("sync block event lost: %d %s", rec.Code, rec.Body)
+	}
+	var n int
+	_ = db.Pool.QueryRow(ctx, `SELECT count(*) FROM egress_events WHERE sandbox_execution_id = $1`, sandbox).Scan(&n)
+	if n != 1 {
+		t.Fatalf("egress_events rows = %d, want 1", n)
+	}
+	_ = db.Pool.QueryRow(ctx, `SELECT count(*) FROM security_events WHERE kind = 'egress_blocked' AND run_id IS NULL AND details->>'run' = $1`, syncRun).Scan(&n)
+	if n != 1 || len(halted) != 0 {
+		t.Fatalf("security events = %d halted = %v, want 1 and none", n, halted)
 	}
 }
