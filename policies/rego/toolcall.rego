@@ -100,10 +100,13 @@ deny contains sprintf("SINK_INTEGRITY:%s", [sink.param]) if {
 	not untrusted_sink_needs_approval
 }
 
-# Recipients outside the readers set; a missing or non-list `uncovered` counts as uncovered.
+# Recipients outside the readers set; a missing or non-list `uncovered` counts as uncovered (and
+# denies as malformed input, below: wrong-typed input never passes on an approval).
 readers_uncovered if count(input.recipients.uncovered) > 0
 
 readers_uncovered if not uncovered_is_list
+
+deny contains "INPUT_INCOMPLETE:recipients.uncovered" if not uncovered_is_list
 
 uncovered_is_list if is_array(input.recipients.uncovered)
 

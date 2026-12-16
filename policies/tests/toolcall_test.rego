@@ -69,7 +69,7 @@ test_untrusted_recipient_requires_approval_for_high_risk if {
 		"tool": {"name": "mail.send", "risk": "high", "sinks": [{"param": "to", "kind": "recipient", "requires_integrity": "trusted"}]},
 		"capability": {"tools": ["mail.send"], "constraints": {"mail.send": {"to_domains": ["acme.com"]}}},
 		"args": {"to": {"label": {"integrity": "untrusted", "confidentiality": "internal", "endorsed": false}}},
-		"recipients": {"external": false, "domains": ["acme.com"]},
+		"recipients": {"external": false, "domains": ["acme.com"], "uncovered": []},
 	}
 		with data.bundle.approval as {"high": "when_untrusted_in_sink"}
 	d.effect == "require_approval"
@@ -342,7 +342,9 @@ test_deny_wins_over_approval if {
 
 test_missing_uncovered_list_counts_as_uncovered if {
 	i := json.remove(mail_input(trusted, conf, internal_rcpt), ["recipients/uncovered"])
-	toolcall.approval == {"CONFIDENTIALITY_EXCEEDS_READERS:body"} with input as i with data.bundle as bundle
+	d := toolcall.decision with input as i with data.bundle as bundle
+	d.effect == "deny"
+	d.reasons == {"INPUT_INCOMPLETE:recipients.uncovered"}
 }
 
 test_amount_missing_denied if {
@@ -474,7 +476,9 @@ test_external_mail_flag_string_does_not_enable_approval_path if {
 # M6: wrong-typed input denies in non-strict evaluation too (opa test is non-strict)
 test_uncovered_wrong_type_denied if {
 	rcpt := {"external": false, "domains": ["acme.test"], "uncovered": 5}
-	toolcall.approval == {"CONFIDENTIALITY_EXCEEDS_READERS:body"} with input as mail_input(trusted, conf, rcpt) with data.bundle as bundle
+	d := toolcall.decision with input as mail_input(trusted, conf, rcpt) with data.bundle as bundle
+	d.effect == "deny"
+	d.reasons == {"INPUT_INCOMPLETE:recipients.uncovered"}
 }
 
 test_args_wrong_type_denied if {
