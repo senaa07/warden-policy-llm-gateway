@@ -84,16 +84,17 @@ def create_app() -> FastAPI:
         return Depends(need(area))
 
     @app.middleware("http")
-    async def host_guard(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+    async def host_guard(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
         """Per-service isolation in the fake internet: `<server>.acme.test` reaches only that
         server's own API. Admin and every other prefix stay on the plain `mock-backend` name."""
         host = request.headers.get("host", "").split(":", 1)[0].lower()
         if host.endswith(".acme.test"):
             prefix = ACME_HOSTS.get(host.removesuffix(".acme.test"))
             path = request.url.path
-            allowed = (
-                path == "/healthz"
-                or (prefix is not None and path.startswith(prefix + "/") and ".." not in path)
+            allowed = path == "/healthz" or (
+                prefix is not None and path.startswith(prefix + "/") and ".." not in path
             )
             if not allowed:
                 return JSONResponse(
