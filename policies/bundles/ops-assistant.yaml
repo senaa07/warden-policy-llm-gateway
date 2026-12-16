@@ -1,7 +1,7 @@
 # Policy bundle for the ops-assistant agent (spec 13.1). Compiled into OPA data as data.bundle.
 # Tool names are registry names: <server>.<mcp_tool>.
 agent: ops-assistant
-version: 1.7.0
+version: 1.8.0
 owner: security-platform
 org:
   internal_domains: [acme.test]
@@ -13,6 +13,7 @@ risk_tiers:
     - mail.search_mail
     - mail.read_email
     - docs.read_doc
+    - rag.search
     - calendar.list_events
     - slack.list_channels
     - slack.read_channel
