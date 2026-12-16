@@ -138,7 +138,7 @@ func newEnv(t testing.TB, o envOpts) *env {
 	e.srv = mcp.NewServer(&mcp.Implementation{Name: e.name, Version: "1"}, nil)
 	e.srvDsc.Store("sends mail")
 	e.addTools()
-	mgr := mcpclient.NewManager(func(ctx context.Context, _ string) (mcp.Transport, error) {
+	mgr := mcpclient.NewManager(func(ctx context.Context, _, _ string) (mcp.Transport, error) {
 		ct, st := mcp.NewInMemoryTransports()
 		if _, err := e.srv.Connect(ctx, st, nil); err != nil {
 			return nil, err

@@ -93,6 +93,7 @@ services:
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
       WARDEN_ANNOTATIONS_DIR: /annotations
+      WARDEN_SANDBOXMGR_URL: ${WARDEN_SANDBOXMGR_URL:-http://sandboxmgr:8090}
       WARDEN_CAPABILITY_SIGNING_KEY: ${WARDEN_CAPABILITY_SIGNING_KEY}
       WARDEN_BROKER_SIGNING_KEY: ${WARDEN_BROKER_SIGNING_KEY}
       WARDEN_VALUE_KEY: ${WARDEN_VALUE_KEY}
@@ -118,7 +119,9 @@ services:
         condition: service_completed_successfully
     ports:
       - "127.0.0.1:${FIREWALL_HOST_PORT:-18080}:8080"
-    networks: [core, toolnet]
+    # Warden-mode tools run in per-run sandboxes the manager attaches to the firewall; the fixed
+    # toolnet containers are baseline-only (the C0 agent calls them directly, not via the firewall).
+    networks: [core]
     healthcheck:
       # Distroless has no shell or curl; the binary probes itself.
       test: ["CMD", "/firewall", "-healthcheck"]

@@ -18,6 +18,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/capability"
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
 	"github.com/senaa07/warden/firewall/internal/registry"
+	"github.com/senaa07/warden/firewall/internal/sandboxclient"
 	"github.com/senaa07/warden/firewall/internal/store"
 	"github.com/senaa07/warden/firewall/internal/telemetry"
 	"github.com/senaa07/warden/firewall/internal/values"
@@ -159,6 +160,9 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 		return x.failed(ctx, c, CodeExecutionFailed, err)
 	}
 	sess, err := x.Callers(ctx, c.Req.RunID, server)
+	if errors.Is(err, sandboxclient.ErrUnavailable) {
+		return x.failed(ctx, c, CodeSandboxUnavailable, err)
+	}
 	if err != nil || sess == nil {
 		return x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("session: %w", errors.Join(err, errors.New("no session"))))
 	}

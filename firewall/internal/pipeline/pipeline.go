@@ -18,6 +18,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
 	"github.com/senaa07/warden/firewall/internal/policy"
 	"github.com/senaa07/warden/firewall/internal/registry"
+	"github.com/senaa07/warden/firewall/internal/sandboxclient"
 	"github.com/senaa07/warden/firewall/internal/store"
 	"github.com/senaa07/warden/firewall/internal/telemetry"
 	"github.com/senaa07/warden/firewall/internal/values"
@@ -220,6 +221,9 @@ func (p *Pipeline) stageS2(ctx context.Context, c *Call) *Deny {
 			return deny(CodeToolUnknown, err) // no such server in the registry: a policy answer
 		}
 		// A session that cannot be opened is an infrastructure failure, not a verdict on the tool.
+		if errors.Is(err, sandboxclient.ErrUnavailable) {
+			return deny(CodeSandboxUnavailable, err)
+		}
 		return deny(CodeRegistryUnavail, err)
 	}
 	switch err := p.Pins.CheckLive(ctx, sess, c.Req.Tool); {

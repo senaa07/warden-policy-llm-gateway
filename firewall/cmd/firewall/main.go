@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -37,6 +38,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/policy"
 	"github.com/senaa07/warden/firewall/internal/registry"
 	"github.com/senaa07/warden/firewall/internal/retention"
+	"github.com/senaa07/warden/firewall/internal/sandboxclient"
 	"github.com/senaa07/warden/firewall/internal/store"
 	"github.com/senaa07/warden/firewall/internal/telemetry"
 	"github.com/senaa07/warden/firewall/internal/values"
@@ -145,7 +147,16 @@ func run(log *slog.Logger) error {
 		return fmt.Errorf("annotations: %w", err)
 	}
 	sdb := store.Wrap(db)
-	mcpMgr := mcpclient.NewManager(mcpclient.HTTPTransport(registry.URLs(anns)))
+	// Sandboxed servers run in per-run sandboxes from the manager; the annotation url is never
+	// dialled for them. External-executor servers have no sandbox: their url serves definitions only.
+	sbx := &sandboxclient.Client{
+		BaseURL: cfg.SandboxMgrURL,
+		Mint: func() (string, error) {
+			return auth.Mint([]byte(cfg.ServiceSecret), serviceName, "sandboxmgr", time.Now())
+		},
+	}
+	mcpMgr := mcpclient.NewManager(serverTransport(anns, sbx.Transport()))
+	mcpMgr.SetReleaser(sbx.ReleaseRun)
 	toolReg := registry.New(sdb, rdb, mcpMgr, anns, log)
 	// Fail closed: with an empty cache no tool is approved, so every call is denied; /readyz
 	// stays failing until the first load succeeds (Run retries with backoff).
@@ -251,7 +262,7 @@ func run(log *slog.Logger) error {
 	policyAdmin := &api.PolicyAdmin{Admin: toolsAdmin, Act: activator, Live: livePolicy, LiveName: cfg.PolicyName, Log: log}
 	api := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           telemetry.Middleware(routes(withPolicy(withPins(health.NewChecker(db, rdb), toolReg), livePolicy), verifier, toolsAdmin, policyAdmin, valuesAPI, runsAPI, toolCallsAPI, approvalsAPI)),
+		Handler:           telemetry.Middleware(routes(withPolicy(withSandbox(withPins(health.NewChecker(db, rdb), toolReg), sbx), livePolicy), verifier, toolsAdmin, policyAdmin, valuesAPI, runsAPI, toolCallsAPI, approvalsAPI)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	metricsSrv := &http.Server{
@@ -304,6 +315,32 @@ func metricsMux(reg *prometheus.Registry) http.Handler {
 func withPins(c health.Checker, r *registry.Registry) health.Checker {
 	c.Pins = r
 	return c
+}
+
+func withSandbox(c health.Checker, s *sandboxclient.Client) health.Checker {
+	c.Sandbox = s
+	return c
+}
+
+// serverTransport routes external-executor servers to their definitions URL and every other
+// server to the sandbox transport.
+func serverTransport(anns map[string]*registry.ServerAnnotation, sandboxed mcpclient.TransportFunc) mcpclient.TransportFunc {
+	external := map[string]string{}
+	for name, a := range anns {
+		if a.Executor == "external" {
+			external[name] = a.URL
+		}
+	}
+	direct := mcpclient.HTTPTransport(external)
+	return func(ctx context.Context, runID, server string) (mcp.Transport, error) {
+		if _, ok := external[server]; ok {
+			return direct(ctx, runID, server)
+		}
+		if _, ok := anns[server]; !ok {
+			return nil, fmt.Errorf("%w %q", mcpclient.ErrUnknownServer, server)
+		}
+		return sandboxed(ctx, runID, server)
+	}
 }
 
 func withPolicy(c health.Checker, h *policy.Holder) health.Checker {

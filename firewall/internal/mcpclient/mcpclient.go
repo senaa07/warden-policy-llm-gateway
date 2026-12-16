@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"strings"
 	"sync"
@@ -34,15 +35,16 @@ type CallResult struct {
 	Structured any
 }
 
-// TransportFunc builds the transport for one new connection to a tool server.
-type TransportFunc func(ctx context.Context, server string) (mcp.Transport, error)
+// TransportFunc builds the transport for one new connection to a tool server on behalf of a
+// run. Sandboxed servers get a per-run sandbox; runID is ignored by fixed-URL transports.
+type TransportFunc func(ctx context.Context, runID, server string) (mcp.Transport, error)
 
 // ErrUnknownServer is returned when no transport is configured for a server name.
 var ErrUnknownServer = errors.New("mcpclient: unknown tool server")
 
-// HTTPTransport dials streamable-HTTP endpoints by server name.
+// HTTPTransport dials streamable-HTTP endpoints by server name; it ignores the run id.
 func HTTPTransport(urls map[string]string) TransportFunc {
-	return func(_ context.Context, server string) (mcp.Transport, error) {
+	return func(_ context.Context, _, server string) (mcp.Transport, error) {
 		u, ok := urls[server]
 		if !ok {
 			return nil, fmt.Errorf("%w %q", ErrUnknownServer, server)
@@ -171,6 +173,7 @@ type entry struct {
 type Manager struct {
 	transport TransportFunc
 	onChanged atomic.Pointer[func(*Session)]
+	releaser  atomic.Pointer[ReleaseFunc]
 
 	mu       sync.Mutex
 	sessions map[key]*entry
@@ -192,9 +195,38 @@ func NewManager(transport TransportFunc) *Manager {
 // notifications/tools/list_changed. It is safe to call while sessions are open.
 func (m *Manager) SetOnListChanged(f func(*Session)) { m.onChanged.Store(&f) }
 
-// Open connects a new session that the Manager does not track; the caller closes it.
-func (m *Manager) Open(ctx context.Context, server string) (*Session, error) {
-	t, err := m.transport(ctx, server)
+// ReleaseFunc destroys everything a run holds outside the firewall (its sandboxes).
+type ReleaseFunc func(ctx context.Context, runID string) error
+
+// SetReleaser sets the function CloseRun calls to free a run's sandboxes. It runs detached
+// from the caller (retried once, errors logged), also when a connect finishes after CloseRun.
+func (m *Manager) SetReleaser(f ReleaseFunc) { m.releaser.Store(&f) }
+
+func (m *Manager) release(runID string) {
+	p := m.releaser.Load()
+	if p == nil || *p == nil {
+		return
+	}
+	f := *p
+	go func() {
+		var err error
+		for range 2 {
+			ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+			err = f(ctx, runID)
+			cancel()
+			if err == nil {
+				return
+			}
+		}
+		slog.Error("mcpclient: release run sandboxes", "run", runID, "err", err)
+	}()
+}
+
+const releaseTimeout = 30 * time.Second
+
+// Open connects a new session for runID that the Manager does not track; the caller closes it.
+func (m *Manager) Open(ctx context.Context, runID, server string) (*Session, error) {
+	t, err := m.transport(ctx, runID, server)
 	if err != nil {
 		return nil, err
 	}
@@ -240,11 +272,12 @@ func (m *Manager) Get(ctx context.Context, runID, server string) (*Session, erro
 	m.sessions[k] = e
 	m.mu.Unlock()
 
-	s, err := m.Open(ctx, server)
+	s, err := m.Open(ctx, runID, server)
 	m.mu.Lock()
+	lateClose := m.sessions[k] != e // CloseRun ran while connecting
 	if err == nil {
 		s.onDead = func(dead *Session) { m.evict(k, dead) }
-		if m.sessions[k] != e { // CloseRun ran while connecting
+		if lateClose {
 			err = errors.New("mcpclient: run closed while connecting")
 			_ = s.Close()
 			s = nil
@@ -256,6 +289,10 @@ func (m *Manager) Get(ctx context.Context, runID, server string) (*Session, erro
 	}
 	m.mu.Unlock()
 	close(e.ready)
+	if lateClose {
+		// The sandbox may have been created after CloseRun's release ran: release again.
+		m.release(runID)
+	}
 	return s, err
 }
 
@@ -288,6 +325,7 @@ func (m *Manager) CloseRun(runID string) {
 		}
 	}
 	m.mu.Unlock()
+	m.release(runID)
 	for _, e := range closing {
 		select {
 		case <-e.ready:

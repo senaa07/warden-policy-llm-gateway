@@ -1,0 +1,185 @@
+package sandboxclient_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/senaa07/warden/firewall/internal/mcpclient"
+	"github.com/senaa07/warden/firewall/internal/sandboxclient"
+)
+
+// fakeManager records manager calls and answers POST /v1/sandboxes with an MCP endpoint.
+type fakeManager struct {
+	srv      *httptest.Server
+	mcp      *httptest.Server
+	mu       sync.Mutex
+	posts    []string // run ids
+	deletes  []string
+	postWait chan struct{} // if set, POST blocks until closed
+	postSeen chan struct{} // closed on the first POST arrival
+	once     sync.Once
+	auth     string
+}
+
+func newFakeManager(t *testing.T) *fakeManager {
+	t.Helper()
+	f := &fakeManager{postSeen: make(chan struct{})}
+	tools := mcp.NewServer(&mcp.Implementation{Name: "t", Version: "1"}, nil)
+	f.mcp = httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return tools }, nil))
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/sandboxes", func(w http.ResponseWriter, r *http.Request) {
+		var b struct{ RunID, Server string }
+		var raw map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		b.RunID = raw["run_id"]
+		f.mu.Lock()
+		f.posts = append(f.posts, b.RunID)
+		f.auth = r.Header.Get("Authorization")
+		f.mu.Unlock()
+		f.once.Do(func() { close(f.postSeen) })
+		if f.postWait != nil {
+			<-f.postWait
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"sandbox_id": "s-" + b.RunID, "endpoint": f.mcp.URL, "runtime": "runsc"})
+	})
+	mux.HandleFunc("DELETE /v1/runs/{run_id}", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.deletes = append(f.deletes, r.PathValue("run_id"))
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"runtime": "runsc", "runsc_available": true})
+	})
+	f.srv = httptest.NewServer(mux)
+	t.Cleanup(func() { f.mcp.CloseClientConnections(); f.srv.Close(); f.mcp.Close() })
+	return f
+}
+
+func (f *fakeManager) client() *sandboxclient.Client {
+	return &sandboxclient.Client{BaseURL: f.srv.URL, Mint: func() (string, error) { return "tok", nil }}
+}
+
+func (f *fakeManager) snapshot() (posts, deletes []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.posts...), append([]string(nil), f.deletes...)
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for range 200 {
+		if ok() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out: %s", what)
+}
+
+func TestTransportAcquiresPerRun(t *testing.T) {
+	f := newFakeManager(t)
+	c := f.client()
+	m := mcpclient.NewManager(c.Transport())
+	ctx := context.Background()
+	for _, run := range []string{"run-a", "run-b"} {
+		s, err := m.Get(ctx, run, "mail")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ListTools(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	posts, _ := f.snapshot()
+	if len(posts) != 2 || posts[0] != "run-a" || posts[1] != "run-b" {
+		t.Fatalf("posts=%v", posts)
+	}
+	if f.auth != "Bearer tok" {
+		t.Fatalf("auth=%q", f.auth)
+	}
+	ep, err := c.Acquire(ctx, "run-c", "mail")
+	if err != nil || ep != f.mcp.URL {
+		t.Fatalf("endpoint=%q err=%v", ep, err)
+	}
+}
+
+func TestManagerDownIsUnavailable(t *testing.T) {
+	f := newFakeManager(t)
+	c := f.client()
+	f.srv.Close()
+	if _, err := c.Acquire(context.Background(), "r", "mail"); !errors.Is(err, sandboxclient.ErrUnavailable) {
+		t.Fatalf("acquire: %v", err)
+	}
+	if err := c.ReleaseRun(context.Background(), "r"); !errors.Is(err, sandboxclient.ErrUnavailable) {
+		t.Fatalf("release: %v", err)
+	}
+	if _, _, err := c.Ready(context.Background()); !errors.Is(err, sandboxclient.ErrUnavailable) {
+		t.Fatalf("ready: %v", err)
+	}
+	m := mcpclient.NewManager(c.Transport())
+	if _, err := m.Get(context.Background(), "r", "mail"); !errors.Is(err, sandboxclient.ErrUnavailable) {
+		t.Fatalf("get: %v", err)
+	}
+}
+
+func TestManagerErrorIsUnavailable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"code":"IMAGE_NOT_PINNED"}`))
+	}))
+	defer srv.Close()
+	c := &sandboxclient.Client{BaseURL: srv.URL, Mint: func() (string, error) { return "t", nil }}
+	_, err := c.Acquire(context.Background(), "r", "mail")
+	if !errors.Is(err, sandboxclient.ErrUnavailable) {
+		t.Fatal(err)
+	}
+}
+
+func TestHaltReleasesSandboxes(t *testing.T) {
+	f := newFakeManager(t)
+	m := mcpclient.NewManager(f.client().Transport())
+	m.SetReleaser(f.client().ReleaseRun)
+	if _, err := m.Get(context.Background(), "run-h", "mail"); err != nil {
+		t.Fatal(err)
+	}
+	m.CloseRun("run-h")
+	eventually(t, "DELETE /v1/runs/run-h", func() bool { _, d := f.snapshot(); return len(d) == 1 && d[0] == "run-h" })
+}
+
+// Review focus 4: a run closed while its sandbox start is in flight must not leak the sandbox.
+func TestHaltDuringAcquireReleases(t *testing.T) {
+	f := newFakeManager(t)
+	f.postWait = make(chan struct{})
+	m := mcpclient.NewManager(f.client().Transport())
+	m.SetReleaser(f.client().ReleaseRun)
+	done := make(chan error, 1)
+	go func() { _, err := m.Get(context.Background(), "run-x", "mail"); done <- err }()
+	<-f.postSeen
+	m.CloseRun("run-x")
+	close(f.postWait)
+	if err := <-done; err == nil {
+		t.Fatal("Get returned a session for a run closed while connecting")
+	}
+	// CloseRun's own DELETE raced the POST; the late one after the POST returned must follow.
+	eventually(t, "two DELETEs", func() bool { _, d := f.snapshot(); return len(d) >= 2 })
+	if _, err := m.Get(context.Background(), "run-x", "mail"); !errors.Is(err, mcpclient.ErrRunClosed) {
+		t.Fatalf("session cached or reconnected: %v", err)
+	}
+}
+
+func TestReady(t *testing.T) {
+	f := newFakeManager(t)
+	rt, ok, err := f.client().Ready(context.Background())
+	if err != nil || rt != "runsc" || !ok {
+		t.Fatal(rt, ok, err)
+	}
+}

@@ -33,6 +33,11 @@ type Checker struct {
 	Pins interface{ Ready() bool }
 	// Policy, if set, must report true once a policy bundle is loaded (no bundle = every call denied).
 	Policy interface{ Ready() bool }
+	// Sandbox, if set, reports the sandbox manager's runtime ("runsc", "runc") or an error when
+	// the manager or its runtime is unavailable.
+	Sandbox interface {
+		Ready(ctx context.Context) (runtime string, runscAvailable bool, err error)
+	}
 }
 
 // NewChecker adapts concrete clients to a Checker.
@@ -90,5 +95,21 @@ func (c Checker) Readyz(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusServiceUnavailable, "POLICY_NOT_LOADED", "no active policy bundle loaded")
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	runtime := ""
+	if c.Sandbox != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), checkTimeout)
+		rt, _, err := c.Sandbox.Ready(ctx)
+		cancel()
+		if err != nil || rt == "" {
+			httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"code": "SANDBOX_UNAVAILABLE", "message": "sandbox runtime unavailable", "sandbox_runtime": "unavailable"})
+			return
+		}
+		runtime = rt
+	}
+	body := map[string]string{"status": "ok"}
+	if runtime != "" {
+		body["sandbox_runtime"] = runtime
+	}
+	httpx.WriteJSON(w, http.StatusOK, body)
 }

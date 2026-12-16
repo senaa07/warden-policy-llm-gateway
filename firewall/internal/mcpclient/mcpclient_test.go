@@ -22,7 +22,7 @@ func testServer() *mcp.Server {
 }
 
 func memTransport(srv *mcp.Server, stall map[string]chan struct{}) TransportFunc {
-	return func(ctx context.Context, server string) (mcp.Transport, error) {
+	return func(ctx context.Context, _, server string) (mcp.Transport, error) {
 		if ch, ok := stall[server]; ok {
 			select {
 			case <-ch:

@@ -57,7 +57,7 @@ func newFixture(t *testing.T, annotated bool) *fixture {
 	})
 	f.desc.Store("echoes")
 	f.addEcho()
-	mgr := mcpclient.NewManager(func(ctx context.Context, _ string) (mcp.Transport, error) {
+	mgr := mcpclient.NewManager(func(ctx context.Context, _, _ string) (mcp.Transport, error) {
 		ct, st := mcp.NewInMemoryTransports()
 		if _, err := f.srv.Connect(ctx, st, nil); err != nil {
 			return nil, err
