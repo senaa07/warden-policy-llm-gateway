@@ -393,3 +393,95 @@ func TestIdleLimitDefaultAndOverride(t *testing.T) {
 		t.Fatalf("override idle = %v", m.idle())
 	}
 }
+
+func TestReapKeepsUsedSandboxAndReapsIdleOne(t *testing.T) {
+	d, s := newFakeDocker(), newFakeStore()
+	m := &Manager{Docker: d, Store: s, IdleAfter: time.Minute}
+	ctx := context.Background()
+	for _, srv := range []string{"weather", "docs"} {
+		if _, e := m.Create(ctx, "r1", srv); e != nil {
+			t.Fatal(e)
+		}
+	}
+	// 45 s pass; weather is in use (touch), docs is not; 45 s more: docs has been idle 90 s.
+	s.advance(45 * time.Second)
+	if e := m.TouchRun(ctx, "r1", "weather"); e != nil {
+		t.Fatal(e)
+	}
+	s.advance(45 * time.Second)
+	if err := m.Reap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if open, _ := s.Open(ctx, "r1", "weather"); open == nil {
+		t.Fatal("a sandbox used 45s ago was reaped")
+	}
+	if open, _ := s.Open(ctx, "r1", "docs"); open != nil {
+		t.Fatal("an idle sandbox was not reaped")
+	}
+}
+
+func TestReapRechecksUnderLock(t *testing.T) {
+	d, s := newFakeDocker(), newFakeStore()
+	m := &Manager{Docker: d, Store: s, IdleAfter: time.Minute}
+	ctx := context.Background()
+	if _, e := m.Create(ctx, "r1", "weather"); e != nil {
+		t.Fatal(e)
+	}
+	s.advance(2 * time.Minute) // idle: Reap lists it as a candidate
+	// A call lands after the candidate list but before the destroy decision.
+	s.afterIdle = func() {
+		if e := m.TouchRun(ctx, "r1", "weather"); e != nil {
+			t.Error(e)
+		}
+	}
+	if err := m.Reap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if open, _ := s.Open(ctx, "r1", "weather"); open == nil {
+		t.Fatal("Reap destroyed a sandbox that was used after it listed the candidates")
+	}
+}
+
+func TestTouchRouteIsFirewallOnlyAndNeverStartsASandbox(t *testing.T) {
+	srv, d, s := newServer(t, true)
+	body := `{"run_id":"r1","server":"weather"}`
+	if code, _ := call(t, srv, "api", "POST", "/v1/sandboxes/touch", body); code != http.StatusUnauthorized {
+		t.Fatalf("other caller: status = %d, want 401", code)
+	}
+	if code, _ := call(t, srv, "firewall", "POST", "/v1/sandboxes/touch", body); code != http.StatusNoContent {
+		t.Fatalf("touch without a sandbox: status = %d, want 204", code)
+	}
+	if len(d.sandboxes()) != 0 || len(s.rows) != 0 {
+		t.Fatal("touch started a sandbox")
+	}
+	if code, _ := call(t, srv, "firewall", "POST", "/v1/sandboxes/touch", `{"run_id":"r1","server":"weather","x":1}`); code != http.StatusBadRequest {
+		t.Fatalf("extra field: status = %d, want 400", code)
+	}
+}
+
+func TestReadyReportsRuntimeSandboxesUseUnderDevRunc(t *testing.T) {
+	d, s := newFakeDocker(), newFakeStore() // daemon has runc and runsc, every profile asks for runsc
+	m := &Manager{Docker: d, Store: s, AllowRunc: true}
+	if rt, avail, e := m.Ready(t.Context()); e != nil || rt != "runsc" || !avail {
+		t.Fatalf("all runsc profiles: %q %v %v", rt, avail, e)
+	}
+	// One profile asks for runc (dev only): sandboxes of that profile run under runc, so say so.
+	info := s.servers["docs"]
+	info.Profile.Runtime = "runc"
+	s.servers["docs"] = info
+	if rt, avail, e := m.Ready(t.Context()); e != nil || rt != "runc" || !avail {
+		t.Fatalf("a runc profile: %q %v %v", rt, avail, e)
+	}
+	// Without the dev flag a runc profile is refused, so the manager is not ready.
+	m.AllowRunc = false
+	if _, _, e := m.Ready(t.Context()); e == nil || e.Code != CodeRuntimeRefused {
+		t.Fatalf("runc profile without dev flag: %v", e)
+	}
+	// No runsc on the daemon: dev mode falls back to runc, and says so.
+	d.runtimes = []string{"runc"}
+	m.AllowRunc = true
+	s.servers["docs"] = ServerInfo{ImageDigest: info.ImageDigest, Profile: Profile{ID: "tool-readonly", Runtime: "runsc"}}
+	if rt, avail, e := m.Ready(t.Context()); e != nil || rt != "runc" || avail {
+		t.Fatalf("no runsc, dev mode: %q %v %v", rt, avail, e)
+	}
+}

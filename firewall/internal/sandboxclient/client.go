@@ -110,6 +110,18 @@ func (c *Client) Acquire(ctx context.Context, runID, server string) (string, err
 	return out.Endpoint, nil
 }
 
+// Touch tells the manager the run's sandbox for server is in use (it never starts one).
+func (c *Client) Touch(ctx context.Context, runID, server string) error {
+	status, b, err := c.do(ctx, http.MethodPost, "/v1/sandboxes/touch", map[string]string{"run_id": runID, "server": server})
+	if err != nil {
+		return err
+	}
+	if status != http.StatusNoContent && status != http.StatusOK {
+		return apiErr(status, b)
+	}
+	return nil
+}
+
 // ReleaseRun destroys every sandbox of the run (idempotent).
 func (c *Client) ReleaseRun(ctx context.Context, runID string) error {
 	status, b, err := c.do(ctx, http.MethodDelete, "/v1/runs/"+url.PathEscape(runID), nil)

@@ -88,8 +88,15 @@ type Store interface {
 	OpenAll(ctx context.Context) ([]Row, error)
 	// Idle returns open rows whose last_used_at is older than d.
 	Idle(ctx context.Context, d time.Duration) ([]Row, error)
+	// ProfileRuntimes returns the distinct runtimes the sandbox profiles ask for.
+	ProfileRuntimes(ctx context.Context) ([]string, error)
+	// IsIdle reports whether the open row id is still idle: last_used_at older than d. The reaper
+	// asks again under the sandbox's lock before it destroys anything.
+	IsIdle(ctx context.Context, id string, d time.Duration) (bool, error)
 	Insert(ctx context.Context, r Row) error
 	Touch(ctx context.Context, id string) error
+	// TouchRun marks the open sandbox of (run, server) as used now (no-op if there is none).
+	TouchRun(ctx context.Context, run, server string) error
 	// Close sets ended_at; killedReason may be empty (normal end).
 	Close(ctx context.Context, id, killedReason string) error
 	// ExecStart records a per-call code sandbox. Such rows have no server or network, so the
@@ -188,21 +195,35 @@ func (m *Manager) Runtime(ctx context.Context, p Profile) (string, *Error) {
 	return "runc", nil
 }
 
-// Ready reports the runtime the manager actually uses and whether the daemon has runsc.
+// Ready reports the runtime sandboxes actually run under and whether the daemon has runsc. It
+// resolves every profile's runtime exactly as Create does, so the answer cannot say runsc while a
+// profile (dev mode, runc) runs under something else.
 func (m *Manager) Ready(ctx context.Context) (runtime string, runscAvailable bool, err *Error) {
 	have, e := m.Docker.Runtimes(ctx)
 	if e != nil {
 		return "", false, dockerErr(e)
 	}
 	for _, h := range have {
-		if h == "runsc" {
-			return "runsc", true, nil
+		runscAvailable = runscAvailable || h == "runsc"
+	}
+	profiles, e := m.Store.ProfileRuntimes(ctx)
+	if e != nil {
+		return "", runscAvailable, newErr(503, CodeDockerUnavailable, "database: %v", e)
+	}
+	if len(profiles) == 0 {
+		profiles = []string{"runsc"}
+	}
+	runtime = "runsc"
+	for _, want := range profiles {
+		got, rerr := m.Runtime(ctx, Profile{ID: "(ready)", Runtime: want})
+		if rerr != nil {
+			return "", runscAvailable, rerr
+		}
+		if got != "runsc" {
+			runtime = got
 		}
 	}
-	if m.AllowRunc {
-		return "runc", false, nil
-	}
-	return "runsc", false, newErr(503, CodeRuntimeRefused, "runsc is not available on the daemon")
+	return runtime, runscAvailable, nil
 }
 
 // own labels give the compose project, found once through the manager's own container.
@@ -296,6 +317,21 @@ func (m *Manager) Create(ctx context.Context, run, server string) (*Result, *Err
 		return nil, e
 	}
 	return m.start(ctx, run, server, info, runtime)
+}
+
+// TouchRun records that the run's sandbox for server is in use, so the idle reaper keeps it. It
+// takes the sandbox lock, so it cannot interleave with a reap decision.
+func (m *Manager) TouchRun(ctx context.Context, run, server string) *Error {
+	if run == "" || len(run) > 128 || server == "" {
+		return newErr(400, CodeBadRequest, "run_id and server are required (run_id at most 128 bytes)")
+	}
+	l := m.lockFor(run + "\x00" + server)
+	l.Lock()
+	defer l.Unlock()
+	if err := m.Store.TouchRun(ctx, run, server); err != nil {
+		return newErr(503, CodeDockerUnavailable, "database: %v", err)
+	}
+	return nil
 }
 
 // checkPin requires the server's digest to be a full image ID that is present locally. Never pulls.

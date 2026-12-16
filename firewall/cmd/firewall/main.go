@@ -157,6 +157,7 @@ func run(log *slog.Logger) error {
 	}
 	mcpMgr := mcpclient.NewManager(serverTransport(anns, sbx.Transport()))
 	mcpMgr.SetReleaser(sbx.ReleaseRun)
+	mcpMgr.SetToucher(sbx.Touch)
 	toolReg := registry.New(sdb, rdb, mcpMgr, anns, log)
 	// Fail closed: with an empty cache no tool is approved, so every call is denied; /readyz
 	// stays failing until the first load succeeds (Run retries with backoff).

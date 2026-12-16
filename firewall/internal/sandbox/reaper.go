@@ -27,10 +27,7 @@ func (m *Manager) Reap(ctx context.Context) error {
 	}
 	var first error
 	for _, r := range rows {
-		l := m.lockFor(r.RunID + "\x00" + r.Server)
-		l.Lock()
-		err := m.destroy(ctx, r, "")
-		l.Unlock()
+		reaped, err := m.reapOne(ctx, r)
 		if err != nil {
 			m.log().Error("reap sandbox", "sandbox", r.ID, "err", err)
 			if first == nil {
@@ -38,9 +35,24 @@ func (m *Manager) Reap(ctx context.Context) error {
 			}
 			continue
 		}
-		m.log().Info("sandbox reaped (idle)", "sandbox", r.ID, "run", r.RunID, "server", r.Server)
+		if reaped {
+			m.log().Info("sandbox reaped (idle)", "sandbox", r.ID, "run", r.RunID, "server", r.Server)
+		}
 	}
 	return first
+}
+
+// reapOne destroys r if it is still idle once it holds the (run, server) lock. The candidate list
+// is a moment old: a use since then (Create reuse, TouchRun) must keep the sandbox.
+func (m *Manager) reapOne(ctx context.Context, r Row) (bool, error) {
+	l := m.lockFor(r.RunID + "\x00" + r.Server)
+	l.Lock()
+	defer l.Unlock()
+	idle, err := m.Store.IsIdle(ctx, r.ID, m.idle())
+	if err != nil || !idle {
+		return false, err
+	}
+	return true, m.destroy(ctx, r, "")
 }
 
 // RunReaper reaps every ReapInterval (or twice per idle limit, if that is shorter) until ctx ends.

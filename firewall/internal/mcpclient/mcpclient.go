@@ -167,6 +167,8 @@ type entry struct {
 	ready chan struct{}
 	s     *Session
 	err   error
+	// touched is when the sandbox behind this session was last reported in use (unix nanos).
+	touched atomic.Int64
 }
 
 // Manager opens and caches sessions per (run, server).
@@ -174,6 +176,10 @@ type Manager struct {
 	transport TransportFunc
 	onChanged atomic.Pointer[func(*Session)]
 	releaser  atomic.Pointer[ReleaseFunc]
+	toucher   atomic.Pointer[TouchFunc]
+	// TouchEvery is the longest a cached session goes without telling the sandbox manager it is
+	// in use; zero means DefaultTouchEvery.
+	TouchEvery time.Duration
 
 	mu       sync.Mutex
 	sessions map[key]*entry
@@ -201,6 +207,45 @@ type ReleaseFunc func(ctx context.Context, runID string) error
 // SetReleaser sets the function CloseRun calls to free a run's sandboxes. It runs detached
 // from the caller (retried once, errors logged), also when a connect finishes after CloseRun.
 func (m *Manager) SetReleaser(f ReleaseFunc) { m.releaser.Store(&f) }
+
+// TouchFunc tells whatever holds the run's sandbox for a server that it is still in use.
+type TouchFunc func(ctx context.Context, runID, server string) error
+
+// DefaultTouchEvery keeps a used sandbox well inside the manager's idle limit (15 minutes by
+// default, 30 seconds under the live sandbox suite).
+const DefaultTouchEvery = 10 * time.Second
+
+// SetToucher sets the function Get calls, at most every TouchEvery per cached session, so the
+// manager's idle reaper never destroys a sandbox that is being used. Errors are logged only: a
+// missed touch at worst lets a sandbox be reaped, which the next call reports as unavailable.
+func (m *Manager) SetToucher(f TouchFunc) { m.toucher.Store(&f) }
+
+// touch reports the session behind e as in use if it has not been reported lately.
+func (m *Manager) touch(runID, server string, e *entry) {
+	p := m.toucher.Load()
+	if p == nil || *p == nil {
+		return
+	}
+	every := m.TouchEvery
+	if every <= 0 {
+		every = DefaultTouchEvery
+	}
+	now := time.Now().UnixNano()
+	last := e.touched.Load()
+	if now-last < every.Nanoseconds() || !e.touched.CompareAndSwap(last, now) {
+		return
+	}
+	f := *p
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), touchTimeout)
+		defer cancel()
+		if err := f(ctx, runID, server); err != nil {
+			slog.Warn("mcpclient: touch sandbox", "run", runID, "server", server, "err", err)
+		}
+	}()
+}
+
+const touchTimeout = 10 * time.Second
 
 func (m *Manager) release(runID string) {
 	p := m.releaser.Load()
@@ -263,6 +308,9 @@ func (m *Manager) Get(ctx context.Context, runID, server string) (*Session, erro
 		m.mu.Unlock()
 		select {
 		case <-e.ready:
+			if e.err == nil {
+				m.touch(runID, server, e)
+			}
 			return e.s, e.err
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -284,6 +332,7 @@ func (m *Manager) Get(ctx context.Context, runID, server string) (*Session, erro
 		}
 	}
 	e.s, e.err = s, err
+	e.touched.Store(time.Now().UnixNano()) // the connect just used (or started) the sandbox
 	if err != nil && m.sessions[k] == e {
 		delete(m.sessions, k)
 	}

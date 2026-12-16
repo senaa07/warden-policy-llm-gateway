@@ -79,6 +79,39 @@ func (p PG) Idle(ctx context.Context, d time.Duration) ([]Row, error) {
 	return p.query(ctx, `AND last_used_at < now() - make_interval(secs => $1)`, d.Seconds())
 }
 
+// ProfileRuntimes implements Store.
+func (p PG) ProfileRuntimes(ctx context.Context) ([]string, error) {
+	rows, err := p.DB.Pool.Query(ctx, `SELECT DISTINCT runtime FROM sandbox_profiles WHERE id IN ('tool-readonly','tool-egress','code-exec')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var r string
+		if err := rows.Scan(&r); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// IsIdle implements Store.
+func (p PG) IsIdle(ctx context.Context, id string, d time.Duration) (bool, error) {
+	var idle bool
+	err := p.DB.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM sandbox_executions
+		WHERE id = $1 AND ended_at IS NULL AND last_used_at < now() - make_interval(secs => $2))`, id, d.Seconds()).Scan(&idle)
+	return idle, err
+}
+
+// TouchRun implements Store.
+func (p PG) TouchRun(ctx context.Context, run, server string) error {
+	_, err := p.DB.Pool.Exec(ctx, `UPDATE sandbox_executions SET last_used_at = now()
+		WHERE run_id = $1 AND server = $2 AND ended_at IS NULL`, run, server)
+	return err
+}
+
 // Insert implements Store.
 func (p PG) Insert(ctx context.Context, r Row) error {
 	_, err := p.DB.Pool.Exec(ctx, `

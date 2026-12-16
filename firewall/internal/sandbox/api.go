@@ -24,6 +24,7 @@ type API struct {
 func (a *API) Register(mux *http.ServeMux, authn func(http.Handler) http.Handler) {
 	guard := func(h http.HandlerFunc) http.Handler { return authn(onlyFirewall(h)) }
 	mux.Handle("POST /v1/sandboxes", guard(a.create))
+	mux.Handle("POST /v1/sandboxes/touch", guard(a.touch))
 	mux.Handle("DELETE /v1/runs/{run_id}", guard(a.deleteRun))
 	mux.Handle("POST /v1/exec", guard(a.exec))
 	mux.Handle("GET /readyz", guard(a.readyz))
@@ -63,6 +64,26 @@ func (a *API) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, res)
+}
+
+// touch records use of the run's sandbox for a server (the firewall sends it while a session is
+// cached, so a busy sandbox is not reaped as idle). It never starts a sandbox.
+func (a *API) touch(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		RunID  string `json:"run_id"`
+		Server string `json:"server"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, CodeBadRequest, "body must be {run_id, server}")
+		return
+	}
+	if e := a.M.TouchRun(r.Context(), body.RunID, body.Server); e != nil {
+		writeErr(w, e)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (a *API) deleteRun(w http.ResponseWriter, r *http.Request) {

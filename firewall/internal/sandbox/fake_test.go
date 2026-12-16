@@ -259,7 +259,20 @@ type fakeStore struct {
 	servers map[string]ServerInfo
 	rows    map[string]*fakeRow
 	execs   []*fakeExec
+	skew    time.Duration // added to the wall clock, to age sandboxes without sleeping
+	// afterIdle runs once Idle has produced its candidates (a test hook for a use that lands
+	// between the reaper's candidate query and its decision).
+	afterIdle func()
 }
+
+// advance makes every sandbox d older.
+func (s *fakeStore) advance(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.skew += d
+}
+
+func (s *fakeStore) now() time.Time { return time.Now().Add(s.skew) }
 
 type fakeExec struct {
 	Row
@@ -270,8 +283,9 @@ type fakeExec struct {
 
 type fakeRow struct {
 	Row
-	Closed bool
-	Reason string
+	Closed   bool
+	Reason   string
+	LastUsed time.Time
 }
 
 func newFakeStore() *fakeStore {
@@ -316,12 +330,56 @@ func (s *fakeStore) OpenAll(context.Context) ([]Row, error) {
 	return s.sel(func(*fakeRow) bool { return true }), nil
 }
 
-func (s *fakeStore) Idle(context.Context, time.Duration) ([]Row, error) { return nil, nil }
+func (s *fakeStore) ProfileRuntimes(context.Context) ([]string, error) {
+	seen := map[string]bool{}
+	var out []string
+	for _, i := range s.servers {
+		if !seen[i.Profile.Runtime] {
+			seen[i.Profile.Runtime] = true
+			out = append(out, i.Profile.Runtime)
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) Idle(_ context.Context, d time.Duration) ([]Row, error) {
+	s.mu.Lock()
+	var out []Row
+	for _, r := range s.rows {
+		if !r.Closed && s.now().Sub(r.LastUsed) > d {
+			out = append(out, r.Row)
+		}
+	}
+	hook := s.afterIdle
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return out, nil
+}
+
+func (s *fakeStore) IsIdle(_ context.Context, id string, d time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.rows[id]
+	return r != nil && !r.Closed && s.now().Sub(r.LastUsed) > d, nil
+}
+
+func (s *fakeStore) TouchRun(_ context.Context, run, server string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.rows {
+		if !r.Closed && r.RunID == run && r.Server == server {
+			r.LastUsed = s.now()
+		}
+	}
+	return nil
+}
 
 func (s *fakeStore) Insert(_ context.Context, r Row) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.rows[r.ID] = &fakeRow{Row: r}
+	s.rows[r.ID] = &fakeRow{Row: r, LastUsed: s.now()}
 	return nil
 }
 
@@ -345,7 +403,12 @@ func (s *fakeStore) ExecEnd(_ context.Context, id string, exit int, reason strin
 
 func (s *fakeStore) CloseOpenExecs(context.Context) error { return nil }
 
-func (s *fakeStore) Touch(context.Context, string) error { return nil }
+func (s *fakeStore) Touch(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rows[id].LastUsed = s.now()
+	return nil
+}
 
 func (s *fakeStore) Close(_ context.Context, id, reason string) error {
 	s.mu.Lock()

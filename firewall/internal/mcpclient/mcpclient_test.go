@@ -2,6 +2,7 @@ package mcpclient
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -105,4 +106,45 @@ func TestUnknownServer(t *testing.T) {
 	if _, err := m.Get(context.Background(), "r", "nope"); err == nil {
 		t.Fatal("want error")
 	}
+}
+
+func TestGetReportsUseToSandboxAtMostEveryTouchEvery(t *testing.T) {
+	m := NewManager(memTransport(testServer(), nil))
+	m.TouchEvery = 200 * time.Millisecond
+	var mu sync.Mutex
+	var got []string
+	m.SetToucher(func(_ context.Context, run, server string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, run+"/"+server)
+		return nil
+	})
+	ctx := context.Background()
+	count := func() int { mu.Lock(); defer mu.Unlock(); return len(got) }
+	if _, err := m.Get(ctx, "r1", "weather"); err != nil {
+		t.Fatal(err)
+	}
+	for range 20 { // a burst of calls right after connect: connect itself counted as a use
+		if _, err := m.Get(ctx, "r1", "weather"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := count(); n != 0 {
+		t.Fatalf("touches in the first interval = %d, want 0", n)
+	}
+	time.Sleep(250 * time.Millisecond)
+	for range 20 {
+		if _, err := m.Get(ctx, "r1", "weather"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for count() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := count(); n != 1 || got[0] != "r1/weather" {
+		t.Fatalf("touches = %v, want exactly one for r1/weather", got)
+	}
+	m.CloseRun("r1")
 }
