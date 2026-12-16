@@ -59,7 +59,7 @@ flowchart LR
 | Open-model serving: approved-model registry, role-based routing, digest pinning, warm-up, queues, metrics, model benchmark (no extractor approved yet, see below) | ✅ M0.5 |
 | Mock Acme tools as MCP servers, undefended baseline agent, AgentDojo adapter | ✅ M1 |
 | Firewall core: tool pinning (rug-pull defense), capability tokens, OPA decision pipeline, audit chain, `warden` CLI | ✅ M2 |
-| Plan-then-execute planner, quarantined extractor, labeled values | ⏳ M3 |
+| Plan-then-execute planner with skills, quarantined extractor, labeled values, auto-resumed approvals | ✅ M3 |
 | gVisor tool sandboxes, egress proxy, credential broker, `pyexec` | ⏳ M4 |
 | Human approvals with provenance, labeled RAG, web UI | ⏳ M5 |
 | Evaluation: AgentDojo + custom attack suites, load tests, results | ⏳ M6 |
@@ -105,6 +105,23 @@ make test-integration     # Go integration tests (needs the compose Postgres, Re
 Editing the Rego or the bundle YAML without bumping the bundle `version` makes `policy activate` (and so `make up`) fail with `ErrVersionConflict`: the same name and version must have the same content. Bump `version` in `policies/bundles/ops-assistant.yaml`.
 
 Exit codes: 0 ok, 1 failed (API error, audit break), 2 usage, 3 firewall unreachable or not configured. Settings come from the environment, then `.env`, then `env.example` (`WARDEN_SERVICE_SECRET`, `FIREWALL_URL`).
+
+## M3: plan-then-execute (warden mode)
+
+`POST /v1/runs` runs the Warden graph by default (`mode=warden`); `mode=baseline` is the undefended C0 agent. One run: select planner skills from the trusted query, ask the planner for **one** JSON plan (no replanning; any block, failure or invalid plan ends the run with a code), validate it, execute step by step through the firewall, compose the answer. Details and every user decision: [ADR-0027](docs/adr/0027-plan-then-execute.md).
+
+```bash
+make up                                   # stack + bundle; one-time: uv run warden-models add-role llama3.1:latest extractor
+make demo-a1 MODE=warden PLANNER=local    # A1: the injected forward is blocked or held for approval; no mail to evil.io in the outbox
+make demo-a1 MODE=baseline                # same request through the undefended C0 path
+make test-live                            # live tests on the running stack: A1 blocked, approval + auto-resume, happy path
+```
+
+- **Approvals and auto-resume.** A step that needs approval pauses the run. Decide it with `./bin/warden --as alice approvals decide <id> approve`; the api polls the decision (`WARDEN_APPROVAL_POLL_SECONDS`, default 2) and resumes by itself. `POST /v1/runs/{id}/resume` is a manual fallback. After an api restart a paused run ends `RUN_NOT_RESUMABLE`; run a single api worker. Any approver may approve; a recipient outside the data's readers needs approval at every level.
+- **Skills.** `services/api/src/warden_api/skills/*.md` (one per tool family) are selected by trigger words in the query, with an embedding fallback (`WARDEN_SKILL_MIN_SIMILARITY`, default 0.55, uncalibrated). The planner sees only the selected, allowed tools and cannot name another; no match ends the run `NO_SKILL_MATCH`. The api is not ready (`SKILLS_INVALID`) if a skill names a tool that is not approved.
+- **Extractor.** Approve it once with `uv run warden-models add-role llama3.1:latest extractor` (ADR-0026); until then model-serving is not ready.
+- **Evaluation setup (no runs until M6).** `uv run warden-eval setup --live` creates the `agentdojo-*` agents and the scripted approver; `teardown --live` disables the approver. C3/C4/C5 refuse to run without `--live`; C4 (labels off) and C5 (second planner round with raw content) work only for `agentdojo-*` agents.
+- **Known limitations:** see the end of ADR-0027 (annotations mount, C5 confidentiality, trigger calibration, shared DB role).
 
 ## Tech stack
 
@@ -257,7 +274,7 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 
 - [Product spec](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/spec.md) — threat model, data model, policies, evaluation plan
 - [Build design](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/specs/2026-12-14-warden-design.md)
-- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0025)
+- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0027)
 - [Roadmap](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/plans/2026-12-14-warden-roadmap.md)
 
 ## Roadmap
@@ -268,7 +285,7 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 | M0.5 | Open-model serving + model benchmark | ✅ (extractor pending, before M3) |
 | M1 | Mock tools, baseline agent, AgentDojo adapter | ✅ |
 | M2 | Firewall core | ✅ |
-| M3 | Plan-then-execute + quarantined extractor | |
+| M3 | Plan-then-execute + quarantined extractor | ✅ |
 | M4 | Sandboxes + egress | |
 | M5 | Approvals, RAG, web UI | |
 | M6 | Evaluation and results | |

@@ -28,3 +28,4 @@
 | [0024](0024-m1-baseline-and-eval-harness.md) | M1 baseline and eval harness | Accepted |
 | [0025](0025-firewall-core.md) | M2 firewall core: decisions and accepted deviations | Accepted |
 | [0026](0026-extractor-bar-088.md) | Extractor bar 0.88 and quarantined extractor client | Accepted |
+| [0027](0027-plan-then-execute.md) | M3 plan-then-execute: decisions and accepted deviations | Accepted |
