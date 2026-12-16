@@ -104,6 +104,8 @@ jobs:
             psql "$WARDEN_DATABASE_URL" -v ON_ERROR_STOP=1 \
             -c "ALTER ROLE warden_sandboxmgr PASSWORD 'sandboxmgr-dev-only'"
       - run: uv run pytest -m integration
+      - name: Migration round trip with egress rows (throwaway Postgres container)
+        run: DOCKER_CONTEXT=default ./scripts/test_migrations.sh
       - uses: actions/setup-go@v5
         with:
           go-version: "1.25"

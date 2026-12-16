@@ -32,6 +32,8 @@ DROP ROLE IF EXISTS warden_sandboxmgr;
 ALTER TABLE sandbox_executions
     DROP COLUMN last_used_at, DROP COLUMN proxy_secret_hash, DROP COLUMN network,
     DROP COLUMN server, DROP COLUMN run_id;
+-- The proxy records its attempts against these rows (egress_events.sandbox_execution_id), so they go first.
+DELETE FROM egress_events WHERE sandbox_execution_id IN (SELECT id FROM sandbox_executions WHERE tool_call_id IS NULL);
 DELETE FROM sandbox_executions WHERE tool_call_id IS NULL;
 ALTER TABLE sandbox_executions ALTER COLUMN tool_call_id SET NOT NULL;
 UPDATE tool_servers SET sandbox_profile_id = 'tool-default'
