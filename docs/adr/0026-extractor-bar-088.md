@@ -13,4 +13,7 @@ ADR-0023 kept the extractor exact-match bar at 0.90 and approved no extractor at
 - **Content reads.** `warden_api.content` is the only module that reads value content; the caller passes an explicit `purpose` (`extract` or `answer`).
 
 ## Consequences
+- Model-serving `/readyz` requires the `extractor` role, so it reports not ready (and `make smoke` fails its model-srv and extractor checks) until the live step `uv run warden-models add-role llama3.1:latest extractor` has been run. The smoke check then asserts the local `extractor` route answers with schema-valid JSON.
+- Run binding: `extract(run_id, ...)` reads each parent's metadata and refuses (`EXTRACTION_FAILED`, cause `PARENT_RUN_MISMATCH`) before any content read if a parent is not in `run_id`; it also passes `run_id` to `POST /v1/values/derive`, where the firewall rejects a parent set outside that run.
+- Validation errors keep only the JSON path and keyword, never instance data (extractor output derives from untrusted content).
 - `MODEL_SERVING_REQUIRED_ROLES` defaults to `extractor,embedder`, so model-serving reports not ready until `add-role llama3.1:latest extractor` has been run once.

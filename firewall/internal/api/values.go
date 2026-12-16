@@ -59,6 +59,7 @@ var (
 
 type deriveRequest struct {
 	Parents      []string `json:"parents"`
+	RunID        string   `json:"run_id"` // optional: when set, every parent must belong to this run
 	Content      *string  `json:"content"`
 	ValueType    string   `json:"value_type"`
 	ProducerKind string   `json:"producer_kind"`
@@ -139,6 +140,10 @@ func (v *Values) derive(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		labels = append(labels, l)
+	}
+	if req.RunID != "" && req.RunID != runID {
+		httpx.WriteError(w, http.StatusBadRequest, "VALUE_NOT_FOUND", "parents must all belong to the same run")
+		return
 	}
 	nv := values.NewValue{
 		RunID: runID, ProducerKind: req.ProducerKind, Label: values.Join(labels...),

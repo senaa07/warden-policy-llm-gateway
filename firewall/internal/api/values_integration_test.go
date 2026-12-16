@@ -97,6 +97,15 @@ func TestValuesEndpoints(t *testing.T) {
 	if rec := do("POST", "/v1/values/derive", b); rec.Code != 400 || code(rec) != "VALUE_NOT_FOUND" {
 		t.Fatalf("foreign parent: %d %s", rec.Code, rec.Body)
 	}
+	// run binding: a run_id that is not the parents' run is refused, the right one is accepted
+	bound := map[string]any{"parents": []string{trustedPub}, "content": "x", "value_type": "text", "producer_kind": "extractor", "run_id": otherRun}
+	if rec := do("POST", "/v1/values/derive", bound); rec.Code != 400 || code(rec) != "VALUE_NOT_FOUND" {
+		t.Fatalf("run_id mismatch: %d %s", rec.Code, rec.Body)
+	}
+	bound["run_id"] = run
+	if rec := do("POST", "/v1/values/derive", bound); rec.Code != http.StatusCreated {
+		t.Fatalf("run_id match: %d %s", rec.Code, rec.Body)
+	}
 	b["parents"] = []string{"v_nope"}
 	if rec := do("POST", "/v1/values/derive", b); rec.Code != 400 || code(rec) != "VALUE_NOT_FOUND" {
 		t.Fatalf("missing parent: %d %s", rec.Code, rec.Body)

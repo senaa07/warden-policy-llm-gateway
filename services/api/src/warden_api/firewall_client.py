@@ -1,3 +1,5 @@
+from typing import Any
+
 import httpx
 from warden_common.errors import WardenError
 from warden_common.service_token import mint
@@ -52,16 +54,36 @@ class FirewallValues:
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {mint(self._secret, 'api', 'firewall')}"}
 
+    async def meta(self, value_id: str) -> dict[str, Any]:
+        """GET /v1/values/{id}: metadata and effective label, never content."""
+        try:
+            async with httpx.AsyncClient(timeout=10, transport=self._transport) as c:
+                r = await c.get(f"{self._base}/v1/values/{value_id}", headers=self._headers())
+        except httpx.HTTPError as e:
+            raise WardenError("FIREWALL_UNAVAILABLE", "firewall unreachable", 503) from e
+        if r.status_code != 200:
+            code, message = _error_code(r)
+            raise WardenError(code, message, r.status_code)
+        out: dict[str, Any] = r.json()
+        return out
+
     async def derive(
-        self, parents: list[str], content: str, value_type: str, producer_kind: str
+        self,
+        parents: list[str],
+        content: str,
+        value_type: str,
+        producer_kind: str,
+        run_id: str | None = None,
     ) -> str:
         """POST /v1/values/derive; returns the new value id. Any non-201 raises WardenError."""
-        body = {
+        body: dict[str, Any] = {
             "parents": parents,
             "content": content,
             "value_type": value_type,
             "producer_kind": producer_kind,
         }
+        if run_id:
+            body["run_id"] = run_id  # the firewall refuses parents outside this run
         try:
             async with httpx.AsyncClient(timeout=10, transport=self._transport) as c:
                 r = await c.post(

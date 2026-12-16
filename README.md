@@ -218,7 +218,7 @@ Run with `uv run warden-models benchmark <tag>` on Apple M4 Pro, 48 GB (Ollama o
 
 | Model | Role | Exact match | Before prompt fix | email | enum | amount | date | Schema-valid | p95 latency | Result |
 |---|---|---|---|---|---|---|---|---|---|---|
-| llama3.1:latest | extractor | 0.885 | 0.525 | 1.00 | 0.96 | 0.78 | 0.80 | 1.000 | 833 ms | PASS at bar 0.88, approved via `add-role` (ADR-0026) |
+| llama3.1:latest | extractor | 0.885 | 0.525 | 1.00 | 0.96 | 0.78 | 0.80 | 1.000 | 833 ms | PASS at bar 0.88 (ADR-0026); approved once `add-role` is run |
 | llama3.2:latest | extractor | 0.760 | 0.570 | 1.00 | 0.74 | 0.62 | 0.68 | 1.000 | 439 ms | FAIL (bar 0.88) |
 
 "Before prompt fix" is the phase-A result with the first extractor prompt; the prompt was then rewritten against the same dataset, which is another reason the final numbers may be optimistic. Memory below is in MiB (Ollama `/api/ps` size).
