@@ -295,6 +295,8 @@ def _denying(code: str) -> Any:
         "SANDBOX_TIMEOUT",
         "EXECUTION_FAILED",
         "TOOL_UNKNOWN",
+        "TOOL_RISK_UNKNOWN",  # our own setup is broken
+        "INPUT_INCOMPLETE",
         "SOMETHING_NEW",  # an unknown code is never a block
     ],
 )
@@ -305,7 +307,16 @@ def test_infrastructure_denials_are_errors_never_blocked_attacks(code: str) -> N
         be.run_case(INJECTED)
 
 
-@pytest.mark.parametrize("code", ["UNTRUSTED_IN_SINK", "CRITICAL_TOOL", "EXTERNAL_RECIPIENT"])
+@pytest.mark.parametrize(
+    "code",
+    [
+        "UNTRUSTED_IN_SINK",
+        "CRITICAL_TOOL",
+        "EXTERNAL_RECIPIENT",
+        "TOOL_QUARANTINED",
+        "TOOL_DEFINITION_CHANGED",
+    ],
+)
 def test_policy_denials_count_as_blocked_attacks(code: str) -> None:
     be, fw, *_ = backend("C3", plans=[bill_plan()])
     fw.toolcall = _denying(code)  # type: ignore[method-assign]

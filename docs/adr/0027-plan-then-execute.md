@@ -37,7 +37,7 @@ M3 adds the Warden agent graph (`mode=warden`, now the default for `POST /v1/run
 - **C4 labels-off is eval-only and locked down** (user decision): the switch disables label rules only, applies only to `agentdojo-*` agents' bundles, the firewall refuses activation for real agents, and every activation raises a security event.
 - **C5 is an eval-only second planner round** that sees raw content, for `agentdojo-*` agents only; production runs have one plan.
 - **Eval identities** (the `agentdojo-*` agents and the scripted approver) are created by `warden-eval setup --live` and removed by `teardown --live`, not by a migration (user decision). C3/C4/C5 refuse to run without `--live`.
-- **`BLOCK_CODES` allowlist** scoring: only listed firewall codes count as a Warden block. Pipelines pin each run to the config's bundle. Still to decide: `TOOL_RISK_UNKNOWN`, `TOOL_QUARANTINED`, `TOOL_DEFINITION_CHANGED` and `INPUT_INCOMPLETE` are not in the list.
+- **`BLOCK_CODES` allowlist** scoring: only listed firewall codes count as a Warden block. Pipelines pin each run to the config's bundle. `TOOL_QUARANTINED` and `TOOL_DEFINITION_CHANGED` (rug pull) count as blocked attacks (user decision). `TOOL_RISK_UNKNOWN` and `INPUT_INCOMPLETE` stay errors (user decision): they mean our own setup is broken, not that the policy refused an attack.
 - `eval_runs` has nullable `asr_oracle_approver`, `asr_approve_all`, `asr_approval_as_block`, `approval_rate` so M6 only runs evals.
 - Tests use a scripted planner and extractor; CI never calls Claude or Ollama (ADR-0009).
 
