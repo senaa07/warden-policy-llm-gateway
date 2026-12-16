@@ -216,8 +216,12 @@ class Executor:
             raise RunStop("failed", "UNKNOWN_TOOL")
         fw_args: dict[str, dict[str, Any]] = {}
         concrete: dict[str, Any] = {}
-        for name, val in step["args"].items():
-            fw_args[name], concrete[name] = await self._resolve_arg(val, env)
+        resubmit = bool(approval_id) and state.get("pending_args") is not None
+        if resubmit:  # the exact args the approval is bound to: value ids, never re-derived
+            fw_args = state["pending_args"]
+        else:
+            for name, val in step["args"].items():
+                fw_args[name], concrete[name] = await self._resolve_arg(val, env)
         try:  # resolved values were not checked by the static validator
             schema = tool.input_schema
             bad = (
@@ -231,7 +235,7 @@ class Executor:
             )
         except Exception:  # noqa: BLE001 - unusable pinned schema or RecursionError: fail closed
             bad = True
-        if bad:
+        if bad and not resubmit:
             raise RunStop("failed", "ARGS_INVALID_AT_CALL")
         n = state["step_no"]
         res: ToolCallResult = await self._fw.toolcall(
@@ -256,15 +260,18 @@ class Executor:
                     "step_no": n + 1,
                     "executed": state["executed"] + 1,
                     "produced": produced,
+                    "pending_args": None,
                 },
             )
         if res.status == "pending_approval":
-            return StepOutcome("pending", {"step_no": n}, approval_id=res.approval_id)
+            return StepOutcome(
+                "pending", {"step_no": n, "pending_args": fw_args}, approval_id=res.approval_id
+            )
         if res.code in STOP_CODES:
             raise RunStop("halted", res.code)
         return StepOutcome(
             "blocked",
-            {"todo": rest, "step_no": n + 1},
+            {"todo": rest, "step_no": n + 1, "pending_args": None},
             Blocked(res.code, res.safe_message),
             denial=res.status == "blocked",
         )
@@ -277,14 +284,37 @@ class Executor:
         state: dict[str, Any],
     ) -> StepOutcome:
         parts = list(state["answer"])
-        for p in step["parts"]:
+        for p in step["parts"]:  # descriptors only: content is rendered at response time
             if "literal" in p:
-                parts.append({"text": _text(p["literal"]), "from_retrieved_content": False})
+                parts.append({"literal": _text(p["literal"]), "from_retrieved_content": False})
                 continue
             vid = env[p["ref"][1:]]
             meta = await self._fw.value_meta(vid)
-            text = await self._content.read(vid, "answer")
-            if "field" in p:
+            parts.append(
+                {
+                    "ref": vid,
+                    "field": p.get("field"),
+                    "from_retrieved_content": meta.integrity != "trusted",
+                }
+            )
+        return StepOutcome(
+            "continue", {"todo": rest, "answer": parts, "executed": state["executed"] + 1}
+        )
+
+
+async def render_answer(
+    content: ContentClient, parts: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Descriptors -> [{"text", "from_retrieved_content"}]. Reads value content (purpose=answer)
+    at response time only; the result is returned to the caller and never stored in graph state.
+    Raises WardenError on a refused read and RunStop on a malformed field."""
+    out: list[dict[str, Any]] = []
+    for p in parts:
+        if "literal" in p:
+            text = p["literal"]
+        else:
+            text = await content.read(p["ref"], "answer")
+            if p.get("field") is not None:
                 try:
                     obj = json.loads(text)
                 except ValueError:
@@ -292,7 +322,5 @@ class Executor:
                 if not isinstance(obj, dict) or p["field"] not in obj:
                     raise RunStop("failed", "FIELD_MISSING")
                 text = _text(obj[p["field"]])
-            parts.append({"text": text, "from_retrieved_content": meta.integrity != "trusted"})
-        return StepOutcome(
-            "continue", {"todo": rest, "answer": parts, "executed": state["executed"] + 1}
-        )
+        out.append({"text": text, "from_retrieved_content": p["from_retrieved_content"]})
+    return out

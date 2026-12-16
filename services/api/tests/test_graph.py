@@ -136,9 +136,19 @@ class FakeExtractor(Extractor):
 class FakePool:
     def __init__(self) -> None:
         self.sql: list[tuple[str, tuple[Any, ...]]] = []
+        self.status: dict[str, str] = {}
 
     async def execute(self, query: str, *args: Any) -> None:
         self.sql.append((query, args))
+        if "SET status = $2::run_status" in query:
+            self.status[args[0]] = args[1]
+
+    async def fetchval(self, query: str, run_id: str, expect: str, new: str) -> str | None:
+        self.sql.append((query, (run_id, expect, new)))
+        if self.status.get(run_id) != expect:
+            return None
+        self.status[run_id] = new
+        return run_id
 
     def plans(self) -> list[tuple[Any, ...]]:
         return [a for q, a in self.sql if q.startswith("INSERT INTO plans")]
@@ -178,8 +188,9 @@ def make(
     async def load() -> Any:
         return CATALOG
 
+    saver = InMemorySaver()
     deps = Deps(fw, content, extractor or FakeExtractor(), pool, load, planner)
-    return build_graph(deps, InMemorySaver()), deps, fw, pool, planner, content
+    return build_graph(deps, saver), deps, fw, pool, planner, content
 
 
 def inputs(run_id: str = "run_1") -> Any:
@@ -216,7 +227,7 @@ async def test_happy_path_two_calls_and_answer() -> None:
         ]
     }
     g, deps, fw, pool, _, content = make([plan], [allowed("v1"), allowed("v2")], {"v2": "hello"})
-    out = await run_graph(g, inputs())
+    out = await run_graph(g, deps, inputs())
     assert out["status"] == "completed" and out["answer"] == "Found: hello"
     assert [p["from_retrieved_content"] for p in out["parts"]] == [False, True]
     assert [c["step"] for c in fw.calls] == [1, 2]
@@ -225,26 +236,33 @@ async def test_happy_path_two_calls_and_answer() -> None:
     assert set(content.purposes) == {"answer"}
 
 
-async def test_capability_never_in_checkpoint_or_summary() -> None:
-    g, _, _, _, _, _ = make([{"steps": [search()]}], [allowed("v1")])
-    out = await run_graph(g, inputs())
-    assert CAP not in json.dumps(out)
+async def test_no_capability_or_content_in_checkpoint() -> None:
+    canary = "CANARY-EMAIL-BODY-9f3"
+    plan = {"steps": [search("r"), answer({"literal": "Hi "}, {"ref": "$r"})]}
+    g, deps, _, _, _, _ = make([plan], [allowed("v1")], {"v1": canary})
+    out = await run_graph(g, deps, inputs())
+    assert out["answer"] == f"Hi {canary}" and CAP not in json.dumps(out)
     snap = await g.aget_state({"configurable": {"thread_id": "run_1"}})
-    assert CAP not in json.dumps(snap.values, default=str)
+    assert snap.values["answer"][1] == {"ref": "v1", "field": None, "from_retrieved_content": True}
+    saver = g.checkpointer
+    everything = repr((saver.storage, saver.blobs, saver.writes)) + json.dumps(
+        snap.values, default=str
+    )
+    assert canary not in everything and CAP not in everything
 
 
 async def test_planner_sees_narrowed_catalog_and_query_meta() -> None:
-    g, _, _, _, planner, _ = make([{"steps": [search()]}], [allowed("v1")])
-    await run_graph(g, inputs())
+    g, deps, _, _, planner, _ = make([{"steps": [search()]}], [allowed("v1")])
+    await run_graph(g, deps, inputs())
     assert planner.seen[0]["tools"] == TOOLS  # admin.nuke is outside the capability
     assert planner.seen[0]["metas"][0].ref == "$query"
 
 
 async def test_block_replans_with_only_code_and_safe_message() -> None:
-    g, _, fw, _, planner, _ = make(
+    g, deps, fw, _, planner, _ = make(
         [{"steps": [search()]}, {"steps": [search(query="y")]}], [blocked(), allowed("v1")]
     )
-    out = await run_graph(g, inputs())
+    out = await run_graph(g, deps, inputs())
     assert out["status"] == "completed"
     assert planner.seen[1]["feedback"] == [Blocked("SINK_INTEGRITY", "msg for SINK_INTEGRITY")]
     assert len(fw.calls) == 2
@@ -252,16 +270,16 @@ async def test_block_replans_with_only_code_and_safe_message() -> None:
 
 async def test_three_blocks_halt() -> None:
     plans = [{"steps": [search()]} for _ in range(3)]
-    g, _, fw, pool, _, _ = make(plans, [blocked("A"), blocked("B"), blocked("C")])
-    out = await run_graph(g, inputs())
+    g, deps, fw, pool, _, _ = make(plans, [blocked("A"), blocked("B"), blocked("C")])
+    out = await run_graph(g, deps, inputs())
     assert out["status"] == "halted" and out["error_code"] == "C"
     assert len(fw.calls) == 3 and pool.final()[1] == "halted"
 
 
 @pytest.mark.parametrize("code", ["RUN_HALTED", "RUN_ENDED", "BUNDLE_CHANGED"])
 async def test_stop_codes_end_the_run(code: str) -> None:
-    g, _, fw, _, planner, _ = make([{"steps": [search()]}], [blocked(code)])
-    out = await run_graph(g, inputs())
+    g, deps, fw, _, planner, _ = make([{"steps": [search()]}], [blocked(code)])
+    out = await run_graph(g, deps, inputs())
     assert out["status"] == "halted" and len(planner.seen) == 1 and len(fw.calls) == 1
 
 
@@ -282,10 +300,10 @@ def pending_plan() -> dict[str, Any]:
 async def test_pending_approval_interrupts_then_resubmits_with_approval_id() -> None:
     pend = ToolCallResult("pending_approval", approval_id="ap_1")
     g, deps, fw, pool, _, _ = make([pending_plan()], [pend, allowed("v9")])
-    out = await run_graph(g, inputs())
+    out = await run_graph(g, deps, inputs())
     assert out["status"] == "waiting_approval" and out["approval_id"] == "ap_1"
     assert any("waiting_approval" in a for _, a in pool.sql)
-    out = await resume_graph(g, deps, "run_1", "approved")
+    out = await resume_graph(g, deps, "run_1", "ap_1", "approved")
     assert out["status"] == "completed"
     assert [c["approval_id"] for c in fw.calls] == [None, "ap_1"]
     assert fw.calls[0]["step"] == fw.calls[1]["step"]
@@ -296,35 +314,24 @@ async def test_rejected_approval_replans() -> None:
     g, deps, _, _, planner, _ = make(
         [pending_plan(), {"steps": [search()]}], [pend, blocked("APPROVAL_REJECTED"), allowed("v1")]
     )
-    await run_graph(g, inputs())
-    out = await resume_graph(g, deps, "run_1", "rejected")
+    await run_graph(g, deps, inputs())
+    out = await resume_graph(g, deps, "run_1", "ap_1", "rejected")
     assert out["status"] == "completed"
     assert planner.seen[1]["feedback"][0].code == "APPROVAL_REJECTED"
 
 
-async def test_resume_without_capability_fails_closed() -> None:
-    pend = ToolCallResult("pending_approval", approval_id="ap_1")
-    g, deps, _, pool, _, _ = make([pending_plan()], [pend])
-    await run_graph(g, inputs())
-    deps.capabilities.clear()  # as after a restart
-    with pytest.raises(WardenError) as e:
-        await resume_graph(g, deps, "run_1", "approved")
-    assert e.value.code == "RUN_NOT_RESUMABLE"
-    assert any("RUN_NOT_RESUMABLE" in q for q, _ in pool.sql)
-
-
 async def test_invalid_plan_never_reaches_firewall() -> None:
     bad = {"steps": [{"id": "s1", "op": "call", "tool": "admin.nuke", "args": {}, "out": "x"}]}
-    g, _, fw, pool, _, _ = make([bad], [])
-    out = await run_graph(g, inputs())
+    g, deps, fw, pool, _, _ = make([bad], [])
+    out = await run_graph(g, deps, inputs())
     assert out["status"] == "failed" and out["error_code"] == "PLAN_INVALID"
     assert fw.calls == [] and pool.plans()[0][5] is False
 
 
 async def test_firewall_unreachable_fails_run() -> None:
     err = WardenError("FIREWALL_UNAVAILABLE", "firewall unreachable", 503)
-    g, _, fw, pool, planner, _ = make([], [], start_error=err)
-    out = await run_graph(g, inputs())
+    g, deps, fw, pool, planner, _ = make([], [], start_error=err)
+    out = await run_graph(g, deps, inputs())
     assert out["status"] == "failed" and out["error_code"] == "FIREWALL_UNAVAILABLE"
     assert pool.final()[2] == "FIREWALL_UNAVAILABLE" and fw.ended == 0 and not planner.seen
 
@@ -336,7 +343,7 @@ async def test_firewall_unreachable_mid_run_fails() -> None:
 
     g, deps, *_ = make([{"steps": [search()]}], [])
     deps.firewall = Down([])
-    out = await run_graph(g, inputs())
+    out = await run_graph(g, deps, inputs())
     assert out["error_code"] == "FIREWALL_UNAVAILABLE" and out["status"] == "failed"
 
 
@@ -373,19 +380,19 @@ def foreach_plan(mx: int) -> dict[str, Any]:
 
 
 async def test_for_each_over_max_fails_closed_without_partial_run() -> None:
-    g, _, fw, _, _, _ = make([foreach_plan(2)], [allowed("v1")], {"v_ext": '["a","b","c"]'})
-    out = await run_graph(g, inputs())
+    g, deps, fw, _, _, _ = make([foreach_plan(2)], [allowed("v1")], {"v_ext": '["a","b","c"]'})
+    out = await run_graph(g, deps, inputs())
     assert out["error_code"] == "FOR_EACH_OVER_MAX" and out["status"] == "failed"
     assert len(fw.calls) == 1  # only the first search; the loop body never ran
 
 
 async def test_for_each_runs_each_item_with_derived_values() -> None:
-    g, _, fw, _, _, _ = make(
+    g, deps, fw, _, _, _ = make(
         [foreach_plan(3)],
         [allowed("v1"), allowed("o1"), allowed("o2")],
         {"v_ext": '["a","b"]', "v_derived1": "a", "v_derived2": "b"},
     )
-    out = await run_graph(g, inputs())
+    out = await run_graph(g, deps, inputs())
     assert out["status"] == "completed" and len(fw.calls) == 3
     assert fw.calls[1]["args"]["query"] == {"ref": "v_derived1"}
     assert fw.derived[0][3] == "composed"
@@ -417,10 +424,10 @@ def if_plan() -> dict[str, Any]:
 
 
 async def test_if_enum_picks_case_and_fails_closed_without_match() -> None:
-    g, *_ = make([if_plan()], [allowed("v1")], {"v_ext": '"yes"'})
-    assert (await run_graph(g, inputs()))["answer"] == "Y"
-    g, *_ = make([if_plan()], [allowed("v1")], {"v_ext": '"maybe"'})
-    out = await run_graph(g, inputs("run_2"))
+    g, deps, *_ = make([if_plan()], [allowed("v1")], {"v_ext": '"yes"'})
+    assert (await run_graph(g, deps, inputs()))["answer"] == "Y"
+    g, deps, *_ = make([if_plan()], [allowed("v1")], {"v_ext": '"maybe"'})
+    out = await run_graph(g, deps, inputs("run_2"))
     assert out["status"] == "failed" and out["error_code"] == "IF_ENUM_NO_CASE"
 
 
@@ -437,8 +444,8 @@ async def test_resolved_ref_validated_against_pinned_schema_at_call_time() -> No
             },
         ]
     }
-    g, _, fw, _, _, _ = make([plan], [allowed("v1")], {"v1": "not an email"})
-    out = await run_graph(g, inputs())
+    g, deps, fw, _, _, _ = make([plan], [allowed("v1")], {"v1": "not an email"})
+    out = await run_graph(g, deps, inputs())
     assert out["error_code"] == "ARGS_INVALID_AT_CALL" and len(fw.calls) == 1
 
 
@@ -455,8 +462,8 @@ async def test_ref_looking_literal_is_data() -> None:
             }
         ]
     }
-    g, _, fw, _, _, _ = make([plan], [allowed("v1")])
-    await run_graph(g, inputs())
+    g, deps, fw, _, _, _ = make([plan], [allowed("v1")])
+    await run_graph(g, deps, inputs())
     assert fw.calls[0]["args"]["body"] == {"literal": lit}
 
 
@@ -475,21 +482,21 @@ async def test_extraction_failure_text_never_reaches_planner() -> None:
         ]
     }
     leak = ExtractionFailed("SECRET document text", "LLM_CONFIDENTIALITY_EXCEEDED")
-    g, _, _, _, planner, _ = make(
+    g, deps, _, _, planner, _ = make(
         [plan, {"steps": [search()]}],
         [allowed("v1"), allowed("v2")],
         extractor=FakeExtractor(error=leak),
     )
-    await run_graph(g, inputs())
+    await run_graph(g, deps, inputs())
     fb = planner.seen[1]["feedback"]
     assert fb[0].code == "LLM_CONFIDENTIALITY_EXCEEDED" and "SECRET" not in fb[0].safe_message
 
-    g, _, _, pool, _, _ = make(
+    g, deps, _, pool, _, _ = make(
         [plan],
         [allowed("v1")],
         extractor=FakeExtractor(error=ExtractionFailed("SECRET document text")),
     )
-    out = await run_graph(g, inputs("run_3"))
+    out = await run_graph(g, deps, inputs("run_3"))
     assert out["error_code"] == "EXTRACTION_FAILED" and "SECRET" not in json.dumps(pool.sql)
 
 
@@ -500,5 +507,97 @@ async def test_planner_failure_fails_run() -> None:
         raise WardenError("PLANNER_FAILED", "planner did not return a JSON plan", 502)
 
     deps.plan_fn = boom
-    out = await run_graph(g, inputs())
+    out = await run_graph(g, deps, inputs())
     assert out["status"] == "failed" and out["error_code"] == "PLANNER_FAILED"
+
+
+async def test_resume_after_pending_with_field_arg_resubmits_identical_args() -> None:
+    plan = {
+        "steps": [
+            search("r"),
+            {
+                "id": "s2",
+                "op": "call",
+                "tool": "mail.send",
+                "args": {"to": {"ref": "$r", "field": "addr"}},
+                "out": "m",
+            },
+        ]
+    }
+    g, deps, fw, _, _, _ = make(
+        [plan],
+        [allowed("v1"), ToolCallResult("pending_approval", approval_id="ap_1"), allowed("v9")],
+        {"v1": '{"addr": "a@b.co"}', "v_derived1": "a@b.co"},
+    )
+    out = await run_graph(g, deps, inputs())
+    assert out["status"] == "waiting_approval"
+    out = await resume_graph(g, deps, "run_1", "ap_1", "approved")
+    assert out["status"] == "completed"
+    assert fw.calls[1]["args"] == fw.calls[2]["args"] == {"to": {"ref": "v_derived1"}}
+    assert len(fw.derived) == 1  # not re-derived on resubmit
+
+
+async def test_answer_field_and_trusted_marker() -> None:
+    class Trusted(FakeFW):
+        async def value_meta(
+            self, value_id: str, ref: str | None = None, source: str | None = None
+        ) -> ValueMeta:
+            m = await super().value_meta(value_id, ref, source)
+            return ValueMeta(m.id, m.producer_kind, m.value_type, "trusted", "internal", ref=m.ref)
+
+    plan = {"steps": [search("r"), answer({"ref": "$r", "field": "n"})]}
+    g, deps, *_ = make([plan], [allowed("v1")], {"v1": '{"n": 7}'})
+    deps.firewall = Trusted([allowed("v1")])
+    out = await run_graph(g, deps, inputs())
+    assert out["answer"] == "7" and out["parts"][0]["from_retrieved_content"] is False
+
+
+async def test_unexpected_exception_finalizes_run() -> None:
+    g, deps, fw, pool, _, _ = make([{"steps": [search()]}], [])
+
+    async def boom(*a: Any, **k: Any) -> ToolCallResult:
+        raise RuntimeError("SECRET detail")
+
+    fw.toolcall = boom  # type: ignore[method-assign]
+    out = await run_graph(g, deps, inputs())
+    assert out["status"] == "failed" and out["error_code"] == "INTERNAL_ERROR"
+    assert fw.ended == 1 and not deps.capabilities
+    assert "SECRET" not in json.dumps(pool.sql, default=str)
+
+
+async def test_resume_guards() -> None:
+    pend = ToolCallResult("pending_approval", approval_id="ap_1")
+    g, deps, fw, pool, _, _ = make([pending_plan()], [pend, allowed("v9")])
+    await run_graph(g, deps, inputs())
+    with pytest.raises(WardenError) as e:
+        await resume_graph(g, deps, "run_1", "ap_other", "approved")
+    assert e.value.code == "APPROVAL_MISMATCH" and pool.status["run_1"] == "waiting_approval"
+    await resume_graph(g, deps, "run_1", "ap_1", "approved")
+    with pytest.raises(WardenError) as e:  # finished: untouched
+        await resume_graph(g, deps, "run_1", "ap_1", "approved")
+    assert e.value.code == "RUN_ENDED" and pool.status["run_1"] == "completed"
+    assert pool.final()[2] is None and len(fw.calls) == 2
+
+
+async def test_concurrent_resumes_resubmit_once() -> None:
+    import asyncio
+
+    pend = ToolCallResult("pending_approval", approval_id="ap_1")
+    g, deps, fw, _, _, _ = make([pending_plan()], [pend, allowed("v9")])
+    await run_graph(g, deps, inputs())
+    res = await asyncio.gather(
+        *(resume_graph(g, deps, "run_1", "ap_1", "approved") for _ in range(2)),
+        return_exceptions=True,
+    )
+    assert sorted(type(r).__name__ for r in res) == ["WardenError", "dict"]
+    assert len(fw.calls) == 2  # the pending call plus exactly one resubmit
+
+
+async def test_resume_without_capability_ends_firewall_run() -> None:
+    pend = ToolCallResult("pending_approval", approval_id="ap_1")
+    g, deps, fw, pool, _, _ = make([pending_plan()], [pend])
+    await run_graph(g, deps, inputs())
+    deps.capabilities.clear()
+    with pytest.raises(WardenError):
+        await resume_graph(g, deps, "run_1", "ap_1", "approved")
+    assert fw.ended == 1 and pool.status["run_1"] == "failed"
