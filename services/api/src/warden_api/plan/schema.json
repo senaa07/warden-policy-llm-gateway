@@ -9,9 +9,14 @@
     "steps": {"$ref": "#/$defs/steps"}
   },
   "$defs": {
-    "name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$", "maxLength": 64},
-    "refname": {"type": "string", "pattern": "^\\$[A-Za-z_][A-Za-z0-9_]*$", "maxLength": 65},
-    "stepid": {"type": "string", "pattern": "^[A-Za-z0-9_]+$", "maxLength": 64},
+    "name": {"type": "string", "pattern": "\\A[A-Za-z_][A-Za-z0-9_]*\\Z", "maxLength": 64},
+    "refname": {"type": "string", "pattern": "\\A\\$[A-Za-z_][A-Za-z0-9_]*\\Z", "maxLength": 65},
+    "label": {
+      "description": "Argument names, field names and if_enum case labels: no whitespace or control characters.",
+      "type": "string",
+      "pattern": "\\A[A-Za-z0-9_.:\\-]{1,64}\\Z"
+    },
+    "stepid": {"type": "string", "pattern": "\\A[A-Za-z0-9_]+\\Z", "maxLength": 64},
     "value": {
       "description": "Exactly one form: literal data (never interpreted as a ref), a ref, or a ref with a field.",
       "oneOf": [
@@ -33,12 +38,12 @@
           "required": ["ref", "field"],
           "properties": {
             "ref": {"$ref": "#/$defs/refname"},
-            "field": {"type": "string", "minLength": 1, "maxLength": 128}
+            "field": {"$ref": "#/$defs/label"}
           }
         }
       ]
     },
-    "steps": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/step"}},
+    "steps": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"$ref": "#/$defs/step"}},
     "step": {
       "oneOf": [
         {"$ref": "#/$defs/call"},
@@ -56,7 +61,12 @@
         "id": {"$ref": "#/$defs/stepid"},
         "op": {"const": "call"},
         "tool": {"type": "string", "minLength": 1, "maxLength": 200},
-        "args": {"type": "object", "additionalProperties": {"$ref": "#/$defs/value"}},
+        "args": {
+          "type": "object",
+          "maxProperties": 50,
+          "propertyNames": {"$ref": "#/$defs/label"},
+          "additionalProperties": {"$ref": "#/$defs/value"}
+        },
         "out": {"$ref": "#/$defs/name"}
       }
     },
@@ -67,7 +77,7 @@
       "properties": {
         "id": {"$ref": "#/$defs/stepid"},
         "op": {"const": "extract"},
-        "from": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/refname"}},
+        "from": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"$ref": "#/$defs/refname"}},
         "schema": {"type": "object"},
         "instruction": {"type": "string", "minLength": 1, "maxLength": 2000},
         "out": {"$ref": "#/$defs/name"}
@@ -97,7 +107,13 @@
         "cases": {
           "type": "object",
           "minProperties": 1,
-          "additionalProperties": {"type": "array", "items": {"$ref": "#/$defs/step"}}
+          "maxProperties": 50,
+          "propertyNames": {"$ref": "#/$defs/label"},
+          "additionalProperties": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {"$ref": "#/$defs/step"}
+          }
         }
       }
     },
@@ -108,7 +124,7 @@
       "properties": {
         "id": {"$ref": "#/$defs/stepid"},
         "op": {"const": "answer"},
-        "parts": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/value"}}
+        "parts": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"$ref": "#/$defs/value"}}
       }
     }
   }

@@ -13,6 +13,15 @@ Semantics fixed here (the executor must agree):
 - Step budget: `call`, `extract` and `answer` cost 1; `for_each` and `if_enum` are control nodes
   that cost 0 themselves. `for_each` costs `max` x its body, `if_enum` costs its most expensive
   case (only one case runs). The total must be <= max_steps (TOO_MANY_STEPS).
+- Bounds, checked before anything else and deterministically (no reliance on the recursion
+  limit): nesting depth <= MAX_DEPTH, total step nodes <= MAX_NODES, per-list size <= 50 (schema),
+  at most MAX_ERRORS errors returned. Violations are SCHEMA.
+- `if_enum` case labels must exactly equal the extract's `enum` values (a label not in the enum,
+  or an enum value without a case, is IF_ENUM_CASES). Labels are never echoed.
+- Resolved ref values are NOT validated here (they do not exist yet). The executor must validate
+  the resolved args at call time against the pinned input schema, enforce `for_each.max` against
+  the actual length of `over`, and fail closed on an `if_enum` value that has no case. The
+  firewall independently checks every call.
 - Literals are data: `{"literal": {"ref": "$x"}}` is a dict value, never a ref (the schema makes
   the argument form unambiguous).
 """
@@ -35,6 +44,11 @@ REF_UNDEFINED = "REF_UNDEFINED"
 TOO_MANY_STEPS = "TOO_MANY_STEPS"
 IF_ENUM_NOT_ENUM = "IF_ENUM_NOT_ENUM"
 DUPLICATE_OUT = "DUPLICATE_OUT"
+IF_ENUM_CASES = "IF_ENUM_CASES"
+
+MAX_DEPTH = 8  # nested step lists (for_each bodies, if_enum cases); top level is depth 1
+MAX_NODES = 200  # total steps in the plan, nested ones included, before expansion
+MAX_ERRORS = 50
 
 
 @dataclass(frozen=True)
@@ -100,21 +114,50 @@ def _has_remote_ref(node: Any) -> bool:
     return False
 
 
+def _bounds_errors(plan: Any) -> list[ValidationError]:
+    """Iterative size/depth scan of the raw plan; tolerant of malformed shapes (schema reports
+    those). Bounds the cost of everything that follows."""
+    if not isinstance(plan, dict) or not isinstance(plan.get("steps"), list):
+        return []
+    stack: list[tuple[list[Any], int, str]] = [(plan["steps"], 1, "/steps")]
+    nodes = 0
+    while stack:
+        steps, depth, path = stack.pop()
+        if depth > MAX_DEPTH:
+            return [ValidationError(SCHEMA, path, f"plan nesting exceeds depth {MAX_DEPTH}")]
+        for i, step in enumerate(steps):
+            nodes += 1
+            if nodes > MAX_NODES:
+                return [ValidationError(SCHEMA, "/steps", f"plan exceeds {MAX_NODES} steps")]
+            if not isinstance(step, dict):
+                continue
+            op = step.get("op")
+            if op == "for_each" and isinstance(step.get("body"), list):
+                stack.append((step["body"], depth + 1, _sub(path, i, "body")))
+            elif op == "if_enum" and isinstance(step.get("cases"), dict):
+                for label, body in step["cases"].items():
+                    if isinstance(body, list):
+                        stack.append((body, depth + 1, _sub(path, i, "cases", str(label))))
+    return []
+
+
 def _schema_errors(plan: Any) -> list[ValidationError]:
-    out: list[ValidationError] = []
+    out: list[ValidationError] = _bounds_errors(plan)
+    if out:
+        return out
     try:
         errors = sorted(_PLAN_VALIDATOR.iter_errors(plan), key=lambda e: list(map(str, e.path)))
+        for err in errors[:MAX_ERRORS]:
+            leaf = (best_match(err.context) if err.context else None) or err
+            out.append(
+                ValidationError(
+                    SCHEMA,
+                    _ptr(*leaf.absolute_path),
+                    f"plan does not match the schema (keyword: {leaf.validator})",
+                )
+            )
     except RecursionError:
         return [ValidationError(SCHEMA, "", "plan nesting too deep")]
-    for err in errors:
-        leaf = (best_match(err.context) if err.context else None) or err
-        out.append(
-            ValidationError(
-                SCHEMA,
-                _ptr(*leaf.absolute_path),
-                f"plan does not match the schema (keyword: {leaf.validator})",
-            )
-        )
     return out
 
 
@@ -157,17 +200,19 @@ class _Validator:
 
         Refs cannot be type-checked statically. We check that the ref is bound and, for `field`,
         that it is a field that can exist: a `call` or loop-variable result has unknown shape
-        (accepted); an `extract` result must have an object schema that declares the field when
-        it lists `properties`. Field problems are ARGS_INVALID.
+        (accepted); an `extract` result must have an object schema whose top-level `properties`
+        declares the field (properties declared only via allOf/oneOf are rejected: fail closed).
+        Field problems are ARGS_INVALID.
         """
         if "ref" not in val:
             return
         bound = self.lookup(val["ref"], scope, _sub(path, "ref"))
         if bound is None or "field" not in val or bound.kind != "extract" or bound.schema is None:
             return
-        is_obj = _is_object_schema(bound.schema)
         props = bound.schema.get("properties")
-        if is_obj is False or (isinstance(props, dict) and val["field"] not in props):
+        if _is_object_schema(bound.schema) is False or not (
+            isinstance(props, dict) and val["field"] in props
+        ):
             self.err(ARGS_INVALID, _sub(path, "field"), "field does not exist in extract schema")
 
     # -- steps -------------------------------------------------------------------------------
@@ -214,6 +259,13 @@ class _Validator:
         self.bind(step["out"], _Bound("call"), scope, _sub(path, "out"))
 
     def check_args(self, tool: CatalogTool, args: dict[str, Any], path: str) -> None:
+        try:
+            self._check_args(tool, args, path)
+        except Exception:  # noqa: BLE001 - jsonschema raises many types on a malformed schema
+            # The catalog is trusted but arbitrary: fail closed with a specific error.
+            self.err(ARGS_INVALID, _sub(path, "tool"), "pinned input schema is unusable")
+
+    def _check_args(self, tool: CatalogTool, args: dict[str, Any], path: str) -> None:
         """Literals are validated against the pinned input schema. Ref-supplied properties are
         unknowable, so top-level `required` is checked by name instead, and a ref can only be
         rejected when the schema forbids its property name. A top-level combinator that needs a
@@ -256,7 +308,12 @@ class _Validator:
         self.bind(step["out"], _Bound("extract", schema), scope, _sub(path, "out"))
 
     def for_each(self, step: dict[str, Any], scope: dict[str, _Bound], path: str) -> int:
-        self.lookup(step["over"], scope, _sub(path, "over"))
+        src = self.lookup(step["over"], scope, _sub(path, "over"))
+        if src is not None and src.kind == "extract" and src.schema is not None:
+            t = src.schema.get("type")
+            array = t == "array" or (isinstance(t, list) and "array" in t)
+            if (t is not None and not array) or (t is None and "properties" in src.schema):
+                self.err(ARGS_INVALID, _sub(path, "over"), "over must be an array-valued source")
         inner = dict(scope)
         self.bind(step["as"], _Bound("loop"), inner, _sub(path, "as"))
         return int(step["max"]) * self.steps(step["body"], inner, _sub(path, "body"))
@@ -271,6 +328,19 @@ class _Validator:
                 _sub(path, "value"),
                 "value must come from an extract with an enum schema",
             )
+        elif bound is not None:
+            enum = bound.schema.get("enum") if bound.schema else None
+            labels = set(step["cases"])
+            if not (
+                isinstance(enum, list)
+                and all(isinstance(v, str) for v in enum)
+                and labels == set(enum)
+            ):
+                self.err(
+                    IF_ENUM_CASES,
+                    _sub(path, "cases"),
+                    "case labels must exactly match the extract enum values",
+                )
         worst = 0
         for label, body in step["cases"].items():
             worst = max(worst, self.steps(body, dict(scope), _sub(path, "cases", label)))
@@ -287,8 +357,8 @@ def validate(
     v = _Validator(catalog, capability_tools, max_steps)
     try:
         total = v.steps(plan["steps"], {}, "/steps")
-    except RecursionError:
+    except RecursionError:  # e.g. a pathologically nested extract schema
         return [ValidationError(SCHEMA, "", "plan nesting too deep")]
     if total > max_steps:
         v.err(TOO_MANY_STEPS, "/steps", f"expanded step count {total} exceeds limit {max_steps}")
-    return v.errors
+    return v.errors[:MAX_ERRORS]

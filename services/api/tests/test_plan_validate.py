@@ -295,3 +295,106 @@ def test_does_not_mutate_plan_and_deep_nesting_fails_closed() -> None:
     for k in range(2000):
         deep = {"id": f"d{k}", "op": "if_enum", "value": "$v", "cases": {"a": [deep]}}
     assert {e.code for e in check({"steps": [deep]})} == {"SCHEMA"}
+
+
+def sw_plan(cases: dict[str, Any], enum: Any = None) -> dict[str, Any]:
+    schema = {"enum": enum} if enum is not None else ENUM
+    sw = {"id": "s9", "op": "if_enum", "value": "$status", "cases": cases}
+    return plan(search(), extract(out="status", schema=schema), sw)
+
+
+@pytest.mark.parametrize(
+    "cases",
+    [
+        {"Open": [], "closed": []},  # wrong case
+        {"open": [], "closed": [], "extra": []},  # label not in the enum
+        {"open": []},  # enum value without a case
+    ],
+)
+def test_if_enum_cases_must_match_enum_exactly(cases: dict[str, Any]) -> None:
+    assert at(sw_plan(cases)) == [("IF_ENUM_CASES", "/steps/2/cases")]
+
+
+def test_if_enum_non_string_enum_is_unsatisfiable() -> None:
+    assert codes(sw_plan({"1": []}, enum=[1])) == ["IF_ENUM_CASES"]
+
+
+def test_if_enum_cases_message_does_not_echo_labels() -> None:
+    errs = check(sw_plan({"Secretlabel": [], "closed": []}))
+    assert errs and all("Secretlabel" not in e.message + e.path for e in errs)
+
+
+def test_out_name_must_not_start_with_digit() -> None:
+    assert codes(plan(search(out="1a"))) == ["SCHEMA"]
+
+
+@pytest.mark.parametrize("bad", ["a\n", "a b", "a\t", "", "a\x00"])
+def test_names_reject_whitespace_and_trailing_newline(bad: str) -> None:
+    assert {e.code for e in check(plan(search(out=bad)))} == {"SCHEMA"}
+    assert {e.code for e in check(plan(search(sid=bad)))} == {"SCHEMA"}
+
+
+def test_ref_and_loop_var_reject_trailing_newline() -> None:
+    assert codes(plan(search(), answer({"ref": "$inbox\n"}))) == ["SCHEMA"]
+    assert codes(plan(search(), loop(2, [search(out="x", sid="b")], var="v\n"))) == ["SCHEMA"]
+    assert codes(plan(search(), extract(src="$inbox\n"))) == ["SCHEMA"]
+
+
+def test_arg_names_field_and_labels_are_constrained() -> None:
+    bad_arg = {**search(), "args": {"q\n": {"literal": "x"}}}
+    assert codes(plan(bad_arg)) == ["SCHEMA"]
+    assert codes(plan(search(), answer({"ref": "$inbox", "field": "a b"}))) == ["SCHEMA"]
+    sw = {"id": "s9", "op": "if_enum", "value": "$v", "cases": {"a b": []}}
+    assert codes(plan(search(), sw)) == ["SCHEMA"]
+
+
+def test_depth_limit_is_explicit_and_deterministic() -> None:
+    def nest(depth: int) -> dict[str, Any]:
+        step = answer({"literal": 1}, sid="leaf")
+        for k in range(depth - 1):
+            step = loop(2, [step], var=f"v{k}", sid=f"l{k}")
+        return plan(search(), step)
+
+    ok = nest(8)  # search is depth 1; the nested chain reaches depth 8
+    assert codes(ok, max_steps=10**9) == []
+    errs = check(nest(9), max_steps=10**9)
+    assert [e.code for e in errs] == ["SCHEMA"] and "depth" in errs[0].message
+
+
+def test_total_node_and_list_size_bounds() -> None:
+    many = [search(out=f"o{i}", sid=f"s{i}") for i in range(201)]
+    errs = check(plan(*many), max_steps=10**9)
+    assert [e.code for e in errs] == ["SCHEMA"]
+    assert {e.code for e in check(plan(*many[:51]), max_steps=10**9)} == {"SCHEMA"}
+
+
+def test_error_list_is_capped() -> None:
+    bad = [{"id": f"s{i}", "op": "nope"} for i in range(50)]
+    assert 0 < len(check(plan(*bad))) <= 50
+
+
+def test_for_each_over_must_be_array_like_when_knowable() -> None:
+    body = [answer({"literal": 1}, sid="b1")]
+    arr = plan(
+        search(), extract(schema={"type": "array"}, out="xs"), loop(2, body, over="$xs", sid="s3")
+    )
+    assert check(arr) == []
+    obj = plan(search(), extract(), loop(2, body, over="$e", sid="s3"))
+    assert at(obj) == [("ARGS_INVALID", "/steps/2/over")]
+    assert check(plan(search(), loop(2, body))) == []  # a call output is accepted
+
+
+def test_field_requires_declared_properties() -> None:
+    for schema in ({"enum": ["a"]}, {"type": "object"}):
+        p = plan(search(), extract(schema=schema), answer({"ref": "$e", "field": "x"}))
+        assert codes(p) == ["ARGS_INVALID"]
+
+
+def test_malformed_pinned_input_schema_is_an_error_not_a_raise() -> None:
+    bad = CatalogTool(
+        "mail.bad", "d", {"type": "object", "properties": {"q": {"pattern": "("}}}, "low"
+    )
+    cat = Catalog({"mail.bad": bad})
+    p = plan({**search(), "tool": "mail.bad", "args": {"q": {"literal": "x"}}})
+    errs = validate(p, cat, {"mail.bad"})
+    assert [(e.code, e.path) for e in errs] == [("ARGS_INVALID", "/steps/0/tool")]
