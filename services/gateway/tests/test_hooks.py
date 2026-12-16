@@ -181,7 +181,7 @@ async def test_prehook_rejection_message_is_bare() -> None:
 async def test_classifier_is_local_only_and_toolless() -> None:
     from pathlib import Path
 
-    import yaml  # type: ignore[import-untyped]
+    import yaml
     from warden_gateway.hooks import is_claude_route
 
     d = {"model": "classifier", "tools": [{}], "metadata": {"max_conf": "restricted"}}

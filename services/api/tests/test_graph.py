@@ -730,3 +730,10 @@ async def test_tool_outside_the_selection_is_plan_invalid_without_retry() -> Non
     assert planner.seen[0]["tools"] == ["mail.search"] and len(planner.seen) == 1
     assert fw.calls == [] and pool.plans()[0][5] is False
     assert "UNKNOWN_TOOL" in pool.plans()[0][6]
+
+
+async def test_unknown_selected_skill_fails_closed_before_planning() -> None:
+    g, deps, _, _, planner, _ = make([{"steps": []}], [])
+    deps.skills = {}  # the selection names a skill this process does not have
+    out = await run_graph(g, deps, inputs())
+    assert out["error_code"] == "SKILLS_INVALID" and planner.seen == []

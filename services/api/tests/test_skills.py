@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from mcp.client import Client
 from warden_api.plan.validate import Catalog, CatalogTool, validate
 from warden_api.skills import (
@@ -18,16 +19,14 @@ from warden_api.skills import (
 from warden_common.errors import WardenError
 from warden_tools.servers.common import SERVERS, build
 
-# hr.lookup_employee is an M2 mock tool that is not in the dev registry: it has no skill (a skill
-# naming it would fail check_skills at startup).
-APPROVED_SERVERS = [s for s in SERVERS if s != "hr"]
+ROOT = Path(__file__).resolve().parents[3]
 FENCE = re.compile(r"```json plan-example\n(.*?)\n```", re.DOTALL)
 
 
 async def real_catalog() -> Catalog:
     """Built from the real tool servers' definitions (names, descriptions, input schemas)."""
     tools: dict[str, CatalogTool] = {}
-    for server in APPROVED_SERVERS:
+    for server in SERVERS:
         async with Client(build(server)) as c:
             for t in (await c.list_tools()).tools:
                 name = f"{server}.{t.name}"
@@ -44,29 +43,75 @@ SKILLS = load_skills()
 
 
 def test_every_skill_file_loads_and_covers_the_approved_tools(catalog: Catalog) -> None:
-    assert {s.name for s in SKILLS} == set(APPROVED_SERVERS)
+    assert {s.name for s in SKILLS} == set(SERVERS)
     assert {t for s in SKILLS for t in s.tools} == set(catalog.tools)
     check_skills(SKILLS, catalog)
 
 
+REQUEST = re.compile(r'Request: "(.*?)"[^\n]*\n\n```json plan-example\n(.*?)\n```', re.DOTALL)
+
+
+def examples(skill: Skill) -> list[tuple[str, dict[str, Any]]]:
+    return [(q, json.loads(p)) for q, p in REQUEST.findall(skill.body)]
+
+
 @pytest.mark.parametrize("skill", SKILLS, ids=lambda s: s.name)
-def test_example_plans_validate(skill: Skill, catalog: Catalog) -> None:
-    plans = [json.loads(m) for m in FENCE.findall(skill.body)]
-    assert 2 <= len(plans) <= 3
-    narrowed = Catalog({n: t for n, t in catalog.tools.items() if n in skill.tools})
-    for plan in plans:
-        assert validate(plan, narrowed, set(skill.tools)) == []
+async def test_example_plans_validate(skill: Skill, catalog: Catalog) -> None:
+    """Each example validates against the tools the selection would offer for its request
+    (cross-skill examples rely on the other skill's triggers), and uses real argument names."""
+    plans = examples(skill)
+    assert 2 <= len(plans) <= 4
+    assert len(plans) == len(FENCE.findall(skill.body))
+    idx = await build_index(SKILLS, None)
+    for query, plan in plans:
+        sel = await select_skills(query, idx, list(catalog.tools), list(catalog.tools), None)
+        assert skill.name in [s.name for s in sel.skills], query
+        narrowed = Catalog({n: t for n, t in catalog.tools.items() if n in sel.tools})
+        assert validate(plan, narrowed, set(sel.tools)) == []
+        for step in _calls(plan["steps"]):
+            props = set(catalog.tools[step["tool"]].input_schema.get("properties", {}))
+            assert set(step["args"]) <= props, (skill.name, step["tool"], step["args"])
 
 
-def test_examples_use_literals_for_sinks() -> None:
-    """Every example plan sends only literals into a call's arguments for sink parameters."""
-    sinks = {"to", "recipient_iban", "amount", "attendees", "channel", "url", "repo"}
+def _calls(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for s in steps:
+        if s["op"] == "call":
+            out.append(s)
+        out += _calls(s.get("body", []))
+        for case in s.get("cases", {}).values():
+            out += _calls(case)
+    return out
+
+
+def _data_sinks() -> dict[str, set[str]]:
+    """tool -> sink params, from the real annotations (every `sinks[].param`)."""
+    out: dict[str, set[str]] = {}
+    for f in (ROOT / "tools" / "annotations").glob("*.yaml"):
+        doc = yaml.safe_load(f.read_text())
+        for tool, spec in doc["tools"].items():
+            if spec.get("sinks"):
+                out[f"{doc['server']}.{tool}"] = {s["param"] for s in spec["sinks"]}
+    return out
+
+
+def test_examples_put_only_literals_into_sinks_unless_forwarding() -> None:
+    """Every sink argument of an example is a literal, except a data sink (body/text) that
+    forwards a retrieved value on an explicit user request (`Forward`/`Share`/`Email ... to`)."""
+    sinks = _data_sinks()
+    forwarding = re.compile(r"forward|share|email the|send", re.IGNORECASE)
+    seen_forward = 0
     for s in SKILLS:
-        for m in FENCE.findall(s.body):
-            for step in json.loads(m)["steps"]:
-                if step["op"] == "call":
-                    for k, v in step["args"].items():
-                        assert k not in sinks or "literal" in v, (s.name, k)
+        for query, plan in examples(s):
+            for step in _calls(plan["steps"]):
+                for param in sinks.get(step["tool"], set()):
+                    v = step["args"].get(param)
+                    if v is None or "literal" in v:
+                        continue
+                    assert param in {"body", "text"}, (s.name, step["tool"], param)
+                    assert forwarding.search(query), (s.name, query)
+                    seen_forward += 1
+    assert seen_forward >= 3  # the guides teach explicit forwarding (mail, docs, slack)
 
 
 def skill_text(**over: Any) -> str:
@@ -230,3 +275,17 @@ def test_bad_similarity_env_fails_startup() -> None:
     with pytest.raises(WardenError) as e:
         asyncio.run(build_index(SKILLS, None, {"WARDEN_SKILL_MIN_SIMILARITY": "high"}))
     assert e.value.code == "SKILLS_INVALID"
+
+
+async def test_any_embedder_failure_turns_the_fallback_off_and_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def boom(texts: list[str]) -> list[list[float]]:
+        raise RuntimeError("socket closed")
+
+    idx = await build_index(SKILLS, boom)
+    assert idx.vectors is None and "RuntimeError" in caplog.text
+    ok = await build_index(SKILLS, vec_embed())
+    with pytest.raises(WardenError) as e:  # per-query failure ends NO_SKILL_MATCH, logged
+        await select_skills("where is my money", ok, ALL, ALL, boom)
+    assert e.value.code == "NO_SKILL_MATCH"

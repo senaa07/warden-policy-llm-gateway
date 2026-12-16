@@ -5,7 +5,9 @@ A skill is a Markdown file (`skills/*.md`): strict front matter (`name`, `descri
 Selection runs on the TRUSTED user query only, before the planner is called:
 
 1. Deterministic: case-insensitive whole-word / phrase trigger match -> every matched skill.
-2. Fallback (no trigger matched): cosine similarity of the query embedding (gateway `embedder`
+2. Fallback (no trigger matched): among the skills that have at least one tool the agent may use
+   (capability and approved catalog; user-approved, so unusable skills cannot take a top-2 slot),
+   cosine similarity of the query embedding (gateway `embedder`
    key, local model) against each skill `description`; top 2 at or above
    `WARDEN_SKILL_MIN_SIMILARITY` (default 0.55; a calibration knob, tune it against real queries).
 3. Still nothing, or no usable tool left: the run ends `NO_SKILL_MATCH` (fail closed).
@@ -156,8 +158,10 @@ async def build_index(
         return index
     try:
         vecs = await embed([s.description for s in skills])
-    except WardenError as err:
-        log.error("skill embedding fallback unavailable: %s", err.code)
+    except Exception as err:  # noqa: BLE001 - any embedder failure turns the fallback off, logged
+        log.error(
+            "skill embedding fallback unavailable: %s", getattr(err, "code", type(err).__name__)
+        )
         return index
     if len(vecs) != len(skills):
         log.error("skill embedding fallback unavailable: embedder returned a wrong count")
@@ -218,7 +222,7 @@ async def _by_embedding(
         return []
     try:
         (qv,) = await embed([query])
-    except (WardenError, ValueError) as e:
+    except Exception as e:  # noqa: BLE001 - fail closed (NO_SKILL_MATCH), logged
         log.error("embedding fallback failed: %s", getattr(e, "code", type(e).__name__))
         return []
     scored = sorted(

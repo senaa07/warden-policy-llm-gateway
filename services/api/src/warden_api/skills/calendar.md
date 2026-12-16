@@ -33,7 +33,7 @@ Request: "What meetings do I have on 2026-12-20?"
 ]}
 ```
 
-Request: "Book 'Budget review' on 2026-12-21 at 10:00 with priya@acme.test."
+Request: "Create a calendar event 'Budget review' on 2026-12-21 at 10:00 with priya@acme.test."
 
 ```json plan-example
 {"steps": [

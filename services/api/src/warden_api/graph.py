@@ -174,9 +174,12 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
 
     async def plan(state: RunState) -> dict[str, Any]:
         s = state
+        try:  # a selected skill unknown to this process: never plan without its guide
+            guides = [deps.skills[n] for n in s["skills"]]
+        except KeyError:
+            return _fail("SKILLS_INVALID")
         try:
             catalog = _narrow(await deps.load_catalog(), s["selected_tools"])
-            guides = [deps.skills[n] for n in s["skills"]]
             metas: list[ValueMeta] = [
                 await deps.firewall.value_meta(s["query_value_id"], ref=QUERY_REF)
             ]
@@ -188,8 +191,6 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                 run_id=s["run_id"],
                 skills=guides,
             )
-        except KeyError:  # a selected skill is unknown to this process: never plan without it
-            return _fail("SKILLS_INVALID")
         except WardenError as e:
             return _fail(e.code)
         return {"plan": out, "revision": s["revision"] + 1, "route": "validate_plan"}

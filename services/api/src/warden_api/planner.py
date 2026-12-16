@@ -1,7 +1,7 @@
 """The planner (design 7.2): turns the trusted query into a JSON plan.
 
-It sees only: the system prompt, the trusted user query, the pinned catalog (approved tools), the
-value table (system-generated metadata). It must never
+It sees only: the system prompt, the selected skills' guides, the trusted user query, the pinned
+catalog of the SELECTED tools only (approved), the value table (system-generated metadata). It must never
 read value content: importing `warden_api.content` (or httpx) here is a ruff error (TID251), and a
 unit test checks it.
 """
@@ -53,21 +53,43 @@ def _plan_schema() -> dict[str, Any]:
     return out
 
 
-def _strip_patterns(node: Any) -> Any:
-    """Decoders cannot all compile regexes (`\\A..\\Z`): the validator re-checks every pattern."""
-    if isinstance(node, dict):
-        return {k: _strip_patterns(v) for k, v in node.items() if k != "pattern"}
-    if isinstance(node, list):
-        return [_strip_patterns(v) for v in node]
-    return node
+_SCHEMA_MAPS = ("properties", "$defs")
+_SCHEMA_LISTS = ("oneOf", "anyOf", "allOf")
+_SCHEMA_ONE = ("items", "additionalProperties", "propertyNames", "not")
+
+
+def _sub(node: Any) -> Any:
+    return {} if node is True else _decoder_safe(node)
+
+
+def _decoder_safe(node: Any) -> Any:
+    """The copy of the plan schema sent to the decoder. Ollama rejects (500 "invalid JSON schema in
+    format") a boolean `true` where a schema is expected, so `true` becomes `{}`; and not every
+    decoder compiles regexes (`\\A..\\Z`), so `pattern` is dropped: the validator re-checks both.
+    Only schema positions are rewritten; enum, const and required values are copied verbatim."""
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for k, v in node.items():
+        if k == "pattern":
+            continue
+        if k in _SCHEMA_MAPS and isinstance(v, dict):
+            out[k] = {n: _sub(x) for n, x in v.items()}
+        elif k in _SCHEMA_LISTS and isinstance(v, list):
+            out[k] = [_sub(x) for x in v]
+        elif k in _SCHEMA_ONE:
+            out[k] = _sub(v)
+        else:
+            out[k] = v
+    return out
 
 
 def response_schema(tool_names: Sequence[str]) -> dict[str, Any]:
     """The plan schema with every `call.tool` limited to the selected tools (an enum)."""
     schema = copy.deepcopy(_plan_schema())
     schema["$defs"]["call"]["properties"]["tool"] = {"type": "string", "enum": sorted(tool_names)}
-    out: dict[str, Any] = _strip_patterns(schema)
-    return out
+    safe: dict[str, Any] = _decoder_safe(schema)
+    return safe
 
 
 def _skills_text(skills: Sequence[Skill]) -> str:

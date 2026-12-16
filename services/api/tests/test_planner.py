@@ -345,3 +345,35 @@ async def test_embed_through_the_gateway_embedder_key() -> None:
     with pytest.raises(WardenError) as e:
         await embed("http://gateway:4000", "k", ["a"], httpx.MockTransport(handler))
     assert e.value.code == "EMBEDDER_FAILED"  # wrong vector count
+
+
+def _boolean_subschemas(node: Any, path: str = "") -> list[str]:
+    """Paths where a schema is a bare boolean `true` (Ollama: 500 invalid JSON schema in format)."""
+    bad: list[str] = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k in ("properties", "$defs") and isinstance(v, dict):
+                bad += [f"{path}/{k}/{n}" for n, x in v.items() if x is True]
+                for n, x in v.items():
+                    bad += _boolean_subschemas(x, f"{path}/{k}/{n}")
+            elif k in ("items", "additionalProperties", "propertyNames", "not") and v is True:
+                bad.append(f"{path}/{k}")
+            elif k in ("oneOf", "anyOf", "allOf") and isinstance(v, list):
+                for i, x in enumerate(v):
+                    bad += [f"{path}/{k}/{i}"] if x is True else _boolean_subschemas(x, path)
+            else:
+                bad += _boolean_subschemas(v, f"{path}/{k}")
+    elif isinstance(node, list):
+        for i, x in enumerate(node):
+            bad += _boolean_subschemas(x, f"{path}/{i}")
+    return bad
+
+
+def test_sent_schema_has_no_true_subschemas_but_the_validators_own_has() -> None:
+    from warden_api.planner import _plan_schema, response_schema
+
+    assert _boolean_subschemas(_plan_schema()) != []  # `"literal": true` in the validator schema
+    sent = response_schema(["mail.search"])
+    assert _boolean_subschemas(sent) == []
+    assert sent["$defs"]["value"]["oneOf"][0]["properties"]["literal"] == {}
+    assert _enum_of(sent) == ["mail.search"]

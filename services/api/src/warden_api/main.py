@@ -137,7 +137,9 @@ def create_app(
                     "SKILLS_INVALID", "skills could not be checked against the catalog", 503
                 ) from e
             skills_ok.append(True)
-        return {"status": "ready"}
+        # degraded, not failed: without vectors a query without a trigger ends NO_SKILL_MATCH
+        fallback = "on" if app.state.skill_index.vectors is not None else "off"
+        return {"status": "ready", "skill_fallback": fallback}
 
     @app.post("/v1/debug/trace")
     async def debug_trace() -> dict[str, str]:
