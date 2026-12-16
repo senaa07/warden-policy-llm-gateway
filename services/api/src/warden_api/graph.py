@@ -103,6 +103,8 @@ class RunState(TypedDict, total=False):
     pending_args: dict[str, Any] | None
     approval_id: str
     resubmit: bool
+    pending_tool: str  # catalog-validated tool of the call waiting for approval
+    blocked: list[dict[str, Any]]  # [{step, code, safe_message}]: the firewall's own words only
 
 
 def _narrow(catalog: Catalog, tools: Sequence[str]) -> Catalog:
@@ -242,7 +244,13 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                 s["plan"], dict(s), approval_id=s["approval_id"] if resubmit else None
             )
         except RunStop as e:
-            return _fail(e.code, e.status)
+            out_: dict[str, Any] = _fail(e.code, e.status)
+            if e.step is not None and e.safe_message is not None:
+                # code + safe_message come from the firewall's decision, never from exception text
+                out_["blocked"] = [
+                    {"step": e.step, "code": e.code, "safe_message": e.safe_message[:500]}
+                ]
+            return out_
         patch: dict[str, Any] = {**out.update, "resubmit": False}
         if out.kind == "continue":
             return {**patch, "route": "execute_step", "approval_id": ""}
@@ -347,9 +355,57 @@ def _summary(deps: Deps, result: dict[str, Any]) -> dict[str, Any]:
         "answer": "".join(p["text"] for p in parts if "text" in p),
         "parts": parts,  # each carries from_retrieved_content (design 7.3)
     }
+    out["blocked"] = result.get("blocked", [])
+    out["approvals"] = (
+        [
+            {
+                "approval_id": result.get("approval_id", ""),
+                "step": result.get("step_no", 0),
+                "tool": result.get("pending_tool", ""),
+            }
+        ]
+        if pending
+        else []
+    )
     if pending:
         out["approval_id"] = result.get("approval_id", "")
     return out
+
+
+async def abort_run(deps: Deps, run_id: str, code: str) -> dict[str, Any]:
+    """The graph itself was interrupted (timeout, crash outside a node, client gone): the run is
+    ended anyway. Firewall run ended (capability revoked), capability dropped, run row failed
+    unless the firewall already halted it. Never raises; returns a summary."""
+    deps.capabilities.pop(run_id, None)
+    deps.rendered.pop(run_id, None)
+    deps.locks.pop(run_id, None)
+    try:
+        await deps.firewall.end_run(run_id)
+    except WardenError as e:
+        log.warning("end_run %s failed: %s", run_id, e.code)
+    except Exception as e:  # noqa: BLE001 - still record the run
+        log.error("end_run %s failed: %s", run_id, type(e).__name__)
+    status = "failed"
+    try:
+        stored = await deps.pool.fetchval(
+            "UPDATE runs SET status = CASE WHEN status = 'halted' THEN status"
+            " ELSE 'failed'::run_status END, error = $2, ended_at = now() WHERE id = $1"
+            " RETURNING status::text",
+            run_id,
+            code,
+        )
+        status = str(stored) if stored is not None else status
+    except Exception as e:  # noqa: BLE001 - nothing more can be done; the run stays as recorded
+        log.error("abort %s not recorded: %s", run_id, type(e).__name__)
+    return {
+        "run_id": run_id,
+        "status": status,
+        "error_code": code,
+        "answer": "",
+        "parts": [],
+        "blocked": [],
+        "approvals": [],
+    }
 
 
 def _cfg(run_id: str) -> dict[str, Any]:
@@ -385,7 +441,7 @@ async def resume_graph(
         if waiting[0].get("approval_id") != approval_id:
             raise WardenError("APPROVAL_MISMATCH", "the run waits on another approval", 409)
         if run_id not in deps.capabilities:  # restart: the run can never continue
-            if await _cas_status(deps, run_id, "waiting_approval", "failed"):
+            if await _cas_status(deps, run_id, _PAUSED, "failed"):
                 try:
                     await deps.firewall.end_run(run_id)
                 except WardenError as e:
@@ -395,17 +451,23 @@ async def resume_graph(
                     run_id,
                 )
             raise WardenError("RUN_NOT_RESUMABLE", "the run's capability is lost; run failed", 409)
-        if not await _cas_status(deps, run_id, "waiting_approval", "running"):
+        if not await _cas_status(deps, run_id, _PAUSED, "running"):
             raise WardenError("RUN_NOT_AWAITING_APPROVAL", "the run is not awaiting approval", 409)
         return _summary(deps, await graph.ainvoke(Command(resume=decision), _cfg(run_id)))
 
 
-async def _cas_status(deps: Deps, run_id: str, expect: str, new: str) -> bool:
+# The firewall itself moves a run waiting_approval -> running when the approval is decided, so a
+# paused run is in either state until the api resumes it; any other status (halted, failed,
+# completed) cannot be resumed.
+_PAUSED = ("waiting_approval", "running")
+
+
+async def _cas_status(deps: Deps, run_id: str, expect: tuple[str, ...], new: str) -> bool:
     got = await deps.pool.fetchval(
-        "UPDATE runs SET status = $3::run_status WHERE id = $1 AND status = $2::run_status"
-        " RETURNING id",
+        "UPDATE runs SET status = $3::run_status WHERE id = $1"
+        " AND status = ANY($2::run_status[]) RETURNING id",
         run_id,
-        expect,
+        list(expect),
         new,
     )
     return got is not None

@@ -45,10 +45,19 @@ _CODE = re.compile(r"\A[A-Z][A-Z0-9_]{1,63}\Z")  # a stable code, never free tex
 class RunStop(Exception):
     """Ends the run fail closed. `code` is a stable code; no exception text is carried."""
 
-    def __init__(self, status: Literal["failed", "halted"], code: str) -> None:
+    def __init__(
+        self,
+        status: Literal["failed", "halted"],
+        code: str,
+        step: int | None = None,
+        safe_message: str | None = None,
+    ) -> None:
         super().__init__(code)
         self.status = status
         self.code = code
+        # set only for a firewall denial/failure: the firewall's own code and safe_message
+        self.step = step
+        self.safe_message = safe_message
 
 
 @dataclass
@@ -252,13 +261,15 @@ class Executor:
             )
         if res.status == "pending_approval":
             return StepOutcome(
-                "pending", {"step_no": n, "pending_args": fw_args}, approval_id=res.approval_id
+                "pending",
+                {"step_no": n, "pending_args": fw_args, "pending_tool": step["tool"]},
+                approval_id=res.approval_id,
             )
         if res.code in STOP_CODES:
-            raise RunStop("halted", res.code)
+            raise RunStop("halted", res.code, n, res.safe_message)
         # blocked (a firewall denial) or failed (a tool/sandbox failure): one plan, so the run ends
         # with the firewall's code. If the firewall halted the run, finalize keeps `halted`.
-        raise RunStop("failed", res.code)
+        raise RunStop("failed", res.code, n, res.safe_message)
 
     async def _answer(
         self,

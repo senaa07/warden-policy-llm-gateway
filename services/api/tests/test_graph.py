@@ -157,7 +157,7 @@ class FakePool:
             return str(self.status[args[0]]) if args[0] in self.status else None
         run_id, expect, new = args
         self.sql.append((query, (run_id, expect, new)))
-        if self.status.get(run_id) != expect:
+        if self.status.get(run_id) not in expect:
             return None
         self.status[run_id] = new
         return str(run_id)
