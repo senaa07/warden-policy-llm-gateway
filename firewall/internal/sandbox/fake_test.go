@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"sync"
+	"time"
 )
 
 // fakeDocker is an in-memory Docker.
@@ -30,6 +32,7 @@ type fakeDocker struct {
 	hang   bool   // WaitExit blocks until ctx ends
 	logOut []byte // the code container's stdout
 	logErr []byte
+	execs  []string // "user:argv" of every ExecIn
 	pulls  int
 	seq    int
 }
@@ -226,6 +229,16 @@ func (f *fakeDocker) Logs(context.Context, string, int64, int64) ([]byte, []byte
 	return f.logOut, f.logErr, nil
 }
 
+func (f *fakeDocker) ExecIn(_ context.Context, id, user string, argv []string, _ int64) ([]byte, []byte, int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.containers[id]; !ok {
+		return nil, nil, 0, ErrNotFound
+	}
+	f.execs = append(f.execs, user+":"+strings.Join(argv, " "))
+	return []byte("out"), nil, 3, nil
+}
+
 // sandboxes returns the managed containers' ids, sorted.
 func (f *fakeDocker) sandboxes() []string {
 	f.mu.Lock()
@@ -303,7 +316,7 @@ func (s *fakeStore) OpenAll(context.Context) ([]Row, error) {
 	return s.sel(func(*fakeRow) bool { return true }), nil
 }
 
-func (s *fakeStore) Idle(context.Context, int) ([]Row, error) { return nil, nil }
+func (s *fakeStore) Idle(context.Context, time.Duration) ([]Row, error) { return nil, nil }
 
 func (s *fakeStore) Insert(_ context.Context, r Row) error {
 	s.mu.Lock()

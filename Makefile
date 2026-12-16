@@ -7,10 +7,10 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: test-sandbox test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
-	uv run pytest -m "not integration and not live"
+	uv run pytest -m "not integration and not live and not sandbox"
 	cd firewall && go test ./...
 
 # Rego unit tests; fails when toolcall.rego coverage is below 90% (CI runs the same with setup-opa).
@@ -26,6 +26,16 @@ test-integration:
 # approval with auto-resume, happy path. Needs `make up`; uses DOCKER_CONTEXT (exported above).
 test-live: warden
 	uv run pytest -m live services/api -q
+
+# Live sandbox suite (M4): needs `make up`. It recreates firewall and sandboxmgr with the dev-only
+# debug routes on (WARDEN_DEV_SANDBOX_PROBES=1) and a 30s idle reaper, runs tests/sandbox, then
+# recreates both with the defaults again (routes off, 15m idle) and checks that both routes answer 404,
+# also when the tests fail.
+test-sandbox: warden
+	WARDEN_DEV_SANDBOX_PROBES=1 WARDEN_SANDBOX_IDLE=30s $(COMPOSE) up -d --build --wait firewall sandboxmgr
+	rc=0; uv run pytest -m sandbox tests/sandbox -q || rc=$$?; \
+	$(COMPOSE) up -d --wait --force-recreate firewall sandboxmgr; \
+	SANDBOX_PROBES_OFF=1 uv run pytest -m sandbox tests/sandbox -q -k debug_routes_absent || rc=$$?; exit $$rc
 
 lint:
 	uv run ruff check .

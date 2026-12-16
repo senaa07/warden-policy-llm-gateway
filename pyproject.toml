@@ -19,6 +19,7 @@ warden-eval = { workspace = true }
 markers = [
     "integration: needs Postgres and Redis (CI integration job)",
     "live: needs the whole running compose stack (make test-live); never run in CI",
+    "sandbox: needs the running stack with WARDEN_DEV_SANDBOX_PROBES=1 (make test-sandbox); never run in CI",
 ]
 filterwarnings = [
     "ignore::jwt.warnings.InsecureKeyLengthWarning",
@@ -49,6 +50,7 @@ extend-select = ["TID251"]
 "services/model_serving/**" = ["TID251"]
 "services/gateway/**" = ["TID251"]
 "services/api/tests/**" = ["TID251"]
+"tests/sandbox/**" = ["TID251"]
 "services/api/src/warden_api/content.py" = ["TID251"]
 "services/api/src/warden_api/extractor.py" = ["TID251"]
 "services/api/src/warden_api/executor.py" = ["TID251"]

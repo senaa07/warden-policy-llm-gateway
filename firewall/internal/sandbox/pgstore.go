@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -74,8 +75,8 @@ func (p PG) OpenByRun(ctx context.Context, run string) ([]Row, error) {
 func (p PG) OpenAll(ctx context.Context) ([]Row, error) { return p.query(ctx, ``) }
 
 // Idle implements Store.
-func (p PG) Idle(ctx context.Context, minutes int) ([]Row, error) {
-	return p.query(ctx, `AND last_used_at < now() - make_interval(mins => $1)`, minutes)
+func (p PG) Idle(ctx context.Context, d time.Duration) ([]Row, error) {
+	return p.query(ctx, `AND last_used_at < now() - make_interval(secs => $1)`, d.Seconds())
 }
 
 // Insert implements Store.

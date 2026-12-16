@@ -11,6 +11,7 @@ import (
 	"os"
 	"regexp"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -85,8 +86,8 @@ type Store interface {
 	OpenByRun(ctx context.Context, run string) ([]Row, error)
 	// OpenAll returns every open tool-server sandbox row.
 	OpenAll(ctx context.Context) ([]Row, error)
-	// Idle returns open rows whose last_used_at is older than minutes.
-	Idle(ctx context.Context, minutes int) ([]Row, error)
+	// Idle returns open rows whose last_used_at is older than d.
+	Idle(ctx context.Context, d time.Duration) ([]Row, error)
 	Insert(ctx context.Context, r Row) error
 	Touch(ctx context.Context, id string) error
 	// Close sets ended_at; killedReason may be empty (normal end).
@@ -107,6 +108,9 @@ type Manager struct {
 	Log       *slog.Logger
 	AllowRunc bool   // WARDEN_DEV_ALLOW_RUNC=1
 	SelfID    string // own container id (hostname), used to find the compose project
+	// IdleAfter is how long a sandbox may sit unused before the reaper destroys it
+	// (WARDEN_SANDBOX_IDLE); zero means DefaultIdle.
+	IdleAfter time.Duration
 
 	mu      sync.Mutex
 	locks   map[string]*sync.Mutex

@@ -6,15 +6,22 @@ import (
 )
 
 const (
-	// IdleMinutes is how long a sandbox may sit unused before the reaper destroys it.
-	IdleMinutes = 15
-	// ReapInterval is the reaper period.
+	// DefaultIdle is how long a sandbox may sit unused before the reaper destroys it.
+	DefaultIdle = 15 * time.Minute
+	// ReapInterval is the longest reaper period; a shorter idle limit shortens it.
 	ReapInterval = 60 * time.Second
 )
 
-// Reap destroys sandboxes idle longer than IdleMinutes.
+func (m *Manager) idle() time.Duration {
+	if m.IdleAfter > 0 {
+		return m.IdleAfter
+	}
+	return DefaultIdle
+}
+
+// Reap destroys sandboxes idle longer than the idle limit (DefaultIdle unless IdleAfter is set).
 func (m *Manager) Reap(ctx context.Context) error {
-	rows, err := m.Store.Idle(ctx, IdleMinutes)
+	rows, err := m.Store.Idle(ctx, m.idle())
 	if err != nil {
 		return err
 	}
@@ -36,9 +43,9 @@ func (m *Manager) Reap(ctx context.Context) error {
 	return first
 }
 
-// RunReaper reaps every ReapInterval until ctx ends.
+// RunReaper reaps every ReapInterval (or twice per idle limit, if that is shorter) until ctx ends.
 func (m *Manager) RunReaper(ctx context.Context) {
-	t := time.NewTicker(ReapInterval)
+	t := time.NewTicker(max(time.Second, min(ReapInterval, m.idle()/2)))
 	defer t.Stop()
 	for {
 		select {

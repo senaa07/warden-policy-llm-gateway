@@ -55,6 +55,9 @@ type Docker interface {
 	WaitExit(ctx context.Context, id string) (ExitState, error)
 	// Logs returns at most limit bytes of each of the container's stdout and stderr.
 	Logs(ctx context.Context, id string, outLimit, errLimit int64) (stdout, stderr []byte, err error)
+	// ExecIn runs argv as user inside a running container and returns its exit code and at most
+	// limit bytes of each stream. Only the dev-only debug route uses it.
+	ExecIn(ctx context.Context, id, user string, argv []string, limit int64) (stdout, stderr []byte, exitCode int, err error)
 }
 
 // ExitState is how a container ended.
@@ -378,4 +381,26 @@ func (l *limitWriter) Write(p []byte) (int, error) {
 		l.n -= k
 	}
 	return len(p), nil
+}
+
+// ExecIn implements Docker.
+func (s *SDK) ExecIn(ctx context.Context, id, user string, argv []string, limit int64) ([]byte, []byte, int, error) {
+	created, err := s.C.ContainerExecCreate(ctx, id, container.ExecOptions{User: user, Cmd: argv, AttachStdout: true, AttachStderr: true})
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	att, err := s.C.ContainerExecAttach(ctx, created.ID, container.ExecAttachOptions{})
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	defer att.Close()
+	var o, e bytes.Buffer
+	if _, err := stdcopy.StdCopy(&limitWriter{w: &o, n: limit}, &limitWriter{w: &e, n: limit}, att.Reader); err != nil {
+		return nil, nil, 0, err
+	}
+	info, err := s.C.ContainerExecInspect(ctx, created.ID)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return o.Bytes(), e.Bytes(), info.ExitCode, nil
 }

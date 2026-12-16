@@ -14,6 +14,10 @@ const Caller = "firewall"
 // API serves the manager's HTTP interface.
 type API struct {
 	M *Manager
+	// DebugExec mounts POST /v1/debug/exec (run a command inside a run's sandbox). It is for the
+	// live sandbox suite only: main sets it from WARDEN_DEV_SANDBOX_PROBES=1, and when false the
+	// route does not exist (404).
+	DebugExec bool
 }
 
 // Register mounts the routes. Everything requires a service token from Caller.
@@ -23,6 +27,9 @@ func (a *API) Register(mux *http.ServeMux, authn func(http.Handler) http.Handler
 	mux.Handle("DELETE /v1/runs/{run_id}", guard(a.deleteRun))
 	mux.Handle("POST /v1/exec", guard(a.exec))
 	mux.Handle("GET /readyz", guard(a.readyz))
+	if a.DebugExec {
+		mux.Handle("POST /v1/debug/exec", guard(a.debugExec))
+	}
 }
 
 func onlyFirewall(next http.Handler) http.Handler {

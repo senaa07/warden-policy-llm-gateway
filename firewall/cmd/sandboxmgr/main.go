@@ -95,6 +95,17 @@ func run(log *slog.Logger) error {
 	if m.AllowRunc {
 		log.Warn("WARDEN_DEV_ALLOW_RUNC=1: runc allowed (development only)")
 	}
+	if v := os.Getenv("WARDEN_SANDBOX_IDLE"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return errors.New("WARDEN_SANDBOX_IDLE must be a positive duration such as 15m")
+		}
+		m.IdleAfter = d
+	}
+	debug := os.Getenv("WARDEN_DEV_SANDBOX_PROBES") == "1"
+	if debug {
+		log.Warn("WARDEN_DEV_SANDBOX_PROBES=1: POST /v1/debug/exec is enabled (development only)")
+	}
 	rt, runsc, rerr := m.Ready(ctx)
 	if rerr != nil {
 		log.Warn("sandbox runtime not ready", "runtime", rt, "runsc_available", runsc, "err", rerr)
@@ -110,7 +121,7 @@ func run(log *slog.Logger) error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", health.Healthz)
-	(&sandbox.API{M: m}).Register(mux, auth.Verifier{Secret: []byte(secret), Audience: audience}.Middleware)
+	(&sandbox.API{M: m, DebugExec: debug}).Register(mux, auth.Verifier{Secret: []byte(secret), Audience: audience}.Middleware)
 	srv := &http.Server{Addr: env("SANDBOXMGR_LISTEN_ADDR", defaultListen), Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()

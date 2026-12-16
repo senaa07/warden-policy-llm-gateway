@@ -343,3 +343,53 @@ func TestSandboxExtraHostsPinPeer(t *testing.T) {
 		}
 	}
 }
+
+func debugServer(t *testing.T, on bool) (*httptest.Server, *fakeDocker) {
+	t.Helper()
+	d, s := newFakeDocker(), newFakeStore()
+	m := &Manager{Docker: d, Store: s}
+	mux := http.NewServeMux()
+	(&API{M: m, DebugExec: on}).Register(mux, auth.Verifier{Secret: secret, Audience: "sandboxmgr"}.Middleware)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv, d
+}
+
+func TestDebugExecRouteAbsentByDefault(t *testing.T) {
+	srv, d := debugServer(t, false)
+	code, _ := call(t, srv, "firewall", "POST", "/v1/debug/exec", `{"run_id":"r1","server":"weather","argv":["id"]}`)
+	if code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 (route must not exist)", code)
+	}
+	if len(d.execs) != 0 {
+		t.Fatalf("exec ran with the route off: %v", d.execs)
+	}
+}
+
+func TestDebugExecRunsAsToolUserFirewallOnly(t *testing.T) {
+	srv, d := debugServer(t, true)
+	if code, _ := call(t, srv, "api", "POST", "/v1/debug/exec", `{"run_id":"r1","server":"weather","argv":["id"]}`); code != http.StatusUnauthorized {
+		t.Fatalf("caller api: status = %d, want 401", code)
+	}
+	code, out := call(t, srv, "firewall", "POST", "/v1/debug/exec", `{"run_id":"r1","server":"weather","argv":["id","-u"]}`)
+	if code != http.StatusOK || out["exit_code"] != float64(3) || out["stdout"] != "out" {
+		t.Fatalf("exec = %d %v", code, out)
+	}
+	if len(d.execs) != 1 || d.execs[0] != "warden:id -u" {
+		t.Fatalf("execs = %v, want one as the non-root tool user", d.execs)
+	}
+	if code, _ := call(t, srv, "firewall", "POST", "/v1/debug/exec", `{"run_id":"r1","server":"weather","argv":[],"privileged":true}`); code != http.StatusBadRequest {
+		t.Fatalf("extra field: status = %d, want 400", code)
+	}
+}
+
+func TestIdleLimitDefaultAndOverride(t *testing.T) {
+	m := &Manager{}
+	if m.idle() != DefaultIdle {
+		t.Fatalf("default idle = %v", m.idle())
+	}
+	m.IdleAfter = 30 * time.Second
+	if m.idle() != 30*time.Second {
+		t.Fatalf("override idle = %v", m.idle())
+	}
+}

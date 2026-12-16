@@ -88,6 +88,8 @@ services:
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
       WARDEN_ANNOTATIONS_DIR: /annotations
       WARDEN_SANDBOXMGR_URL: ${WARDEN_SANDBOXMGR_URL:-http://sandboxmgr:8300}
+      # Dev only, off by default: mounts POST /v1/debug/sandbox-probe. `make test-sandbox` sets it.
+      WARDEN_DEV_SANDBOX_PROBES: ${WARDEN_DEV_SANDBOX_PROBES:-}
       WARDEN_CAPABILITY_SIGNING_KEY: ${WARDEN_CAPABILITY_SIGNING_KEY}
       WARDEN_BROKER_SIGNING_KEY: ${WARDEN_BROKER_SIGNING_KEY}
       WARDEN_VALUE_KEY: ${WARDEN_VALUE_KEY}
@@ -176,6 +178,9 @@ services:
       WARDEN_SANDBOXMGR_DATABASE_URL: ${WARDEN_SANDBOXMGR_DATABASE_URL}
       WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET}
       WARDEN_DEV_ALLOW_RUNC: ${WARDEN_DEV_ALLOW_RUNC:-}
+      # Dev only, off by default: mounts POST /v1/debug/exec. `make test-sandbox` sets it.
+      WARDEN_DEV_SANDBOX_PROBES: ${WARDEN_DEV_SANDBOX_PROBES:-}
+      WARDEN_SANDBOX_IDLE: ${WARDEN_SANDBOX_IDLE:-}  # idle reaper limit, default 15m
       DOCKER_HOST: unix:///var/run/docker.sock
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

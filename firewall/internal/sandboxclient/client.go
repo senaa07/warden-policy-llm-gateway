@@ -227,3 +227,27 @@ func (c *Client) Exec(ctx context.Context, runID, callID, code string, inputs []
 	}
 	return &out, nil
 }
+
+// DebugExecResult is the answer of the manager's dev-only exec-in-sandbox route.
+type DebugExecResult struct {
+	ExitCode int    `json:"exit_code"`
+	Stdout   string `json:"stdout"`
+	Stderr   string `json:"stderr"`
+}
+
+// DebugExec runs argv inside the run's sandbox for server (dev-only; the manager answers 404
+// unless WARDEN_DEV_SANDBOX_PROBES=1). Only the live sandbox suite uses it.
+func (c *Client) DebugExec(ctx context.Context, runID, server string, argv []string) (*DebugExecResult, error) {
+	status, b, err := c.do(ctx, http.MethodPost, "/v1/debug/exec", map[string]any{"run_id": runID, "server": server, "argv": argv})
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErr(status, b)
+	}
+	var out DebugExecResult
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, fmt.Errorf("%w: malformed debug exec response", ErrUnavailable)
+	}
+	return &out, nil
+}
