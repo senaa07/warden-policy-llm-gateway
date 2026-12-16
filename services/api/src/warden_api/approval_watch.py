@@ -11,6 +11,7 @@ restart the capability is gone, and `fail_orphans` ends such runs RUN_NOT_RESUMA
 """
 
 import asyncio
+import functools
 import logging
 import os
 from collections.abc import Awaitable, Callable
@@ -66,34 +67,57 @@ class ApprovalWatcher:
         self._get_pool = get_pool
         self._poll = poll_s
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._targets: dict[str, str] = {}  # run -> the approval it is waiting on now
 
     def start(self, run_id: str, approval_id: str, resume: ResumeFn) -> None:
-        """Watch `approval_id` of `run_id` (one watcher per run; a later approval of the same run
-        is picked up by the same task)."""
+        """Watch the approval `run_id` is waiting on NOW. A live task for the run is retargeted
+        (a manual resume may have re-paused the run on a later approval); otherwise one starts."""
+        self._targets[run_id] = approval_id
         task = self._tasks.get(run_id)
         if task is not None and not task.done():
             return
-        self._tasks[run_id] = asyncio.create_task(self._watch(run_id, approval_id, resume))
+        task = asyncio.create_task(self._watch(run_id, resume))
+        self._tasks[run_id] = task
+        task.add_done_callback(functools.partial(self._forget, run_id))
+
+    def _forget(self, run_id: str, task: asyncio.Task[None]) -> None:
+        if self._tasks.get(run_id) is task:
+            del self._tasks[run_id]
 
     def active(self) -> int:
         return sum(1 for t in self._tasks.values() if not t.done())
 
     async def close(self) -> None:
-        for t in self._tasks.values():
+        tasks = list(self._tasks.values())
+        for t in tasks:
             t.cancel()
-        await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
+        self._targets.clear()
 
-    async def _watch(self, run_id: str, approval_id: str, resume: ResumeFn) -> None:
+    def _done(self, run_id: str, watched: str) -> bool:
+        """True when the task may exit. If the run was retargeted meanwhile (no await between this
+        check and the return, so nothing can slip in), the task keeps going."""
+        if self._targets.get(run_id) != watched:
+            return False
+        del self._targets[run_id]
+        return True
+
+    async def _watch(self, run_id: str, resume: ResumeFn) -> None:
         while True:
             await asyncio.sleep(self._poll)
+            approval_id = self._targets[run_id]  # always the approval the run waits on now
             try:
                 row = await (await self._get_pool()).fetchrow(APPROVAL_SQL, approval_id)
                 if row is None or row["run_id"] != run_id:
                     log.error("watch %s: approval record missing or of another run", run_id)
-                    return
+                    if self._done(run_id, approval_id):
+                        return
+                    continue
                 if row["run_status"] not in ("waiting_approval", "running"):
-                    return  # ended by someone else (manual resume, halt, restart sweep)
+                    if self._done(run_id, approval_id):
+                        return  # ended by someone else (halt, restart sweep)
+                    continue
                 decision = decision_of(row)
                 if decision is None:
                     continue
@@ -101,16 +125,19 @@ class ApprovalWatcher:
             except (
                 WardenError
             ) as e:  # refused before anything ran: someone else resumed or ended it
-                log.info("watch %s stopped: %s", run_id, e.code)
-                return
+                log.info("watch %s: %s", run_id, e.code)
+                if self._done(run_id, approval_id):
+                    return
+                continue  # the run moved on to another approval: watch that one
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001 - a database blip: look again next tick
                 log.error("watch %s poll failed: %s", run_id, type(e).__name__)
                 continue
-            if summary["status"] != "waiting_approval" or not summary["approvals"]:
+            if summary["status"] == "waiting_approval" and summary["approvals"]:
+                self._targets[run_id] = summary["approvals"][0]["approval_id"]  # a later approval
+            elif self._done(run_id, approval_id):
                 return
-            approval_id = summary["approvals"][0]["approval_id"]  # paused on a later approval
 
 
 async def fail_orphans(pool: Any, end_run: Callable[[str], Awaitable[None]]) -> int:
@@ -123,6 +150,6 @@ async def fail_orphans(pool: Any, end_run: Callable[[str], Awaitable[None]]) -> 
     for r in rows:
         try:
             await end_run(r["id"])
-        except WardenError as e:
-            log.warning("end_run %s failed: %s", r["id"], e.code)
+        except Exception as e:  # noqa: BLE001 - the run is already marked; go on to the next
+            log.warning("end_run %s failed: %s", r["id"], getattr(e, "code", type(e).__name__))
     return len(rows)

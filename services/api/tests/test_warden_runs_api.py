@@ -42,6 +42,8 @@ class Pool(FakePool):
         super().__init__()
         self.approval = "pending"  # the firewall record's status (and expiry) the tests drive
         self.expired = False
+        self.by_id: dict[str, str] = {}  # per approval id overrides of `approval`
+        self.expired_ids: set[str] = set()
         self.other_run = False
         self.bundle = bundle
 
@@ -63,8 +65,8 @@ class Pool(FakePool):
             return {"sha256": SHA, "data_json": json.dumps(TIERS)} if self.bundle else None
         run_id = "run_other" if self.other_run else self.run_id()
         return {
-            "status": self.approval,
-            "expired": self.expired,
+            "status": self.by_id.get(args[0], self.approval),
+            "expired": self.expired or args[0] in self.expired_ids,
             "run_id": run_id,
             "run_status": self.status.get(self.run_id(), "running"),
         }
@@ -358,3 +360,80 @@ async def test_never_forwards_an_end_user_principal() -> None:
         )
     assert r.json()["error_code"] == "BUNDLE_CHANGED"
     assert seen and all("x-warden-principal" not in q.headers for q in seen)
+
+
+def two_approval_plan() -> dict[str, Any]:
+    def send(n: int) -> dict[str, Any]:
+        return {
+            "id": f"s{n}",
+            "op": "call",
+            "tool": "mail.send",
+            "args": {"to": {"literal": "a@acme.test"}},
+            "out": f"r{n}",
+        }
+
+    return {"steps": [send(1), send(2), answer({"literal": "sent"})]}
+
+
+async def start_two_approvals() -> tuple[httpx.AsyncClient, Pool, FakeFW, str, Any]:
+    results = [
+        ToolCallResult("pending_approval", approval_id="ap_1"),
+        allowed("v1"),
+        ToolCallResult("pending_approval", approval_id="ap_2"),
+        allowed("v2"),
+    ]
+    c, pool, fw = build([two_approval_plan()], results, poll=0.3)
+    await c.__aenter__()
+    out = (await c.post("/v1/runs", json=BODY, headers=auth())).json()
+    assert out["approvals"][0]["approval_id"] == "ap_1", out
+    return c, pool, fw, out["run_id"], c._transport.app.state.watcher  # type: ignore[attr-defined]
+
+
+async def test_watcher_follows_a_second_approval_after_a_manual_resume() -> None:
+    c, pool, fw, run_id, watcher = await start_two_approvals()
+    try:
+        pool.by_id["ap_1"] = "approved"  # manual resume lands before the first poll tick
+        r = await c.post(f"/v1/runs/{run_id}/resume", json={"approval_id": "ap_1"}, headers=auth())
+        assert r.json()["status"] == "waiting_approval", r.json()
+        assert r.json()["approvals"][0]["approval_id"] == "ap_2"
+        assert watcher._targets[run_id] == "ap_2"  # the live task now follows the new approval
+        assert watcher.active() == 1
+        pool.by_id["ap_2"] = "approved"  # nobody calls resume again
+        await until(pool, run_id, "completed")
+    finally:
+        await c.aclose()
+    assert [x["approval_id"] for x in fw.calls if x["approval_id"]] == ["ap_1", "ap_2"]
+    assert pool.status[run_id] == "completed" and fw.ended == 1
+    await asyncio.sleep(0.05)
+    assert watcher.active() == 0  # the finished task is forgotten
+
+
+async def test_second_approval_expiry_after_a_manual_resume_times_out() -> None:
+    c, pool, fw, run_id, _ = await start_two_approvals()
+    try:
+        pool.by_id["ap_1"] = "approved"
+        r = await c.post(f"/v1/runs/{run_id}/resume", json={"approval_id": "ap_1"}, headers=auth())
+        assert r.json()["approvals"][0]["approval_id"] == "ap_2"
+        pool.expired_ids.add("ap_2")  # still pending, past its expiry
+        await until(pool, run_id, "failed")
+    finally:
+        await c.aclose()
+    assert any(a[2] == "APPROVAL_TIMEOUT" for q, a in pool.sql if "ended_at = now()" in q)
+    assert len(fw.calls) == 3 and fw.ended == 1  # the second call was never resubmitted
+
+
+async def test_fail_orphans_marks_runs_even_when_end_run_fails() -> None:
+    from warden_api.approval_watch import fail_orphans
+
+    ended: list[str] = []
+
+    class P:
+        async def fetch(self, *_a: Any) -> list[dict[str, str]]:
+            return [{"id": "run_a"}, {"id": "run_b"}]
+
+    async def end(run_id: str) -> None:
+        ended.append(run_id)
+        if run_id == "run_a":
+            raise RuntimeError("firewall down")
+
+    assert await fail_orphans(P(), end) == 2 and ended == ["run_a", "run_b"]

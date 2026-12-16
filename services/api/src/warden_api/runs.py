@@ -245,7 +245,7 @@ def build_router(
         return await resume_run(run_id, req.approval_id, decision)
 
     @router.get("/{run_id}")
-    async def get_run(run_id: str) -> dict[str, Any]:
+    async def get_run(run_id: str, who: Annotated[str, Depends(caller)]) -> dict[str, Any]:
         row = await (await get_pool()).fetchrow(
             "SELECT id, agent_id, user_id, policy_bundle_sha, status::text AS status, mode, error,"
             " langfuse_trace_id, tool_calls_count, denials_count, cost_usd, started_at, ended_at"
@@ -255,7 +255,7 @@ def build_router(
         if row is None:
             raise WardenError("NOT_FOUND", f"run {run_id!r} not found", 404)
         d = dict(row)
-        if run_id in finished:  # in-memory only: answer content is never persisted
+        if who == CLI_CALLER and run_id in finished:  # answer content: operator CLI only
             d["result"] = finished[run_id]
         d["policy_bundle_sha"] = d["policy_bundle_sha"].hex()
         d["cost_usd"] = float(d["cost_usd"])

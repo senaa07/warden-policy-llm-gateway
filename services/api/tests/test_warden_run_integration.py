@@ -280,6 +280,8 @@ async def test_untrusted_internal_recipient_needs_approval_then_auto_resumes(
             if got["status"] != "waiting_approval" and got["status"] != "running":
                 break
             await asyncio.sleep(0.2)
+        other = (await c.get(f"/v1/runs/{run_id}", headers=H("web"))).json()
+    assert "result" not in other  # answer content is for the operator CLI only
     assert got["status"] == "completed", got
     assert got["result"]["answer_parts"] == [{"text": "Sent.", "from_retrieved_content": False}]
     sent = backend("outbox", "GET")["sent_mail"]

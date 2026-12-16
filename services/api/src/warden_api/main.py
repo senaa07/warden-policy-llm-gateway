@@ -187,6 +187,7 @@ def create_app(
 
     app = FastAPI(title="warden-api", lifespan=lifespan)
     app.state.skills = skills
+    app.state.watcher = watcher
     app.state.skill_index = SkillIndex(skills)
     install_error_handlers(app)
     app.include_router(
