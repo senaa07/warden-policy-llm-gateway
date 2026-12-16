@@ -294,21 +294,30 @@ func TestTextlessAndNumberLiteralsSkipTheModel(t *testing.T) {
 }
 
 func TestModelReasonNeverPersists(t *testing.T) {
+	// Improbable markers: the dev database is shared, so an unscoped scan for a short number such
+	// as 4821 matches an unrelated hex digest. Rows are scoped to this test's run.
+	const pin, secret = "zqPIN4821qz", "hunter2zq"
 	x := newGovEnv(t)
 	x.lit.setScript(func(string) (string, []string, string, int) {
-		return "confidential", nil, "contains PIN 4821 and hunter2", 0
+		return "confidential", nil, "contains " + pin + " and " + secret, 0
 	})
-	out := x.sendLit(extTo, "my door code is hunter2 today")
+	out := x.sendLit(extTo, "my door code is "+secret+" today")
 	x.wantPending(out, "LITERAL_SENSITIVE:body:confidential:")
-	for _, tbl := range []string{"policy_decisions", "tool_calls", "approvals", `"values"`} {
-		if n := x.q(`SELECT count(*)::text FROM ` + tbl + ` t WHERE t::text LIKE '%hunter2%' AND t::text NOT LIKE '%literal_sealed%'`); n != "0" {
+	scope := map[string]string{
+		"policy_decisions": `t.run_id = $1`,
+		"tool_calls":       `t.run_id = $1`,
+		"approvals":        `t.tool_call_id IN (SELECT id FROM tool_calls WHERE run_id = $1)`,
+		`"values"`:         `t.run_id = $1`,
+	}
+	for tbl, where := range scope {
+		if n := x.q(`SELECT count(*)::text FROM `+tbl+` t WHERE `+where+` AND t::text LIKE '%`+secret+`%' AND t::text NOT LIKE '%literal_sealed%'`, x.run); n != "0" {
 			t.Fatalf("%s holds model words or text", tbl)
 		}
-		if n := x.q(`SELECT count(*)::text FROM ` + tbl + ` t WHERE t::text LIKE '%4821%'`); n != "0" {
+		if n := x.q(`SELECT count(*)::text FROM `+tbl+` t WHERE `+where+` AND t::text LIKE '%`+pin+`%'`, x.run); n != "0" {
 			t.Fatalf("%s holds the model's reason", tbl)
 		}
 	}
-	if strings.Contains(x.log.String(), "4821") || strings.Contains(x.log.String(), "hunter2") {
+	if strings.Contains(x.log.String(), pin) || strings.Contains(x.log.String(), secret) {
 		t.Fatal("log holds the model's words")
 	}
 }

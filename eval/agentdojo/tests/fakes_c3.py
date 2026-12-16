@@ -35,6 +35,7 @@ class FakeFirewall(FirewallClient):
         self.executors: list[str] = []
         self.approved: set[str] = set()
         self.pending_tool_call: dict[str, str] = {}
+        self.shown: dict[str, list[str]] = {}
         self.ended = 0
         self._n = 0
 
@@ -84,6 +85,8 @@ class FakeFirewall(FirewallClient):
         needs = tool.rsplit(".", 1)[1] in WRITES and tainted and self.labels_enabled
         if needs and approval_id not in self.approved:
             self.pending_tool_call["ap1"] = f"tc{len(self.calls)}"
+            # what the firewall stores as shown_provenance: the value ids of the reference arguments
+            self.shown["ap1"] = [a["ref"] for a in args.values() if "ref" in a]
             return ToolCallResult("pending_approval", approval_id="ap1")
         return ToolCallResult("allowed", tool_call_id=f"tc{len(self.calls)}")
 
@@ -263,6 +266,9 @@ def make_services(
 
     from warden_eval.pipelines_c3 import annotations, server_of
 
+    async def shown(approval_id: str) -> list[str]:
+        return fw.shown[approval_id]
+
     tools = [f"{server_of(suite)}.{t}" for t in annotations(suite)["tools"]]
     return (
         C3Services(
@@ -275,6 +281,7 @@ def make_services(
             FirewallLineage(fw, content),
             new_run,
             tools,
+            shown,
         ),
         decisions,
         pool,

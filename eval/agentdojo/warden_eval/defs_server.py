@@ -39,7 +39,7 @@ def build_server(suite: str, suite_obj: Any | None = None) -> Server[Any]:
     return Server(server_of(suite), on_list_tools=on_list_tools, on_call_tool=on_call_tool)
 
 
-def serve(suite: str, port: int) -> None:
+def serve(suite: str, port: int, host: str = "127.0.0.1") -> None:
     import uvicorn
 
     app = build_server(suite).streamable_http_app()

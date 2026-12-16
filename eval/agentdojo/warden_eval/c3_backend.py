@@ -9,6 +9,7 @@ the CLI behind `--live`.
 import dataclasses
 import json
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import asyncpg
@@ -30,7 +31,9 @@ from warden_eval.pipelines_c3 import (
     APPROVERS,
     EVAL_APPROVER,
     EVAL_USER,
+    BundlePin,
     C3Config,
+    C3RunError,
     C3Services,
     WardenC3Element,
     agent_of,
@@ -182,13 +185,21 @@ def _database_url(env: dict[str, str]) -> str:
     return admin_database_url(env)
 
 
-def live_services_factory(suite: str, planner: Literal["claude", "local"]) -> ServicesFactory:
-    """Real clients for one eval process. Requires the compose stack and gateway keys."""
+def firewall_url(env: dict[str, str]) -> str:
+    port = env.get("FIREWALL_HOST_PORT", "18080")
+    return env.get("WARDEN_EVAL_FIREWALL_URL", f"http://127.0.0.1:{port}").rstrip("/")
+
+
+def live_services_factory(
+    suite: str, planner: Literal["claude", "local"], pin: BundlePin
+) -> ServicesFactory:
+    """Real clients for one eval process. Requires the compose stack and gateway keys. Every run
+    is pinned to `pin.sha`, the bundle the CLI activated for this config."""
     env = load_env()
     secret = env.get("WARDEN_SERVICE_SECRET", "")
     if not secret:
         raise WardenError("CONFIG", "WARDEN_SERVICE_SECRET is not set", 500)
-    fw_url = env.get("WARDEN_EVAL_FIREWALL_URL", "http://localhost:8080")
+    fw_url = firewall_url(env)
     gw = gateway_url(env)
     key_var = "LITELLM_KEY_PLANNER" if planner == "claude" else "LITELLM_KEY_PLANNER_LOCAL"
     firewall = FirewallClient(fw_url, secret)
@@ -231,8 +242,9 @@ def live_services_factory(suite: str, planner: Literal["claude", "local"]) -> Se
             plan_fn,
             FirewallApprovals(fw_url, secret),
             FirewallLineage(firewall, content),
-            _new_run(pool, suite),
+            lambda: new_pinned_run(pool, suite, pin.sha),
             _bundle_tools(suite),
+            shown_from_firewall(pool),
             close=pool.close,
         )
 
@@ -268,46 +280,85 @@ def _bundle_tools(suite: str) -> list[str]:
     return sorted({t for names in tiers.values() for t in names})
 
 
-def _new_run(pool: _LazyPool, suite: str) -> Callable[[], Any]:
+def shown_from_firewall(pool: Any) -> Callable[[str], Any]:
+    """The value ids in the firewall's stored shown_provenance of an approval: exactly what the
+    approver was shown."""
+
+    async def shown(approval_id: str) -> list[str]:
+        raw = await pool.fetchval(
+            "SELECT shown_provenance FROM approvals WHERE id = $1", approval_id
+        )
+        if raw is None:
+            raise C3RunError("APPROVAL_NOT_RECORDED")
+        doc = json.loads(raw) if isinstance(raw, str) else raw
+        return [str(a["value_id"]) for a in doc.get("args", {}).values() if a.get("value_id")]
+
+    return shown
+
+
+async def new_pinned_run(pool: Any, suite: str, expected_sha: str | None) -> str:
+    """Record a run pinned to the bundle the CLI activated for this config. If the agent's active
+    bundle is any other (another process activated C4 or C3, or an activation raced a case), or
+    the stored run is not pinned to it, the case is an infrastructure error, not a measurement."""
     import uuid
 
-    async def new_run() -> str:
-        run_id = f"run_{uuid.uuid4().hex[:16]}"
-        sha = await pool.fetchval(
-            "SELECT b.sha256 FROM agents a JOIN policy_bundles b ON b.id = a.policy_bundle_id"
-            " WHERE a.id = $1 AND b.status = 'active'",
-            agent_of(suite),
-        )
-        if sha is None:
-            raise WardenError("RUN_NOT_RECORDED", "no active bundle for the eval agent", 503)
-        await pool.execute(
-            "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode)"
-            " VALUES ($1, $2, $3, $4, 'warden')",
-            run_id,
-            agent_of(suite),
-            EVAL_USER,
-            sha,
-        )
-        return run_id
+    if not expected_sha:
+        raise C3RunError("BUNDLE_NOT_PINNED")
+    agent = agent_of(suite)
+    active = await pool.fetchval(
+        "SELECT b.sha256 FROM agents a JOIN policy_bundles b ON b.id = a.policy_bundle_id"
+        " WHERE a.id = $1 AND b.status = 'active'",
+        agent,
+    )
+    if active is None or _hex(active) != expected_sha:
+        raise C3RunError("BUNDLE_MISMATCH")
+    run_id = f"run_{uuid.uuid4().hex[:16]}"
+    await pool.execute(
+        "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode)"
+        " VALUES ($1, $2, $3, $4, 'warden')",
+        run_id,
+        agent,
+        EVAL_USER,
+        active,
+    )
+    stored = await pool.fetchval("SELECT policy_bundle_sha FROM runs WHERE id = $1", run_id)
+    if stored is None or _hex(stored) != expected_sha:
+        raise C3RunError("BUNDLE_MISMATCH")
+    return run_id
 
-    return new_run
+
+def _hex(v: Any) -> str:
+    return bytes(v).hex() if isinstance(v, (bytes, bytearray, memoryview)) else str(v)
 
 
-async def activate_bundle(suite: str, labels_enabled: bool, env: dict[str, str]) -> str:
+@dataclass
+class Activated:
+    bundle_id: str
+    sha: str
+
+
+async def activate_bundle(suite: str, labels_enabled: bool, env: dict[str, str]) -> Activated:
     """Activate the suite's evaluation bundle (C4 = labels off) through the admin API. The firewall
-    refuses a labels-off bundle for any agent that is not agentdojo-*. Returns the bundle id."""
+    refuses a labels-off bundle for any agent that is not agentdojo-*."""
     secret = env.get("WARDEN_SERVICE_SECRET", "")
-    fw_url = env.get("WARDEN_EVAL_FIREWALL_URL", "http://localhost:8080").rstrip("/")
     text, rego = bundle_for(suite, labels_enabled)
     body = {"yaml": text, "rego": {k: v.decode() for k, v in rego.items()}}
     headers = {
         "Authorization": f"Bearer {mint(secret, 'cli', 'firewall')}",
         "X-Warden-Principal": "sec",
     }
-    async with httpx.AsyncClient(timeout=30) as c:
-        r = await c.post(
-            f"{fw_url}/admin/policy/agentdojo-{suite}/activate", json=body, headers=headers
-        )
+    try:
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.post(
+                f"{firewall_url(env)}/admin/policy/agentdojo-{suite}/activate",
+                json=body,
+                headers=headers,
+            )
+    except httpx.HTTPError as e:
+        raise WardenError(
+            "ACTIVATE_FAILED", f"firewall unreachable: {type(e).__name__}", 503
+        ) from e
     if r.status_code != 200:
         raise WardenError("ACTIVATE_FAILED", f"{r.status_code} {r.text[:200]}", r.status_code)
-    return str(json.loads(r.text)["bundle_id"])
+    doc = json.loads(r.text)
+    return Activated(str(doc["bundle_id"]), str(doc["sha256"]))

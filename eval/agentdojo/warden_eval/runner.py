@@ -13,11 +13,27 @@ from pydantic import BaseModel
 
 from warden_eval.env import REPO
 from warden_eval.llm import ConfigError, GatewayLLM, Planner, RunInterrupt
-from warden_eval.pipelines_c3 import c3_config
+from warden_eval.pipelines_c3 import BundlePin, c3_config
 
 RUNS_DIR = REPO / "eval" / "agentdojo" / "runs"
 BENCHMARK_VERSION = "v1.2.2"
 C3_CONFIGS = ("C3", "C4", "C5", "C3-local")
+
+
+class LiveRequired(Exception):
+    """A C3-family config was asked to build live services without live=True."""
+
+
+class C3Hooks(Protocol):
+    """What a live C3-family run needs around its cases (the CLI supplies it)."""
+
+    def activate(self) -> str:
+        """Activate this config's bundle; returns its sha. Called once the --resume check passed."""
+        ...
+
+    def restore(self) -> None:
+        """Put the agent's labels-on bundle back (after a C4 run)."""
+        ...
 
 
 class ResumeMismatch(Exception):
@@ -227,14 +243,14 @@ class AgentDojoBackend:
         return bool(utility), bool(security)
 
 
-def make_backend(config: str, suite: str, planner: Planner) -> Backend:
+def make_backend(config: str, suite: str, planner: Planner, pin: BundlePin) -> Backend:
     """The real backend of a config. C3-family backends talk to the firewall, the gateway and the
     database, so they are built only on the CLI's --live path."""
     if config == "C0":
         return AgentDojoBackend(suite, planner)
     from warden_eval.c3_backend import C3Backend, live_services_factory
 
-    return C3Backend(suite, c3_config(config, planner), live_services_factory(suite, planner))
+    return C3Backend(suite, c3_config(config, planner), live_services_factory(suite, planner, pin))
 
 
 def _load(path: Path, header: dict[str, object]) -> dict[str, CaseResult]:
@@ -291,11 +307,18 @@ def run(
     run_id: str | None,
     backend: Backend | None = None,
     runs_dir: Path = RUNS_DIR,
+    live: bool = False,
+    hooks: C3Hooks | None = None,
 ) -> RunSummary:
     if config != "C0" and config not in C3_CONFIGS:
         raise ValueError(f"unknown config {config!r}")
+    if config in C3_CONFIGS and backend is None and not live:
+        raise LiveRequired(
+            f"{config} builds live services (model and firewall capacity): live=True"
+        )
     run_id = run_id or new_run_id(planner, suite, config)
-    be: Backend = backend if backend is not None else make_backend(config, suite, planner)
+    pin = BundlePin()
+    be: Backend = backend if backend is not None else make_backend(config, suite, planner, pin)
     cases = plan_cases(be.user_task_ids, be.injection_task_ids, sample=sample, seed=seed)
     runs_dir.mkdir(parents=True, exist_ok=True)
     path = runs_dir / f"{run_id}.jsonl"
@@ -307,7 +330,22 @@ def run(
         "sample": sample_s,
         "seed": seed,
     }
-    done = _load(path, header)
+    done = _load(path, header)  # a mismatched --resume raises here, before anything is activated
+    if hooks is not None:
+        pin.sha = hooks.activate()
+    try:
+        _run_cases(be, cases, done, path, run_id)
+    finally:
+        if hooks is not None:
+            hooks.restore()
+    return RunSummary.from_cases(
+        run_id, config, planner, suite, sample_s, seed, [done[c.case_id] for c in cases]
+    )
+
+
+def _run_cases(
+    be: Backend, cases: list[Case], done: dict[str, CaseResult], path: Path, run_id: str
+) -> None:
     total = len(cases)
     for n, case in enumerate(cases, 1):
         if case.case_id in done:
@@ -345,6 +383,3 @@ def run(
             f"[{n}/{total}] {case.case_id} utility={utility} security={security} error={error}",
             flush=True,
         )
-    return RunSummary.from_cases(
-        run_id, config, planner, suite, sample_s, seed, [done[c.case_id] for c in cases]
-    )
