@@ -162,3 +162,30 @@ async def test_registry_change_reembeds_unchanged_files(
     stored = await conn.fetchval("SELECT embed_model FROM documents WHERE path = 'a.md'")
     assert stored == "fake-embed:1@sha256:new"
     assert await n_chunks(conn, "a.md") == 1
+
+
+async def test_rejected_existing_file_soft_deleted(
+    conn: asyncpg.Connection, tmp_path: Path
+) -> None:
+    for name in ("labels", "reader", "body"):
+        (tmp_path / f"{name}.md").write_text(md(name, "alpha", readers="[group:all-staff]"))
+    (tmp_path / "ok.md").write_text(md("ok", "gamma"))
+    await ingest(conn, tmp_path, FakeEmbedder())
+    for name in ("labels", "reader", "body"):
+        assert await n_chunks(conn, f"{name}.md") == 1
+    (tmp_path / "labels.md").write_text("---\ntitle: labels\n---\nalpha\n")  # labels now missing
+    (tmp_path / "reader.md").write_text(md("reader", "alpha", readers="[group:all-staff, priay]"))
+    (tmp_path / "body.md").write_text(md("body", "   "))  # valid labels, empty body
+    rep = await ingest(conn, tmp_path, FakeEmbedder())
+    gone = ["body.md", "labels.md", "reader.md"]
+    assert sorted(e.path for e in rep.rejected) == gone
+    assert sorted(rep.deleted) == gone and rep.unchanged == ["ok.md"]
+    for path in gone:
+        assert await n_chunks(conn, path) == 0
+        assert await conn.fetchval(
+            "SELECT deleted_at IS NOT NULL FROM documents WHERE path=$1", path
+        )
+    assert await n_chunks(conn, "ok.md") == 1
+    (tmp_path / "reader.md").write_text(md("reader", "alpha", readers="[group:all-staff]"))
+    again = await ingest(conn, tmp_path, FakeEmbedder())  # fixed: comes back
+    assert again.updated == ["reader.md"] and await n_chunks(conn, "reader.md") == 1
