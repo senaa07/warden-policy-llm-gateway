@@ -21,6 +21,8 @@ from warden_api.catalog import load_catalog
 from warden_api.firewall_client import FirewallClient
 from warden_api.gateway_chat import embed as gateway_embed
 from warden_api.graph import PlanFn, build_graph, postgres_checkpointer
+from warden_api.rag_defs import serve_defs, stop_defs
+from warden_api.rag_search import PoolRagSearch
 from warden_api.runs import BASELINE_AGENT, AgentFactory, build_router
 from warden_api.runtime import Extractor, Runtime, make_deps
 from warden_api.skills import (
@@ -165,6 +167,7 @@ def create_app(
                     select_fn=select_fn,
                     plan_fn=plan_fn,
                     extractor=extractor,
+                    rag=PoolRagSearch(await get_pool(), embed_fn),
                 )
                 runtime_box.append(Runtime(build_graph(deps, saver), deps))
             return runtime_box[0]
@@ -179,7 +182,13 @@ def create_app(
                 log.warning("ended %d warden runs left open by a previous process", n)
         except Exception as e:  # noqa: BLE001 - never block startup; they stay unresumable
             log.error("orphan sweep failed: %s", type(e).__name__)
+        defs = None
+        port = os.environ.get("WARDEN_RAG_DEFS_PORT", "")
+        if port:  # list-only MCP definitions of rag.search for the firewall registry (core only)
+            defs = await serve_defs(int(port))
         yield
+        if defs is not None:
+            await stop_defs(*defs)
         await watcher.close()
         await stack.aclose()
         if pools and pools[0] is not pool:  # only close a pool we created

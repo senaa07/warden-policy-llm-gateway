@@ -212,16 +212,23 @@ class FirewallClient:
         return res
 
     async def post_result(
-        self, tool_call_id: str, content: str, is_error: bool, capability: str
+        self,
+        tool_call_id: str,
+        content: str,
+        is_error: bool,
+        capability: str,
+        chunk_ids: list[str] | None = None,
     ) -> ResultPosted:
-        """S10 for an executor=external call: post what the in-process tool returned."""
+        """S10 for an executor=external call: post what the in-process tool returned. `rag.search`
+        posts `chunk_ids` instead of content (even an empty list): the firewall reads the chunks'
+        labels and text itself."""
         headers = {**self._auth(), "X-Warden-Capability": f"Capability {capability}"}
-        r = await self._send(
-            "POST",
-            f"/v1/toolcalls/{tool_call_id}/result",
-            {"content": content, "is_error": is_error},
-            headers,
+        body: dict[str, Any] = (
+            {"chunk_ids": chunk_ids}
+            if chunk_ids is not None
+            else {"content": content, "is_error": is_error}
         )
+        r = await self._send("POST", f"/v1/toolcalls/{tool_call_id}/result", body, headers)
         if r.status_code != 200:
             code, message = _error_code(r)
             raise WardenError(code, message, r.status_code)

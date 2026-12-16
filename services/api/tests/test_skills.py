@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 import yaml
 from mcp.client import Client
+from warden_api import rag_defs
 from warden_api.plan.validate import Catalog, CatalogTool, validate
 from warden_api.skills import (
     Skill,
@@ -31,6 +32,10 @@ async def real_catalog() -> Catalog:
             for t in (await c.list_tools()).tools:
                 name = f"{server}.{t.name}"
                 tools[name] = CatalogTool(name, t.description or "", t.input_schema, "low")
+    # rag.search is served by the api itself (executor=external), not by a tool server
+    tools[f"rag.{rag_defs.TOOL}"] = CatalogTool(
+        f"rag.{rag_defs.TOOL}", rag_defs.DESCRIPTION, rag_defs.INPUT_SCHEMA, "low"
+    )
     return Catalog(tools)
 
 
@@ -43,7 +48,7 @@ SKILLS = load_skills()
 
 
 def test_every_skill_file_loads_and_covers_the_approved_tools(catalog: Catalog) -> None:
-    assert {s.name for s in SKILLS} == set(SERVERS)
+    assert {s.name for s in SKILLS} == set(SERVERS) | {"rag"}
     assert {t for s in SKILLS for t in s.tools} == set(catalog.tools)
     check_skills(SKILLS, catalog)
 

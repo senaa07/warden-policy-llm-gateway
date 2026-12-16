@@ -37,7 +37,14 @@ from langgraph.types import Command, interrupt
 from warden_common.errors import WardenError
 
 from warden_api.content import ContentClient
-from warden_api.executor import Executor, ExternalTools, RunStop, initial_tasks, render_answer
+from warden_api.executor import (
+    Executor,
+    ExternalTools,
+    RagSearcher,
+    RunStop,
+    initial_tasks,
+    render_answer,
+)
 from warden_api.extractor import Extractor
 from warden_api.firewall_client import FirewallClient, ValueMeta
 from warden_api.plan.validate import Catalog, validate
@@ -81,6 +88,7 @@ class Deps:
     # planner one more round with raw content. The production wiring (runtime.make_deps) has
     # neither; a SecondRound with a non-agentdojo agent fails the run (SECOND_ROUND_FORBIDDEN).
     external: ExternalTools | None = None
+    rag: RagSearcher | None = None  # production: the api's own rag.search (executor=external)
     second_round: SecondRound | None = None
 
 
@@ -295,6 +303,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             lambda _r: capability,
             s["run_id"],
             deps.external,
+            deps.rag,
         )
         resubmit = s.get("resubmit", False)
         if resubmit:

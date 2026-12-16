@@ -11,6 +11,7 @@ stable code, never exception text.
 """
 
 import json
+import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ from warden_api.content import ContentClient
 from warden_api.extractor import ExtractionFailed, Extractor
 from warden_api.firewall_client import FirewallClient, ToolCallResult
 from warden_api.plan.validate import Catalog
+from warden_api.rag_manifest import parse_manifest
 
 MAX_EXECUTED = 20  # calls + extracts + answers actually run (same bound as the validator)
 # A denial with one of these codes ends the run: the firewall refuses everything after it.
@@ -51,6 +53,16 @@ class ExternalTools(Protocol):
     async def run(self, tool: str, args: dict[str, Any]) -> tuple[str, bool]:
         """Execute with concrete arguments; returns (result text, is_error)."""
         ...
+
+
+class RagSearcher(Protocol):
+    """The api's own `rag.search` (executor=external): readers-filtered chunk ids for a user."""
+
+    async def chunk_ids(self, user_id: str, query: str) -> list[str]: ...
+
+
+RAG_TOOL = "rag.search"
+log = logging.getLogger(__name__)
 
 
 class RunStop(Exception):
@@ -96,8 +108,10 @@ class Executor:
         capability_for: Callable[[str], str],
         run_id: str,
         external: ExternalTools | None = None,
+        rag: RagSearcher | None = None,
     ) -> None:
         self._external = external
+        self._rag = rag
         self._run_id = run_id
         self._fw = firewall
         self._content = content
@@ -270,7 +284,10 @@ class Executor:
         if bad and not resubmit:
             raise RunStop("failed", "ARGS_INVALID_AT_CALL")
         n = state["step_no"]
-        ext = self._external is not None and self._external.handles(step["tool"])
+        is_rag = step["tool"] == RAG_TOOL
+        if is_rag and self._rag is None:
+            raise RunStop("failed", "RAG_UNAVAILABLE")
+        ext = is_rag or (self._external is not None and self._external.handles(step["tool"]))
         res: ToolCallResult = await self._fw.toolcall(
             state["run_id"],
             n,
@@ -281,7 +298,9 @@ class Executor:
             approval_id=approval_id or None,
         )
         if res.status == "allowed":
-            if ext:
+            if is_rag:
+                out_id = await self._run_rag(res.tool_call_id, fw_args, n, state)
+            elif ext:
                 assert self._external is not None
                 out_id = await self._run_external(step["tool"], res.tool_call_id, fw_args, n, state)
             else:
@@ -328,6 +347,35 @@ class Executor:
             raise RunStop("failed", "TOOL_ERROR", n, "The tool reported an error.")
         return posted.output_value_id
 
+    async def _run_rag(
+        self,
+        tool_call_id: str,
+        fw_args: dict[str, dict[str, Any]],
+        n: int,
+        state: dict[str, Any],
+    ) -> str:
+        """Search as the run's user and post chunk ids only (never text or labels): the firewall
+        re-checks the readers, reads each chunk's labels itself and returns the manifest value.
+        A failed search is posted as an error (a stable code, never exception text) and ends the
+        run with that code."""
+        assert self._rag is not None
+        capability = self._capability_for(state["run_id"])
+        try:
+            query = (await self._concrete(fw_args)).get("query")
+            if not isinstance(query, str):
+                raise RunStop("failed", "ARGS_INVALID_AT_CALL")
+            ids = await self._rag.chunk_ids(state["user_id"], query)
+        except RunStop:
+            raise
+        except Exception as e:  # noqa: BLE001 - recorded as a tool error, then the run ends
+            code = e.code if isinstance(e, WardenError) and _CODE.match(e.code) else "TOOL_ERROR"
+            if code == "TOOL_ERROR":
+                log.error("rag.search failed: %s", type(e).__name__)
+            await self._fw.post_result(tool_call_id, code, True, capability)
+            raise RunStop("failed", code, n, "The search failed.") from None
+        posted = await self._fw.post_result(tool_call_id, "", False, capability, chunk_ids=ids)
+        return posted.output_value_id
+
     async def _answer(
         self,
         step: dict[str, Any],
@@ -360,7 +408,7 @@ async def render_answer(
     """Descriptors -> [{"text", "from_retrieved_content"}]. Reads value content (purpose=answer)
     at response time only; the result is returned to the caller and never stored in graph state.
     A part the run's user may not read is withheld: {"withheld": "READER_DENIED", ...} with no
-    text. A field that cannot be read (not JSON, too deeply nested, missing) is withheld as
+    text. A rag.search manifest is rendered as citations (title + uri) with a `citations` list. A field that cannot be read (not JSON, too deeply nested, missing) is withheld as
     FIELD_UNAVAILABLE. Any other refusal raises WardenError."""
     out: list[dict[str, Any]] = []
     for p in parts:
@@ -384,5 +432,13 @@ async def render_answer(
             except (ValueError, RecursionError):
                 out.append({"withheld": "FIELD_UNAVAILABLE", "from_retrieved_content": flag})
                 continue
+        items = parse_manifest(text) if p.get("field") is None else None
+        if items is not None:  # a rag.search result: citations only, never chunk text
+            lines = "\n".join(f"- {i['title']} ({i['uri']})" for i in items)
+            cites = [{"title": i["title"], "uri": i["uri"]} for i in items]
+            out.append(
+                {"text": f"Sources:\n{lines}", "citations": cites, "from_retrieved_content": flag}
+            )
+            continue
         out.append({"text": text, "from_retrieved_content": flag})
     return out

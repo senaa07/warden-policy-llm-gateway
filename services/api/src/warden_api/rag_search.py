@@ -8,6 +8,7 @@ results. Hits carry no content: the firewall reads content and labels itself.
 """
 
 import os
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -140,3 +141,31 @@ async def search(
         ChunkHit(i, rows[i]["document_id"], rows[i]["title"] or "", rows[i]["uri"], scores[i])
         for i in top
     ]
+
+
+class _Embed:
+    def __init__(self, fn: Callable[[list[str]], Awaitable[list[list[float]]]]) -> None:
+        self._fn = fn
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        return await self._fn(texts)
+
+
+class PoolRagSearch:
+    """The executor's `rag.search` runner: chunk ids only (the firewall reads content and labels)."""
+
+    def __init__(
+        self,
+        pool: Any,
+        embed_fn: Callable[[], Callable[[list[str]], Awaitable[list[list[float]]]] | None],
+    ) -> None:
+        self._pool = pool
+        self._embed_fn = embed_fn  # the gateway embedder, or None when its key is not set
+
+    async def chunk_ids(self, user_id: str, query: str) -> list[str]:
+        embed = self._embed_fn()
+        if embed is None:
+            raise RagError("EMBEDDER_UNAVAILABLE", "no embedder key is configured", 503)
+        async with self._pool.acquire() as conn:
+            hits = await search(conn, _Embed(embed), query, user_id)
+        return [h.chunk_id for h in hits]

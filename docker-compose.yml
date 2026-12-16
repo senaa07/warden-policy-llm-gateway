@@ -159,7 +159,8 @@ services:
       LITELLM_KEY_BASELINE: ${LITELLM_KEY_BASELINE:-}  # from .env.local (make bootstrap-gateway)
       LITELLM_KEY_PLANNER: ${LITELLM_KEY_PLANNER:-}
       LITELLM_KEY_PLANNER_LOCAL: ${LITELLM_KEY_PLANNER_LOCAL:-}
-      LITELLM_KEY_EMBEDDER: ${LITELLM_KEY_EMBEDDER:-}  # skill-selection fallback (local model)
+      LITELLM_KEY_EMBEDDER: ${LITELLM_KEY_EMBEDDER:-}  # skill-selection fallback + rag.search query embedding
+      WARDEN_RAG_DEFS_PORT: "8310"  # list-only MCP definitions of rag.search; not published, compose network only
       WARDEN_SKILL_MIN_SIMILARITY: ${WARDEN_SKILL_MIN_SIMILARITY:-0.55}  # calibration knob
       WARDEN_APPROVAL_POLL_SECONDS: ${WARDEN_APPROVAL_POLL_SECONDS:-2}  # auto-resume poll interval
       LITELLM_KEY_EXTRACTOR: ${LITELLM_KEY_EXTRACTOR:-}  # quarantined extractor (local route only)
