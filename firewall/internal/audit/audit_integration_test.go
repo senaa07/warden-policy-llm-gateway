@@ -138,8 +138,12 @@ func TestVerifyAnchorsAndAnchorPending(t *testing.T) {
 	if brk, err := log.verifyAnchorsAt(ctx, dayStr, midnight.Add(AnchorGrace-time.Minute)); err != nil || brk != nil {
 		t.Fatalf("missing anchor inside the grace window: %+v %v", brk, err)
 	}
-	// After the grace the day has decisions and no anchor: verify reports it.
-	brk, err := log.verifyAnchorsAt(ctx, dayStr, midnight.Add(AnchorGrace))
+	// After the grace the anchor is due but the job may not have ticked yet: still not a break.
+	if brk, err := log.verifyAnchorsAt(ctx, dayStr, midnight.Add(AnchorGrace+AnchorInterval-time.Minute)); err != nil || brk != nil {
+		t.Fatalf("due-but-not-yet-overdue anchor reported as missing: %+v %v", brk, err)
+	}
+	// One full job interval after the grace the job has had its chance: a missing anchor is a break.
+	brk, err := log.verifyAnchorsAt(ctx, dayStr, midnight.Add(AnchorGrace+AnchorInterval))
 	if err != nil || brk == nil || brk.Day != dayStr || brk.Stored != "none" {
 		t.Fatalf("missing anchor not reported: %+v %v", brk, err)
 	}

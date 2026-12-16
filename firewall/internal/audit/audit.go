@@ -328,6 +328,12 @@ type AnchorBreak struct {
 // (detected, never silent).
 const AnchorGrace = 10 * time.Minute
 
+// AnchorInterval is how often the anchor job looks for closed, unanchored days. A missing anchor
+// counts as a break only AnchorGrace + AnchorInterval after midnight, so the job has certainly had
+// a pass over the day (it also runs once at process start): between the grace and its next tick
+// the anchor is merely not due yet, not missing.
+const AnchorInterval = time.Hour
+
 // DayClosed reports whether day (any time within the UTC day) is closed for anchoring at now.
 func DayClosed(day, now time.Time) bool {
 	return !now.Before(utcDay(day).AddDate(0, 0, 1).Add(AnchorGrace))
@@ -387,7 +393,7 @@ func (l *Log) verifyAnchorsAt(ctx context.Context, onlyDay string, now time.Time
 				Expected: fmt.Sprint(len(leaves)), Stored: fmt.Sprint(a.runs)}, nil
 		}
 	}
-	missing, err := l.unanchoredDays(ctx, onlyDay, now)
+	missing, err := l.missingAnchorDays(ctx, onlyDay, now)
 	if err != nil {
 		return nil, err
 	}
@@ -400,12 +406,22 @@ func (l *Log) verifyAnchorsAt(ctx context.Context, onlyDay string, now time.Time
 
 // unanchoredDays lists the closed UTC days (see AnchorGrace) that have decisions and no anchor.
 func (l *Log) unanchoredDays(ctx context.Context, onlyDay string, now time.Time) ([]time.Time, error) {
+	return l.unanchoredBefore(ctx, onlyDay, utcDay(now.Add(-AnchorGrace)))
+}
+
+// missingAnchorDays lists closed days that the anchor job should already have anchored (grace plus
+// one job interval): these, and only these, are breaks.
+func (l *Log) missingAnchorDays(ctx context.Context, onlyDay string, now time.Time) ([]time.Time, error) {
+	return l.unanchoredBefore(ctx, onlyDay, utcDay(now.Add(-AnchorGrace-AnchorInterval)))
+}
+
+func (l *Log) unanchoredBefore(ctx context.Context, onlyDay string, before time.Time) ([]time.Time, error) {
 	rows, err := l.DB.Pool.Query(ctx, `
 		SELECT DISTINCT (decided_at AT TIME ZONE 'UTC')::date AS d FROM policy_decisions
 		WHERE decided_at < $1
 		  AND (decided_at AT TIME ZONE 'UTC')::date NOT IN (SELECT day FROM audit_anchors)
 		  AND ($2 = '' OR (decided_at AT TIME ZONE 'UTC')::date = $2::date)
-		ORDER BY d`, utcDay(now.Add(-AnchorGrace)), onlyDay)
+		ORDER BY d`, before, onlyDay)
 	if err != nil {
 		return nil, fmt.Errorf("audit: unanchored days: %w", err)
 	}

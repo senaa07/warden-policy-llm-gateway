@@ -82,6 +82,7 @@ type Outcome struct {
 
 type runRow struct {
 	Agent, User, Status string
+	Ended               bool // runs.ended_at is set: the run was ended, whatever its status
 	BundleSHA           []byte
 }
 

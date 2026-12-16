@@ -166,8 +166,8 @@ func (p *Pipeline) loadRun(ctx context.Context, c *Call) *Deny {
 	if c.Req.RunID == "" || c.Req.Tool == "" {
 		return deny(CodeArgsInvalid, errors.New("run_id and tool are required"))
 	}
-	err := p.DB.Pool.QueryRow(ctx, `SELECT agent_id, user_id, status::text, policy_bundle_sha FROM runs WHERE id = $1`,
-		c.Req.RunID).Scan(&c.Run.Agent, &c.Run.User, &c.Run.Status, &c.Run.BundleSHA)
+	err := p.DB.Pool.QueryRow(ctx, `SELECT agent_id, user_id, status::text, policy_bundle_sha, ended_at IS NOT NULL FROM runs WHERE id = $1`,
+		c.Req.RunID).Scan(&c.Run.Agent, &c.Run.User, &c.Run.Status, &c.Run.BundleSHA, &c.Run.Ended)
 	switch {
 	case isNoRows(err):
 		return deny(CodeRunNotFound, err)
@@ -181,6 +181,11 @@ func (p *Pipeline) loadRun(ctx context.Context, c *Call) *Deny {
 func (p *Pipeline) stageS1(ctx context.Context, c *Call) *Deny {
 	if c.Token == "" {
 		return deny(CodeCapabilityInvalid, errors.New("no capability token"))
+	}
+	// An ended run's tokens are dead whatever Redis says (End revoked them, and a revocation written
+	// under an older scheme must not be needed). Checked before Verify so it spends no budget.
+	if c.Run.Ended {
+		return deny(capability.CodeRevoked, errors.New("run has ended"))
 	}
 	claims, err := p.Caps.Verify(ctx, c.Token, c.Req.RunID)
 	if err != nil {

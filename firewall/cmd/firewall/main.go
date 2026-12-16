@@ -47,7 +47,7 @@ const (
 	serviceName     = "firewall"
 	shutdownTimeout = 10 * time.Second
 	// anchorInterval is how often the anchor job looks for finished, unanchored UTC days.
-	anchorInterval = time.Hour
+	anchorInterval = audit.AnchorInterval
 )
 
 func main() {

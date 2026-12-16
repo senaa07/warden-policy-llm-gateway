@@ -478,3 +478,17 @@ func TestSweptCallIsNotExecutable(t *testing.T) {
 		t.Fatalf("the sweep's code was overwritten: %s", got)
 	}
 }
+
+// A token of an ended run is refused even when no Redis revocation exists for it (for example one
+// written under an older key scheme before a deploy), and the refusal spends no call budget.
+func TestEndedRunTokenIsRefusedWithoutARevocationKey(t *testing.T) {
+	x := newExecEnv(t, 5*time.Second, true)
+	x.q(`UPDATE runs SET ended_at = now() WHERE id=$1 RETURNING id`, x.run)
+	out, _ := x.allowedCall()
+	if out.Status != StatusBlocked || out.Code != "CAPABILITY_REVOKED" || x.n.Load() != 0 {
+		t.Fatalf("%+v calls=%d", out, x.n.Load())
+	}
+	if n := x.caps.Redis.Get(context.Background(), "warden:run:"+x.run+":calls").Val(); n != "" {
+		t.Fatalf("a refused call spent budget: %s", n)
+	}
+}

@@ -1,8 +1,9 @@
 // Package capability mints and verifies per-run capability tokens (spec 7.4, FR-02) and
 // implements run end and the kill switch (spec 12.3).
 //
-// Revocation lives in the Redis set warden:revoked_jti and is checked on every call with no
-// cache: a Redis failure denies (CAPABILITY_REVOKED_UNKNOWN), it never allows.
+// Revocation is one Redis key per jti, warden:revoked_jti:<jti>, expiring with the token, plus the
+// agent-level set warden:revoked_agent (kill switch). Both are checked on every call with no
+// cache (the pipeline also refuses tokens of ended runs): a Redis failure denies (CAPABILITY_REVOKED_UNKNOWN), it never allows.
 package capability
 
 import (
