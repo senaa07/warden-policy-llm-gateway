@@ -6,12 +6,14 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
@@ -355,5 +357,35 @@ func TestSyncWritesSandboxFields(t *testing.T) {
 	}
 	if profile != "tool-egress" || allow != `["mail.acme.test:8100"]` || digest != "sha256:abc" {
 		t.Errorf("got %s %s %s", profile, allow, digest)
+	}
+}
+
+// The sandbox manager's DB role is narrow by design (M4 Global Constraints).
+func TestSandboxMgrRoleGrants(t *testing.T) {
+	ctx := context.Background()
+	url := os.Getenv("WARDEN_TEST_SANDBOXMGR_DATABASE_URL")
+	if url == "" {
+		url = "postgres://warden_sandboxmgr:sandboxmgr-dev-only@127.0.0.1:5432/warden?sslmode=disable" //nolint:gosec // G101: dev-only env.example default
+	}
+	c, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("connect as warden_sandboxmgr (run make sandboxmgr-db-password): %v", err)
+	}
+	defer c.Close(ctx)
+	for _, tbl := range []string{"tool_servers", "sandbox_profiles", "sandbox_executions"} {
+		var n int
+		if err := c.QueryRow(ctx, `SELECT count(*) FROM `+tbl).Scan(&n); err != nil {
+			t.Errorf("select %s: %v", tbl, err)
+		}
+	}
+	for _, q := range []string{
+		`INSERT INTO tool_servers (id,name,transport,image_digest,sandbox_profile_id,owner_id) VALUES ('x','x','x','x','tool-readonly','sec')`,
+		`UPDATE tool_servers SET image_digest='x'`,
+		`SELECT count(*) FROM tool_calls`,
+		`DELETE FROM sandbox_executions`,
+	} {
+		if _, err := c.Exec(ctx, q); err == nil {
+			t.Errorf("denied statement succeeded: %s", q)
+		}
 	}
 }

@@ -68,6 +68,7 @@ models:
 
 up:
 	$(COMPOSE) up -d --build --wait
+	$(MAKE) sandboxmgr-db-password
 	$(MAKE) bootstrap-gateway
 	$(MAKE) apply-keys
 	$(MAKE) activate-policy
