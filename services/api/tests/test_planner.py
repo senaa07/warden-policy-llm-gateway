@@ -10,6 +10,7 @@ from warden_api import catalog as catalog_mod
 from warden_api.catalog import catalog_from_rows, load_catalog
 from warden_api.firewall_client import FirewallClient, ValueMeta
 from warden_api.planner import plan
+from warden_api.skills import Skill
 from warden_api.value_table import build_value_table
 from warden_common.errors import WardenError
 
@@ -277,3 +278,70 @@ async def test_catalog_is_pinned_approved_only() -> None:
     assert tool is not None and tool.description == "pinned send" and tool.risk == "high"
     assert dict(tool.input_schema) == {"type": "object"}
     assert list(cat.tools) == ["mail.send"]
+
+
+SKILL = Skill("mail", "d", ("mail.search",), ("mail",), "MAIL GUIDE: use literals for sinks")
+
+
+def _enum_of(schema: dict[str, Any]) -> list[str]:
+    tool: dict[str, Any] = schema["$defs"]["call"]["properties"]["tool"]
+    return list(tool["enum"])
+
+
+async def test_local_request_is_decode_constrained_to_selected_tools() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content))
+        return chat('{"steps": []}')
+
+    await plan(
+        "find mail",
+        CATALOG,
+        [],
+        "local",
+        key="k",
+        transport=httpx.MockTransport(handler),
+        skills=[SKILL],
+    )
+    rf = seen[0]["response_format"]
+    assert rf["type"] == "json_schema"
+    assert _enum_of(rf["json_schema"]["schema"]) == ["mail.search"]
+    assert "pattern" not in json.dumps(rf)  # regexes are re-checked by the validator instead
+    prompt = seen[0]["messages"][1]["content"]
+    assert "MAIL GUIDE" in prompt and '["mail.search"]' in prompt
+    assert "mail.send_email" not in prompt  # only the selected tools are shown
+
+
+async def test_claude_request_carries_names_and_schema_in_the_prompt() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content))
+        return chat('{"steps": []}')
+
+    await plan(
+        "q", CATALOG, [], "claude", key="k", transport=httpx.MockTransport(handler), skills=[SKILL]
+    )
+    assert seen[0]["response_format"] == {"type": "json_object"}  # claude-max ignores schemas
+    prompt = seen[0]["messages"][1]["content"]
+    assert '["mail.search"]' in prompt and '"enum":["mail.search"]' in prompt
+    assert prompt.index("MAIL GUIDE") < prompt.index("User request:")
+
+
+async def test_embed_through_the_gateway_embedder_key() -> None:
+    from warden_api.gateway_chat import embed
+
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        data = [{"index": 1, "embedding": [0, 1]}, {"index": 0, "embedding": [1, 0]}]
+        return httpx.Response(200, json={"data": data})
+
+    out = await embed("http://gateway:4000", "k", ["a", "b"], httpx.MockTransport(handler))
+    assert out == [[1.0, 0.0], [0.0, 1.0]]
+    assert json.loads(seen[0].content) == {"model": "embedder", "input": ["a", "b"]}
+    with pytest.raises(WardenError) as e:
+        await embed("http://gateway:4000", "k", ["a"], httpx.MockTransport(handler))
+    assert e.value.code == "EMBEDDER_FAILED"  # wrong vector count

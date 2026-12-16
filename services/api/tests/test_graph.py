@@ -8,6 +8,7 @@ from warden_api.content import ContentClient
 from warden_api.extractor import ExtractionFailed, Extractor
 from warden_api.firewall_client import FirewallClient, RunStart, ToolCallResult, ValueMeta
 from warden_api.graph import Deps, build_graph, resume_graph, run_graph
+from warden_api.skills import Selection, Skill
 from warden_common.errors import WardenError
 
 CAP = "CAPABILITY-SECRET-TOKEN"
@@ -180,9 +181,23 @@ class Scripted:
         metas: Any,
         planner: str,
         run_id: str | None = None,
+        skills: Any = (),
     ) -> dict[str, Any]:
-        self.seen.append({"tools": sorted(catalog.tools), "metas": metas})
+        self.seen.append(
+            {"tools": sorted(catalog.tools), "metas": metas, "skills": [k.name for k in skills]}
+        )
         return self.plans.pop(0)
+
+
+MAIL = Skill("mail", "mail", tuple(TOOLS), ("mail",), "MAIL GUIDE")
+
+
+async def select_all(query: str, capability: Any, approved: Any) -> Selection:
+    """Scripted selection: the mail skill, narrowed like the real one."""
+    tools = tuple(sorted(set(MAIL.tools) & set(capability) & set(approved)))
+    if not tools:
+        raise WardenError("NO_SKILL_MATCH", "no planner skill fits this request", 422)
+    return Selection((MAIL,), tools, "trigger")
 
 
 def make(
@@ -191,6 +206,7 @@ def make(
     data: dict[str, str] | None = None,
     extractor: FakeExtractor | None = None,
     start_error: WardenError | None = None,
+    select: Any = select_all,
 ) -> tuple[Any, Deps, FakeFW, FakePool, Scripted, FakeContent]:
     fw, pool, planner = FakeFW(results, start_error), FakePool(), Scripted(plans)
     content = FakeContent(data or {})
@@ -199,7 +215,9 @@ def make(
         return CATALOG
 
     saver = InMemorySaver()
-    deps = Deps(fw, content, extractor or FakeExtractor(), pool, load, planner)
+    deps = Deps(
+        fw, content, extractor or FakeExtractor(), pool, load, planner, select, {MAIL.name: MAIL}
+    )
     return build_graph(deps, saver), deps, fw, pool, planner, content
 
 
@@ -673,3 +691,42 @@ async def test_summary_status_is_the_stored_one_and_locks_are_pruned() -> None:
     await run_graph(g, deps, inputs("run_2"))
     await resume_graph(g, deps, "run_2", "ap_1", "approved")
     assert "run_2" not in deps.locks
+
+
+async def test_skills_are_recorded_and_given_to_the_planner() -> None:
+    plan = {"steps": [search(), answer({"literal": "ok"})]}
+    g, deps, _, pool, planner, _ = make([plan], [allowed("v1")])
+    out = await run_graph(g, deps, inputs())
+    assert out["status"] == "completed"
+    assert planner.seen[0]["skills"] == ["mail"]
+    row = pool.plans()[0]
+    assert row[7] == ["mail"] and row[8] == "trigger"
+
+
+async def test_no_skill_match_ends_the_run_before_planning() -> None:
+    async def none(query: str, capability: Any, approved: Any) -> Selection:
+        raise WardenError("NO_SKILL_MATCH", "no planner skill fits this request", 422)
+
+    g, deps, fw, pool, planner, _ = make([], [], select=none)
+    out = await run_graph(g, deps, inputs())
+    assert out["status"] == "failed" and out["error_code"] == "NO_SKILL_MATCH"
+    assert planner.seen == [] and fw.calls == [] and pool.plans() == [] and fw.ended == 1
+
+
+async def test_tool_outside_the_selection_is_plan_invalid_without_retry() -> None:
+    async def only_search(query: str, capability: Any, approved: Any) -> Selection:
+        return Selection((MAIL,), ("mail.search",), "trigger")
+
+    send = {
+        "id": "s1",
+        "op": "call",
+        "tool": "mail.send",  # in the capability and the catalog, but not selected
+        "args": {"to": {"literal": "a@b.test"}},
+        "out": "r",
+    }
+    g, deps, fw, pool, planner, _ = make([{"steps": [send]}], [], select=only_search)
+    out = await run_graph(g, deps, inputs())
+    assert out["status"] == "failed" and out["error_code"] == "PLAN_INVALID"
+    assert planner.seen[0]["tools"] == ["mail.search"] and len(planner.seen) == 1
+    assert fw.calls == [] and pool.plans()[0][5] is False
+    assert "UNKNOWN_TOOL" in pool.plans()[0][6]

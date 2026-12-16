@@ -9,6 +9,7 @@ dependencies = [
     "langgraph>=1.3.3",
     "langgraph-checkpoint-postgres>=3.3.0",
     "psycopg[binary]>=3.3.10",
+    "pyyaml>=6.0.5",
     "redis>=8.2.1",
     "uvicorn>=0.57.0",
     "warden-common",
@@ -29,4 +30,5 @@ warden-tools = { workspace = true }
 [dependency-groups]
 dev = [
     "types-jsonschema>=4.26.0.20261006",
+    "types-pyyaml>=6.0.12.20261215",
 ]

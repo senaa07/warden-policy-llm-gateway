@@ -3490,6 +3490,15 @@ wheels = [
 ]
 
 [[package]]
+name = "types-pyyaml"
+version = "6.0.12.20261215"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/c3/a4/c0a6e2fd13cd20dcac26344c4974aa9dc073c9a424b6272fd9100b75a57e/types_pyyaml-6.0.12.20261215.tar.gz", hash = "sha256:fe06f3a00fea10facdcfadf0acbd0ba3fe9c91e24cf1e10a6a92e95f670b563e", size = 19198, upload-time = "2026-12-15T20:56:31.256Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f9/c8/ec5d9d0413c203a52fcfc165cc34a6fed54260d2d7ac9c03d3f9462985f4/types_pyyaml-6.0.12.20261215-py3-none-any.whl", hash = "sha256:164b8caaa810f5381929361f8ae81d8b90324ae42582bd8caa7319a8d5896c3d", size = 21372, upload-time = "2026-12-15T20:56:30.247Z" },
+]
+
+[[package]]
 name = "types-requests"
 version = "2.33.0.20261030"
 source = { registry = "https://pypi.org/simple" }
@@ -3663,6 +3672,7 @@ dependencies = [
     { name = "langgraph" },
     { name = "langgraph-checkpoint-postgres" },
     { name = "psycopg", extra = ["binary"] },
+    { name = "pyyaml" },
     { name = "redis" },
     { name = "uvicorn" },
     { name = "warden-common" },
@@ -3672,6 +3682,7 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "types-jsonschema" },
+    { name = "types-pyyaml" },
 ]
 
 [package.metadata]
@@ -3682,6 +3693,7 @@ requires-dist = [
     { name = "langgraph", specifier = ">=1.3.3" },
     { name = "langgraph-checkpoint-postgres", specifier = ">=3.3.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.10" },
+    { name = "pyyaml", specifier = ">=6.0.5" },
     { name = "redis", specifier = ">=8.2.1" },
     { name = "uvicorn", specifier = ">=0.57.0" },
     { name = "warden-common", editable = "libs/warden_common" },
@@ -3689,7 +3701,10 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
-dev = [{ name = "types-jsonschema", specifier = ">=4.26.0.20261006" }]
+dev = [
+    { name = "types-jsonschema", specifier = ">=4.26.0.20261006" },
+    { name = "types-pyyaml", specifier = ">=6.0.12.20261215" },
+]
 
 [[package]]
 name = "warden-common"

@@ -69,3 +69,26 @@ async def test_catalog_has_approved_pinned_tools_under_the_firewall_pin_key(
     assert dict(mine["zzmail.ok"].input_schema) == {"type": "object"}
     assert mine["zzmail.newer"].description == "v2 text"
     assert all(not n.startswith("zzmail.zzmail.") for n in cat.tools)
+
+
+async def test_plans_record_skills_and_method(tx: asyncpg.Connection) -> None:
+    """The graph's own INSERT against the real schema (migration 20261218000002)."""
+    from warden_api.graph import PLAN_INSERT
+
+    await tx.execute("INSERT INTO principals (id, kind, name) VALUES ('zz-u','user','u')")
+    await tx.execute("INSERT INTO principals (id, kind, name) VALUES ('zz-a','agent','a')")
+    await tx.execute(
+        "INSERT INTO agents (id, owner_id, purpose, policy_bundle_id, gateway_key_alias)"
+        " VALUES ('zz-a','zz-u','t','bundle:none','none')"
+    )
+    await tx.execute(
+        "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha) VALUES"
+        " ('zz-run','zz-a','zz-u','\\x00')"
+    )
+    args = ["zz-plan", "zz-run", 1, "{}", "planner-local", True, "[]"]
+    await tx.execute(PLAN_INSERT, *args, ["mail", "calendar"], "embedding")
+    row = await tx.fetchrow("SELECT skills, skills_method FROM plans WHERE id = 'zz-plan'")
+    assert row is not None and list(row["skills"]) == ["mail", "calendar"]
+    assert row["skills_method"] == "embedding"
+    with pytest.raises(asyncpg.CheckViolationError):
+        await tx.execute(PLAN_INSERT, "zz-p2", "zz-run", 2, "{}", "m", True, "[]", [], "guess")

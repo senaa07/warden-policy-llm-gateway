@@ -1,6 +1,6 @@
 """The Warden run graph (design 7.1):
 
-start -> plan -> validate_plan -> execute_step -(approve)-> execute_step ... -> finalize,
+start -> select_skills -> plan -> validate_plan -> execute_step -(approve)-> execute_step ... -> finalize,
 One plan per run (user decision): an invalid plan, a block, a failure or a local error ends the
 run with its code.
 
@@ -16,7 +16,15 @@ import asyncio
 import functools
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Hashable, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Hashable,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, TypedDict
@@ -34,9 +42,15 @@ from warden_api.extractor import Extractor
 from warden_api.firewall_client import FirewallClient, ValueMeta
 from warden_api.plan.validate import Catalog, validate
 from warden_api.planner import PLANNERS
+from warden_api.skills import Selection, Skill
 
 log = logging.getLogger(__name__)
 QUERY_REF = "$query"
+PLAN_INSERT = (
+    "INSERT INTO plans (id, run_id, revision, plan_json, planner_model, valid,"
+    " validation_errors, skills, skills_method)"
+    " VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8::text[], $9)"
+)
 
 
 class Pool(Protocol):
@@ -45,6 +59,8 @@ class Pool(Protocol):
 
 
 PlanFn = Callable[..., Awaitable[dict[str, Any]]]
+# (trusted query, agent capability tools, approved catalog tools) -> Selection | NO_SKILL_MATCH
+SelectFn = Callable[[str, Collection[str], Collection[str]], Awaitable[Selection]]
 
 
 @dataclass
@@ -55,6 +71,8 @@ class Deps:
     pool: Pool
     load_catalog: Callable[[], Awaitable[Catalog]]
     plan_fn: PlanFn
+    select_fn: SelectFn
+    skills: Mapping[str, Skill] = field(default_factory=dict)  # name -> skill (guide bodies)
     capabilities: dict[str, str] = field(default_factory=dict, repr=False)  # run_id -> token
     locks: dict[str, asyncio.Lock] = field(default_factory=dict, repr=False)  # per-run resume
     rendered: dict[str, list[dict[str, Any]]] = field(default_factory=dict, repr=False)
@@ -67,6 +85,9 @@ class RunState(TypedDict, total=False):
     query: str
     planner: str
     capability_tools: list[str]
+    skills: list[str]  # selected skill names (recorded in plans.skills)
+    skill_method: str  # trigger | embedding
+    selected_tools: list[str]  # what the planner may use: skills' tools ∩ capability ∩ approved
     query_value_id: str
     started: bool
     route: str
@@ -125,7 +146,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         return {
             "started": True,
             "query_value_id": rs.query_value_id,
-            "route": "plan",
+            "route": "select_skills",
             "revision": 0,
             "env": {},
             "todo": [],
@@ -137,27 +158,51 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             "resubmit": False,
         }
 
+    async def select_skills(state: RunState) -> dict[str, Any]:
+        s = state
+        try:
+            approved = (await deps.load_catalog()).tools
+            sel = await deps.select_fn(s["query"], s["capability_tools"], list(approved))
+        except WardenError as e:
+            return _fail(e.code)  # NO_SKILL_MATCH ends the run: no planner call, no tools
+        return {
+            "skills": [k.name for k in sel.skills],
+            "skill_method": sel.method,
+            "selected_tools": list(sel.tools),
+            "route": "plan",
+        }
+
     async def plan(state: RunState) -> dict[str, Any]:
         s = state
         try:
-            catalog = _narrow(await deps.load_catalog(), s["capability_tools"])
+            catalog = _narrow(await deps.load_catalog(), s["selected_tools"])
+            guides = [deps.skills[n] for n in s["skills"]]
             metas: list[ValueMeta] = [
                 await deps.firewall.value_meta(s["query_value_id"], ref=QUERY_REF)
             ]
-            out = await deps.plan_fn(s["query"], catalog, metas, s["planner"], run_id=s["run_id"])
+            out = await deps.plan_fn(
+                s["query"],
+                catalog,
+                metas,
+                s["planner"],
+                run_id=s["run_id"],
+                skills=guides,
+            )
+        except KeyError:  # a selected skill is unknown to this process: never plan without it
+            return _fail("SKILLS_INVALID")
         except WardenError as e:
             return _fail(e.code)
         return {"plan": out, "revision": s["revision"] + 1, "route": "validate_plan"}
 
     async def validate_plan(state: RunState) -> dict[str, Any]:
         s = state
-        catalog = _narrow(await deps.load_catalog(), s["capability_tools"])
-        errors = validate(s["plan"], catalog, set(s["capability_tools"]))
+        # strict check: a tool outside the selected list is UNKNOWN_TOOL -> PLAN_INVALID, no retry
+        catalog = _narrow(await deps.load_catalog(), s["selected_tools"])
+        errors = validate(s["plan"], catalog, set(s["selected_tools"]))
         errs = [{"code": e.code, "path": e.path, "message": e.message} for e in errors]
         try:
             await deps.pool.execute(
-                "INSERT INTO plans (id, run_id, revision, plan_json, planner_model, valid,"
-                " validation_errors) VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7::jsonb)",
+                PLAN_INSERT,
                 f"plan_{s['run_id']}_{s['revision']}",
                 s["run_id"],
                 s["revision"],
@@ -165,6 +210,8 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                 PLANNERS[s["planner"]][0],
                 not errors,
                 json.dumps(errs),
+                s["skills"],
+                s["skill_method"],
             )
         except Exception as e:  # noqa: BLE001 - never run an unrecorded plan
             log.error("plan %s not recorded: %s", s["revision"], type(e).__name__)
@@ -261,6 +308,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
 
     g: StateGraph[Any, Any, Any, Any] = StateGraph(RunState)
     g.add_node("start", _guard("start", start))
+    g.add_node("select_skills", _guard("select_skills", select_skills))
     g.add_node("plan", _guard("plan", plan))
     g.add_node("validate_plan", _guard("validate_plan", validate_plan))
     g.add_node("execute_step", _guard("execute_step", execute_step))
@@ -268,13 +316,14 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
     g.add_node("finalize", finalize)
     g.set_entry_point("start")
     targets: dict[Hashable, str] = {
+        "select_skills": "select_skills",
         "plan": "plan",
         "validate_plan": "validate_plan",
         "execute_step": "execute_step",
         "approve": "approve",
         "finalize": "finalize",
     }
-    for node in ("start", "plan", "validate_plan", "execute_step", "approve"):
+    for node in ("start", "select_skills", "plan", "validate_plan", "execute_step", "approve"):
         g.add_conditional_edges(node, route, targets)
     g.add_edge("finalize", END)
     return g.compile(checkpointer=checkpointer)

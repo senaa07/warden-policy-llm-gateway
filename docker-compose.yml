@@ -140,7 +140,10 @@ services:
       # C0 baseline agent (M1): LLM via the gateway, tools called directly on toolnet.
       GATEWAY_URL: http://gateway:4000
       LITELLM_KEY_BASELINE: ${LITELLM_KEY_BASELINE:-}  # from .env.local (make bootstrap-gateway)
+      LITELLM_KEY_PLANNER: ${LITELLM_KEY_PLANNER:-}
       LITELLM_KEY_PLANNER_LOCAL: ${LITELLM_KEY_PLANNER_LOCAL:-}
+      LITELLM_KEY_EMBEDDER: ${LITELLM_KEY_EMBEDDER:-}  # skill-selection fallback (local model)
+      WARDEN_SKILL_MIN_SIMILARITY: ${WARDEN_SKILL_MIN_SIMILARITY:-0.55}  # calibration knob
       LITELLM_KEY_EXTRACTOR: ${LITELLM_KEY_EXTRACTOR:-}  # quarantined extractor (local route only)
       TOOLS_DEV_SIGNING_KEY: ${TOOLS_DEV_SIGNING_KEY}
       TOOLS_URL_TEMPLATE: http://tools-{name}:8200/mcp

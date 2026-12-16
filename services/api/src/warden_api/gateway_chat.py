@@ -16,12 +16,13 @@ async def complete(
     metadata: dict[str, Any],
     transport: Transport | None = None,
     timeout: float = 120,
+    response_format: dict[str, Any] | None = None,
 ) -> str:
     body = {
         "model": model,
         "temperature": 0,
         "messages": messages,
-        "response_format": {"type": "json_object"},
+        "response_format": response_format or {"type": "json_object"},
         "metadata": metadata,
     }
     try:
@@ -40,3 +41,32 @@ async def complete(
     except (ValueError, KeyError, IndexError, TypeError) as e:
         raise WardenError("PLANNER_FAILED", "gateway reply is malformed", 502) from e
     return content if isinstance(content, str) else ""
+
+
+async def embed(
+    base_url: str,
+    key: str,
+    texts: list[str],
+    transport: Transport | None = None,
+    timeout: float = 30,
+) -> list[list[float]]:
+    """Embeddings through the gateway `embedder` key (local model). Fails closed."""
+    try:
+        async with httpx.AsyncClient(timeout=timeout, transport=transport) as c:
+            r = await c.post(
+                f"{base_url.rstrip('/')}/v1/embeddings",
+                json={"model": "embedder", "input": texts},
+                headers={"Authorization": f"Bearer {key}"},
+            )
+    except httpx.HTTPError as e:
+        raise WardenError("EMBEDDER_FAILED", f"gateway unreachable: {type(e).__name__}", 502) from e
+    if r.status_code != 200:
+        raise WardenError("EMBEDDER_FAILED", f"gateway returned {r.status_code}", 502)
+    try:
+        data = sorted(r.json()["data"], key=lambda d: d["index"])
+        out = [[float(x) for x in d["embedding"]] for d in data]
+    except (ValueError, KeyError, TypeError) as e:
+        raise WardenError("EMBEDDER_FAILED", "gateway reply is malformed", 502) from e
+    if len(out) != len(texts):
+        raise WardenError("EMBEDDER_FAILED", "gateway returned a wrong vector count", 502)
+    return out
