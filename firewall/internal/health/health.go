@@ -27,8 +27,11 @@ type redisPinger interface {
 
 // Checker runs readiness checks against the firewall's dependencies.
 type Checker struct {
-	DB    pinger
-	Redis redisPinger
+	// DebugProbes is true while WARDEN_DEV_SANDBOX_PROBES=1 mounted the dev-only probe route; /readyz
+	// always reports it so a forgotten flag is visible.
+	DebugProbes bool
+	DB          pinger
+	Redis       redisPinger
 	// Pins, if set, must report true once the registry pin cache has loaded.
 	Pins interface{ Ready() bool }
 	// Policy, if set, must report true once a policy bundle is loaded (no bundle = every call denied).
@@ -107,7 +110,7 @@ func (c Checker) Readyz(w http.ResponseWriter, r *http.Request) {
 		}
 		runtime = rt
 	}
-	body := map[string]string{"status": "ok"}
+	body := map[string]any{"status": "ok", "debug_probes": c.DebugProbes}
 	if runtime != "" {
 		body["sandbox_runtime"] = runtime
 	}

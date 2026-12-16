@@ -48,19 +48,20 @@ It takes about 2 minutes and needs no approvals. What it does:
    routes, `POST /v1/debug/sandbox-probe` on the firewall and `POST /v1/debug/exec` on the manager, that
    run a command inside a run's sandbox) and `WARDEN_SANDBOX_IDLE=30s` (idle reaper limit; default 15m).
 2. Runs `tests/sandbox` (marker `sandbox`; CI never runs it).
-3. Recreates both services with the defaults again, also when a test fails, and checks that both
-   debug routes then answer 404.
+3. Recreates both services with the defaults again (also when the bring-up or a test fails, and on
+   Ctrl-C), then checks that `/readyz` of both reports `debug_probes: false` and that both debug routes
+   answer 404.
 
-Expect `18 passed, 1 skipped` for the first run and `1 passed` for the last check. The skip is the
-"routes absent" test, which only runs after the restore. What is proven: no internet, no metadata, no
+Expect `19 passed, 1 skipped` for the first run and `1 passed` for the last check. The skip is the
+"probes off after restore" test, which only runs after the restore. What is proven: no internet, no metadata, no
 host and no core service from a sandbox (by name and by IP); two runs cannot reach each other;
 non-root, no capabilities, read-only root; an egress block halts the run and removes its
 containers; pyexec fork bombs, memory hogs and endless loops are killed as `pids`, `oom`, `timeout`;
 the manager refuses the wrong caller, extra fields and unpinned images; sandboxes disappear at run end
 and after the idle limit; the runtime is `runsc`.
 
-If the stack was left with the probes on (a crashed `make`), run
-`docker compose --env-file env.example up -d --force-recreate firewall sandboxmgr` to reset them.
+If the stack was left with the probes on (a killed `make`; `curl -s http://127.0.0.1:18080/readyz`
+shows `"debug_probes":true`), run `make sandbox-probes-off` to reset both services.
 
 ## 4. The demos
 
@@ -72,7 +73,7 @@ make demo-a1        # run completes, outbox at the end shows "sent_mail":[] (no 
 ## 5. Reading the audit tables
 
 ```bash
-docker compose --env-file env.example exec postgres psql -U warden -d warden
+make psql
 ```
 
 Sandboxes started for a run (tool servers) and per-call pyexec sandboxes:
@@ -105,12 +106,12 @@ WHERE kind = 'egress_blocked' ORDER BY id DESC LIMIT 10;
 
 Live containers of the stack and of sandboxes: `docker ps --filter label=warden.managed=1`
 (one per tool server per run); `docker ps -a --filter label=warden.run=<run id>` for one run.
-Manager and proxy logs: `make logs` or `docker compose --env-file env.example logs sandboxmgr egress`.
+Manager and proxy logs: `make logs` (all services; filter with `make logs | grep -E "sandboxmgr|egress"`).
 
 ## 6. Dev-only switches (never for evidence)
 
 - `WARDEN_DEV_ALLOW_RUNC=1`: lets the manager use plain `runc` when `runsc` is missing, so you can
-  develop without gVisor. Put it in `.env`, then `docker compose ... up -d sandboxmgr`. Eval runs made
+  develop without gVisor. Put it in `.env`, then run `make up`. Eval runs made
   with it are marked `dev_runtime: true` and written only to a local JSON file; they are not valid
   results. Remove it again afterwards.
 - `WARDEN_DEV_SANDBOX_PROBES=1` and `WARDEN_SANDBOX_IDLE=<duration>`: set only by `make test-sandbox`.

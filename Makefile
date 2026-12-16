@@ -7,7 +7,7 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: test-sandbox test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
 	uv run pytest -m "not integration and not live and not sandbox"
@@ -28,14 +28,22 @@ test-live: warden
 	uv run pytest -m live services/api -q
 
 # Live sandbox suite (M4): needs `make up`. It recreates firewall and sandboxmgr with the dev-only
-# debug routes on (WARDEN_DEV_SANDBOX_PROBES=1) and a 30s idle reaper, runs tests/sandbox, then
-# recreates both with the defaults again (routes off, 15m idle) and checks that both routes answer 404,
-# also when the tests fail.
+# debug routes on (WARDEN_DEV_SANDBOX_PROBES=1) and a 30s idle reaper, runs tests/sandbox, then puts
+# both back to the defaults (routes off, 15m idle) and checks that /readyz says debug_probes=false and
+# both routes answer 404. The restore also runs when the bring-up or a test fails and on Ctrl-C.
+# If a run was killed hard (kill -9), `make sandbox-probes-off` resets the stack.
 test-sandbox: warden
-	WARDEN_DEV_SANDBOX_PROBES=1 WARDEN_SANDBOX_IDLE=30s $(COMPOSE) up -d --build --wait firewall sandboxmgr
+	@restored=0; \
+	restore() { [ $$restored = 1 ] || { restored=1; $(MAKE) --no-print-directory sandbox-probes-off; }; }; \
+	trap restore EXIT; trap 'exit 130' INT TERM; \
+	WARDEN_DEV_SANDBOX_PROBES=1 WARDEN_SANDBOX_IDLE=30s $(COMPOSE) up -d --build --wait firewall sandboxmgr || exit $$?; \
 	rc=0; uv run pytest -m sandbox tests/sandbox -q || rc=$$?; \
-	$(COMPOSE) up -d --wait --force-recreate firewall sandboxmgr; \
-	SANDBOX_PROBES_OFF=1 uv run pytest -m sandbox tests/sandbox -q -k debug_routes_absent || rc=$$?; exit $$rc
+	restore; \
+	SANDBOX_PROBES_OFF=1 uv run pytest -m sandbox tests/sandbox -q -k debug_probes_off || rc=$$?; exit $$rc
+
+# Recreates firewall and sandboxmgr with the default environment: dev-only debug routes off.
+sandbox-probes-off:
+	$(COMPOSE) up -d --wait --force-recreate firewall sandboxmgr
 
 lint:
 	uv run ruff check .
@@ -128,6 +136,10 @@ down:
 
 logs:
 	$(COMPOSE) logs -f --tail=100
+
+# Interactive psql on the compose Postgres (same env files as every other target).
+psql:
+	$(COMPOSE) exec postgres psql -U warden -d warden
 
 ps:
 	$(COMPOSE) ps -a

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/senaa07/warden/firewall/internal/auth"
 	"github.com/senaa07/warden/firewall/internal/httpx"
 	"github.com/senaa07/warden/firewall/internal/sandboxclient"
 )
@@ -34,6 +35,10 @@ func (p *SandboxProbe) Register(mux *http.ServeMux, authMW func(http.Handler) ht
 }
 
 func (p *SandboxProbe) probe(w http.ResponseWriter, r *http.Request) {
+	if caller := auth.Caller(r.Context()); caller != "cli" {
+		httpx.WriteError(w, http.StatusForbidden, "FORBIDDEN", "only the cli service may use the sandbox probe")
+		return
+	}
 	var req struct {
 		RunID  string   `json:"run_id"`
 		Server string   `json:"server"`

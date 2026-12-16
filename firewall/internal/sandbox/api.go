@@ -75,7 +75,7 @@ func (a *API) deleteRun(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) readyz(w http.ResponseWriter, r *http.Request) {
 	rt, ok, e := a.M.Ready(r.Context())
-	body := map[string]any{"runtime": rt, "runsc_available": ok}
+	body := map[string]any{"runtime": rt, "runsc_available": ok, "debug_probes": a.DebugExec}
 	if e != nil {
 		body["code"] = e.Code
 		httpx.WriteJSON(w, http.StatusServiceUnavailable, body)

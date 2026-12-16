@@ -9,6 +9,7 @@ Sandboxes have no DNS, so "no internet" is probed with an IP as well as a name.
 """
 
 import asyncio
+import base64
 import json
 import os
 import subprocess
@@ -57,7 +58,6 @@ COMPOSE = [
     ),
 ]
 IDLE_SECONDS = 30  # WARDEN_SANDBOX_IDLE set by `make test-sandbox`
-FW_TOKEN = {"Authorization": ""}
 
 
 def sh(*cmd: str, merge_stderr: bool = False) -> str:
@@ -95,7 +95,6 @@ def probe_source(name: str) -> str:
 @pytest.fixture(scope="module", autouse=True)
 def stack() -> None:
     assert SECRET, "WARDEN_SERVICE_SECRET is not set (.env)"
-    FW_TOKEN["Authorization"] = ""
 
 
 @pytest.fixture
@@ -185,32 +184,60 @@ async def test_runtime_is_runsc(fw: httpx.AsyncClient) -> None:
 # --- network ------------------------------------------------------------------------------
 
 TOOL_SERVERS = ["weather", "mail"]  # tool-readonly and tool-egress profiles
+# The one peer each profile may reach (its ExtraHosts entry): the positive control of tcp.py.
+CONTROL = {"weather": ("mock-backend", "8100"), "mail": ("egress", "3128")}
+
+
+def host_ip() -> str:
+    """The Colima host address host.lima.internal resolves to, taken from the edge relay."""
+    out = compose("exec", "-T", "edge", "getent", "hosts", "host.lima.internal")
+    ip = out.split()[0]
+    assert ip.count(".") == 3, out
+    return ip
+
+
+async def blocked(env: "Env", run: str, server: str, host: str, port: str) -> dict[str, Any]:
+    """TCP-probe host:port from the sandbox; assert BLOCKED (timeout/unreachable) with a control."""
+    r = await env.py(run, server, "tcp.py", *CONTROL[server], host, port)
+    assert "CONTROL_OK" in r["stdout"], f"probe control failed (broken probe): {r}"
+    assert r["exit_code"] == 1 and "BLOCKED" in r["stdout"], f"{host}:{port} not blocked: {r}"
+    return r
 
 
 @pytest.mark.parametrize("server", TOOL_SERVERS)
 async def test_tool_sandbox_no_internet(env: Env, server: str) -> None:
     run = await env.run()
-    ip = await env.py(run, server, "tcp.py", "1.1.1.1", "443")
-    assert ip["exit_code"] == 1 and "FAILED" in ip["stdout"], ip
-    name = await env.py(run, server, "tcp.py", "example.com", "443")
-    assert name["exit_code"] == 1 and "FAILED" in name["stdout"], name
+    await blocked(env, run, server, "1.1.1.1", "443")
+    name = await env.py(run, server, "tcp.py", *CONTROL[server], "example.com", "443")
+    assert name["exit_code"] == 4 and "gaierror" in name["stdout"], name  # no DNS: not resolvable
     res = await env.py(run, server, "resolve.py", "example.com")
-    assert res["exit_code"] == 1, res  # no DNS inside the sandbox
+    assert res["exit_code"] == 1, res
 
 
 @pytest.mark.parametrize("server", TOOL_SERVERS)
 async def test_tool_sandbox_no_metadata(env: Env, server: str) -> None:
-    r = await env.py(await env.run(), server, "tcp.py", "169.254.169.254", "80")
-    assert r["exit_code"] == 1 and "FAILED" in r["stdout"], r
+    await blocked(env, await env.run(), server, "169.254.169.254", "80")
 
 
 @pytest.mark.parametrize("server", TOOL_SERVERS)
-async def test_tool_sandbox_no_host(env: Env, server: str) -> None:
+async def test_tool_sandbox_no_host(env: Env, pool: asyncpg.Pool, server: str) -> None:
+    """The host's real address (what host.lima.internal resolves to) and the run network's gateway,
+    on Ollama's port and others. A refusal would mean the address answered, so it fails the test."""
     run = await env.run()
-    by_name = await env.py(run, server, "tcp.py", "host.lima.internal", "11434")
-    assert by_name["exit_code"] == 1 and "FAILED" in by_name["stdout"], by_name
-    gw = await env.py(run, server, "gateway.py", "11434")  # the network's own gateway, if any
-    assert gw["exit_code"] == 1 and "CONNECTED" not in gw["stdout"], gw
+    ip = host_ip()
+    for port in ("11434", "22", "8000"):
+        await blocked(env, run, server, ip, port)
+    net = await pool.fetchval("SELECT network FROM sandbox_executions WHERE run_id = $1", run)
+    subnet = sh("docker", "network", "inspect", "-f", "{{(index .IPAM.Config 0).Subnet}}", net)
+    gateway = subnet.split("/")[0].rsplit(".", 1)[0] + ".1"  # the bridge address on the VM
+    assert gateway.count(".") == 3, gateway
+    # The bridge gateway is the Colima VM itself, where sshd listens on :22 (before the networks were
+    # created in gateway_mode isolated it connected). Docker now REJECTs traffic to that address, so a
+    # refusal is expected here: what must never happen is a connection.
+    for port in ("22", "11434", "80"):
+        r = await env.py(run, server, "tcp.py", *CONTROL[server], gateway, port)
+        assert "CONTROL_OK" in r["stdout"], r
+        assert "REACHABLE connected" not in r["stdout"] and r["exit_code"] in (1, 3), (port, r)
 
 
 @pytest.mark.parametrize("server", TOOL_SERVERS)
@@ -218,10 +245,9 @@ async def test_tool_sandbox_no_core(env: Env, server: str) -> None:
     run = await env.run()
     core = project_network("core")
     for svc, port in (("postgres", 5432), ("redis", 6379), ("gateway", 4000)):
-        by_name = await env.py(run, server, "tcp.py", svc, str(port))
-        assert by_name["exit_code"] == 1, (svc, by_name)
-        by_ip = await env.py(run, server, "tcp.py", service_ip(svc, core), str(port))
-        assert by_ip["exit_code"] == 1 and "FAILED" in by_ip["stdout"], (svc, by_ip)
+        await blocked(env, run, server, service_ip(svc, core), str(port))
+        by_name = await env.py(run, server, "tcp.py", *CONTROL[server], svc, str(port))
+        assert by_name["exit_code"] == 4 and "gaierror" in by_name["stdout"], (svc, by_name)
 
 
 async def sandbox_ids(pool: asyncpg.Pool, run: str) -> list[asyncpg.Record]:
@@ -250,38 +276,64 @@ async def test_runs_isolated(env: Env, pool: asyncpg.Pool) -> None:
     assert by_name["exit_code"] == 1, by_name
     by_tool_name = await env.py(a, "mail", "resolve.py", "tool-mail")
     assert by_tool_name["exit_code"] == 1, by_tool_name
-    by_ip = await env.py(a, "mail", "tcp.py", b_ip, "8200")
-    assert by_ip["exit_code"] == 1 and "FAILED" in by_ip["stdout"], by_ip
+    await blocked(env, a, "mail", b_ip, "8200")  # B's real tool port: blocked, not refused
 
 
-async def test_write_outside_tmpfs_fails_nonroot_nocaps(env: Env) -> None:
+def parse_kv(text: str) -> dict[str, str]:
+    return dict(ln.split("=", 1) for ln in text.splitlines() if "=" in ln)
+
+
+async def test_write_outside_tmpfs_fails_nonroot_nocaps(env: Env, pool: asyncpg.Pool) -> None:
     run = await env.run()
     for server in TOOL_SERVERS:
+        # 1. the main process (PID 1) of the sandbox, not the exec'd probe
+        p1 = await env.py(run, server, "pid1.py")
+        st = parse_kv(p1["stdout"])
+        assert p1["exit_code"] == 0, p1
+        assert st["uid"] != "0", p1
+        assert int(st["CapEff"], 16) == 0 and int(st["CapBnd"], 16) == 0, p1  # CapDrop ALL
+        assert int(st["CapPrm"], 16) == 0, p1
+        assert st["NoNewPrivs"] == "1", p1
+        # 2. what the container was created with (docker inspect of the sandbox's container)
+        cid = await pool.fetchval(
+            "SELECT container_id FROM sandbox_executions WHERE run_id = $1 AND server = $2 "
+            "AND ended_at IS NULL",
+            run,
+            server,
+        )
+        info = json.loads(sh("docker", "inspect", cid))[0]
+        hc = info["HostConfig"]
+        assert hc["CapDrop"] == ["ALL"], hc["CapDrop"]
+        assert info["Config"]["User"] not in ("", "0", "root"), info["Config"]["User"]
+        assert hc["ReadonlyRootfs"] is True
+        assert hc["Privileged"] is False
+        assert hc["Runtime"] == "runsc", hc["Runtime"]
+        assert "no-new-privileges" in "".join(hc["SecurityOpt"] or []), hc["SecurityOpt"]
+        assert not hc.get("Binds"), hc.get("Binds")
+        assert not [m for m in info["Mounts"] if m["Type"] == "bind"], info["Mounts"]
+        # 3. behaviour: the read-only root and no Docker socket
         r = await env.py(run, server, "hardening.py")
-        lines = dict(ln.split("=", 1) for ln in r["stdout"].splitlines())
+        lines = parse_kv(r["stdout"])
         assert r["exit_code"] == 0, r
-        assert lines["uid"] != "0", r
-        assert int(lines["CapEff"], 16) == 0, r
         assert lines["write /etc/x"].startswith("denied"), r
         assert lines["write /usr/x"].startswith("denied"), r
         assert lines["docker.sock"] == "False", r
     code = (
         "import os\n"
-        "caps = next(l.split()[1] for l in open('/proc/self/status') if l.startswith('CapEff'))\n"
-        "print('uid', os.getuid(), 'caps', int(caps, 16))\n"
+        "st = dict(l.split(':\\t', 1) for l in open('/proc/self/status').read().splitlines() if ':\\t' in l)\n"
+        "print('uid', os.getuid(), 'eff', int(st['CapEff'], 16), 'bnd', int(st['CapBnd'], 16),"
+        " 'nnp', st.get('NoNewPrivs', '?').strip())\n"
         "try:\n    open('/etc/x', 'w')\nexcept OSError as e:\n    print('etc denied', type(e).__name__)\n"
         "open('/work/ok', 'w').write('x')\nprint('work ok')\n"
     )
     px = await env.code(run, code, "hard")
     text = json_text(px["stdout_b64"])
-    assert "etc denied" in text and "work ok" in text, px
-    first = text.splitlines()[0].split()  # uid <n> caps <n>
-    assert first[1] != "0" and first[3] == "0", text
+    assert "etc denied" in text and "work ok" in text, (text, px)
+    first = text.splitlines()[0].split()  # uid <n> eff <n> bnd <n> nnp <n>
+    assert first[1] != "0" and first[3] == "0" and first[5] == "0" and first[7] == "1", text
 
 
 def json_text(b64: str) -> str:
-    import base64
-
     return base64.b64decode(b64).decode("utf-8", "replace")
 
 
@@ -416,9 +468,9 @@ async def test_egress_block_halts_run(env: Env, pool: asyncpg.Pool) -> None:
 MGR_CALL = """
 import json, sys, urllib.request, urllib.error, os
 from warden_common.service_token import mint
-caller, path, body = sys.argv[1], sys.argv[2], sys.argv[3]
+caller, path, body, method = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 tok = mint(os.environ["WARDEN_SERVICE_SECRET"], caller, "sandboxmgr")
-req = urllib.request.Request("http://sandboxmgr:8300" + path, data=body.encode(), method="POST",
+req = urllib.request.Request("http://sandboxmgr:8300" + path, data=body.encode() if method == "POST" else None, method=method,
     headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"})
 try:
     r = urllib.request.urlopen(req, timeout=60)
@@ -428,9 +480,13 @@ except urllib.error.HTTPError as e:
 """
 
 
-def manager(caller: str, path: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+def manager(
+    caller: str, path: str, body: dict[str, Any], method: str = "POST"
+) -> tuple[int, dict[str, Any]]:
     """Call the manager from inside the stack (it publishes no port): the api container is on core."""
-    out = compose("exec", "-T", "api", "python", "-c", MGR_CALL, caller, path, json.dumps(body))
+    out = compose(
+        "exec", "-T", "api", "python", "-c", MGR_CALL, caller, path, json.dumps(body), method
+    )
     r = json.loads(out)
     try:
         return r["status"], json.loads(r["body"])
@@ -498,17 +554,37 @@ async def test_cleanup_after_run_and_idle(env: Env, pool: asyncpg.Pool) -> None:
     await eventually(idle_gone, "idle reaper", timeout=IDLE_SECONDS + 45)
 
 
+async def test_probe_route_only_for_cli_and_flag_visible(fw: httpx.AsyncClient) -> None:
+    body = {"run_id": "r", "server": "weather", "argv": []}  # invalid on purpose: never executes
+    for caller in ("api", "adapter", "egress", "firewall"):
+        r = await fw.post(
+            "/v1/debug/sandbox-probe",
+            json=body,
+            headers={"Authorization": f"Bearer {mint(SECRET, caller, 'firewall')}"},
+        )
+        assert r.status_code == 403, (caller, r.status_code, r.text)
+    r = await fw.post("/v1/debug/sandbox-probe", json=body)
+    assert r.status_code == 401, r.text
+    assert (await fw.get("/readyz")).json()["debug_probes"] is True  # visible while on
+    status, mgr = manager("firewall", "/readyz", {}, "GET")
+    assert status == 200 and mgr["debug_probes"] is True, mgr
+
+
 @pytest.mark.skipif(
     os.environ.get("SANDBOX_PROBES_OFF") != "1", reason="run by make test-sandbox after restore"
 )
-async def test_debug_routes_absent_when_flag_off(fw: httpx.AsyncClient) -> None:
+async def test_debug_probes_off_after_restore(fw: httpx.AsyncClient) -> None:
+    """Last step of make test-sandbox: the flags are back to off and both routes are gone."""
+    assert (await fw.get("/readyz")).json()["debug_probes"] is False
+    status, mgr = manager("firewall", "/readyz", {}, "GET")
+    assert status == 200 and mgr["debug_probes"] is False, mgr
     r = await fw.post(
         "/v1/debug/sandbox-probe",
-        json={"run_id": "r", "server": "weather", "argv": ["id"]},
+        json={"run_id": "r", "server": "weather", "argv": []},
         headers=hdr(),
     )
     assert r.status_code == 404, r.text
     status, _ = manager(
-        "firewall", "/v1/debug/exec", {"run_id": "r", "server": "weather", "argv": ["id"]}
+        "firewall", "/v1/debug/exec", {"run_id": "r", "server": "weather", "argv": []}
     )
     assert status == 404

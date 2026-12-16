@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/senaa07/warden/firewall/internal/auth"
 	"github.com/senaa07/warden/firewall/internal/sandboxclient"
 )
 
@@ -21,13 +23,22 @@ func (f *fakeProbe) Exec(context.Context, string, string, string, []sandboxclien
 	return &sandboxclient.ExecResult{ExitCode: 1}, nil
 }
 
-func passAuth(h http.Handler) http.Handler { return h }
+var probeSecret = []byte("test-secret-test-secret-test-secret")
 
-func probeStatus(mux *http.ServeMux, body string) int {
+func probeVerifier() auth.Verifier { return auth.Verifier{Secret: probeSecret, Audience: "firewall"} }
+
+func probeStatusAs(mux *http.ServeMux, caller, body string) int {
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/debug/sandbox-probe", bytes.NewBufferString(body)))
+	req := httptest.NewRequest(http.MethodPost, "/v1/debug/sandbox-probe", bytes.NewBufferString(body))
+	if caller != "" {
+		tok, _ := auth.Mint(probeSecret, caller, "firewall", time.Now())
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	mux.ServeHTTP(rec, req)
 	return rec.Code
 }
+
+func probeStatus(mux *http.ServeMux, body string) int { return probeStatusAs(mux, "cli", body) }
 
 func TestSandboxProbeAbsentUnlessRegistered(t *testing.T) {
 	mux := http.NewServeMux() // main registers the probe only with WARDEN_DEV_SANDBOX_PROBES=1
@@ -39,7 +50,7 @@ func TestSandboxProbeAbsentUnlessRegistered(t *testing.T) {
 func TestSandboxProbeBodies(t *testing.T) {
 	f := &fakeProbe{}
 	mux := http.NewServeMux()
-	(&SandboxProbe{Client: f}).Register(mux, passAuth)
+	(&SandboxProbe{Client: f}).Register(mux, probeVerifier().Middleware)
 	cases := []struct {
 		body string
 		want int
@@ -54,5 +65,19 @@ func TestSandboxProbeBodies(t *testing.T) {
 		if got := probeStatus(mux, c.body); got != c.want {
 			t.Errorf("%s: status = %d, want %d", c.body, got, c.want)
 		}
+	}
+}
+
+func TestSandboxProbeOnlyCli(t *testing.T) {
+	mux := http.NewServeMux()
+	(&SandboxProbe{Client: &fakeProbe{}}).Register(mux, probeVerifier().Middleware)
+	body := `{"run_id":"r","server":"mail","argv":["id"]}`
+	for _, caller := range []string{"api", "adapter", "egress", "firewall"} {
+		if got := probeStatusAs(mux, caller, body); got != http.StatusForbidden {
+			t.Errorf("caller %s: status = %d, want 403", caller, got)
+		}
+	}
+	if got := probeStatusAs(mux, "", body); got != http.StatusUnauthorized {
+		t.Errorf("no token: status = %d, want 401", got)
 	}
 }

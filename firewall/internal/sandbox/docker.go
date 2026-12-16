@@ -157,7 +157,13 @@ func (s *SDK) ImageID(ctx context.Context, ref string) (string, bool, error) {
 
 // CreateNetwork implements Docker: always an internal network (no route out of the daemon).
 func (s *SDK) CreateNetwork(ctx context.Context, name string, labels map[string]string) error {
-	_, err := s.C.NetworkCreate(ctx, name, network.CreateOptions{Driver: "bridge", Internal: true, Labels: labels})
+	// gateway_mode_ipv4=isolated: without it the bridge's own address on the Colima VM answers from
+	// inside a sandbox, and the VM's listeners (sshd on :22) are reachable. Isolated mode makes the
+	// VM reject traffic to that address (live check: test_tool_sandbox_no_host).
+	_, err := s.C.NetworkCreate(ctx, name, network.CreateOptions{
+		Driver: "bridge", Internal: true, Labels: labels,
+		Options: map[string]string{"com.docker.network.bridge.gateway_mode_ipv4": "isolated"},
+	})
 	return err
 }
 

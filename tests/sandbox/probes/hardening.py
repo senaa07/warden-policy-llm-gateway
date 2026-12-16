@@ -1,4 +1,4 @@
-"""Probe: what the sandbox process may do. Prints uid, effective capabilities, write results."""
+"""Probe: what the sandbox filesystem allows. Prints key=value lines."""
 
 import os
 
@@ -12,11 +12,7 @@ def try_write(path: str) -> str:
     return "WRITTEN"
 
 
-with open("/proc/self/status") as status:
-    caps = next(ln.split()[1] for ln in status if ln.startswith("CapEff"))
-print("uid=", os.getuid(), sep="")
-print("CapEff=", caps, sep="")
-print("write /etc/x=", try_write("/etc/x"), sep="")
-print("write /usr/x=", try_write("/usr/x"), sep="")
-print("write /tmp/x=", try_write("/tmp/x"), sep="")
-print("docker.sock=", os.path.exists("/var/run/docker.sock"), sep="")
+print("write /etc/x=" + try_write("/etc/x"))
+print("write /usr/x=" + try_write("/usr/x"))
+print("write /tmp/x=" + try_write("/tmp/x"))
+print("docker.sock=" + str(os.path.exists("/var/run/docker.sock")))
