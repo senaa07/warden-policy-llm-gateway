@@ -16,7 +16,7 @@ type API struct {
 	M *Manager
 }
 
-// Register mounts the routes. Everything but the probes requires a service token from Caller.
+// Register mounts the routes. Everything requires a service token from Caller.
 func (a *API) Register(mux *http.ServeMux, authn func(http.Handler) http.Handler) {
 	guard := func(h http.HandlerFunc) http.Handler { return authn(onlyFirewall(h)) }
 	mux.Handle("POST /v1/sandboxes", guard(a.create))
@@ -24,7 +24,7 @@ func (a *API) Register(mux *http.ServeMux, authn func(http.Handler) http.Handler
 	mux.Handle("POST /v1/exec", guard(func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteError(w, http.StatusNotImplemented, CodeNotImplemented, "exec arrives with pyexec")
 	}))
-	mux.HandleFunc("GET /readyz", a.readyz)
+	mux.Handle("GET /readyz", guard(a.readyz))
 }
 
 func onlyFirewall(next http.Handler) http.Handler {

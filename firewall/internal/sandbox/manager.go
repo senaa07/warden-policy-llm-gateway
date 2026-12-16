@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"strings"
+	"regexp"
 	"sync"
 
 	"github.com/google/uuid"
 )
+
+var imageIDRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 const (
 	// ToolUser is the non-root account of the warden-tools image (tools/Dockerfile: `useradd
@@ -169,10 +171,10 @@ func (m *Manager) Runtime(ctx context.Context, p Profile) (string, *Error) {
 	if !m.AllowRunc {
 		return "", newErr(503, CodeRuntimeRefused, "profile %s asks for runtime %q; only runsc is allowed", p.ID, p.Runtime)
 	}
-	if !has(p.Runtime) {
-		return "", newErr(503, CodeRuntimeRefused, "runtime %q is not available on the daemon", p.Runtime)
+	if p.Runtime != "runc" || !has("runc") {
+		return "", newErr(503, CodeRuntimeRefused, "runtime %q is not allowed (only runsc, or runc in dev mode)", p.Runtime)
 	}
-	return p.Runtime, nil
+	return "runc", nil
 }
 
 // Ready reports the runtime the manager actually uses and whether the daemon has runsc.
@@ -262,37 +264,41 @@ func (m *Manager) Create(ctx context.Context, run, server string) (*Result, *Err
 	if existing, err := m.Store.Open(ctx, run, server); err != nil {
 		return nil, newErr(503, CodeDockerUnavailable, "database: %v", err)
 	} else if existing != nil {
-		live, lerr := m.Docker.ListContainers(ctx, map[string]string{labelSandbox: existing.ID})
+		cs, lerr := m.Docker.ListContainers(ctx, map[string]string{labelSandbox: existing.ID})
 		if lerr != nil {
 			return nil, dockerErr(lerr)
 		}
-		if len(live) > 0 {
+		if len(cs) > 0 && cs[0].Running {
 			if err := m.Store.Touch(ctx, existing.ID); err != nil {
 				return nil, newErr(503, CodeDockerUnavailable, "database: %v", err)
 			}
-			return &Result{SandboxID: existing.ID, Endpoint: endpoint(server), Runtime: runtime}, nil
+			return &Result{SandboxID: existing.ID, Endpoint: endpoint(existing.ID), Runtime: runtime}, nil
 		}
-		// The row outlived its container: close it and start fresh.
-		_ = m.Store.Close(ctx, existing.ID, "policy")
-		_ = m.Docker.RemoveNetwork(ctx, existing.Network)
+		// The sandbox died (or its container is gone): remove what is left, close the row, start fresh.
+		m.log().Warn("sandbox not running; replacing", "sandbox", existing.ID, "run", run, "server", server)
+		if err := m.destroy(ctx, *existing, "policy"); err != nil {
+			return nil, dockerErr(err)
+		}
 	}
 
 	// Pin check: the row's digest must be a local image. Never pulls.
-	if !strings.HasPrefix(info.ImageDigest, "sha256:") {
-		return nil, newErr(409, CodeImageNotPinned, "server %q has no pinned image", server)
+	if !imageIDRe.MatchString(info.ImageDigest) {
+		return nil, newErr(409, CodeImageNotPinned, "server %q has no pinned image ID (want sha256:<64 hex>)", server)
 	}
-	present, ierr := m.Docker.ImageExists(ctx, info.ImageDigest)
+	gotID, present, ierr := m.Docker.ImageID(ctx, info.ImageDigest)
 	if ierr != nil {
 		return nil, dockerErr(ierr)
 	}
-	if !present {
+	if !present || gotID != info.ImageDigest {
 		return nil, newErr(409, CodeImageNotPinned, "pinned image of %q is not present locally (run make images)", server)
 	}
 	return m.start(ctx, run, server, info, runtime)
 }
 
-func endpoint(server string) string {
-	return "http://tool-" + server + ":" + ToolPort + ToolPath
+// endpoint is per sandbox: the firewall joins every run network, so a shared alias could resolve
+// to another run's sandbox.
+func endpoint(sandboxID string) string {
+	return "http://" + sandboxID + ":" + ToolPort + ToolPath
 }
 
 // start creates the network, container and row; any failure removes what was created.
@@ -358,7 +364,7 @@ func (m *Manager) start(ctx context.Context, run, server string, info ServerInfo
 	cid, err = m.Docker.CreateContainer(ctx, ContainerSpec{
 		Name: "warden-" + id, Image: info.ImageDigest, User: ToolUser,
 		Cmd: []string{"serve", server}, Env: env, Labels: labels, HostConfig: hc,
-		Network: netName, Aliases: []string{"tool-" + server},
+		Network: netName, Aliases: []string{id},
 	})
 	if err != nil {
 		return nil, dockerErr(err)
@@ -377,7 +383,7 @@ func (m *Manager) start(ctx context.Context, run, server string, info ServerInfo
 		return nil, newErr(503, CodeDockerUnavailable, "database: %v", err)
 	}
 	m.log().Info("sandbox started", "sandbox", id, "run", run, "server", server, "runtime", runtime, "profile", p.ID)
-	return &Result{SandboxID: id, Endpoint: endpoint(server), Runtime: runtime}, nil
+	return &Result{SandboxID: id, Endpoint: endpoint(id), Runtime: runtime}, nil
 }
 
 // destroy removes a sandbox's container and network and closes its row.

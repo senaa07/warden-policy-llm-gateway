@@ -10,8 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-
 	"github.com/senaa07/warden/firewall/internal/auth"
 )
 
@@ -67,14 +65,22 @@ func TestHostConfigReadonly(t *testing.T) {
 			t.Errorf("HostConfig must not set %s", k)
 		}
 	}
-	// The JSON must be a valid Docker HostConfig.
-	raw, _ := json.Marshal(hc)
-	var sdk container.HostConfig
-	if err := json.Unmarshal(raw, &sdk); err != nil {
+	// Strict decode into the SDK struct: every hardening field must survive.
+	sdk, err := DecodeHostConfig(hc)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if sdk.Runtime != "runsc" || sdk.PidsLimit == nil || *sdk.PidsLimit != 64 || !sdk.ReadonlyRootfs || sdk.Privileged {
+	if sdk.Runtime != "runsc" || sdk.PidsLimit == nil || *sdk.PidsLimit != 64 || !sdk.ReadonlyRootfs || sdk.Privileged ||
+		!reflect.DeepEqual([]string(sdk.CapDrop), []string{"ALL"}) || !reflect.DeepEqual(sdk.SecurityOpt, []string{"no-new-privileges"}) ||
+		sdk.NanoCPUs != 500000000 || sdk.Memory != 268435456 || sdk.MemorySwap != 268435456 ||
+		!reflect.DeepEqual(sdk.Tmpfs, map[string]string{"/tmp": "size=64m,noexec,nosuid"}) || len(sdk.Binds) != 0 || len(sdk.Mounts) != 0 {
 		t.Errorf("round trip lost hardening: %+v", sdk)
+	}
+	bad := HostConfig(Profile{ID: "tool-readonly", Runtime: "runsc"})
+	bad["CapDrops"] = bad["CapDrop"] // encoding/json matches case-insensitively, so misspell it for real
+	delete(bad, "CapDrop")
+	if _, err := DecodeHostConfig(bad); err == nil {
+		t.Error("misspelled hardening key was accepted")
 	}
 }
 
@@ -171,7 +177,7 @@ func TestCreateIdempotentPerRunServer(t *testing.T) {
 	if a["sandbox_id"] != b["sandbox_id"] || d.creates != 1 {
 		t.Fatalf("a=%v b=%v creates=%d", a, b, d.creates)
 	}
-	if a["endpoint"] != "http://tool-weather:8200/mcp" || a["runtime"] != "runsc" {
+	if a["endpoint"] != "http://"+a["sandbox_id"].(string)+":8200/mcp" || a["runtime"] != "runsc" {
 		t.Fatalf("body %v", a)
 	}
 }
@@ -231,14 +237,86 @@ func TestExecNotImplemented(t *testing.T) {
 func TestReadyz(t *testing.T) {
 	srv, d, _ := newServer(t, false)
 	resp, _ := http.Get(srv.URL + "/readyz")
-	if resp.StatusCode != 200 {
-		t.Fatalf("code %d", resp.StatusCode)
+	if resp.StatusCode != 401 {
+		t.Fatalf("unauthenticated readyz: code %d, want 401", resp.StatusCode)
 	}
 	_ = resp.Body.Close()
+	if code, body := call(t, srv, "api", "GET", "/readyz", ""); code != 401 {
+		t.Fatalf("wrong caller: %d %v", code, body)
+	}
+	if code, body := call(t, srv, "firewall", "GET", "/readyz", ""); code != 200 || body["runtime"] != "runsc" {
+		t.Fatalf("got %d %v", code, body)
+	}
 	d.runtimes = []string{"runc"}
-	resp, _ = http.Get(srv.URL + "/readyz")
-	if resp.StatusCode != 503 {
-		t.Fatalf("code %d", resp.StatusCode)
+	if code, _ := call(t, srv, "firewall", "GET", "/readyz", ""); code != 503 {
+		t.Fatalf("code %d", code)
 	}
-	_ = resp.Body.Close()
+}
+
+func TestRuntimeOnlyRunscOrDevRunc(t *testing.T) {
+	d := newFakeDocker()
+	d.runtimes = []string{"runc", "runsc", "crun"}
+	m := &Manager{Docker: d, Store: newFakeStore(), AllowRunc: true}
+	if _, e := m.Runtime(t.Context(), Profile{ID: "p", Runtime: "crun"}); e == nil || e.Code != CodeRuntimeRefused {
+		t.Fatalf("crun with dev flag: %v", e)
+	}
+	if rt, e := m.Runtime(t.Context(), Profile{ID: "p", Runtime: "runc"}); e != nil || rt != "runc" {
+		t.Fatalf("runc with dev flag: %q %v", rt, e)
+	}
+}
+
+func TestPinRequiresFullImageID(t *testing.T) {
+	for _, digest := range []string{"sha256:abc", "weather:latest", "sha256:" + strings.Repeat("A", 64), testImage + "0", ""} {
+		srv, d, s := newServer(t, false)
+		info := s.servers["weather"]
+		info.ImageDigest = digest
+		s.servers["weather"] = info
+		d.images[digest] = true // even a present ref must be refused
+		code, body := create(t, srv, "r1", "weather")
+		if code != 409 || body["code"] != CodeImageNotPinned || d.creates != 0 {
+			t.Errorf("digest %q: got %d %v creates=%d", digest, code, body, d.creates)
+		}
+	}
+}
+
+func TestDistinctEndpointsPerRun(t *testing.T) {
+	srv, d, _ := newServer(t, false)
+	_, a := create(t, srv, "run-a", "weather")
+	_, b := create(t, srv, "run-b", "weather")
+	if a["endpoint"] == b["endpoint"] {
+		t.Fatalf("both runs got %v", a["endpoint"])
+	}
+	seen := map[string]bool{}
+	for _, id := range d.sandboxes() {
+		for _, aliases := range d.containers[id].Nets {
+			for _, al := range aliases {
+				if seen[al] {
+					t.Errorf("alias %q used twice", al)
+				}
+				seen[al] = true
+				if strings.HasPrefix(al, "tool-") {
+					t.Errorf("shared alias %q", al)
+				}
+			}
+		}
+	}
+}
+
+func TestDeadSandboxReplaced(t *testing.T) {
+	srv, d, s := newServer(t, false)
+	_, a := create(t, srv, "r1", "weather")
+	for _, id := range d.sandboxes() {
+		d.containers[id].Started = false // crashed
+	}
+	_, b := create(t, srv, "r1", "weather")
+	if a["sandbox_id"] == b["sandbox_id"] {
+		t.Fatal("dead sandbox handed back")
+	}
+	if len(d.sandboxes()) != 1 || d.creates != 2 {
+		t.Fatalf("sandboxes=%v creates=%d", d.sandboxes(), d.creates)
+	}
+	old := s.rows[a["sandbox_id"].(string)]
+	if !old.Closed || old.Reason != "policy" {
+		t.Fatalf("old row: %+v", old)
+	}
 }

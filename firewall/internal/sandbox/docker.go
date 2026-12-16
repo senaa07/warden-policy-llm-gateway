@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,8 +22,8 @@ import (
 type Docker interface {
 	// Runtimes lists the OCI runtimes the daemon has registered (for example runc, runsc).
 	Runtimes(ctx context.Context) ([]string, error)
-	// ImageExists reports whether a local image with this ID or reference exists. Never pulls.
-	ImageExists(ctx context.Context, ref string) (bool, error)
+	// ImageID returns the full ID of the local image ref resolves to (found=false if absent). Never pulls.
+	ImageID(ctx context.Context, ref string) (id string, found bool, err error)
 	CreateNetwork(ctx context.Context, name string, labels map[string]string) error
 	// RemoveNetwork force-disconnects every endpoint, then removes the network. Missing is not an error.
 	RemoveNetwork(ctx context.Context, name string) error
@@ -53,9 +54,10 @@ type ContainerSpec struct {
 
 // ContainerInfo is a listed container.
 type ContainerInfo struct {
-	ID     string
-	Name   string
-	Labels map[string]string
+	ID      string
+	Name    string
+	Labels  map[string]string
+	Running bool
 }
 
 // NetworkInfo is a listed network.
@@ -101,16 +103,16 @@ func (s *SDK) Runtimes(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
-// ImageExists implements Docker.
-func (s *SDK) ImageExists(ctx context.Context, ref string) (bool, error) {
-	_, err := s.C.ImageInspect(ctx, ref)
+// ImageID implements Docker.
+func (s *SDK) ImageID(ctx context.Context, ref string) (string, bool, error) {
+	img, err := s.C.ImageInspect(ctx, ref)
 	if err == nil {
-		return true, nil
+		return img.ID, true, nil
 	}
 	if cerrdefs.IsNotFound(err) {
-		return false, nil
+		return "", false, nil
 	}
-	return false, err
+	return "", false, err
 }
 
 // CreateNetwork implements Docker: always an internal network (no route out of the daemon).
@@ -152,16 +154,28 @@ func (s *SDK) ListNetworks(ctx context.Context, labels map[string]string) ([]Net
 	return out, nil
 }
 
+// DecodeHostConfig turns the HostConfig map into the SDK struct strictly: an unknown or
+// misspelled key is an error, so a hardening setting can never silently disappear.
+func DecodeHostConfig(m map[string]any) (container.HostConfig, error) {
+	var hc container.HostConfig
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return hc, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&hc); err != nil {
+		return hc, fmt.Errorf("host config: %w", err)
+	}
+	return hc, nil
+}
+
 // CreateContainer implements Docker. HostConfig travels as JSON so the pure HostConfig builder
 // stays the single source of the hardening.
 func (s *SDK) CreateContainer(ctx context.Context, spec ContainerSpec) (string, error) {
-	raw, err := json.Marshal(spec.HostConfig)
+	hc, err := DecodeHostConfig(spec.HostConfig)
 	if err != nil {
 		return "", err
-	}
-	var hc container.HostConfig
-	if err := json.Unmarshal(raw, &hc); err != nil {
-		return "", fmt.Errorf("host config: %w", err)
 	}
 	hc.NetworkMode = container.NetworkMode(spec.Network)
 	cfg := &container.Config{Image: spec.Image, User: spec.User, Cmd: spec.Cmd, Env: spec.Env, Labels: spec.Labels}
@@ -206,7 +220,7 @@ func (s *SDK) ListContainers(ctx context.Context, labels map[string]string) ([]C
 		if len(c.Names) > 0 {
 			name = strings.TrimPrefix(c.Names[0], "/")
 		}
-		out = append(out, ContainerInfo{ID: c.ID, Name: name, Labels: c.Labels})
+		out = append(out, ContainerInfo{ID: c.ID, Name: name, Labels: c.Labels, Running: c.State == "running"})
 	}
 	return out, nil
 }

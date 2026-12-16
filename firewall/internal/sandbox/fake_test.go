@@ -8,6 +8,8 @@ import (
 )
 
 // fakeDocker is an in-memory Docker.
+const testImage = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
 type fakeDocker struct {
 	mu         sync.Mutex
 	runtimes   []string
@@ -29,7 +31,7 @@ type fakeCtr struct {
 
 func newFakeDocker() *fakeDocker {
 	f := &fakeDocker{
-		runtimes: []string{"runc", "runsc"}, images: map[string]bool{"sha256:tools": true},
+		runtimes: []string{"runc", "runsc"}, images: map[string]bool{testImage: true},
 		containers: map[string]*fakeCtr{}, networks: map[string]*NetworkInfo{},
 		own: map[string]string{composeProject: "warden"},
 	}
@@ -43,13 +45,13 @@ func (f *fakeDocker) addService(name string) {
 	f.seq++
 	id := fmt.Sprintf("svc%d", f.seq)
 	f.containers[id] = &fakeCtr{ContainerInfo: ContainerInfo{ID: id, Name: name,
-		Labels: map[string]string{composeService: name, composeProject: "warden"}}, Nets: map[string][]string{}}
+		Labels: map[string]string{composeService: name, composeProject: "warden"}}, Started: true, Nets: map[string][]string{}}
 }
 
 func (f *fakeDocker) Runtimes(context.Context) ([]string, error) { return f.runtimes, nil }
 
-func (f *fakeDocker) ImageExists(_ context.Context, ref string) (bool, error) {
-	return f.images[ref], nil
+func (f *fakeDocker) ImageID(_ context.Context, ref string) (string, bool, error) {
+	return ref, f.images[ref], nil
 }
 
 func (f *fakeDocker) CreateNetwork(_ context.Context, name string, labels map[string]string) error {
@@ -131,7 +133,9 @@ func (f *fakeDocker) ListContainers(_ context.Context, labels map[string]string)
 	var out []ContainerInfo
 	for _, c := range f.containers {
 		if matches(c.Labels, labels) {
-			out = append(out, c.ContainerInfo)
+			ci := c.ContainerInfo
+			ci.Running = c.Started
+			out = append(out, ci)
 		}
 	}
 	return out, nil
@@ -171,8 +175,8 @@ type fakeRow struct {
 func newFakeStore() *fakeStore {
 	ro := Profile{ID: "tool-readonly", Runtime: "runsc", CPUMillicores: 500, MemoryMB: 256, PidsLimit: 64, TimeoutMS: 10000, NetworkMode: "none", ReadonlyRootfs: true}
 	return &fakeStore{servers: map[string]ServerInfo{
-		"weather": {ImageDigest: "sha256:tools", Profile: ro},
-		"docs":    {ImageDigest: "sha256:tools", Profile: ro},
+		"weather": {ImageDigest: testImage, Profile: ro},
+		"docs":    {ImageDigest: testImage, Profile: ro},
 	}, rows: map[string]*fakeRow{}}
 }
 
