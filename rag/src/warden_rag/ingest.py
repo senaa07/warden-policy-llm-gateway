@@ -30,6 +30,12 @@ def _vec(v: list[float]) -> str:
     return "[" + ",".join(repr(float(x)) for x in v) + "]"
 
 
+async def _soft_delete(conn: asyncpg.Connection, doc: str) -> None:
+    async with conn.transaction():
+        await conn.execute("UPDATE documents SET deleted_at = now() WHERE id = $1", doc)
+        await conn.execute("DELETE FROM chunks WHERE document_id = $1", doc)
+
+
 async def known_principals(conn: asyncpg.Connection) -> set[str]:
     return {r["id"] for r in await conn.fetch("SELECT id FROM principals")}
 
@@ -76,6 +82,7 @@ async def ingest(
         pieces = chunk(body)
         if not pieces:
             report.rejected.append(LabelError(rel, "empty body"))
+            rejected_paths.add(rel)
             continue
         vectors: list[list[float]] = []
         for i in range(0, len(pieces), BATCH):
@@ -112,13 +119,13 @@ async def ingest(
             )  # fmt: skip
         (report.added if row is None else report.updated).append(rel)
 
-    # A file that is gone is soft-deleted and its chunks removed. A file that is present but now
-    # rejected is not "gone": it is left as it was (the rejection fails the run).
+    # A file that is gone, or present but now rejected (bad labels, an unknown or offboarded reader,
+    # an empty body), is soft-deleted and its chunks removed in one transaction: its previous labels
+    # are not the file's current labels, so nothing of it may stay retrievable (fail closed). A
+    # rejected file is reported in both `rejected` and `deleted`.
     for rel, row in existing.items():
-        if rel in files or rel in rejected_paths or row["deleted_at"] is not None:
+        if row["deleted_at"] is not None or (rel in files and rel not in rejected_paths):
             continue
-        async with conn.transaction():
-            await conn.execute("UPDATE documents SET deleted_at = now() WHERE id = $1", row["id"])
-            await conn.execute("DELETE FROM chunks WHERE document_id = $1", row["id"])
+        await _soft_delete(conn, row["id"])
         report.deleted.append(rel)
     return report

@@ -116,3 +116,27 @@ async def test_embed_model_stored(conn: asyncpg.Connection, tmp_path: Path) -> N
     )
     assert row is not None and row["embed_model"] == "fake-embed:1"
     assert row["readers"] == ["group:finance"] and row["uri"] == "rag://a.md"
+
+
+async def test_rejected_existing_file_soft_deleted(
+    conn: asyncpg.Connection, tmp_path: Path
+) -> None:
+    (tmp_path / "a.md").write_text(md("A", "alpha", readers="[group:all-staff]"))
+    (tmp_path / "b.md").write_text(md("B", "beta"))
+    (tmp_path / "c.md").write_text(md("C", "gamma"))
+    await ingest(conn, tmp_path, FakeEmbedder())
+    assert await n_chunks(conn, "a.md") == 1
+    (tmp_path / "a.md").write_text(md("A", "alpha", readers="[group:all-staff, priay]"))  # typo
+    (tmp_path / "b.md").write_text(md("B", "   "))  # valid labels, empty body
+    rep = await ingest(conn, tmp_path, FakeEmbedder())
+    assert {e.path for e in rep.rejected} == {"a.md", "b.md"}
+    assert sorted(rep.deleted) == ["a.md", "b.md"] and rep.unchanged == ["c.md"]
+    for path in ("a.md", "b.md"):
+        assert await n_chunks(conn, path) == 0
+        assert await conn.fetchval(
+            "SELECT deleted_at IS NOT NULL FROM documents WHERE path=$1", path
+        )
+    assert await n_chunks(conn, "c.md") == 1
+    (tmp_path / "a.md").write_text(md("A", "alpha", readers="[group:all-staff]"))  # fixed: back
+    again = await ingest(conn, tmp_path, FakeEmbedder())
+    assert again.updated == ["a.md"] and await n_chunks(conn, "a.md") == 1
