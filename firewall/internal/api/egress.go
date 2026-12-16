@@ -115,6 +115,8 @@ func (e *Egress) events(w http.ResponseWriter, r *http.Request) {
 	if !e.guard(w, r, &req) {
 		return
 	}
+	req.Host = clean(req.Host)
+	req.Reason = clean(req.Reason)
 	var runID, server *string
 	err := e.DB.Pool.QueryRow(r.Context(), `SELECT run_id, server FROM sandbox_executions WHERE id = $1`, req.SandboxID).Scan(&runID, &server)
 	if err == pgx.ErrNoRows {
@@ -129,8 +131,8 @@ func (e *Egress) events(w http.ResponseWriter, r *http.Request) {
 	halted := false
 	err = e.DB.Tx(r.Context(), func(tx pgx.Tx) error {
 		if _, err := tx.Exec(r.Context(), `
-			INSERT INTO egress_events (sandbox_execution_id, dest_host, dest_port, allowed, bytes_out) VALUES ($1,$2,$3,$4,$5)`,
-			req.SandboxID, req.Host, req.Port, req.Allowed, req.BytesOut); err != nil {
+			INSERT INTO egress_events (sandbox_execution_id, dest_host, dest_port, allowed, bytes_out, reason) VALUES ($1,$2,$3,$4,$5,$6)`,
+			req.SandboxID, req.Host, req.Port, req.Allowed, req.BytesOut, req.Reason); err != nil {
 			return fmt.Errorf("egress event: %w", err)
 		}
 		if req.Allowed || runID == nil || slices.Contains(nonHaltingReasons, req.Reason) {
@@ -163,4 +165,9 @@ func (e *Egress) events(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// clean makes a proxy-supplied string storable in TEXT and JSONB (valid UTF-8, no NUL).
+func clean(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "?"), "\x00", "?")
 }

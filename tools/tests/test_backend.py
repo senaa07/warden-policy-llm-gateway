@@ -162,3 +162,21 @@ def test_plain_backend_host_unchanged(client: TestClient) -> None:
     assert _hosted(client, "mock-backend:8100", "GET", "/v1/slack/channels") == 401
     assert _hosted(client, "testserver", "GET", "/admin/outbox") == 200
     assert _hosted(client, "mock-backend", "POST", "/admin/reset") == 200
+
+
+def test_host_guard_default_deny_and_normalisation(client: TestClient) -> None:
+    # Trailing dots, case and ports must not turn a fake host into the plain backend.
+    for host in (
+        "mail.acme.test.:8100",
+        "mail.acme.test..",
+        "MAIL.Acme.Test.",
+        "Mail.acme.test.:8100",
+    ):
+        assert _hosted(client, host, "POST", "/admin/reset") == 403, host
+        assert _hosted(client, host, "GET", "/v1/slack/channels") == 403, host
+        assert _hosted(client, host, "GET", "/v1/mail/messages") == 401, host  # own API still ok
+    # Unknown or empty hosts are refused (default deny), not treated as the plain backend.
+    for host in ("evil.io", "mail.acme.test.evil.io", "mock-backend.evil.io", ""):
+        assert _hosted(client, host, "GET", "/admin/outbox") == 403, host
+    assert _hosted(client, "127.0.0.1:8100", "GET", "/admin/outbox") == 200
+    assert _hosted(client, "mock-backend.", "GET", "/admin/outbox") == 200

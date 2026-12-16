@@ -129,4 +129,4 @@ func sniffSNI(r net.Conn, timeout time.Duration) (sni string, consumed []byte, e
 	return sni, rec.buf.Bytes(), nil
 }
 
-func normHost(h string) string { return strings.TrimSuffix(strings.ToLower(h), ".") }
+func normHost(h string) string { return strings.TrimRight(strings.ToLower(h), ".") }

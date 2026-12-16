@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -79,12 +80,14 @@ type rig struct {
 	upstream *httptest.Server
 	dials    atomic.Int32
 	resolved map[string][]netip.Addr
+	hostSeen atomic.Value // last Host header the upstream received
 }
 
 func newRig(t *testing.T, allowlist ...string) *rig {
 	t.Helper()
 	r := &rig{fw: &fakeFW{allowlist: allowlist}}
-	r.upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	r.upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.hostSeen.Store(req.Host)
 		_, _ = io.WriteString(w, "upstream-ok")
 	}))
 	t.Cleanup(r.upstream.Close)
@@ -362,5 +365,64 @@ func TestUnauthenticatedAttemptsNotReported(t *testing.T) {
 	defer r.fw.mu.Unlock()
 	if len(r.fw.events) != 0 {
 		t.Fatalf("unauthenticated attempt reported: %+v", r.fw.events)
+	}
+}
+
+func TestUpstreamHostIsAlwaysTheAuthorizedName(t *testing.T) {
+	for _, spelling := range []string{"web.acme.test.:8100", "web.acme.test..:8100", "WEB.Acme.Test.:8100", "Web.ACME.test:8100"} {
+		r := newRig(t, "web.acme.test:8100")
+		resp, err := r.client(testSecret).Get("http://" + spelling + "/v1/web/fetch")
+		if err != nil {
+			t.Fatalf("%s: %v", spelling, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s: status %d", spelling, resp.StatusCode)
+		}
+		if got, _ := r.hostSeen.Load().(string); got != "web.acme.test:8100" {
+			t.Errorf("%s: upstream saw Host %q", spelling, got)
+		}
+		if e := r.fw.lastEvent(t); e.Host != "web.acme.test" {
+			t.Errorf("%s: event host %q", spelling, e.Host)
+		}
+	}
+}
+
+func TestClientHostHeaderCannotOverrideAuthorizedHost(t *testing.T) {
+	r := newRig(t, "web.acme.test:8100")
+	conn, err := net.Dial("tcp", strings.TrimPrefix(r.proxy.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	auth := base64.StdEncoding.EncodeToString([]byte(testID + ":" + testSecret))
+	_, _ = fmt.Fprintf(conn, "GET http://web.acme.test:8100/v1/web/fetch HTTP/1.1\r\nHost: mock-backend\r\nProxy-Authorization: Basic %s\r\nConnection: close\r\n\r\n", auth)
+	_, _ = io.ReadAll(conn)
+	if got, _ := r.hostSeen.Load().(string); got != "web.acme.test:8100" {
+		t.Fatalf("upstream saw Host %q", got)
+	}
+}
+
+func TestConnectTrailingDotHostNormalised(t *testing.T) {
+	r := newRig(t, "web.acme.test:443")
+	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "tls-ok") }))
+	t.Cleanup(up.Close)
+	r.upstream = up
+	conn := rawConnect(t, r, "WEB.acme.test.:443")
+	tc := tls.Client(conn, &tls.Config{ServerName: "web.acme.test", InsecureSkipVerify: true}) //nolint:gosec // test
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	_ = tc.Close()
+	if e := r.fw.lastEvent(t); !e.Allowed || e.Host != "web.acme.test" {
+		t.Fatalf("event %+v", e)
+	}
+}
+
+func TestCleanHostRuneBoundary(t *testing.T) {
+	got := cleanHost(strings.Repeat("a", 254) + "é" + "\x00")
+	if len(got) > 255 || !utf8.ValidString(got) || strings.ContainsRune(got, 0) {
+		t.Fatalf("cleanHost produced %d bytes valid=%v", len(got), utf8.ValidString(got))
 	}
 }

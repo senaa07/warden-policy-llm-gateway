@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -254,18 +255,35 @@ func (c *countReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// badRequest answers a malformed target. The credentials are verified first (with the raw target
-// as the host) so only an authenticated sandbox can leave an event; the event never halts.
+// badRequest answers a malformed target. The credentials are verified first so only an
+// authenticated sandbox can leave an event; if they cannot be verified (bad secret or firewall
+// failure) nothing is reported. The event never halts the run.
 func (p *Proxy) badRequest(w http.ResponseWriter, r *http.Request, id, secret, raw string) {
-	if _, err := p.authorize(r.Context(), id, secret, "-", 0); errors.Is(err, ErrBadCredentials) {
+	_, err := p.authorize(r.Context(), id, secret, "-", 0)
+	switch {
+	case errors.Is(err, ErrBadCredentials):
 		p.deny(r.Context(), w, verdict{status: http.StatusProxyAuthRequired, reason: "bad_credentials"})
 		return
+	case err != nil:
+		http.Error(w, "firewall_unavailable", http.StatusBadGateway)
+		return
 	}
-	if len(raw) > 255 {
-		raw = raw[:255]
-	}
-	p.report(r.Context(), Event{SandboxID: id, Host: raw, Port: 0, Allowed: false, Reason: ReasonBadRequest})
+	p.report(r.Context(), Event{SandboxID: id, Host: cleanHost(raw), Port: 0, Allowed: false, Reason: ReasonBadRequest})
 	http.Error(w, ReasonBadRequest, http.StatusBadRequest)
+}
+
+// cleanHost makes a client-supplied target storable: valid UTF-8, no NUL, at most 255 bytes cut
+// on a rune boundary.
+func cleanHost(raw string) string {
+	raw = strings.ReplaceAll(strings.ToValidUTF8(raw, "?"), "\x00", "?")
+	if len(raw) <= 255 {
+		return raw
+	}
+	cut := 255
+	for cut > 0 && !utf8.RuneStart(raw[cut]) {
+		cut--
+	}
+	return raw[:cut]
 }
 
 func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, id, secret string) {
@@ -285,6 +303,10 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, id, secret strin
 	}
 	out := r.Clone(context.WithValue(r.Context(), dialKey{}, v.addr))
 	out.RequestURI = ""
+	// The upstream sees exactly the host:port that was authorized, never the client's spelling
+	// (trailing dots, case): a backend routing on Host must not be handed a different name.
+	canonical := net.JoinHostPort(host, strconv.Itoa(port))
+	out.Host, out.URL.Host = canonical, canonical
 	for _, h := range hopHeaders {
 		out.Header.Del(h)
 	}

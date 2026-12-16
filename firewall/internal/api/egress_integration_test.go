@@ -118,6 +118,12 @@ func TestEgressBlockHaltsRun(t *testing.T) {
 		t.Fatalf("non-policy denial halted the run: %s %v security_events=%d", status, halted, secEvents)
 	}
 
+	var nReason int
+	_ = db.Pool.QueryRow(ctx, `SELECT count(*) FROM egress_events WHERE sandbox_execution_id = $1 AND reason IN ('allowed','dns_failed','bad_request')`, sandbox).Scan(&nReason)
+	if nReason != 3 {
+		t.Fatalf("reasons stored on %d rows, want 3", nReason)
+	}
+
 	// A policy denial halts the run and writes the security event.
 	if rec = post("/v1/egress/events", map[string]any{"sandbox_id": sandbox, "host": "evil.io", "port": 80, "allowed": false, "reason": "not_allowlisted"}); rec.Code != 204 {
 		t.Fatalf("blocked event: %d %s", rec.Code, rec.Body)

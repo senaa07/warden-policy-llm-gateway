@@ -21,6 +21,19 @@ ACME_HOSTS = {
     "web": "/v1/web",
 }
 
+# Names the backend is addressed by inside compose, the Makefile and tests: full access.
+INTERNAL_HOSTS = {"mock-backend", "localhost", "127.0.0.1", "testserver"}
+
+
+def _host_name(raw: str) -> str:
+    """Host header without port, lowercased, trailing dots stripped."""
+    h = raw.strip().lower()
+    if h.startswith("["):  # IPv6 literal
+        h = h.split("]", 1)[0] + "]"
+    else:
+        h = h.split(":", 1)[0]
+    return h.rstrip(".")
+
 
 def not_found(what: str) -> WardenError:
     return WardenError("NOT_FOUND", f"{what} not found", 404)
@@ -87,21 +100,25 @@ def create_app() -> FastAPI:
     async def host_guard(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
-        """Per-service isolation in the fake internet: `<server>.acme.test` reaches only that
-        server's own API. Admin and every other prefix stay on the plain `mock-backend` name."""
-        host = request.headers.get("host", "").split(":", 1)[0].lower()
-        if host.endswith(".acme.test"):
-            prefix = ACME_HOSTS.get(host.removesuffix(".acme.test"))
-            path = request.url.path
-            allowed = path == "/healthz" or (
-                prefix is not None and path.startswith(prefix + "/") and ".." not in path
-            )
-            if not allowed:
-                return JSONResponse(
-                    {"code": "HOST_FORBIDDEN", "message": f"{host} may not reach {path}"},
-                    status_code=403,
-                )
-        return await call_next(request)
+        """Per-service isolation in the fake internet, default deny. `<server>.acme.test` reaches only
+        that server's own API; admin and every other prefix stay on the internal names used by
+        compose, the Makefile and tests. Any other Host (unknown fake host, trailing-dot or
+        odd spellings) is refused."""
+        host = _host_name(request.headers.get("host", ""))
+        path = request.url.path
+        if host in INTERNAL_HOSTS:
+            return await call_next(request)
+        prefix = (
+            ACME_HOSTS.get(host.removesuffix(".acme.test")) if host.endswith(".acme.test") else None
+        )
+        if path == "/healthz" and (prefix is not None or host.endswith(".acme.test")):
+            return await call_next(request)
+        if prefix is not None and path.startswith(prefix + "/") and ".." not in path:
+            return await call_next(request)
+        return JSONResponse(
+            {"code": "HOST_FORBIDDEN", "message": f"{host or 'no host'} may not reach {path}"},
+            status_code=403,
+        )
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
