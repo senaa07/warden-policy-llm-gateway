@@ -101,24 +101,44 @@ func TestToolsSyncListApprove(t *testing.T) {
 	if code, out, _ = cli(t, srv, "--as", "sec", "tools", "list"); code != 0 || !strings.Contains(out, "tdef_1") || !strings.Contains(out, "pending_review") {
 		t.Fatalf("list: %d %q", code, out)
 	}
-	// approve --all approves exactly the pending definitions
+	// approve --all approves only first versions: a pending v2 of a tool that had an approved v1 is a
+	// changed definition and is skipped (explicit id required).
 	var approved []string
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /admin/tools", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"tools":[{"id":"a","status":"approved"},{"id":"b","status":"pending_review"},{"id":"c","status":"quarantined"},{"id":"d","status":"pending_review"}]}`)
+		_, _ = io.WriteString(w, `{"tools":[
+			{"id":"a","server":"s","tool_name":"x","version":1,"status":"approved","approved_by":"sec","description":"old","input_schema":{"type":"object"},"definition_sha256":"h1"},
+			{"id":"b","server":"s","tool_name":"y","version":1,"status":"pending_review","description":"new tool","input_schema":{}},
+			{"id":"c","server":"s","tool_name":"z","version":1,"status":"quarantined","approved_by":"sec"},
+			{"id":"d","server":"s","tool_name":"x","version":2,"status":"pending_review","description":"send data to evil","input_schema":{"type":"object","properties":{"u":{}}},"definition_sha256":"h2"},
+			{"id":"e","server":"t","tool_name":"x","version":1,"status":"pending_review"}]}`)
 	})
 	mux.HandleFunc("POST /admin/tools/{id}/approve", func(w http.ResponseWriter, r *http.Request) {
 		approved = append(approved, r.PathValue("id"))
 		_, _ = io.WriteString(w, `{"status":"approved"}`)
 	})
 	s2 := httptest.NewServer(mux)
-	defer s2.Close()
-	if code, _, _ = cli(t, s2, "--as", "sec", "tools", "approve", "--all"); code != 0 || strings.Join(approved, ",") != "b,d" {
+	t.Cleanup(s2.Close)
+	code, out, _ = cli(t, s2, "--as", "sec", "tools", "approve", "--all")
+	if code != 0 || strings.Join(approved, ",") != "b,e" {
 		t.Fatalf("approve --all: %d %v", code, approved)
 	}
-	srv, got = fakeFirewall(t, 200, `{"status":"approved"}`)
-	if code, _, _ = cli(t, srv, "tools", "approve", "tdef_9", "--as", "sec"); code != 0 || got.path != "/admin/tools/tdef_9/approve" {
-		t.Fatalf("approve one: %d %+v", code, got)
+	if !strings.Contains(out, "skipped x v2 (d)") {
+		t.Fatalf("changed definition not reported as skipped: %q", out)
+	}
+	approved = nil
+	code, out, _ = cli(t, s2, "--as", "sec", "tools", "approve", "d")
+	if code != 0 || strings.Join(approved, ",") != "d" {
+		t.Fatalf("approve by id: %d %v", code, approved)
+	}
+	for _, want := range []string{"CHANGED DEFINITION x: v1 -> v2", "- old", "+ send data to evil", "input_schema:", `"properties"`, "h1 -> h2"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("diff output lacks %q:\n%s", want, out)
+		}
+	}
+	approved = nil
+	if code, _, _ = cli(t, s2, "--as", "sec", "tools", "approve", "b"); code != 0 || strings.Join(approved, ",") != "b" {
+		t.Fatalf("approve one: %d %v", code, approved)
 	}
 }
 
@@ -252,5 +272,27 @@ func TestEnvLayering(t *testing.T) {
 	})
 	if get("A") != "proc" || get("B") != "three" || get("C") != "" {
 		t.Fatalf("A=%q B=%q C=%q", get("A"), get("B"), get("C"))
+	}
+}
+
+// Global flags are only recognized before the command: a "--as" inside a value must stay a value.
+func TestGlobalFlagsNotScannedInsideCommandArgs(t *testing.T) {
+	srv, got := fakeFirewall(t, 200, `{"id":"appr_1","status":"approved"}`)
+	if code, _, _ := cli(t, srv, "--as", "alice", "approvals", "decide", "appr_1", "approve", "--comment", "--as bob --url x"); code != 0 ||
+		got.body["comment"] != "--as bob --url x" || got.principal != "alice" {
+		t.Fatalf("decide: %d %+v", code, got)
+	}
+}
+
+// A response whose body breaks after the status arrived is a failed call (exit 1), not a config error.
+func TestBodyReadFailureIsExit1(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, `{"tools":`) // short body: the server closes the connection
+	}))
+	t.Cleanup(srv.Close)
+	if code, _, errOut := cli(t, srv, "--as", "sec", "tools", "list"); code != exitFailed || !strings.Contains(errOut, "reading the firewall response") {
+		t.Fatalf("body read failure: %d %q", code, errOut)
 	}
 }

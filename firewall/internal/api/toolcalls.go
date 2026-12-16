@@ -141,21 +141,33 @@ func (t *ToolCalls) verify(w http.ResponseWriter, r *http.Request) {
 	if t.Admin.requireAdmin(w, r) == "" {
 		return
 	}
-	runID := r.URL.Query().Get("run_id")
-	brk, err := t.Audit.Verify(r.Context(), runID)
-	if err != nil {
-		t.logger().Error("audit verify", "err", err)
-		httpx.WriteError(w, http.StatusServiceUnavailable, "AUDIT_UNAVAILABLE", "audit log unavailable")
+	runID, day := r.URL.Query().Get("run_id"), r.URL.Query().Get("day")
+	if runID != "" && day != "" {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "run_id and day are mutually exclusive")
 		return
 	}
-	if brk != nil {
-		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": false, "break": brk})
-		return
+	if day != "" {
+		if _, err := time.Parse("2006-01-02", day); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "day must be YYYY-MM-DD")
+			return
+		}
 	}
-	// The whole-log check also recomputes every stored daily anchor; a single run is checked
-	// against its own chain only (an anchor covers many runs).
+	// run_id: that run's chain only. day: that day's anchor only. Neither: every chain, then every
+	// anchor and every closed day that lacks one.
+	if day == "" {
+		brk, err := t.Audit.Verify(r.Context(), runID)
+		if err != nil {
+			t.logger().Error("audit verify", "err", err)
+			httpx.WriteError(w, http.StatusServiceUnavailable, "AUDIT_UNAVAILABLE", "audit log unavailable")
+			return
+		}
+		if brk != nil {
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": false, "break": brk})
+			return
+		}
+	}
 	if runID == "" {
-		abrk, err := t.Audit.VerifyAnchors(r.Context())
+		abrk, err := t.Audit.VerifyAnchors(r.Context(), day)
 		if err != nil {
 			t.logger().Error("audit verify anchors", "err", err)
 			httpx.WriteError(w, http.StatusServiceUnavailable, "AUDIT_UNAVAILABLE", "audit anchors unavailable")
@@ -188,8 +200,8 @@ func (t *ToolCalls) anchor(w http.ResponseWriter, r *http.Request) {
 		}
 		day = d
 	}
-	if !day.Before(time.Now().UTC().Truncate(24 * time.Hour)) {
-		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "only a finished UTC day can be anchored")
+	if !audit.DayClosed(day, time.Now()) {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "only a closed UTC day (ended at least "+audit.AnchorGrace.String()+" ago) can be anchored")
 		return
 	}
 	n, err := t.Audit.Anchor(r.Context(), day)

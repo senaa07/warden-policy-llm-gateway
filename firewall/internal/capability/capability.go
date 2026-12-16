@@ -23,14 +23,16 @@ const (
 	// TTL is how long a capability token lives.
 	TTL = 15 * time.Minute
 
-	// RevokedSet is the Redis set of revoked jtis. Members are never expired (a Redis set cannot
-	// expire members); tokens live 15 minutes, so a periodic cleanup of old jtis is a later,
-	// optional job.
-	RevokedSet = "warden:revoked_jti"
+	// RevokedJTIPrefix prefixes one Redis key per revoked jti ("warden:revoked_jti:<jti>"). Each key
+	// expires with its token (see revokedTTL), so revocations never accumulate.
+	RevokedJTIPrefix = "warden:revoked_jti:"
+	// minRevokedTTL keeps a key alive a few seconds even for a token about to expire (clock skew
+	// between the firewall and Redis must not reopen a just-revoked token).
+	minRevokedTTL = 5 * time.Second
 
 	// RevokedAgents is the Redis set of agents hit by the kill switch. Verify denies every token
 	// of a member, so the kill switch does not depend on enumerating the agent's tokens. A future
-	// "unsuspend" operation must SREM the agent here.
+	// "unsuspend" operation MUST SREM the agent here, or the agent stays dead (fail closed).
 	RevokedAgents = "warden:revoked_agent"
 
 	callsTTL = 24 * time.Hour
@@ -171,12 +173,12 @@ func (s *Service) verify(ctx context.Context, token, runID string, count bool) (
 		return Claims{}, &Error{Code: CodeInvalid, Err: errors.New("token lacks jti or call limit")}
 	}
 	pipe0 := s.Redis.Pipeline()
-	jtiRevoked := pipe0.SIsMember(ctx, RevokedSet, c.ID)
+	jtiRevoked := pipe0.Exists(ctx, RevokedJTIPrefix+c.ID)
 	agentRevoked := pipe0.SIsMember(ctx, RevokedAgents, c.AgentID)
 	if _, err := pipe0.Exec(ctx); err != nil {
 		return Claims{}, &Error{Code: CodeRevokedUnknown, Err: err}
 	}
-	if jtiRevoked.Val() || agentRevoked.Val() {
+	if jtiRevoked.Val() > 0 || agentRevoked.Val() {
 		return Claims{}, &Error{Code: CodeRevoked}
 	}
 	if !count {
@@ -195,17 +197,29 @@ func (s *Service) verify(ctx context.Context, token, runID string, count bool) (
 	return c, nil
 }
 
-// Revoke adds jtis to the Redis revocation set. Callers do this before updating Postgres so the
-// kill takes effect immediately and a Postgres failure still leaves the tokens dead.
-func (s *Service) Revoke(ctx context.Context, jtis []string) error {
-	if len(jtis) == 0 {
+// Revoked names a token to revoke and when it expires on its own.
+type Revoked struct {
+	JTI       string
+	ExpiresAt time.Time
+}
+
+// revokedTTL is how long a revocation key must live: the token's remaining lifetime, at least
+// minRevokedTTL and at most TTL (a token never lives longer than that).
+func (s *Service) revokedTTL(exp time.Time) time.Duration {
+	return min(max(exp.Sub(s.now())+minRevokedTTL, minRevokedTTL), TTL+minRevokedTTL)
+}
+
+// Revoke writes one Redis key per jti, expiring with the token. Callers do this before updating
+// Postgres so the kill takes effect immediately and a Postgres failure still leaves the tokens dead.
+func (s *Service) Revoke(ctx context.Context, tokens []Revoked) error {
+	if len(tokens) == 0 {
 		return nil
 	}
-	members := make([]any, len(jtis))
-	for i, j := range jtis {
-		members[i] = j
+	pipe := s.Redis.Pipeline()
+	for _, t := range tokens {
+		pipe.Set(ctx, RevokedJTIPrefix+t.JTI, "1", s.revokedTTL(t.ExpiresAt))
 	}
-	if err := s.Redis.SAdd(ctx, RevokedSet, members...).Err(); err != nil {
+	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("%w: revoke jtis: %w", ErrRedis, err)
 	}
 	return nil

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/senaa07/warden/firewall/internal/capability"
 	"log/slog"
 	"slices"
 	"strconv"
@@ -352,10 +353,10 @@ func argsRefs(args map[string]ArgSpec) ([]byte, error) {
 // runs, so a failure here is logged but cannot let a call through.
 func (p *Pipeline) halt(ctx context.Context, runID string) {
 	ctx = context.WithoutCancel(ctx)
-	rows, err := p.DB.Pool.Query(ctx, `SELECT jti FROM capability_tokens WHERE run_id = $1 AND revoked_at IS NULL`, runID)
-	var jtis []string
+	rows, err := p.DB.Pool.Query(ctx, `SELECT jti, expires_at FROM capability_tokens WHERE run_id = $1 AND revoked_at IS NULL`, runID)
+	var jtis []capability.Revoked
 	if err == nil {
-		jtis, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		jtis, err = pgx.CollectRows(rows, pgx.RowToStructByPos[capability.Revoked])
 	}
 	if err == nil {
 		err = p.Caps.Revoke(ctx, jtis)

@@ -34,7 +34,7 @@ func mint(t *testing.T, s *Service, run string, maxCalls int) (string, Claims) {
 	}
 	t.Cleanup(func() {
 		s.Redis.Del(context.Background(), "warden:run:"+run+":calls")
-		s.Redis.SRem(context.Background(), RevokedSet, c.ID)
+		s.Redis.Del(context.Background(), RevokedJTIPrefix+c.ID)
 		s.Redis.SRem(context.Background(), RevokedAgents, "agent:x")
 	})
 	return tok, c
@@ -87,7 +87,7 @@ func TestVerifyRevokedImmediately(t *testing.T) {
 	if _, err := s.Verify(ctx, tok, "run_capRev"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Revoke(ctx, []string{c.ID}); err != nil {
+	if err := s.Revoke(ctx, []Revoked{{JTI: c.ID, ExpiresAt: c.ExpiresAt.Time}}); err != nil {
 		t.Fatal(err)
 	}
 	_, err := s.Verify(ctx, tok, "run_capRev")
@@ -141,4 +141,25 @@ func TestVerifyAgentKillSwitchKey(t *testing.T) {
 	}
 	_, err := s.Verify(ctx, tok, "run_capAgent")
 	wantCode(t, err, CodeRevoked)
+}
+
+func TestRevokedJTIKeyExpiresWithTheToken(t *testing.T) {
+	s := newService(t)
+	ctx := context.Background()
+	_, c := mint(t, s, "run_capTTL", 5)
+	short := c.ID + "-short"
+	t.Cleanup(func() { s.Redis.Del(context.Background(), RevokedJTIPrefix+short) })
+	if err := s.Revoke(ctx, []Revoked{
+		{JTI: c.ID, ExpiresAt: c.ExpiresAt.Time},
+		{JTI: short, ExpiresAt: time.Now().Add(-time.Hour)}, // already expired: still a few seconds
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ttl := s.Redis.TTL(ctx, RevokedJTIPrefix+c.ID).Val()
+	if ttl < TTL-time.Minute || ttl > TTL+minRevokedTTL {
+		t.Fatalf("ttl %s, want about the token lifetime %s", ttl, TTL)
+	}
+	if ttl := s.Redis.TTL(ctx, RevokedJTIPrefix+short).Val(); ttl <= 0 || ttl > minRevokedTTL {
+		t.Fatalf("expired token ttl %s, want 0 < ttl <= %s", ttl, minRevokedTTL)
+	}
 }

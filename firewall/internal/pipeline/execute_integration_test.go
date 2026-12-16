@@ -313,7 +313,7 @@ func TestHaltOrRevokeBetweenDecisionAndExecutionStopsTheCall(t *testing.T) {
 		"jti revoked": {func(x *execEnv) {
 			cl, err := x.caps.Check(context.Background(), x.token, x.run)
 			if err == nil {
-				err = x.caps.Revoke(context.Background(), []string{cl.ID})
+				err = x.caps.Revoke(context.Background(), []capability.Revoked{{JTI: cl.ID, ExpiresAt: cl.ExpiresAt.Time}})
 			}
 			if err != nil {
 				x.t.Fatal(err)

@@ -104,8 +104,11 @@ func TestRugPullD_InputSchemaOnlyChange(t *testing.T) {
 	quarantined(t, r, u, u.send(), 1)
 }
 
+// A brand-new tool is not a definition change (spec 21.1 covers changed definitions only): it is
+// TOOL_UNKNOWN, an ordinary policy denial that counts toward the halt, and raises no rug_pull event.
 func TestRugPullE_NewToolNotCallableUntilApproved(t *testing.T) {
-	// Several TOOL_UNKNOWN denials in a row would halt the run; the point here is the code.
+	// The three denials below would reach the default threshold of 3; raise it so the run survives
+	// and the counter can be asserted instead.
 	r := newRig(t, func(y string) string {
 		return strings.Replace(y, "max_denials_before_halt: 3", "max_denials_before_halt: 100", 1)
 	})
@@ -128,6 +131,9 @@ func TestRugPullE_NewToolNotCallableUntilApproved(t *testing.T) {
 	}
 	if st := u.status(); st != "running" {
 		t.Fatalf("run status %s: three policy denials are below the threshold of 100", st)
+	}
+	if n := u.q(`SELECT denials_count::text FROM runs WHERE id=$1`); n != "3" {
+		t.Fatalf("TOOL_UNKNOWN must count toward the halt: denials_count %s, want 3", n)
 	}
 	if got := u.lastDeny(); !strings.Contains(got, "TOOL_UNKNOWN") {
 		t.Fatalf("deny row %q", got)

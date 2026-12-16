@@ -320,11 +320,36 @@ type AnchorBreak struct {
 	Stored   string `json:"stored"`
 }
 
+// AnchorGrace is how long after midnight UTC a day must have been over before it is anchored (and
+// before a missing anchor counts as a break). decided_at is stamped inside the write-ahead
+// transaction, which commits within milliseconds; the grace is a wide margin over that, so a
+// day's rows are complete when its anchor is computed. A row that still commits later with a
+// decided_at inside an anchored day changes that day's heads and shows up as an anchor break
+// (detected, never silent).
+const AnchorGrace = 10 * time.Minute
+
+// DayClosed reports whether day (any time within the UTC day) is closed for anchoring at now.
+func DayClosed(day, now time.Time) bool {
+	return !now.Before(utcDay(day).AddDate(0, 0, 1).Add(AnchorGrace))
+}
+
 // VerifyAnchors recomputes the Merkle root of every stored anchor from the current rows and
 // returns the first mismatch, or nil. A rewritten or deleted decision row changes the heads of
-// its day, so it is caught here even when the per-run chain of an unrelated run is intact.
-func (l *Log) VerifyAnchors(ctx context.Context) (*AnchorBreak, error) {
-	rows, err := l.DB.Pool.Query(ctx, `SELECT day, merkle_root, runs_included FROM audit_anchors ORDER BY day`)
+// its day, so it is caught here even when the per-run chain of an unrelated run is intact. A
+// closed day that has decisions but no anchor is a break too (the anchor row was deleted, or the
+// job never ran). onlyDay (YYYY-MM-DD, empty = all days) restricts the check to one day.
+func (l *Log) VerifyAnchors(ctx context.Context, onlyDay string) (*AnchorBreak, error) {
+	return l.verifyAnchorsAt(ctx, onlyDay, time.Now())
+}
+
+func (l *Log) verifyAnchorsAt(ctx context.Context, onlyDay string, now time.Time) (*AnchorBreak, error) {
+	if onlyDay != "" {
+		if _, err := time.Parse("2006-01-02", onlyDay); err != nil {
+			return nil, fmt.Errorf("audit: day must be YYYY-MM-DD: %w", err)
+		}
+	}
+	rows, err := l.DB.Pool.Query(ctx, `SELECT day, merkle_root, runs_included FROM audit_anchors
+		WHERE ($1 = '' OR day = $1::date) ORDER BY day`, onlyDay)
 	if err != nil {
 		return nil, fmt.Errorf("audit: read anchors: %w", err)
 	}
@@ -362,34 +387,50 @@ func (l *Log) VerifyAnchors(ctx context.Context) (*AnchorBreak, error) {
 				Expected: fmt.Sprint(len(leaves)), Stored: fmt.Sprint(a.runs)}, nil
 		}
 	}
+	missing, err := l.unanchoredDays(ctx, onlyDay, now)
+	if err != nil {
+		return nil, err
+	}
+	if len(missing) > 0 {
+		return &AnchorBreak{Day: missing[0].Format("2006-01-02"), Reason: "closed day has decisions but no anchor",
+			Expected: "an anchor row", Stored: "none"}, nil
+	}
 	return nil, nil
 }
 
-// AnchorPending anchors every UTC day before today's that has decisions and no anchor yet (the
-// nightly job, spec 14: "nightly, a job builds a Merkle root ..."). It considers every past day,
-// so a day missed while the process was down is caught up. It returns the days it anchored.
-func (l *Log) AnchorPending(ctx context.Context, now time.Time) ([]string, error) {
-	today := utcDay(now)
+// unanchoredDays lists the closed UTC days (see AnchorGrace) that have decisions and no anchor.
+func (l *Log) unanchoredDays(ctx context.Context, onlyDay string, now time.Time) ([]time.Time, error) {
 	rows, err := l.DB.Pool.Query(ctx, `
 		SELECT DISTINCT (decided_at AT TIME ZONE 'UTC')::date AS d FROM policy_decisions
 		WHERE decided_at < $1
 		  AND (decided_at AT TIME ZONE 'UTC')::date NOT IN (SELECT day FROM audit_anchors)
-		ORDER BY d`, today)
+		  AND ($2 = '' OR (decided_at AT TIME ZONE 'UTC')::date = $2::date)
+		ORDER BY d`, utcDay(now.Add(-AnchorGrace)), onlyDay)
 	if err != nil {
-		return nil, fmt.Errorf("audit: pending anchor days: %w", err)
+		return nil, fmt.Errorf("audit: unanchored days: %w", err)
 	}
+	defer rows.Close()
 	var days []time.Time
 	for rows.Next() {
 		var d time.Time
 		if err := rows.Scan(&d); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("audit: scan anchor day: %w", err)
+			return nil, fmt.Errorf("audit: scan unanchored day: %w", err)
 		}
 		days = append(days, d)
 	}
-	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("audit: pending anchor days: %w", err)
+		return nil, fmt.Errorf("audit: unanchored days: %w", err)
+	}
+	return days, nil
+}
+
+// AnchorPending anchors every closed UTC day (day end + AnchorGrace) that has decisions and no anchor yet (the
+// nightly job, spec 14: "nightly, a job builds a Merkle root ..."). It considers every past day,
+// so a day missed while the process was down is caught up. It returns the days it anchored.
+func (l *Log) AnchorPending(ctx context.Context, now time.Time) ([]string, error) {
+	days, err := l.unanchoredDays(ctx, "", now)
+	if err != nil {
+		return nil, err
 	}
 	var done []string
 	for _, d := range days {

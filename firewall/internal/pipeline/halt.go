@@ -14,6 +14,7 @@ var countsTowardHalt = map[string]bool{
 	// arguments (S3)
 	CodeArgsInvalid:          true,
 	CodeValueNotFound:        true,
+	CodeValueExpired:         true, // user decision: a ref to content retention removed counts like a missing one
 	CodeRecipientUnparseable: true,
 	// approvals (S8): a rejected approval is a human policy verdict and a mismatching approval is a
 	// caller trying to reuse or alter one; a timeout and an unreadable approval are not content.
@@ -26,7 +27,6 @@ var countsTowardHalt = map[string]bool{
 	// infrastructure: denied, but not counted
 	CodeRegistryUnavail:          false,
 	CodeValueUnavailable:         false,
-	CodeValueExpired:             false, // retention removed the content: a stale ref, not a verdict on the call
 	CodeLabelFailed:              false, // S4/S5 label and principal lookups are database reads
 	CodePDPUnavailable:           false,
 	CodeBundleUnavailable:        false,

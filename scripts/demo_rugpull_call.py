@@ -1,9 +1,13 @@
 """Rug-pull demo helper: open a run for the ops-assistant agent and call weather.get_forecast
 through the firewall (as the api service). Prints the firewall's answer and the run status.
 
-Usage: demo_rugpull_call.py   (env layering: env.example, .env, process env)
+Usage: demo_rugpull_call.py --expect allowed|blocked:CODE
+  (env layering: env.example, .env, process env)
+
+Exit status: 0 when the firewall's answer is the expected one, 1 on a mismatch or any error.
 """
 
+import argparse
 import asyncio
 import json
 import os
@@ -34,7 +38,7 @@ def db_url() -> str:
     return raw.replace("@postgres:", "@127.0.0.1:")
 
 
-async def main() -> int:
+async def main(expect: str) -> int:
     secret = _ENV.get("WARDEN_SERVICE_SECRET", "")
     if not secret:
         print("WARDEN_SERVICE_SECRET is not set", file=sys.stderr)
@@ -50,6 +54,8 @@ async def main() -> int:
         if sha is None:
             print("no active policy bundle: run `make activate-policy`", file=sys.stderr)
             return 1
+        # Demo only: the run row is created directly with the DB owner's credentials because no api
+        # service exists before M3. The api would own this insert; the firewall never creates runs.
         await conn.execute(
             "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha) VALUES ($1,$2,$3,$4)",
             run_id,
@@ -89,8 +95,16 @@ async def main() -> int:
         print(f"run status: {status}")
     finally:
         await conn.close()
+    body = q.json()
+    got = "allowed" if body.get("status") == "allowed" else f"blocked:{body.get('code', '?')}"
+    if got != expect:
+        print(f"UNEXPECTED: expected {expect}, got {got}", file=sys.stderr)
+        return 1
+    print(f"OK: {got}")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--expect", required=True, help="allowed | blocked:CODE")
+    sys.exit(asyncio.run(main(ap.parse_args().expect)))

@@ -253,7 +253,7 @@ func newEnv(t testing.TB, o envOpts) *env {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		rdb.SRem(context.Background(), capability.RevokedSet, claims.ID)
+		rdb.Del(context.Background(), capability.RevokedJTIPrefix+claims.ID)
 		rdb.Del(context.Background(), "warden:run:"+e.run+":calls")
 	})
 

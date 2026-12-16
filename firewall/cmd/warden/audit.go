@@ -35,12 +35,16 @@ func (a *app) audit(cmd string, args []string) error {
 func (a *app) auditVerify(args []string) error {
 	fs := newFlags("audit verify", a.errw)
 	runID := fs.String("run", "", "verify one run's chain only")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
-		return usagef("usage: warden audit verify [--run ID]")
+	day := fs.String("day", "", "verify one day's anchor only (YYYY-MM-DD)")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || (*runID != "" && *day != "") {
+		return usagef("usage: warden audit verify [--run ID | --day YYYY-MM-DD]")
 	}
 	q := url.Values{}
 	if *runID != "" {
 		q.Set("run_id", *runID)
+	}
+	if *day != "" {
+		q.Set("day", *day)
 	}
 	raw, err := a.call("GET", "/admin/audit/verify", q, nil, true)
 	if err != nil {

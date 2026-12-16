@@ -64,6 +64,8 @@ func (a *RunsAPI) fail(w http.ResponseWriter, op string, err error) {
 		httpx.WriteError(w, http.StatusForbidden, "AGENT_SUSPENDED", "agent is suspended")
 	case errors.Is(err, capability.ErrRunNotRunning):
 		httpx.WriteError(w, http.StatusConflict, "RUN_NOT_RUNNING", "run is not running")
+	case errors.Is(err, capability.ErrRunEnded):
+		httpx.WriteError(w, http.StatusConflict, "RUN_ENDED", "run has ended")
 	case errors.Is(err, capability.ErrAlreadyStarted):
 		httpx.WriteError(w, http.StatusConflict, "RUN_ALREADY_STARTED", "run already started")
 	case errors.Is(err, capability.ErrBundleChanged):

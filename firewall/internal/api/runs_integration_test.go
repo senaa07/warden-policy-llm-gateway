@@ -287,6 +287,21 @@ func TestRunEnd(t *testing.T) {
 	}
 }
 
+func TestStartAfterEndIsRefused(t *testing.T) {
+	e := newRunsEnv(t)
+	// End on a run that never started marks it ended; a later Start is 409 RUN_ENDED.
+	if rec := e.post("/v1/runs/"+e.run+"/end", "", nil); rec.Code != 200 {
+		t.Fatalf("end: %d %s", rec.Code, rec.Body)
+	}
+	rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "q"})
+	if rec.Code != 409 || errCode(rec) != "RUN_ENDED" {
+		t.Fatalf("start after end: %d %s", rec.Code, rec.Body)
+	}
+	if n := e.tokenRows(t, ""); n != 0 {
+		t.Fatalf("a token was minted for an ended run: %d", n)
+	}
+}
+
 func TestRunStartBundleChanged(t *testing.T) {
 	e := newRunsEnv(t)
 	ctx := context.Background()

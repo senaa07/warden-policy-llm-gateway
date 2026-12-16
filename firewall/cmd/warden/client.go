@@ -63,7 +63,7 @@ func (a *app) call(method, path string, query url.Values, body any, asPrincipal 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, method, u, rd)
+	req, err := http.NewRequestWithContext(ctx, method, u, rd) //nolint:gosec // G704: the host is the operator-configured firewall URL; only path segments come from arguments, and they are escaped
 	if err != nil {
 		return nil, &configError{fmt.Sprintf("bad firewall url %q: %v", a.url, err)}
 	}
@@ -81,7 +81,7 @@ func (a *app) call(method, path string, query url.Values, body any, asPrincipal 
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse))
 	if err != nil {
-		return nil, &configError{fmt.Sprintf("reading the firewall response: %v", err)}
+		return nil, fmt.Errorf("reading the firewall response (HTTP %d): %w", resp.StatusCode, err)
 	}
 	if resp.StatusCode/100 == 2 {
 		return raw, nil

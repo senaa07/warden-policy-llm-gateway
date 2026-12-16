@@ -93,14 +93,16 @@ make test-integration     # Go integration tests (needs the compose Postgres, Re
 ```bash
 ./bin/warden --as sec tools sync                 # re-list the tool servers
 ./bin/warden --as sec tools list --server mail
-./bin/warden --as sec tools approve --all --server mail   # or: tools approve <definition-id>
+./bin/warden --as sec tools approve --all --server mail   # first versions only; a changed definition needs its id (the diff is shown)
 ./bin/warden --as sec policy activate policies/bundles/ops-assistant.yaml
 ./bin/warden --as alice approvals list           # pending approvals
 ./bin/warden --as alice approvals decide <id> approve --comment "checked with vendor"
 ./bin/warden --as sec agents revoke agent:ops-assistant   # kill switch
-./bin/warden --as sec audit verify               # chains + daily anchors; exit 1 and the first broken link
+./bin/warden --as sec audit verify               # chains + daily anchors (+ missing anchors); exit 1 and the first broken link
 ./bin/warden --as sec audit anchor --day 2026-12-14
 ```
+
+Editing the Rego or the bundle YAML without bumping the bundle `version` makes `policy activate` (and so `make up`) fail with `ErrVersionConflict`: the same name and version must have the same content. Bump `version` in `policies/bundles/ops-assistant.yaml`.
 
 Exit codes: 0 ok, 1 failed (API error, audit break), 2 usage, 3 firewall unreachable or not configured. Settings come from the environment, then `.env`, then `env.example` (`WARDEN_SERVICE_SECRET`, `FIREWALL_URL`).
 

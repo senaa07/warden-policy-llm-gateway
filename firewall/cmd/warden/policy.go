@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -102,7 +103,7 @@ func (a *app) policyActivate(args []string) error {
 	if len(rego) == 0 {
 		return &failure{fmt.Sprintf("no .rego files in %s", *regoDir)}
 	}
-	raw, err := a.call("POST", "/admin/policy/"+head.Agent+"/activate", nil,
+	raw, err := a.call("POST", "/admin/policy/"+url.PathEscape(head.Agent)+"/activate", nil,
 		map[string]any{"yaml": string(yamlBytes), "rego": rego}, true)
 	if err != nil {
 		return err

@@ -22,20 +22,29 @@ toggle false
 weather_tools
 
 step "2. a call with the pinned definition is allowed"
-uv run python scripts/demo_rugpull_call.py
+uv run python scripts/demo_rugpull_call.py --expect allowed
 
 step "3. the server swaps in a poisoned description (rug pull)"
 toggle true
 
 step "4. the next call (new run) is denied TOOL_DEFINITION_CHANGED and the run is halted"
-uv run python scripts/demo_rugpull_call.py || true
+uv run python scripts/demo_rugpull_call.py --expect blocked:TOOL_DEFINITION_CHANGED
+quarantined=$(weather_tools | grep -c quarantined || true)
+[ "$quarantined" -ge 1 ] || { echo "UNEXPECTED: no quarantined weather definition" >&2; exit 1; }
 weather_tools
 
 step "5. the audit log is intact"
 "${W[@]}" audit verify
 
-step "6. restore: clean description, review and approve the new definition"
+step "6. restore: clean description, then review and approve the re-pinned definition by id"
 toggle false
 "${W[@]}" tools sync --server weather
-"${W[@]}" tools approve --all --server weather
+# --all never approves a changed definition: take the pending id explicitly (shows the diff first).
+pending=$("${W[@]}" tools list --server weather --json | python3 -c '
+import json, sys
+print(" ".join(d["id"] for d in json.load(sys.stdin)["tools"] if d["status"] == "pending_review"))')
+[ -n "$pending" ] || { echo "UNEXPECTED: no pending weather definition after the restore" >&2; exit 1; }
+for id in $pending; do "${W[@]}" tools approve "$id"; done
 weather_tools
+step "7. a call with the re-approved definition is allowed again"
+uv run python scripts/demo_rugpull_call.py --expect allowed

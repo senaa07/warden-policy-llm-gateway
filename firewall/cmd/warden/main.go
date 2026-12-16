@@ -146,6 +146,10 @@ func usagef(format string, args ...any) error { return &usageError{fmt.Sprintf(f
 func globalFlags(args []string) (url, principal string, rest []string, err error) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if len(rest) >= 2 { // after "<group> <command>" the flags belong to the command (e.g. --comment text)
+			rest = append(rest, args[i:]...)
+			break
+		}
 		take := func(name string, dst *string) (bool, error) {
 			switch {
 			case a == name:

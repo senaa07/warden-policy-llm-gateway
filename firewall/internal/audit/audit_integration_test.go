@@ -93,7 +93,7 @@ func TestAnchor(t *testing.T) {
 	}
 	// An anchor for a day far in the future covers no runs but is still a valid, unique row.
 	day := time.Now().UTC().AddDate(5, 0, 0)
-	t.Cleanup(func() { _, _ = db.Pool.Exec(ctx, `DELETE FROM audit_anchors WHERE day=$1`, day.Format("2006-01-02")) })
+	testenv.PurgeAnchor(t, db, day.Format("2006-01-02"))
 	log := &Log{DB: db}
 	if n, err := log.Anchor(ctx, day); err != nil || n != 0 {
 		t.Fatalf("anchor: %d %v", n, err)
@@ -102,21 +102,22 @@ func TestAnchor(t *testing.T) {
 		t.Fatal("second anchor for the same day must fail")
 	}
 	past := time.Now().UTC().AddDate(0, 0, -700)
-	t.Cleanup(func() { _, _ = db.Pool.Exec(ctx, `DELETE FROM audit_anchors WHERE day=$1`, past.Format("2006-01-02")) })
+	testenv.PurgeAnchor(t, db, past.Format("2006-01-02"))
 	if n, err := log.Anchor(ctx, past); err != nil || n < 1 {
 		t.Fatalf("anchor of the day with our decision: %d %v", n, err)
 	}
 }
 
+// Every assertion is scoped to this test's own day (-900 days), so tamper tests elsewhere in the
+// shared database cannot make it flaky.
 func TestVerifyAnchorsAndAnchorPending(t *testing.T) {
 	ctx := context.Background()
 	db := testenv.DB(t)
 	run := testenv.Run(t, db)
 	testenv.PurgeRunAudit(t, db, run)
-	// A day far in the past that no other test or real run touches.
 	day := time.Now().UTC().AddDate(0, 0, -900)
 	dayStr := day.Format("2006-01-02")
-	t.Cleanup(func() { _, _ = db.Pool.Exec(ctx, `DELETE FROM audit_anchors WHERE day=$1`, dayStr) })
+	testenv.PurgeAnchor(t, db, dayStr)
 	var seqs int
 	for i := 0; i < 3; i++ {
 		if err := db.Tx(ctx, func(tx pgx.Tx) error {
@@ -128,17 +129,45 @@ func TestVerifyAnchorsAndAnchorPending(t *testing.T) {
 		seqs++
 	}
 	log := &Log{DB: db}
-	// The nightly job anchors the day (and only days before "now").
-	days, err := log.AnchorPending(ctx, day.AddDate(0, 0, 1))
-	if err != nil || len(days) != 1 || days[0] != dayStr {
+	midnight := utcDay(day).AddDate(0, 0, 1)
+
+	// Inside the grace window the day is not closed: not anchored, and not yet a missing anchor.
+	if days, err := log.AnchorPending(ctx, midnight.Add(AnchorGrace-time.Minute)); err != nil || containsDay(days, dayStr) {
+		t.Fatalf("anchored a day inside the grace window: %v %v", days, err)
+	}
+	if brk, err := log.verifyAnchorsAt(ctx, dayStr, midnight.Add(AnchorGrace-time.Minute)); err != nil || brk != nil {
+		t.Fatalf("missing anchor inside the grace window: %+v %v", brk, err)
+	}
+	// After the grace the day has decisions and no anchor: verify reports it.
+	brk, err := log.verifyAnchorsAt(ctx, dayStr, midnight.Add(AnchorGrace))
+	if err != nil || brk == nil || brk.Day != dayStr || brk.Stored != "none" {
+		t.Fatalf("missing anchor not reported: %+v %v", brk, err)
+	}
+	// The nightly job anchors it.
+	if days, err := log.AnchorPending(ctx, midnight.Add(AnchorGrace)); err != nil || !containsDay(days, dayStr) {
 		t.Fatalf("AnchorPending: %v %v", days, err)
 	}
-	if days, err := log.AnchorPending(ctx, day.AddDate(0, 0, 1)); err != nil || len(days) != 0 {
-		t.Fatalf("second AnchorPending must find nothing: %v %v", days, err)
+	if days, err := log.AnchorPending(ctx, midnight.Add(AnchorGrace)); err != nil || containsDay(days, dayStr) {
+		t.Fatalf("second AnchorPending re-anchored: %v %v", days, err)
 	}
-	if brk, err := log.VerifyAnchors(ctx); err != nil || brk != nil {
-		t.Fatalf("intact anchors: %+v %v", brk, err)
+	if brk, err := log.verifyAnchorsAt(ctx, dayStr, midnight.Add(AnchorGrace)); err != nil || brk != nil {
+		t.Fatalf("intact anchor: %+v %v", brk, err)
 	}
+	if _, err := log.Anchor(ctx, day); err == nil {
+		t.Fatal("re-anchoring an existing day must be refused")
+	}
+
+	// The anchor table is append-only: UPDATE, DELETE and TRUNCATE are rejected.
+	for _, q := range []string{
+		`UPDATE audit_anchors SET merkle_root = '\x00' WHERE day = '` + dayStr + `'`,
+		`DELETE FROM audit_anchors WHERE day = '` + dayStr + `'`,
+		`TRUNCATE audit_anchors`,
+	} {
+		if _, err := db.Pool.Exec(ctx, q); err == nil {
+			t.Fatalf("append-only trigger did not reject: %s", q)
+		}
+	}
+
 	// Rewriting the head of the anchored chain (trigger bypassed) changes the day's Merkle root.
 	err = db.Tx(ctx, func(tx pgx.Tx) error {
 		for _, q := range []string{
@@ -155,8 +184,17 @@ func TestVerifyAnchorsAndAnchorPending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	brk, err := log.VerifyAnchors(ctx)
-	if err != nil || brk == nil || brk.Day != dayStr {
+	brk, err = log.verifyAnchorsAt(ctx, dayStr, midnight.Add(AnchorGrace))
+	if err != nil || brk == nil || brk.Day != dayStr || brk.Reason == "closed day has decisions but no anchor" {
 		t.Fatalf("anchor tamper not reported for %s: %+v %v", dayStr, brk, err)
 	}
+}
+
+func containsDay(days []string, d string) bool {
+	for _, x := range days {
+		if x == d {
+			return true
+		}
+	}
+	return false
 }

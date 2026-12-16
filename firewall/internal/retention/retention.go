@@ -47,6 +47,9 @@ type Job struct {
 	Log     *slog.Logger
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
+	// Prefix restricts the orphan pass to keys under it; empty means ValuesPrefix. Tests narrow it
+	// to one run's keys so they never touch other tests' objects.
+	Prefix string
 }
 
 // Result counts what one sweep did.
@@ -110,44 +113,51 @@ type expiredRow struct {
 
 // expireContent removes the content of every value whose retention has passed. The object goes
 // first: if the row update then fails the value is still expired (reads refuse it) and the next
-// sweep finishes it.
+// sweep finishes it. A row that fails is skipped for the rest of the sweep (so one stuck object
+// cannot stall the others) and its error is returned at the end.
 func (j *Job) expireContent(ctx context.Context) (int, error) {
 	total := 0
+	var errs []error
+	failed := []string{}
 	for {
 		now := j.now()
 		rows, err := j.DB.Pool.Query(ctx, `
 			SELECT id, content_uri FROM "values"
-			WHERE expires_at <= $1 AND content_expired_at IS NULL
-			ORDER BY expires_at LIMIT $2`, now, batchSize)
+			WHERE expires_at <= $1 AND content_expired_at IS NULL AND id <> ALL($3)
+			ORDER BY expires_at LIMIT $2`, now, batchSize, failed)
 		if err != nil {
-			return total, fmt.Errorf("retention: select expired: %w", err)
+			return total, errors.Join(append(errs, fmt.Errorf("retention: select expired: %w", err))...)
 		}
 		var batch []expiredRow
 		for rows.Next() {
 			var r expiredRow
 			if err := rows.Scan(&r.id, &r.uri); err != nil {
 				rows.Close()
-				return total, fmt.Errorf("retention: scan expired: %w", err)
+				return total, errors.Join(append(errs, fmt.Errorf("retention: scan expired: %w", err))...)
 			}
 			batch = append(batch, r)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return total, fmt.Errorf("retention: select expired: %w", err)
+			return total, errors.Join(append(errs, fmt.Errorf("retention: select expired: %w", err))...)
 		}
 		if len(batch) == 0 {
-			return total, nil
+			return total, errors.Join(errs...)
 		}
 		for _, r := range batch {
 			if r.uri != nil {
 				if err := j.Objects.Delete(ctx, *r.uri); err != nil {
-					return total, fmt.Errorf("retention: remove object of %s: %w", r.id, err)
+					errs = append(errs, fmt.Errorf("retention: remove object of %s: %w", r.id, err))
+					failed = append(failed, r.id)
+					continue
 				}
 			}
 			if _, err := j.DB.Pool.Exec(ctx, `
 				UPDATE "values" SET inline_content = NULL, content_expired_at = $2
 				WHERE id = $1 AND content_expired_at IS NULL`, r.id, now); err != nil {
-				return total, fmt.Errorf("retention: expire %s: %w", r.id, err)
+				errs = append(errs, fmt.Errorf("retention: expire %s: %w", r.id, err))
+				failed = append(failed, r.id)
+				continue
 			}
 			total++
 		}
@@ -157,14 +167,18 @@ func (j *Job) expireContent(ctx context.Context) (int, error) {
 // removeOrphans deletes objects under values/ that are older than OrphanGrace and that no values
 // row references.
 func (j *Job) removeOrphans(ctx context.Context) (int, error) {
-	objs, err := j.Objects.List(ctx, ValuesPrefix)
+	prefix := j.Prefix
+	if prefix == "" {
+		prefix = ValuesPrefix
+	}
+	objs, err := j.Objects.List(ctx, prefix)
 	if err != nil {
 		return 0, fmt.Errorf("retention: list objects: %w", err)
 	}
 	cutoff := j.now().Add(-OrphanGrace)
 	var old []string
 	for _, o := range objs {
-		if strings.HasPrefix(o.Key, ValuesPrefix) && o.Modified.Before(cutoff) {
+		if strings.HasPrefix(o.Key, prefix) && o.Modified.Before(cutoff) {
 			old = append(old, o.Key)
 		}
 	}

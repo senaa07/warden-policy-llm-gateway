@@ -168,3 +168,28 @@ func DBNoCleanup(t testing.TB) *store.DB {
 	}
 	return db
 }
+
+// PurgeAnchor registers a cleanup that deletes the audit_anchors row of day (YYYY-MM-DD). The table
+// is append-only, so the delete runs in one transaction that disables the triggers (transactional
+// DDL: no other session sees them disabled).
+func PurgeAnchor(t testing.TB, db *store.DB, day string) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx := context.Background()
+		err := db.Tx(ctx, func(tx pgx.Tx) error {
+			for _, q := range []string{
+				`ALTER TABLE audit_anchors DISABLE TRIGGER audit_anchors_append_only`,
+				`DELETE FROM audit_anchors WHERE day = '` + day + `'`,
+				`ALTER TABLE audit_anchors ENABLE TRIGGER audit_anchors_append_only`,
+			} {
+				if _, err := tx.Exec(ctx, q); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Errorf("purge anchor %s: %v", day, err)
+		}
+	})
+}

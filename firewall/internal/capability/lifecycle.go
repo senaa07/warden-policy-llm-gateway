@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -21,6 +22,7 @@ var (
 	ErrRunNotRunning   = errors.New("capability: run is not running")
 	ErrAgentSuspended  = errors.New("capability: agent is suspended")
 	ErrAlreadyStarted  = errors.New("capability: run already started")
+	ErrRunEnded        = errors.New("capability: run has ended")
 	ErrBundleChanged   = errors.New("capability: run was created under a policy bundle that is no longer the agent's active bundle")
 	ErrNoPolicy        = errors.New("capability: run's policy bundle has no tools or limits")
 	ErrAgentNotFound   = errors.New("capability: agent not found")
@@ -68,10 +70,11 @@ func (r *Runs) Start(ctx context.Context, runID, agentID, userID, query string) 
 		var dbAgent, dbUser, status string
 		var queryValue *string
 		var sha []byte
+		var endedAt *time.Time
 		err := tx.QueryRow(ctx, `
-			SELECT agent_id, user_id, status::text, query_value_id, policy_bundle_sha
+			SELECT agent_id, user_id, status::text, query_value_id, policy_bundle_sha, ended_at
 			FROM runs WHERE id = $1 FOR UPDATE`, runID).
-			Scan(&dbAgent, &dbUser, &status, &queryValue, &sha)
+			Scan(&dbAgent, &dbUser, &status, &queryValue, &sha, &endedAt)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 			return ErrRunNotFound
@@ -89,6 +92,8 @@ func (r *Runs) Start(ctx context.Context, runID, agentID, userID, query string) 
 		switch {
 		case suspended:
 			return ErrAgentSuspended
+		case endedAt != nil:
+			return ErrRunEnded // End on a never-started run: it can never start afterwards
 		case status != "running":
 			return ErrRunNotRunning
 		case queryValue != nil:
@@ -179,8 +184,8 @@ func (r *Runs) claimsFromBundle(ctx context.Context, tx pgx.Tx, bundleID string,
 
 // End revokes the run's tokens (reason run_end), closes its MCP sessions and is idempotent. The
 // run row is locked so a concurrent Start either finishes first (and is revoked here) or runs
-// after End. A Start that begins after End on a never-started run is stopped by the run status
-// check only once the api has moved the run out of 'running'.
+// after End. End sets runs.ended_at, so a Start after End (even on a never-started run) is
+// refused with ErrRunEnded (409 RUN_ENDED).
 func (r *Runs) End(ctx context.Context, runID string) error {
 	err := r.DB.Tx(ctx, func(tx pgx.Tx) error {
 		var locked string
@@ -190,11 +195,15 @@ func (r *Runs) End(ctx context.Context, runID string) error {
 		case err != nil:
 			return fmt.Errorf("capability: load run: %w", err)
 		}
-		rows, err := tx.Query(ctx, `SELECT jti FROM capability_tokens WHERE revoked_at IS NULL AND run_id = $1`, runID)
+		// ended_at is the marker that stops a later Start of a run that never started.
+		if _, err := tx.Exec(ctx, `UPDATE runs SET ended_at = COALESCE(ended_at, now()) WHERE id = $1`, runID); err != nil {
+			return fmt.Errorf("capability: mark ended: %w", err)
+		}
+		rows, err := tx.Query(ctx, `SELECT jti, expires_at FROM capability_tokens WHERE revoked_at IS NULL AND run_id = $1`, runID)
 		if err != nil {
 			return fmt.Errorf("capability: list tokens: %w", err)
 		}
-		jtis, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		jtis, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Revoked])
 		if err != nil {
 			return fmt.Errorf("capability: list tokens: %w", err)
 		}
@@ -242,19 +251,19 @@ func (r *Runs) RevokeAgent(ctx context.Context, agentID, principal string) (Revo
 			return ErrAgentNotFound
 		}
 		rows, err := tx.Query(ctx, `
-			SELECT jti FROM capability_tokens
+			SELECT jti, expires_at FROM capability_tokens
 			WHERE agent_id = $1 AND revoked_at IS NULL AND expires_at > now()`, agentID)
 		if err != nil {
 			return fmt.Errorf("capability: list tokens: %w", err)
 		}
-		jtis, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		jtis, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Revoked])
 		if err != nil {
 			return fmt.Errorf("capability: list tokens: %w", err)
 		}
 		// Runs whose sessions must close: every live run of the agent, token or not.
 		rrows, err := tx.Query(ctx, `
 			SELECT id FROM runs WHERE agent_id = $1 AND status IN ('running', 'waiting_approval')
-			UNION SELECT run_id FROM capability_tokens WHERE jti = ANY($2)`, agentID, jtis)
+			UNION SELECT run_id FROM capability_tokens WHERE jti = ANY($2)`, agentID, jtiList(jtis))
 		if err != nil {
 			return fmt.Errorf("capability: list runs: %w", err)
 		}
@@ -270,7 +279,7 @@ func (r *Runs) RevokeAgent(ctx context.Context, agentID, principal string) (Revo
 		if redisErr == nil {
 			if _, err := tx.Exec(ctx, `
 				UPDATE capability_tokens SET revoked_at = now(), revoked_reason = 'kill_switch'
-				WHERE jti = ANY($1) AND revoked_at IS NULL`, jtis); err != nil {
+				WHERE jti = ANY($1) AND revoked_at IS NULL`, jtiList(jtis)); err != nil {
 				return fmt.Errorf("capability: mark revoked: %w", err)
 			}
 		}
@@ -297,4 +306,12 @@ func (r *Runs) RevokeAgent(ctx context.Context, agentID, principal string) (Revo
 		return RevokeResult{}, redisErr
 	}
 	return res, nil
+}
+
+func jtiList(tokens []Revoked) []string {
+	out := make([]string, len(tokens))
+	for i, t := range tokens {
+		out[i] = t.JTI
+	}
+	return out
 }

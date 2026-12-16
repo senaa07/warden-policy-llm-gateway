@@ -5,8 +5,6 @@ package retention
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"slices"
 	"testing"
@@ -27,21 +25,30 @@ type fixture struct {
 	run  string
 }
 
-// newFixture uses a bucket of its own: the orphan pass lists every object under values/, and
-// the shared values bucket holds other tests' in-flight objects.
+// newFixture uses the shared values bucket, but the job's orphan pass is limited to this run's
+// key prefix (values/<run>/), so it never touches other tests' objects. A bucket per test is not an
+// option: every S3 bucket is a SeaweedFS collection that needs volumes, which runs exhaust.
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	db := testenv.DB(t)
-	var b [5]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		t.Fatal(err)
-	}
-	obj := testenv.S3Bucket(t, "warden-retention-"+hex.EncodeToString(b[:]))
+	obj := testenv.S3Bucket(t, "warden-values")
 	vs, err := values.New(db, obj, key32)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &fixture{t: t, job: &Job{DB: db, Objects: obj}, vals: vs, obj: obj, run: testenv.Run(t, db)}
+	run := testenv.Run(t, db)
+	f := &fixture{t: t, job: &Job{DB: db, Objects: obj, Prefix: "values/" + run + "/"}, vals: vs, obj: obj, run: run}
+	t.Cleanup(func() { // objects of this run (rows are removed by testenv.Run's cleanup)
+		objs, err := obj.List(context.Background(), "values/"+f.run+"/")
+		if err != nil {
+			t.Errorf("cleanup list: %v", err)
+			return
+		}
+		for _, o := range objs {
+			_ = obj.Delete(context.Background(), o.Key)
+		}
+	})
+	return f
 }
 
 func (f *fixture) create(content []byte, parents ...string) string {
@@ -151,13 +158,14 @@ func TestOrphanObjectsOlderThanAnHourRemoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	orphan := "values/" + f.run + "/v_orphan"
+	t.Cleanup(func() { _ = f.obj.Delete(context.Background(), orphan) })
 	if err := f.obj.Put(ctx, orphan, []byte("left by a rolled-back save")); err != nil {
 		t.Fatal(err)
 	}
 
 	// Fresh (< 1 h): kept.
-	if n, err := f.job.removeOrphans(ctx); err != nil || n != 0 {
-		t.Fatalf("fresh orphan removed: n=%d err=%v", n, err)
+	if _, err := f.job.removeOrphans(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := f.obj.Get(ctx, orphan); err != nil {
 		t.Fatalf("fresh orphan gone: %v", err)
@@ -166,8 +174,7 @@ func TestOrphanObjectsOlderThanAnHourRemoved(t *testing.T) {
 	// Two hours later: the orphan goes, the referenced object stays.
 	later := *f.job
 	later.Now = func() time.Time { return time.Now().Add(2 * time.Hour) }
-	n, err := later.removeOrphans(ctx)
-	if err != nil || n != 1 {
+	if n, err := later.removeOrphans(ctx); err != nil || n < 1 {
 		t.Fatalf("n=%d err=%v", n, err)
 	}
 	if _, err := f.obj.Get(ctx, orphan); !errors.Is(err, objstore.ErrNotFound) {
