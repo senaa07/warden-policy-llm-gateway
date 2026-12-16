@@ -96,7 +96,7 @@ def test_cli_marks_dev_runtime_when_firewall_reports_runc(
         return "x.json"
 
     monkeypatch.setattr(runner, "run", fake_run)
-    monkeypatch.setattr(cli.sinks, "write", fake_write)
+    monkeypatch.setattr(sinks, "write", fake_write)
     rc = cli.main(
         ["agentdojo", "--config", "C3", "--planner", "local", "--suite", "banking", "--live"]
     )
