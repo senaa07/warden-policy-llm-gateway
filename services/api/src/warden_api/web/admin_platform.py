@@ -205,9 +205,13 @@ async def demo_reset(request: Request, admin: Admin) -> dict[str, str]:
     """Empties the mock backend's outbox and restores its seed, with a 60 s credential signed by a
     key only this route holds (the backend accepts it for POST /demo/reset and nothing else)."""
     s = settings_of(request)
-    if not s.demo_reset_signing_key:
+    key = s.demo_reset_signing_key.get_secret_value()
+    if not key:
         raise WardenError("DEMO_RESET_DISABLED", "demo reset is not configured", 503)
-    token = creds.mint(DEMO_RESET_SUB, "demo.reset", ttl_s=60, key=s.demo_reset_signing_key)
+    try:
+        token = creds.mint(DEMO_RESET_SUB, "demo.reset", ttl_s=60, key=key)
+    except Exception as e:  # a malformed key (not base64 / not an Ed25519 seed) disables the reset
+        raise WardenError("DEMO_RESET_DISABLED", "demo reset key is not usable", 503) from e
     ok = await post_demo_reset(
         f"{s.mock_backend_url}/demo/reset", token, request.app.state.health_transport
     )

@@ -8,6 +8,7 @@ import asyncpg
 import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from pydantic import SecretStr
 from test_admin_users_integration import new_client, world
 from test_sessions_integration import csrf, login, pool, pw_hash, redis
 from warden_common.errors import WardenError
@@ -169,9 +170,11 @@ async def test_admin_platform(pool: asyncpg.Pool, redis: Any, world: dict[str, A
         state = ca._transport.app.state  # type: ignore[attr-defined]
         state.health_transport = httpx.MockTransport(backend)
         state.settings = replace(
-            state.settings, demo_reset_signing_key=base64.b64encode(sk.private_bytes_raw()).decode()
+            state.settings,
+            demo_reset_signing_key=SecretStr(base64.b64encode(sk.private_bytes_raw()).decode()),
         )
         vk = base64.b64encode(sk.public_key().public_bytes_raw()).decode()
+        assert "demo_reset_signing_key=SecretStr('**********')" in repr(state.settings)
         assert (await ce.post(f"{A}/demo/reset", headers=eh)).json()["code"] == "ROLE_REQUIRED"
         r = await ca.post(f"{A}/demo/reset")
         assert (r.status_code, r.json()["code"]) == (403, "CSRF_FAILED") and not seen
@@ -181,6 +184,11 @@ async def test_admin_platform(pool: asyncpg.Pool, redis: Any, world: dict[str, A
         assert verify(token, "demo.reset", key=vk) == "warden-api-demo@acme.test"
         n = "SELECT count(*) FROM auth_events WHERE kind = 'demo_reset' AND actor_id = $1"
         assert await pool.fetchval(n, admin) == 1
+        good = state.settings
+        state.settings = replace(good, demo_reset_signing_key=SecretStr("not-a-key"))
+        r = await ca.post(f"{A}/demo/reset", headers=ah)
+        assert (r.status_code, r.json()["code"]) == (503, "DEMO_RESET_DISABLED")
+        state.settings = good
         answer["code"] = 500
         r = await ca.post(f"{A}/demo/reset", headers=ah)
         assert (r.status_code, r.json()["code"]) == (502, "DEMO_RESET_FAILED")

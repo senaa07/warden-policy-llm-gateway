@@ -4,12 +4,13 @@ import asyncio
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
 import asyncpg
 from fastapi import FastAPI
+from pydantic import SecretStr
 
 from warden_api.runs import WardenRuns
 from warden_api.web.admin_ops import router as admin_ops_router
@@ -86,7 +87,9 @@ class WebSettings:
     gateway_url: str = "http://gateway:4000"
     model_serving_url: str = "http://model-serving:8090"
     mock_backend_url: str = "http://mock-backend:8100"  # WARDEN_MOCK_BACKEND_URL (demo reset)
-    demo_reset_signing_key: str = ""  # DEMO_RESET_SIGNING_KEY; empty: the reset is disabled
+    # DEMO_RESET_SIGNING_KEY; empty: the reset is disabled. A SecretStr, so the settings repr
+    # never prints it.
+    demo_reset_signing_key: SecretStr = field(default_factory=lambda: SecretStr(""))
     claude_max_calls_5h: int = 50  # WARDEN_CLAUDE_MAX_CALLS_PER_5H (the gateway's own setting)
     claude_max_tokens_day: int = 500000  # WARDEN_CLAUDE_MAX_TOKENS_PER_DAY
 
