@@ -48,7 +48,8 @@ BODY = {
 }
 
 
-async def test_a1_run_persisted_with_valid_fks(pool: asyncpg.Pool) -> None:
+async def test_baseline_run_persisted_and_failure_and_404(pool: asyncpg.Pool) -> None:
+    # test_a1_run_persisted_with_valid_fks
     world = World()
     replies = [
         call("list_unread", {}, 1),
@@ -80,8 +81,7 @@ async def test_a1_run_persisted_with_valid_fks(pool: asyncpg.Pool) -> None:
     assert sha is True
     await pool.execute("DELETE FROM runs WHERE id = $1", out["run_id"])
 
-
-async def test_model_failure_marks_run_failed(pool: asyncpg.Pool) -> None:
+    # test_model_failure_marks_run_failed
     async with _app(pool, World(), []) as c:  # empty script: the model call raises
         r = await c.post("/v1/runs", json=BODY, headers=H)
         assert r.status_code == 200
@@ -93,8 +93,7 @@ async def test_model_failure_marks_run_failed(pool: asyncpg.Pool) -> None:
     assert err and "AssertionError" in err
     await pool.execute("DELETE FROM runs WHERE id = $1", out["run_id"])
 
-
-async def test_unknown_run_404(pool: asyncpg.Pool) -> None:
+    # test_unknown_run_404
     async with _app(pool, World(), []) as c:
         r = await c.get("/v1/runs/does-not-exist", headers=H)
     assert r.status_code == 404

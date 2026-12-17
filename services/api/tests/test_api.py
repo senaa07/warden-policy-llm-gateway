@@ -34,8 +34,30 @@ async def _ok_skills(_: list[Skill]) -> None:
     return None
 
 
-async def test_healthz(client: httpx.AsyncClient) -> None:
+async def test_health_and_readyz(client: httpx.AsyncClient, respx_mock: respx.MockRouter) -> None:
+    # test_healthz
     assert (await client.get("/healthz")).status_code == 200
+
+    # test_readyz_firewall_down
+    respx_mock.get(f"{FW}/readyz").respond(503)
+    r = await client.get("/readyz")
+    assert r.status_code == 503
+    assert r.json()["code"] == "FIREWALL_UNAVAILABLE"
+
+    # test_readyz_ok
+    respx_mock.get(f"{FW}/readyz").respond(200)
+    assert (await client.get("/readyz")).status_code == 200
+
+    # test_debug_trace
+    route = respx_mock.get(f"{FW}/v1/whoami").respond(200, json={"caller": "api"})
+    r = await client.post("/v1/debug/trace")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["firewall_caller"] == "api"
+    assert isinstance(body["trace_id"], str)
+    auth = route.calls.last.request.headers["authorization"]
+    assert auth.startswith("Bearer ")
+    assert verify(auth.removeprefix("Bearer "), "test-secret", "firewall") == "api"
 
 
 def test_refuses_to_start_without_a_distinct_cli_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -48,32 +70,6 @@ def test_refuses_to_start_without_a_distinct_cli_key(monkeypatch: pytest.MonkeyP
         create_app()
     monkeypatch.setenv("WARDEN_SERVICE_SECRET_CLI", "cli-key")
     create_app()
-
-
-async def test_readyz_firewall_down(
-    client: httpx.AsyncClient, respx_mock: respx.MockRouter
-) -> None:
-    respx_mock.get(f"{FW}/readyz").respond(503)
-    r = await client.get("/readyz")
-    assert r.status_code == 503
-    assert r.json()["code"] == "FIREWALL_UNAVAILABLE"
-
-
-async def test_readyz_ok(client: httpx.AsyncClient, respx_mock: respx.MockRouter) -> None:
-    respx_mock.get(f"{FW}/readyz").respond(200)
-    assert (await client.get("/readyz")).status_code == 200
-
-
-async def test_debug_trace(client: httpx.AsyncClient, respx_mock: respx.MockRouter) -> None:
-    route = respx_mock.get(f"{FW}/v1/whoami").respond(200, json={"caller": "api"})
-    r = await client.post("/v1/debug/trace")
-    assert r.status_code == 200
-    body = r.json()
-    assert body["firewall_caller"] == "api"
-    assert isinstance(body["trace_id"], str)
-    auth = route.calls.last.request.headers["authorization"]
-    assert auth.startswith("Bearer ")
-    assert verify(auth.removeprefix("Bearer "), "test-secret", "firewall") == "api"
 
 
 async def test_readyz_skills_invalid_names_the_skill(respx_mock: respx.MockRouter) -> None:
