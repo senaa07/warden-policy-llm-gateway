@@ -18,3 +18,9 @@ gateway-keys.local
 
 # runc dev runs (dev_runtime): never published
 eval/agentdojo/results/dev/
+
+# web app
+web/node_modules/
+web/dist/
+web/test-results/
+web/playwright-report/
