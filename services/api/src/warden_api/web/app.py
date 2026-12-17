@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 import asyncpg
 from fastapi import FastAPI
 
+from warden_api.web.auth_routes import router as auth_router
 from warden_api.web.hardening import install_hardening
 
 GetPool = Callable[[], Awaitable[asyncpg.Pool]]
@@ -63,4 +64,5 @@ def create_browser_app(
     app.state.firewall = firewall
     app.state.settings = settings
     install_hardening(app)
+    app.include_router(auth_router)
     return app

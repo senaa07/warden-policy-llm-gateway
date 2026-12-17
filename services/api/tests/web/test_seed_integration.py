@@ -1,5 +1,6 @@
 import os
 from collections.abc import AsyncIterator
+from typing import Any
 
 import asyncpg
 import pytest
@@ -81,21 +82,31 @@ async def test_auth_events_no_delete_or_truncate(conn: asyncpg.Connection) -> No
 
 
 async def test_run_normal(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    c = await asyncpg.connect(db_url())
-    existing = await c.fetch("SELECT * FROM user_credentials")
-    await c.execute("DELETE FROM user_credentials")
+    """run() opens its own connection, so it is pointed at this test's rolled-back one."""
+
+    class Shared:
+        def transaction(self) -> Any:
+            return conn.transaction()  # a savepoint inside the fixture's transaction
+
+        async def close(self) -> None:
+            pass
+
+        async def fetch(self, *a: Any) -> Any:
+            return await conn.fetch(*a)
+
+        async def execute(self, *a: Any) -> Any:
+            return await conn.execute(*a)
+
+    async def connect(_: str) -> Shared:
+        return Shared()
+
+    monkeypatch.setattr("warden_api.web.seed.asyncpg.connect", connect)
     monkeypatch.setenv("WARDEN_UI_PASSWORD", "x" * 12)
     monkeypatch.setenv("WARDEN_DATABASE_URL", db_url())
-    try:
-        assert await run([]) == 0
-        assert "14 credential(s) created" in capsys.readouterr().out
-        assert await c.fetchval("SELECT count(*) FROM user_credentials") == 14
-        assert await run([]) == 0
-        assert "0 credential(s) created" in capsys.readouterr().out
-    finally:  # put the dev stack's real credentials back exactly as they were
-        await c.execute("DELETE FROM user_credentials")
-        for r in existing:
-            await c.execute("INSERT INTO user_credentials VALUES ($1, $2, $3, $4, $5)", *r.values())
-        await c.close()
+    assert await run([]) == 0
+    assert "14 credential(s) created" in capsys.readouterr().out
+    assert await conn.fetchval("SELECT count(*) FROM user_credentials") == 14
+    assert await run([]) == 0
+    assert "0 credential(s) created" in capsys.readouterr().out
