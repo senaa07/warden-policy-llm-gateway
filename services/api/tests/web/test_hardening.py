@@ -40,51 +40,45 @@ async def client() -> Any:
         yield c
 
 
-async def test_body_too_large(client: httpx.AsyncClient) -> None:
-    r = await client.post("/t", content=b"x" * 65537, headers={"Content-Type": "application/json"})
-    assert r.status_code == 413
-    assert r.json() == {"code": "BODY_TOO_LARGE", "message": r.json()["message"]}
-    assert r.headers["cache-control"] == "no-store"
+async def test_body_limits_and_request_validation(client: httpx.AsyncClient) -> None:
+    json_h = {"Content-Type": "application/json"}
 
-
-async def test_chunked_body_too_large(client: httpx.AsyncClient) -> None:
     async def gen() -> Any:
         for _ in range(65):
             yield b"x" * 1024
 
-    r = await client.post("/t", content=gen(), headers={"Content-Type": "application/json"})
-    assert r.status_code == 413
-    assert r.json()["code"] == "BODY_TOO_LARGE"
-    assert r.headers["cache-control"] == "no-store"
+    for content in (b"x" * 65537, gen()):  # declared length and chunked body
+        r = await client.post("/t", content=content, headers=json_h)
+        assert r.status_code == 413 and r.json()["code"] == "BODY_TOO_LARGE"
+        assert r.headers["cache-control"] == "no-store"
 
-
-async def test_json_required(client: httpx.AsyncClient) -> None:
     r = await client.post("/t", content=b'{"name":"a"}', headers={"Content-Type": "text/plain"})
-    assert r.status_code == 415
-    assert r.json()["code"] == "JSON_REQUIRED"
-    r = await client.post("/t", json={"name": "a"})
-    assert r.status_code == 200
-
-
-async def test_extra_field_is_bad_request(client: httpx.AsyncClient) -> None:
+    assert r.status_code == 415 and r.json()["code"] == "JSON_REQUIRED"
+    assert (await client.post("/t", json={"name": "a"})).status_code == 200
     r = await client.post("/t", json={"name": "a", "role": "admin"})
-    assert r.status_code == 422
-    assert set(r.json()) == {"code", "message"}
+    assert r.status_code == 422 and set(r.json()) == {"code", "message"}
     assert r.json()["code"] == "BAD_REQUEST"
     assert "admin" not in r.text  # the submitted value is never echoed
 
 
-async def test_unhandled_is_internal_without_traceback(client: httpx.AsyncClient) -> None:
+async def test_error_shapes_headers_and_no_openapi(client: httpx.AsyncClient) -> None:
     r = await client.get("/boom")
     assert r.status_code == 500
     assert r.json() == {"code": "INTERNAL", "message": "internal error"}
-    assert "secret internal detail" not in r.text
-    assert "Traceback" not in r.text
-    assert r.headers["cache-control"] == "no-store"
-
-
-async def test_no_store_everywhere_and_no_cors(client: httpx.AsyncClient) -> None:
-    for r in (
+    assert "secret internal detail" not in r.text and "Traceback" not in r.text
+    for r, status, code in (
+        (await client.get("/nope"), 404, "NOT_FOUND"),
+        (await client.get("/t"), 405, "METHOD_NOT_ALLOWED"),  # POST-only route
+    ):
+        assert (r.status_code, r.json()["code"], set(r.json())) == (
+            status,
+            code,
+            {"code", "message"},
+        )
+    for path in ("/openapi.json", "/docs", "/redoc"):
+        assert (await client.get(path)).status_code == 404
+    for r in (  # no-store on every answer and no CORS headers anywhere
+        await client.get("/boom"),
         await client.get("/nope"),
         await client.post("/t", json={"name": "a"}),
         await client.options(
@@ -96,14 +90,10 @@ async def test_no_store_everywhere_and_no_cors(client: httpx.AsyncClient) -> Non
         assert not [h for h in r.headers if h.lower().startswith("access-control-")]
 
 
-def test_settings_refuse_empty_origin() -> None:
-    with pytest.raises(ValueError, match="WARDEN_UI_ORIGIN"):
-        WebSettings("")
-
-
 @pytest.mark.parametrize(
     "origin",
     [
+        "",
         "https://testserver/",
         "https://testserver/app",
         "testserver",
@@ -116,25 +106,5 @@ def test_settings_refuse_empty_origin() -> None:
 def test_settings_refuse_bad_origin(origin: str) -> None:
     with pytest.raises(ValueError, match="WARDEN_UI_ORIGIN"):
         WebSettings(origin)
-
-
-@pytest.mark.parametrize("origin", ["https://testserver", "http://127.0.0.1:18443"])
-def test_settings_accept_origin(origin: str) -> None:
-    assert WebSettings(origin).ui_origin == origin
-
-
-async def test_error_shapes_and_no_openapi(client: httpx.AsyncClient) -> None:
-    r = await client.get("/nope")
-    assert (r.status_code, r.json()["code"], set(r.json())) == (
-        404,
-        "NOT_FOUND",
-        {"code", "message"},
-    )
-    r = await client.get("/t")  # POST-only route
-    assert (r.status_code, r.json()["code"], set(r.json())) == (
-        405,
-        "METHOD_NOT_ALLOWED",
-        {"code", "message"},
-    )
-    for path in ("/openapi.json", "/docs", "/redoc"):
-        assert (await client.get(path)).status_code == 404
+    for good in ("https://testserver", "http://127.0.0.1:18443"):
+        assert WebSettings(good).ui_origin == good

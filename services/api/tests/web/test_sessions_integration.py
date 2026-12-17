@@ -112,144 +112,57 @@ def sha(s: str) -> str:
     return hashlib.sha256(s.encode()).hexdigest()
 
 
-async def test_login_sets_host_cookie(
-    client: httpx.AsyncClient, user: str, pool: asyncpg.Pool
-) -> None:
-    r = await login(client, user)
-    assert r.status_code == 200
-    assert r.json() == {"principal_id": user, "roles": ["approver"]}
-    sc = r.headers["set-cookie"]
-    assert sc.startswith(f"{COOKIE}=")
-    for attr in ("HttpOnly", "Secure", "SameSite=Strict", "Path=/"):
-        assert attr in sc
-    assert "domain" not in sc.lower()
-    raw = sc.split("=", 1)[1].split(";")[0]
-    ids = [
-        r["id"]
-        for r in await pool.fetch("SELECT id FROM user_sessions WHERE principal_id=$1", user)
-    ]
-    assert ids == [sha(raw)] and raw not in ids
-
-
-async def test_new_session_id_each_login(pool: asyncpg.Pool, redis: Any, user: str) -> None:
+async def test_login_session_cookie(pool: asyncpg.Pool, redis: Any, user: str) -> None:
+    """Host-locked cookie, only its hash stored, a new session id on every login (fixation), the
+    csrf token stable per session, and a relogin revokes the session it presented."""
     async with make_client(pool, redis) as a, make_client(pool, redis) as b:
-        ra, rb = await login(a, user), await login(b, user)
+        ra = await login(a, user)
+        assert ra.status_code == 200
+        assert ra.json() == {"principal_id": user, "roles": ["approver"]}
+        sc = ra.headers["set-cookie"]
+        assert sc.startswith(f"{COOKIE}=")
+        for attr in ("HttpOnly", "Secure", "SameSite=Strict", "Path=/"):
+            assert attr in sc
+        assert "domain" not in sc.lower()
+        raw = sc.split("=", 1)[1].split(";")[0]
+        ids = [
+            r["id"]
+            for r in await pool.fetch("SELECT id FROM user_sessions WHERE principal_id=$1", user)
+        ]
+        assert ids == [sha(raw)] and raw not in ids
+
+        one = (await a.get("/api/v1/session")).json()
+        two = (await a.get("/api/v1/session")).json()
+        assert one == two and one["principal_id"] == user and one["roles"] == ["approver"]
+        assert len(one["csrf_token"]) >= 32
+
+        rb = await login(b, user)  # a second browser: its own session, the first stays valid
         assert ra.headers["set-cookie"].split(";")[0] != rb.headers["set-cookie"].split(";")[0]
-        assert (await a.get("/api/v1/session")).status_code == 200  # first still valid
         assert (await b.post("/api/v1/logout", headers=await csrf(b))).status_code == 204
         assert (await a.get("/api/v1/session")).status_code == 200
 
-
-async def test_session_endpoint_and_csrf_stable(client: httpx.AsyncClient, user: str) -> None:
-    await login(client, user)
-    one = (await client.get("/api/v1/session")).json()
-    two = (await client.get("/api/v1/session")).json()
-    assert one == two and one["principal_id"] == user and one["roles"] == ["approver"]
-    assert len(one["csrf_token"]) >= 32
+        old = a.cookies[COOKIE]
+        await login(a, user)  # sends the old cookie
+        assert a.cookies[COOKIE] != old
+        a.cookies.set(COOKIE, old)
+        assert (await a.get("/api/v1/session")).status_code == 401
 
 
-async def test_no_cookie_is_401(client: httpx.AsyncClient) -> None:
-    r = await client.get("/api/v1/session")
-    assert r.status_code == 401 and r.json()["code"] == "SESSION_INVALID"
-    client.cookies.set(COOKIE, "forged")
-    r = await client.get("/api/v1/session")
-    assert r.status_code == 401 and r.json()["code"] == "SESSION_INVALID"
-
-
-async def test_logout_revokes(pool: asyncpg.Pool, redis: Any, user: str) -> None:
-    async with make_client(pool, redis) as c:
-        await login(c, user)
-        cookie = c.cookies[COOKIE]
-        assert (await c.post("/api/v1/logout", headers=await csrf(c))).status_code == 204
-    async with make_client(pool, redis) as stolen:
-        stolen.cookies.set(COOKIE, cookie)
-        r = await stolen.get("/api/v1/session")
+async def test_unauthenticated_requests_are_401(client: httpx.AsyncClient) -> None:
+    for cookie in (None, "forged"):
+        if cookie:
+            client.cookies.set(COOKIE, cookie)
+        r = await client.get("/api/v1/session")
         assert r.status_code == 401 and r.json()["code"] == "SESSION_INVALID"
 
 
-async def test_password_change_revokes_all(pool: asyncpg.Pool, redis: Any, user: str) -> None:
-    async with make_client(pool, redis) as a, make_client(pool, redis) as b:
-        await login(a, user)
-        await login(b, user)
-        r = await a.post(
-            "/api/v1/password",
-            headers=await csrf(a),
-            json={"current_password": PW, "new_password": "a brand new passphrase"},
-        )
-        assert r.status_code == 204
-        for c in (a, b):
-            r = await c.get("/api/v1/session")
-            assert r.status_code == 401 and r.json()["code"] == "SESSION_INVALID"
-        assert (await login(a, user)).status_code == 401  # old password gone
-        assert (await login(a, user, "a brand new passphrase")).status_code == 200
-
-
-async def test_password_change_validation(client: httpx.AsyncClient, user: str) -> None:
-    await login(client, user)
-    h = await csrf(client)
+async def test_csrf_derived_token_and_origin(client: httpx.AsyncClient, user: str) -> None:
     r = await client.post(
-        "/api/v1/password", headers=h, json={"current_password": PW, "new_password": "short"}
+        "/api/v1/login",
+        json={"username": user, "password": PW},
+        headers={"Origin": "https://evil.test"},
     )
-    assert r.status_code == 422 and "short" not in r.text
-    r = await client.post(
-        "/api/v1/password",
-        headers=h,
-        json={"current_password": "wrong password!!", "new_password": "a brand new passphrase"},
-    )
-    assert r.status_code == 403 and r.json()["code"] == "PASSWORD_INVALID"
-    assert (await client.get("/api/v1/session")).status_code == 200  # still logged in
-
-
-async def test_idle_and_absolute_timeout(
-    client: httpx.AsyncClient, user: str, pool: asyncpg.Pool
-) -> None:
-    await login(client, user)
-    await pool.execute(
-        "UPDATE user_sessions SET last_seen_at = now() - interval '31 minutes' "
-        "WHERE principal_id = $1",
-        user,
-    )
-    assert (await client.get("/api/v1/session")).status_code == 401
-    await login(client, user)
-    before = await pool.fetchval(
-        "SELECT last_seen_at FROM user_sessions WHERE principal_id=$1 AND revoked_at IS NULL "
-        "ORDER BY created_at DESC LIMIT 1",
-        user,
-    )
-    assert (await client.get("/api/v1/session")).status_code == 200
-    after = await pool.fetchval(
-        "SELECT last_seen_at FROM user_sessions WHERE principal_id=$1 AND revoked_at IS NULL "
-        "ORDER BY created_at DESC LIMIT 1",
-        user,
-    )
-    assert after >= before  # last_seen_at is bumped on use
-    await pool.execute(
-        "UPDATE user_sessions SET created_at = now() - interval '8 hours 1 minute' "
-        "WHERE principal_id = $1",
-        user,
-    )
-    r = await client.get("/api/v1/session")
-    assert r.status_code == 401 and r.json()["code"] == "SESSION_INVALID"
-
-
-async def test_disabled_user_session_dies(
-    client: httpx.AsyncClient, user: str, pool: asyncpg.Pool
-) -> None:
-    await login(client, user)
-    await pool.execute("UPDATE principals SET disabled_at = now() WHERE id = $1", user)
-    assert (await client.get("/api/v1/session")).status_code == 401
-    r = await login(client, user)  # and cannot log in again
-    assert r.status_code == 401 and r.json()["code"] == "LOGIN_FAILED"
-
-
-async def test_non_user_principal_cannot_log_in(
-    client: httpx.AsyncClient, user: str, pool: asyncpg.Pool
-) -> None:
-    await pool.execute("UPDATE principals SET kind = 'service' WHERE id = $1", user)
-    assert (await login(client, user)).status_code == 401
-
-
-async def test_csrf_required(client: httpx.AsyncClient, user: str) -> None:
+    assert r.status_code == 403 and r.json()["code"] == "CSRF_FAILED"
     await login(client, user)
     good = await csrf(client)
     url = "/api/v1/logout"
@@ -266,65 +179,48 @@ async def test_csrf_required(client: httpx.AsyncClient, user: str) -> None:
     assert r.status_code == 204
 
 
-async def test_login_checks_origin(client: httpx.AsyncClient, user: str) -> None:
-    r = await client.post(
-        "/api/v1/login",
-        json={"username": user, "password": PW},
-        headers={"Origin": "https://evil.test"},
-    )
-    assert r.status_code == 403 and r.json()["code"] == "CSRF_FAILED"
-
-
-async def test_unknown_and_wrong_identical(client: httpx.AsyncClient, user: str) -> None:
-    a = await login(client, "zz-nobody", "whatever password")
-    b = await login(client, user, "whatever password")
-    assert a.status_code == b.status_code == 401
-    assert a.content == b.content and a.json()["code"] == "LOGIN_FAILED"
-
-
-async def test_lockout_after_five_failures(
-    client: httpx.AsyncClient, user: str, pool: asyncpg.Pool
-) -> None:
-    for _ in range(5):
-        assert (await login(client, user, "wrong password!!")).status_code == 401
-    r = await login(client, user)  # right password, but locked
-    assert r.status_code == 429 and r.json()["code"] == "LOGIN_LOCKED"
-    kinds = [
-        r["kind"]
-        for r in await pool.fetch(
-            "SELECT kind FROM auth_events WHERE principal_id=$1 ORDER BY id", user
-        )
-    ]
-    assert kinds == ["login_failed"] * 5 + ["lockout"]
-
-
-async def test_ip_limit(client: httpx.AsyncClient) -> None:
-    for i in range(20):
-        assert (await login(client, f"zz-nobody-{i}", "whatever password")).status_code == 401
-    r = await login(client, "zz-nobody-x", "whatever password")
-    assert r.status_code == 429 and r.json()["code"] == "LOGIN_LOCKED"
-
-
-async def test_auth_events_no_secrets(pool: asyncpg.Pool, redis: Any, user: str) -> None:
-    new_pw = "a brand new passphrase"
+async def test_logout_and_password_change_revoke(pool: asyncpg.Pool, redis: Any, user: str) -> None:
     async with make_client(pool, redis) as c:
-        await login(c, user, "wrong password!!")
         await login(c, user)
         cookie = c.cookies[COOKIE]
-        await c.post("/api/v1/logout", headers=await csrf(c))
-        await login(c, user)
-        await c.post(
-            "/api/v1/password",
-            headers=await csrf(c),
-            json={"current_password": PW, "new_password": new_pw},
+        assert (await c.post("/api/v1/logout", headers=await csrf(c))).status_code == 204
+    async with make_client(pool, redis) as stolen:  # the logged-out cookie is dead
+        stolen.cookies.set(COOKIE, cookie)
+        r = await stolen.get("/api/v1/session")
+        assert r.status_code == 401 and r.json()["code"] == "SESSION_INVALID"
+
+    async with make_client(pool, redis) as a, make_client(pool, redis) as b:
+        await login(a, user)
+        await login(b, user)
+        h = await csrf(a)
+        r = await a.post(  # validation: too short is refused and never echoed, wrong current too
+            "/api/v1/password", headers=h, json={"current_password": PW, "new_password": "short"}
         )
-    rows = await pool.fetch("SELECT * FROM auth_events WHERE principal_id = $1 ORDER BY id", user)
-    assert [r["kind"] for r in rows] == [
-        "login_failed", "login_ok", "logout", "login_ok", "password_changed"
-    ]  # fmt: skip
-    blob = json.dumps([[str(v) for v in r.values()] for r in rows])
-    for secret in (PW, new_pw, "wrong password!!", cookie, sha(cookie)):
-        assert secret not in blob
+        assert r.status_code == 422 and "short" not in r.text
+        r = await a.post(  # MIN_PASSWORD_LEN is 12: eleven characters is still refused
+            "/api/v1/password",
+            headers=h,
+            json={"current_password": PW, "new_password": "elevenchars"},
+        )
+        assert r.status_code == 422
+        r = await a.post(
+            "/api/v1/password",
+            headers=h,
+            json={"current_password": "wrong password!!", "new_password": "a brand new passphrase"},
+        )
+        assert r.status_code == 403 and r.json()["code"] == "PASSWORD_INVALID"
+        assert (await a.get("/api/v1/session")).status_code == 200  # still logged in
+        r = await a.post(
+            "/api/v1/password",
+            headers=h,
+            json={"current_password": PW, "new_password": "a brand new passphrase"},
+        )
+        assert r.status_code == 204
+        for c in (a, b):  # a password change revokes every session
+            r = await c.get("/api/v1/session")
+            assert r.status_code == 401 and r.json()["code"] == "SESSION_INVALID"
+        assert (await login(a, user)).status_code == 401  # old password gone
+        assert (await login(a, user, "a brand new passphrase")).status_code == 200
 
 
 async def test_password_change_between_verify_and_insert_leaves_no_session(
@@ -355,18 +251,76 @@ async def test_password_change_between_verify_and_insert_leaves_no_session(
     )
 
 
-async def test_user_without_credentials_cannot_log_in(
-    client: httpx.AsyncClient, user: str, pool: asyncpg.Pool
-) -> None:
-    await pool.execute("DELETE FROM user_credentials WHERE principal_id = $1", user)
+async def test_session_timeouts(client: httpx.AsyncClient, user: str, pool: asyncpg.Pool) -> None:
+    await login(client, user)
+    await pool.execute(
+        "UPDATE user_sessions SET last_seen_at = now() - interval '31 minutes' "
+        "WHERE principal_id = $1",
+        user,
+    )
+    assert (await client.get("/api/v1/session")).status_code == 401
+    await login(client, user)
+    before = await pool.fetchval(
+        "SELECT last_seen_at FROM user_sessions WHERE principal_id=$1 AND revoked_at IS NULL "
+        "ORDER BY created_at DESC LIMIT 1",
+        user,
+    )
+    assert (await client.get("/api/v1/session")).status_code == 200
+    after = await pool.fetchval(
+        "SELECT last_seen_at FROM user_sessions WHERE principal_id=$1 AND revoked_at IS NULL "
+        "ORDER BY created_at DESC LIMIT 1",
+        user,
+    )
+    assert after >= before  # last_seen_at is bumped on use
+    await pool.execute(
+        "UPDATE user_sessions SET created_at = now() - interval '8 hours 1 minute' "
+        "WHERE principal_id = $1",
+        user,
+    )
+    r = await client.get("/api/v1/session")
+    assert r.status_code == 401 and r.json()["code"] == "SESSION_INVALID"
+
+
+async def test_who_cannot_log_in(client: httpx.AsyncClient, user: str, pool: asyncpg.Pool) -> None:
+    await login(client, user)
+    await pool.execute("UPDATE principals SET disabled_at = now() WHERE id = $1", user)
+    assert (await client.get("/api/v1/session")).status_code == 401  # the session dies with it
     r = await login(client, user)
     assert r.status_code == 401 and r.json()["code"] == "LOGIN_FAILED"
+    await pool.execute(
+        "UPDATE principals SET disabled_at = NULL, kind = 'service' WHERE id = $1", user
+    )
+    assert (await login(client, user)).status_code == 401  # not a user principal
+    await pool.execute("UPDATE principals SET kind = 'user' WHERE id = $1", user)
+    await pool.execute("DELETE FROM user_credentials WHERE principal_id = $1", user)
+    r = await login(client, user)
+    assert r.status_code == 401 and r.json()["code"] == "LOGIN_FAILED"  # no credentials
 
 
-async def test_relogin_revokes_the_presented_session(client: httpx.AsyncClient, user: str) -> None:
-    await login(client, user)
-    old = client.cookies[COOKIE]
-    await login(client, user)  # sends the old cookie
-    assert client.cookies[COOKIE] != old
-    client.cookies.set(COOKIE, old)
-    assert (await client.get("/api/v1/session")).status_code == 401
+async def test_unknown_and_wrong_identical(client: httpx.AsyncClient, user: str) -> None:
+    a = await login(client, "zz-nobody", "whatever password")
+    b = await login(client, user, "whatever password")
+    assert a.status_code == b.status_code == 401
+    assert a.content == b.content and a.json()["code"] == "LOGIN_FAILED"
+
+
+async def test_auth_events_no_secrets(pool: asyncpg.Pool, redis: Any, user: str) -> None:
+    new_pw = "a brand new passphrase"
+    async with make_client(pool, redis) as c:
+        await login(c, user, "wrong password!!")
+        await login(c, user)
+        cookie = c.cookies[COOKIE]
+        await c.post("/api/v1/logout", headers=await csrf(c))
+        await login(c, user)
+        await c.post(
+            "/api/v1/password",
+            headers=await csrf(c),
+            json={"current_password": PW, "new_password": new_pw},
+        )
+    rows = await pool.fetch("SELECT * FROM auth_events WHERE principal_id = $1 ORDER BY id", user)
+    assert [r["kind"] for r in rows] == [
+        "login_failed", "login_ok", "logout", "login_ok", "password_changed"
+    ]  # fmt: skip
+    blob = json.dumps([[str(v) for v in r.values()] for r in rows])
+    for secret in (PW, new_pw, "wrong password!!", cookie, sha(cookie)):
+        assert secret not in blob

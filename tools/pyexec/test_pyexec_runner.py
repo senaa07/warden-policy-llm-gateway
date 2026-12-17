@@ -3,6 +3,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,8 @@ spec.loader.exec_module(runner)
 
 
 def _run(tmp_path: Path, code: str, inputs: dict[str, str] | None = None) -> dict[str, Any]:
-    work, in_dir = tmp_path / "work", tmp_path / "in"
+    base = Path(tempfile.mkdtemp(dir=tmp_path))  # several runs per test
+    work, in_dir = base / "work", base / "in"
     work.mkdir()
     in_dir.mkdir()
     for name, content in (inputs or {}).items():
@@ -31,7 +33,8 @@ def _files(res: dict[str, Any]) -> dict[str, bytes]:
     return {f["name"]: base64.b64decode(f["b64"]) for f in res["files"]}
 
 
-def test_runner_writes_outputs(tmp_path: Path) -> None:
+def test_runner_outputs_caps_and_symlinks(tmp_path: Path) -> None:
+    # was test_runner_writes_outputs
     code = "import os\nd=open(os.path.join(os.environ['WARDEN_IN'],'v_a')).read()\nopen('/dev/null','w')\n"
     code += (
         "open(os.path.join(os.environ['WARDEN_OUT'],'a.txt'),'w').write(d.upper())\nprint('done')\n"
@@ -42,8 +45,7 @@ def test_runner_writes_outputs(tmp_path: Path) -> None:
     assert base64.b64decode(res["stdout_b64"]) == b"done\n"
     assert not res["truncated"]
 
-
-def test_runner_caps_stdout_and_files(tmp_path: Path) -> None:
+    # was test_runner_caps_stdout_and_files
     code = "import os,sys\nsys.stdout.write('x'*(3<<20))\nfor i in range(12):\n"
     code += "  open(os.path.join(os.environ['WARDEN_OUT'],f'f{i:02}.txt'),'w').write('y')\n"
     code += "open(os.path.join(os.environ['WARDEN_OUT'],'big.bin'),'wb').write(b'z'*(6<<20))\n"
@@ -52,22 +54,28 @@ def test_runner_caps_stdout_and_files(tmp_path: Path) -> None:
     assert len(res["files"]) == runner.MAX_FILES
     assert res["truncated"]
 
-
-def test_runner_skips_symlinks(tmp_path: Path) -> None:
+    # was test_runner_skips_symlinks
     code = "import os\nos.symlink('/etc/passwd', os.path.join(os.environ['WARDEN_OUT'],'p'))\n"
     assert _files(_run(tmp_path, code)) == {}
 
 
-def test_runner_reports_pids_marker(tmp_path: Path) -> None:
+def test_runner_failure_reporting(tmp_path: Path) -> None:
+    # was test_runner_reports_pids_marker
     code = "raise BlockingIOError(11, 'Resource temporarily unavailable')\n"
     res = _run(tmp_path, code)
     assert res["exit_code"] != 0 and res["pids_limit"]
     assert runner.PIDS_MARKER.encode() in base64.b64decode(res["stderr_b64"])
 
-
-def test_runner_nonzero_exit_is_reported_not_raised(tmp_path: Path) -> None:
+    # was test_runner_nonzero_exit_is_reported_not_raised
     res = _run(tmp_path, "raise SystemExit(3)\n")
     assert res["exit_code"] == 3 and not res["pids_limit"]
+
+    # was test_runner_ends_stragglers_that_hold_the_pipes
+    code = "import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\nprint('parent done')\n"
+    start = time.monotonic()
+    res = _run(tmp_path, code)
+    assert time.monotonic() - start < 20
+    assert base64.b64decode(res["stdout_b64"]) == b"parent done\n"
 
 
 def test_main_prints_one_result_line(
@@ -87,14 +95,6 @@ def test_main_prints_one_result_line(
         "dumpable",
     ]
     assert len(line) == 1 and json.loads(line[0][len(runner.MARKER) :])["exit_code"] == 0
-
-
-def test_runner_ends_stragglers_that_hold_the_pipes(tmp_path: Path) -> None:
-    code = "import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\nprint('parent done')\n"
-    start = time.monotonic()
-    res = _run(tmp_path, code)
-    assert time.monotonic() - start < 20
-    assert base64.b64decode(res["stdout_b64"]) == b"parent done\n"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="prctl is Linux only")

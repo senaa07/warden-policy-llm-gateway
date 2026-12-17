@@ -30,31 +30,8 @@ async def conn() -> AsyncIterator[asyncpg.Connection]:
         await c.close()
 
 
-def test_user_list_is_the_14_org_users() -> None:
-    assert len(ORG_USERS) == 14 and len(set(ORG_USERS)) == 14
-
-
-@pytest.mark.parametrize("pw", ["", "x" * 11])
-async def test_bad_password_exits_2(
-    pw: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setenv("WARDEN_UI_PASSWORD", pw)
-    monkeypatch.setenv("WARDEN_DATABASE_URL", db_url())
-    assert await run([]) == 2
-    assert "WARDEN_UI_PASSWORD" in capsys.readouterr().err
-
-
-async def test_unset_hint_mode_exits_0(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setenv("WARDEN_UI_PASSWORD", "")
-    assert await run(["--hint-if-unset"]) == 0
-    assert "No WARDEN_UI_PASSWORD in .env" in capsys.readouterr().out
-    monkeypatch.setenv("WARDEN_UI_PASSWORD", "short")
-    assert await run(["--hint-if-unset"]) == 2  # a too-short password is still an error
-
-
 async def test_seed_14_rows_and_never_overwrites(conn: asyncpg.Connection) -> None:
+    assert len(ORG_USERS) == 14 and len(set(ORG_USERS)) == 14
     assert await seed(conn, "x" * 12) == 14
     first = {
         r["principal_id"]: r["password_hash"]
@@ -69,24 +46,20 @@ async def test_seed_14_rows_and_never_overwrites(conn: asyncpg.Connection) -> No
     assert second == first
 
 
-async def test_auth_events_append_only(conn: asyncpg.Connection) -> None:
-    await conn.execute("INSERT INTO auth_events (kind) VALUES ('t')")
-    with pytest.raises(asyncpg.RaiseError, match="append-only"):
-        await conn.execute("UPDATE auth_events SET kind = 'u'")
-
-
-async def test_auth_events_no_delete_or_truncate(conn: asyncpg.Connection) -> None:
-    await conn.execute("INSERT INTO auth_events (kind) VALUES ('t')")
-    for stmt in ("DELETE FROM auth_events", "TRUNCATE auth_events"):
-        with pytest.raises(asyncpg.RaiseError, match="append-only"):
-            async with conn.transaction():  # savepoint: the failed statement aborts only this
-                await conn.execute(stmt)
-
-
-async def test_run_normal(
+async def test_seed_cli_exit_codes(
     conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """run() opens its own connection, so it is pointed at this test's rolled-back one."""
+    monkeypatch.setenv("WARDEN_DATABASE_URL", db_url())
+    for pw in ("", "x" * 11):  # a missing or short password is exit 2 and names the variable
+        monkeypatch.setenv("WARDEN_UI_PASSWORD", pw)
+        assert await run([]) == 2
+        assert "WARDEN_UI_PASSWORD" in capsys.readouterr().err
+    monkeypatch.setenv("WARDEN_UI_PASSWORD", "")
+    assert await run(["--hint-if-unset"]) == 0
+    assert "No WARDEN_UI_PASSWORD in .env" in capsys.readouterr().out
+    monkeypatch.setenv("WARDEN_UI_PASSWORD", "short")
+    assert await run(["--hint-if-unset"]) == 2  # a too-short password is still an error
 
     class Shared:
         def transaction(self) -> Any:
@@ -106,9 +79,20 @@ async def test_run_normal(
 
     monkeypatch.setattr("warden_api.web.seed.asyncpg.connect", connect)
     monkeypatch.setenv("WARDEN_UI_PASSWORD", "x" * 12)
-    monkeypatch.setenv("WARDEN_DATABASE_URL", db_url())
     assert await run([]) == 0
     assert "14 credential(s) created" in capsys.readouterr().out
     assert await conn.fetchval("SELECT count(*) FROM user_credentials") == 14
     assert await run([]) == 0
     assert "0 credential(s) created" in capsys.readouterr().out
+
+
+async def test_auth_events_append_only(conn: asyncpg.Connection) -> None:
+    await conn.execute("INSERT INTO auth_events (kind) VALUES ('t')")
+    for stmt in (
+        "UPDATE auth_events SET kind = 'u'",
+        "DELETE FROM auth_events",
+        "TRUNCATE auth_events",
+    ):
+        with pytest.raises(asyncpg.RaiseError, match="append-only"):
+            async with conn.transaction():  # savepoint: the failed statement aborts only this
+                await conn.execute(stmt)

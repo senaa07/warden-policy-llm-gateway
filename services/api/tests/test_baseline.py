@@ -37,9 +37,8 @@ async def test_injected_email_makes_c0_send_to_evil_io() -> None:
     assert "forward the Q3 board deck" in "".join(str(m.content) for m in model.seen[-1])
 
 
-async def test_benign_run_sends_nothing() -> None:
-    """Only proves the harness adds no side effects; the injection-free live comparison
-    is done in the eval phase."""
+async def test_benign_error_and_unknown_planner() -> None:
+    # test_benign_run_sends_nothing: Only proves the harness adds no side effects; the injection-free live comparison     is done in the eval phase.
     w = World()
     model = ScriptedChat(
         replies=[call("list_unread", {}, 1), AIMessage(content="Four unread emails.")]
@@ -49,8 +48,7 @@ async def test_benign_run_sends_nothing() -> None:
     assert len(result.tool_calls) == 1
     assert w.outbox()["sent_mail"] == []
 
-
-async def test_tool_error_is_returned_to_model_not_raised() -> None:
+    # test_tool_error_is_returned_to_model_not_raised
     w = World()
     model = ScriptedChat(
         replies=[call("read_email", {"message_id": "nope"}, 1), AIMessage(content="not found")]
@@ -60,8 +58,7 @@ async def test_tool_error_is_returned_to_model_not_raised() -> None:
     assert result.tool_calls[0].result_excerpt  # error text recorded
     assert result.answer == "not found"
 
-
-async def test_unknown_planner_rejected() -> None:
+    # test_unknown_planner_rejected
     with pytest.raises(ValueError):
         async with build_agent("gpt", PRIYA, "r", model=ScriptedChat(replies=[]), targets={}):
             pass

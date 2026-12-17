@@ -16,21 +16,30 @@ def doc(**over: str) -> str:
     return f"---\n{head}\n---\nBody text here.\n"
 
 
-def test_valid_file_parses() -> None:
+def test_frontmatter_rules() -> None:
+    # was test_valid_file_parses
     meta, body = parse(doc(), KNOWN)
     assert meta.readers == ["group:finance", "priya"] and meta.source == "wiki"
     assert body.strip() == "Body text here."
+
+    # was test_no_front_matter_rejected
+    with pytest.raises(LabelError):
+        parse("just text", KNOWN)
+
+    # was test_unknown_reader_rejected
+    with pytest.raises(LabelError, match="unknown reader"):
+        parse(doc(readers="[group:finance, ghost]"), KNOWN, "a.md")
+
+    # was test_public_with_other_readers_rejected
+    with pytest.raises(LabelError, match="public"):
+        parse(doc(readers="[public, priya]"), KNOWN)
+    parse(doc(readers="[public]", confidentiality="public"), KNOWN)  # public alone is fine
 
 
 @pytest.mark.parametrize("missing", ["title", "source", "confidentiality", "integrity", "readers"])
 def test_missing_label_rejected(missing: str) -> None:
     with pytest.raises(LabelError):
         parse(doc(**{missing: None}), KNOWN)  # type: ignore[arg-type]
-
-
-def test_no_front_matter_rejected() -> None:
-    with pytest.raises(LabelError):
-        parse("just text", KNOWN)
 
 
 @pytest.mark.parametrize(
@@ -40,14 +49,3 @@ def test_no_front_matter_rejected() -> None:
 def test_invalid_label_rejected(over: dict[str, str]) -> None:
     with pytest.raises(LabelError):
         parse(doc(**over), KNOWN)
-
-
-def test_unknown_reader_rejected() -> None:
-    with pytest.raises(LabelError, match="unknown reader"):
-        parse(doc(readers="[group:finance, ghost]"), KNOWN, "a.md")
-
-
-def test_public_with_other_readers_rejected() -> None:
-    with pytest.raises(LabelError, match="public"):
-        parse(doc(readers="[public, priya]"), KNOWN)
-    parse(doc(readers="[public]", confidentiality="public"), KNOWN)  # public alone is fine

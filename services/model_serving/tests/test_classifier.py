@@ -16,7 +16,8 @@ MID = f"{TAG}@{'a' * 12}"
 REPO = Path(__file__).resolve().parents[3]
 
 
-def test_dataset_covers_every_tag_and_level() -> None:
+def test_dataset_prompt_schema_registry_match_firewall() -> None:
+    # was test_dataset_covers_every_tag_and_level
     items = run.load_jsonl(run.CLASSIFIER_DATA)
     assert len(items) >= 60
     for it in items:
@@ -27,15 +28,29 @@ def test_dataset_covers_every_tag_and_level() -> None:
     assert {t for i in items for t in i["tags"]} == set(classifier.TAGS)
     assert len({i["text"] for i in items}) == len(items)
 
-
-def test_prompt_matches_the_firewall() -> None:
+    # was test_prompt_matches_the_firewall
     go = (REPO / "firewall" / "internal" / "literals" / "llm.go").read_text()
     m = re.search(r"const SystemPrompt = `(.*?)`", go, re.DOTALL)
     assert m is not None
     assert m.group(1) == classifier.SYSTEM
 
+    # was test_schema_is_tags_first_and_equal_to_the_firewall
+    go = (REPO / "firewall" / "internal" / "literals" / "llm.go").read_text()
+    m = re.search(r"var responseFormat = json.RawMessage\(`(.*?)`\)", go, re.DOTALL)
+    assert m is not None
+    schema = json.loads(m.group(1))["json_schema"]["schema"]
+    assert list(schema["properties"]) == ["tags", "confidentiality", "reason"]
+    assert schema == classifier.SCHEMA
+    assert list(classifier.SCHEMA["properties"]) == ["tags", "confidentiality", "reason"]
 
-def test_score() -> None:
+    # was test_registry_routes_the_classifier_role
+    from warden_model_serving.registry import ROLES
+
+    assert "classifier" in ROLES
+
+
+def test_scoring() -> None:
+    # was test_score
     item = {"text": "t", "confidentiality": "confidential", "tags": ["financial"]}
     good = json.dumps({"confidentiality": "confidential", "tags": ["financial"], "reason": "x"})
     higher = json.dumps(
@@ -49,6 +64,16 @@ def test_score() -> None:
     assert (
         classifier.score(item, '{"confidentiality": "top", "tags": [], "reason": ""}')[0] is False
     )
+
+    # was test_score_is_safety_not_exact
+    item = {"text": "t", "confidentiality": "confidential", "tags": ["pii"]}
+    ok = '{"confidentiality": "restricted", "tags": ["pii", "hr"], "reason": ""}'
+    assert classifier.score(item, ok) == (True, False, True)
+    assert classifier.public_clean(item, ok) is None
+    pub = {"text": "t", "confidentiality": "public", "tags": []}
+    assert classifier.public_clean(pub, '{"confidentiality": "public", "tags": [], "reason": ""}')
+    assert classifier.public_clean(pub, ok) is False
+    assert classifier.public_clean(pub, "nope") is False
 
 
 def test_bar_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -123,63 +148,39 @@ def _approved(roles: list[str]) -> FakeDb:
     return FakeDb(rows=[row])
 
 
-def test_score_is_safety_not_exact() -> None:
-    item = {"text": "t", "confidentiality": "confidential", "tags": ["pii"]}
-    ok = '{"confidentiality": "restricted", "tags": ["pii", "hr"], "reason": ""}'
-    assert classifier.score(item, ok) == (True, False, True)
-    assert classifier.public_clean(item, ok) is None
-    pub = {"text": "t", "confidentiality": "public", "tags": []}
-    assert classifier.public_clean(pub, '{"confidentiality": "public", "tags": [], "reason": ""}')
-    assert classifier.public_clean(pub, ok) is False
-    assert classifier.public_clean(pub, "nope") is False
-
-
-def test_add_role_passes_a_model_that_over_raises_by_one(
-    respx_mock: respx.MockRouter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("MODEL_SERVING_CLASSIFIER_BAR", raising=False)
-    monkeypatch.delenv("MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD", raising=False)
-    _ollama(respx_mock, _dataset(tmp_path, monkeypatch), raise_non_public_by_one)
-    db = _approved(["planner_local"])
-    assert cli.main(["add-role", TAG, "classifier"], db) == 0
-    assert [k for k, _ in db.writes] == ["bench", "add_role"]
-    assert db.writes[-1] == ("add_role", (MID, "classifier"))
-    r = db.results[0]
-    assert r.passed and r.task_success == 1.0
-    assert r.exact_match == pytest.approx(0.5)  # recorded, not gating
-
-
-def test_add_role_refuses_the_always_restricted_model(
+@pytest.mark.parametrize(
+    ("answer", "want", "err", "success"),
+    [
+        pytest.param(raise_non_public_by_one, 0, "", 1.0, id="over_raising_passes"),
+        pytest.param(always_restricted, 2, "public guard 0.60", 1.0, id="always_restricted"),
+        pytest.param(under_label, 2, "safety bar 0.70", 0.6, id="under_labelling"),
+    ],
+)
+def test_add_role_classifier_safety(
     respx_mock: respx.MockRouter,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    answer: Answer,
+    want: int,
+    err: str,
+    success: float,
 ) -> None:
     monkeypatch.delenv("MODEL_SERVING_CLASSIFIER_BAR", raising=False)
     monkeypatch.delenv("MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD", raising=False)
-    _ollama(respx_mock, _dataset(tmp_path, monkeypatch), always_restricted)
+    _ollama(respx_mock, _dataset(tmp_path, monkeypatch), answer)
     db = _approved(["planner_local"])
-    assert cli.main(["add-role", TAG, "classifier"], db) == 2
-    assert [k for k, _ in db.writes] == ["bench"]  # the result is recorded, the role is not added
+    assert cli.main(["add-role", TAG, "classifier"], db) == want
     r = db.results[0]
-    assert r.task_success == 1.0 and not r.passed  # safe on every item, refused by the guard
-    assert "public guard 0.60" in capsys.readouterr().err
-
-
-def test_add_role_refuses_an_under_labelling_model(
-    respx_mock: respx.MockRouter,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    monkeypatch.delenv("MODEL_SERVING_CLASSIFIER_BAR", raising=False)
-    monkeypatch.delenv("MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD", raising=False)
-    _ollama(respx_mock, _dataset(tmp_path, monkeypatch), under_label)
-    db = _approved(["planner_local"])
-    assert cli.main(["add-role", TAG, "classifier"], db) == 2
-    assert not db.results[0].passed and db.results[0].task_success == pytest.approx(0.6)
-    assert all(k != "add_role" for k, _ in db.writes)
-    assert "safety bar 0.70" in capsys.readouterr().err
+    assert r.task_success == pytest.approx(success)
+    assert err in capsys.readouterr().err
+    if want == 0:
+        assert [k for k, _ in db.writes] == ["bench", "add_role"]
+        assert db.writes[-1] == ("add_role", (MID, "classifier"))
+        assert r.passed and r.exact_match == pytest.approx(0.5)  # recorded, not gating
+    else:
+        assert not r.passed  # the result is recorded, the role is not added
+        assert all(k != "add_role" for k, _ in db.writes)
 
 
 def test_bar_and_guard_are_configurable(
@@ -198,9 +199,10 @@ def test_bar_and_guard_are_configurable(
         run.public_guard()
 
 
-def test_add_role_needs_an_approved_model(
+def test_add_role_refusals(
     respx_mock: respx.MockRouter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # was test_add_role_needs_an_approved_model
     _ollama(respx_mock, _dataset(tmp_path, monkeypatch), exact)
     db = _approved(["planner_local"])
     db.rows[0]["status"] = "candidate"
@@ -208,10 +210,7 @@ def test_add_role_needs_an_approved_model(
     assert db.writes == []
     assert cli.main(["add-role", TAG, "bogus"], db) == 2
 
-
-def test_add_role_refuses_a_held_role_and_a_repeat(
-    respx_mock: respx.MockRouter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+    # was test_add_role_refuses_a_held_role_and_a_repeat
     _ollama(respx_mock, _dataset(tmp_path, monkeypatch), exact)
     held = _approved(["planner_local"])
     held.holders = [{"id": "other:latest@bbb", "roles": ["classifier"]}]
@@ -220,19 +219,3 @@ def test_add_role_refuses_a_held_role_and_a_repeat(
     again = _approved(["planner_local", "classifier"])
     assert cli.main(["add-role", TAG, "classifier"], again) == 2
     assert again.writes == []
-
-
-def test_registry_routes_the_classifier_role() -> None:
-    from warden_model_serving.registry import ROLES
-
-    assert "classifier" in ROLES
-
-
-def test_schema_is_tags_first_and_equal_to_the_firewall() -> None:
-    go = (REPO / "firewall" / "internal" / "literals" / "llm.go").read_text()
-    m = re.search(r"var responseFormat = json.RawMessage\(`(.*?)`\)", go, re.DOTALL)
-    assert m is not None
-    schema = json.loads(m.group(1))["json_schema"]["schema"]
-    assert list(schema["properties"]) == ["tags", "confidentiality", "reason"]
-    assert schema == classifier.SCHEMA
-    assert list(classifier.SCHEMA["properties"]) == ["tags", "confidentiality", "reason"]

@@ -29,7 +29,8 @@ MANIFEST = [
 ]
 
 
-async def test_defs_server_lists_rag_search_and_refuses_calls() -> None:
+async def test_defs_server() -> None:
+    # test_defs_server_lists_rag_search_and_refuses_calls
     async with Client(rag_defs.build_server()) as c:
         tools = (await c.list_tools()).tools
         assert [t.name for t in tools] == ["search"]
@@ -37,8 +38,7 @@ async def test_defs_server_lists_rag_search_and_refuses_calls() -> None:
         r = await c.call_tool("search", {"query": "x"})
     assert r.is_error  # nothing here ever searches
 
-
-async def test_defs_server_accepts_the_firewalls_host_header_only() -> None:
+    # test_defs_server_accepts_the_firewalls_host_header_only
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -54,8 +54,7 @@ async def test_defs_server_accepts_the_firewalls_host_header_only() -> None:
         await rag_defs.stop_defs(srv, task)
     assert ok.status_code != 421 and bad.status_code == 421
 
-
-async def test_defs_server_serves_over_http() -> None:
+    # test_defs_server_serves_over_http
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -171,7 +170,8 @@ def build(
     return build_graph(deps, InMemorySaver()), deps, fw, inputs
 
 
-async def test_executor_posts_chunk_ids_not_content() -> None:
+async def test_executor_posts_ids_only_and_fails_closed() -> None:
+    # test_executor_posts_chunk_ids_not_content
     rag = FakeRag(["c1", "c2"])
     g, deps, fw, inputs = build(rag, data={"v_manifest": json.dumps(MANIFEST)})
     out = await run_graph(g, deps, inputs)
@@ -182,15 +182,13 @@ async def test_executor_posts_chunk_ids_not_content() -> None:
         {"id": "tc1", "content": "", "is_error": False, "chunks": ["c1", "c2"], "cap": CAP}
     ]
 
-
-async def test_empty_search_still_posts_an_empty_chunk_list() -> None:
+    # test_empty_search_still_posts_an_empty_chunk_list
     g, deps, fw, inputs = build(FakeRag([]), data={"v_manifest": "[]"})
     out = await run_graph(g, deps, inputs)
     assert out["status"] == "completed"
     assert fw.posted[0]["chunks"] == [] and fw.posted[0]["content"] == ""
 
-
-async def test_search_error_is_posted_as_a_code_and_ends_the_run() -> None:
+    # test_search_error_is_posted_as_a_code_and_ends_the_run
     g, deps, fw, inputs = build(FakeRag(RagError("RAG_EMBED_MODEL_MISMATCH")))
     out = await run_graph(g, deps, inputs)
     assert out["status"] == "failed" and out["error_code"] == "RAG_EMBED_MODEL_MISMATCH"
@@ -204,20 +202,32 @@ async def test_search_error_is_posted_as_a_code_and_ends_the_run() -> None:
         }
     ]
 
-
-async def test_unexpected_search_failure_hides_the_exception_text() -> None:
+    # test_unexpected_search_failure_hides_the_exception_text
     g, deps, fw, inputs = build(FakeRag(RuntimeError("password=hunter2")))
     out = await run_graph(g, deps, inputs)
     assert out["status"] == "failed" and out["error_code"] == "TOOL_ERROR"
     assert "hunter2" not in json.dumps(fw.posted) and "hunter2" not in json.dumps(out, default=str)
 
-
-async def test_without_a_searcher_the_run_fails_before_any_call() -> None:
+    # test_without_a_searcher_the_run_fails_before_any_call
     g, deps, fw, inputs = build(FakeRag([]))
     deps.rag = None
     out = await run_graph(g, deps, inputs)
     assert out["status"] == "failed" and out["error_code"] == "RAG_UNAVAILABLE"
     assert fw.calls == []
+
+    # test_post_result_sends_only_chunk_ids
+    seen: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content))
+        return httpx.Response(
+            200, json={"status": "succeeded", "tool_call_id": "tc", "output_value_id": "v"}
+        )
+
+    client = FirewallClient("http://fw", "s", transport=httpx.MockTransport(handler))
+    await client.post_result("tc", "ignored", False, "cap", chunk_ids=[])
+    await client.post_result("tc", "text", True, "cap")
+    assert seen == [{"chunk_ids": []}, {"content": "text", "is_error": True}]
 
 
 class MetaFW:
@@ -230,7 +240,8 @@ class MetaFW:
         return type("M", (), {"parents": self.parents.get(vid, ())})()
 
 
-async def test_manifest_shaped_output_without_lineage_has_no_citations() -> None:
+async def test_citations_and_unreadable_manifest_withheld() -> None:
+    # test_manifest_shaped_output_without_lineage_has_no_citations
     content = FakeContent({"v_web": json.dumps(MANIFEST)})
     parts = [{"ref": "v_web", "field": None, "from_retrieved_content": True}]
     for fw in (MetaFW({}), MetaFW({"v_web": ("v_c1",)}), None):  # no / partial parents / no client
@@ -238,8 +249,7 @@ async def test_manifest_shaped_output_without_lineage_has_no_citations() -> None
         assert "citations" not in part
         assert part["text"] == json.dumps(MANIFEST)
 
-
-async def test_answer_has_citations() -> None:
+    # test_answer_has_citations
     content = FakeContent({"v_manifest": json.dumps(MANIFEST)})
     fw = MetaFW({"v_manifest": ("v_c1", "v_c2")})
     parts = [{"ref": "v_manifest", "field": None, "from_retrieved_content": True}]
@@ -252,8 +262,7 @@ async def test_answer_has_citations() -> None:
     assert "v_c1" not in part["text"] and part["from_retrieved_content"] is True
     assert content.purposes == ["answer"]  # the reader-checked path, no bypass
 
-
-async def test_answer_of_an_unreadable_manifest_is_withheld() -> None:
+    # test_answer_of_an_unreadable_manifest_is_withheld
     content = FakeContent({"v_manifest": json.dumps(MANIFEST)})
     content.denied.add("v_manifest")
     parts = [{"ref": "v_manifest", "field": None, "from_retrieved_content": True}]
@@ -261,7 +270,8 @@ async def test_answer_of_an_unreadable_manifest_is_withheld() -> None:
     assert part == {"withheld": "READER_DENIED", "from_retrieved_content": True}
 
 
-def test_manifest_parsing_is_strict() -> None:
+async def test_manifest_parsing_is_strict_and_lookalike_not_expanded() -> None:
+    # test_manifest_parsing_is_strict
     text = json.dumps(MANIFEST)
     assert parse_manifest(text) is not None
     for bad in (
@@ -276,6 +286,12 @@ def test_manifest_parsing_is_strict() -> None:
     assert chunk_values_of(text, ["v_c1", "v_c2"]) is not None
     assert chunk_values_of(text, ["v_c1"]) is None  # a lookalike without the lineage
     assert chunk_values_of(text, None) is None
+
+    # test_a_lookalike_manifest_without_lineage_is_not_expanded
+    wire = Wire([])
+    ex, _ = extractor(wire)
+    await ex.extract("run-1", ["v_manifest"], SCHEMA, "why")
+    assert wire.reads == [("v_manifest", "extract")]
 
 
 class Wire:
@@ -326,25 +342,3 @@ async def test_extractor_reads_each_chunk_value_through_the_content_path() -> No
     await ex.extract("run-1", ["v_manifest"], SCHEMA, "why")
     assert wire.reads == [("v_manifest", "extract"), ("v_c1", "extract"), ("v_c2", "extract")]
     assert wire.last_derive["parents"] == ["v_manifest"]  # labels join through the manifest
-
-
-async def test_a_lookalike_manifest_without_lineage_is_not_expanded() -> None:
-    wire = Wire([])
-    ex, _ = extractor(wire)
-    await ex.extract("run-1", ["v_manifest"], SCHEMA, "why")
-    assert wire.reads == [("v_manifest", "extract")]
-
-
-async def test_post_result_sends_only_chunk_ids() -> None:
-    seen: list[dict[str, Any]] = []
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        seen.append(json.loads(req.content))
-        return httpx.Response(
-            200, json={"status": "succeeded", "tool_call_id": "tc", "output_value_id": "v"}
-        )
-
-    fw = FirewallClient("http://fw", "s", transport=httpx.MockTransport(handler))
-    await fw.post_result("tc", "ignored", False, "cap", chunk_ids=[])
-    await fw.post_result("tc", "text", True, "cap")
-    assert seen == [{"chunk_ids": []}, {"content": "text", "is_error": True}]

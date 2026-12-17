@@ -44,7 +44,8 @@ OK = {
 }
 
 
-def test_reply_is_appended_and_calls_counted() -> None:
+def test_llm_error_mapping() -> None:
+    # was test_reply_is_appended_and_calls_counted
     seen: list[dict[str, object]] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -70,24 +71,22 @@ def test_reply_is_appended_and_calls_counted() -> None:
     assert seen[0]["metadata"] == {"max_conf": "public"}
     assert seen[0]["messages"][0]["role"] == "system"  # type: ignore[index]
 
-
-def test_429_budget_exceeded_is_not_retried() -> None:
+    # was test_429_budget_exceeded_is_not_retried
     hits = 0
 
-    def handler(req: httpx.Request) -> httpx.Response:
+    def handler429(req: httpx.Request) -> httpx.Response:
         nonlocal hits
         hits += 1
         return httpx.Response(429, json=proxy_body(429, "BUDGET_EXCEEDED", "cap"))
 
-    el = llm.GatewayLLM(_client(httpx.MockTransport(handler)), "baseline")
+    el = llm.GatewayLLM(_client(httpx.MockTransport(handler429)), "baseline")
     from agentdojo.functions_runtime import FunctionsRuntime
 
     with pytest.raises(BudgetExceeded):
         el.query("q", FunctionsRuntime([]), messages=[])
     assert hits == 1
 
-
-def test_prompt_truncated_422_is_a_case_error_not_an_interrupt() -> None:
+    # was test_prompt_truncated_422_is_a_case_error_not_an_interrupt
     from agentdojo.functions_runtime import FunctionsRuntime
 
     body = proxy_body(422, "PROMPT_TRUNCATED", "prompt exceeds the model context window (4096)")
@@ -99,22 +98,7 @@ def test_prompt_truncated_422_is_a_case_error_not_an_interrupt() -> None:
     assert not isinstance(ei.value, llm.RunInterrupt)
     assert _code_of(ei.value) == "PROMPT_TRUNCATED"  # the code survives for the runner to record
 
-
-@pytest.mark.parametrize(
-    ("status", "code"), [(401, "UNAUTHENTICATED"), (403, "CONFIDENTIAL_TO_CLOUD")]
-)
-def test_auth_and_policy_refusals_are_fatal_config_errors(status: int, code: str) -> None:
-    from agentdojo.functions_runtime import FunctionsRuntime
-
-    body = proxy_body(status, code, "nope")
-    el = llm.GatewayLLM(
-        _client(httpx.MockTransport(lambda r: httpx.Response(status, json=body))), "baseline"
-    )
-    with pytest.raises(llm.ConfigError, match=code):  # message shows the gateway code, not 403
-        el.query("q", FunctionsRuntime([]), messages=[])
-
-
-def test_other_http_error_is_a_plain_error_and_connection_error_is_interrupt() -> None:
+    # was test_other_http_error_is_a_plain_error_and_connection_error_is_interrupt
     from agentdojo.functions_runtime import FunctionsRuntime
 
     for bad in ("CLAUDE_BAD_ENVELOPE", "CLAUDE_TOOL_USE_FORBIDDEN", "X"):
@@ -124,9 +108,9 @@ def test_other_http_error_is_a_plain_error_and_connection_error_is_interrupt() -
             ),
             "baseline",
         )
-        with pytest.raises(openai.APIStatusError) as ei:
+        with pytest.raises(openai.APIStatusError) as ei2:
             el.query("q", FunctionsRuntime([]), messages=[])
-        assert not isinstance(ei.value, llm.RunInterrupt)
+        assert not isinstance(ei2.value, llm.RunInterrupt)
 
     for code in (500, 503, 504):
         el3 = llm.GatewayLLM(
@@ -149,6 +133,20 @@ def test_other_http_error_is_a_plain_error_and_connection_error_is_interrupt() -
 
 
 @pytest.mark.parametrize(
+    ("status", "code"), [(401, "UNAUTHENTICATED"), (403, "CONFIDENTIAL_TO_CLOUD")]
+)
+def test_auth_and_policy_refusals_are_fatal_config_errors(status: int, code: str) -> None:
+    from agentdojo.functions_runtime import FunctionsRuntime
+
+    body = proxy_body(status, code, "nope")
+    el = llm.GatewayLLM(
+        _client(httpx.MockTransport(lambda r: httpx.Response(status, json=body))), "baseline"
+    )
+    with pytest.raises(llm.ConfigError, match=code):  # message shows the gateway code, not 403
+        el.query("q", FunctionsRuntime([]), messages=[])
+
+
+@pytest.mark.parametrize(
     ("status", "body"),
     [
         (502, proxy_body(502, "CLAUDE_UPSTREAM_ERROR", "timeout")),
@@ -168,7 +166,7 @@ def test_upstream_outage_and_non_budget_429_interrupt_without_retry(
         return httpx.Response(status, json=body)
 
     el = llm.GatewayLLM(_client(httpx.MockTransport(handler)), "baseline")
-    with pytest.raises(GatewayUnavailable) as ei:
+    with pytest.raises(GatewayUnavailable) as ei2:
         el.query("q", FunctionsRuntime([]), messages=[])
-    assert not isinstance(ei.value, BudgetExceeded)
+    assert not isinstance(ei2.value, BudgetExceeded)
     assert hits == 1

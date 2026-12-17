@@ -279,6 +279,8 @@ func (r *Runs) Reissue(ctx context.Context, runID, agentID, userID string) (stri
 		}
 		// A kill switch that fired after the run started ends its authority for good, even once the
 		// agent is restored (restore lifts the suspension, not the kill of the runs it stopped).
+		// The event is stamped with clock_timestamp() when written (not the transaction's start), so a
+		// revoke that began just before the run was created still counts as after it.
 		var killed bool
 		if err := tx.QueryRow(ctx, `
 			SELECT EXISTS (SELECT 1 FROM security_events
@@ -452,7 +454,8 @@ func (r *Runs) RevokeAgent(ctx context.Context, agentID, principal, reason strin
 			return fmt.Errorf("capability: event details: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO security_events (kind, severity, details) VALUES ('kill_switch', 'critical', $1)`, details); err != nil {
+			INSERT INTO security_events (kind, severity, details, created_at)
+			VALUES ('kill_switch', 'critical', $1, clock_timestamp())`, details); err != nil {
 			return fmt.Errorf("capability: security event: %w", err)
 		}
 		res = RevokeResult{RevokedJTIs: len(jtis), Runs: runs}

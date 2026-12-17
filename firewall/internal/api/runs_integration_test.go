@@ -131,291 +131,297 @@ func errCode(rec *httptest.ResponseRecorder) string {
 	return e.Code
 }
 
-func TestRunStartRejections(t *testing.T) {
-	e := newRunsEnv(t)
-	ok := map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "hello"}
-	with := func(k, v string) map[string]string {
-		m := map[string]string{}
-		for kk, vv := range ok {
-			m[kk] = vv
+// Start is refused for a missing, mismatched, suspended, ended or bundle-changed run and leaves no token.
+func TestRunStart(t *testing.T) {
+	t.Run("rejections", func(t *testing.T) {
+		e := newRunsEnv(t)
+		ok := map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "hello"}
+		with := func(k, v string) map[string]string {
+			m := map[string]string{}
+			for kk, vv := range ok {
+				m[kk] = vv
+			}
+			m[k] = v
+			return m
 		}
-		m[k] = v
-		return m
-	}
-	for name, tc := range map[string]struct {
-		path string
-		body map[string]string
-		want int
-		code string
-	}{
-		"missing run": {"/v1/runs/run_nope/start", ok, 404, "RUN_NOT_FOUND"},
-		"wrong user":  {"/v1/runs/" + e.run + "/start", with("user_id", "alice"), 409, "RUN_MISMATCH"},
-		"wrong agent": {"/v1/runs/" + e.run + "/start", with("agent_id", "agent:other"), 409, "RUN_MISMATCH"},
-		"empty query": {"/v1/runs/" + e.run + "/start", with("query", ""), 400, "BAD_REQUEST"},
-	} {
-		rec := e.post(tc.path, "", tc.body)
-		if rec.Code != tc.want || errCode(rec) != tc.code {
-			t.Errorf("%s: %d %s", name, rec.Code, rec.Body)
-		}
-	}
-	if _, err := e.db.Pool.Exec(context.Background(), `UPDATE agents SET suspended_at=now() WHERE id=$1`, e.agent); err != nil {
-		t.Fatal(err)
-	}
-	if rec := e.post("/v1/runs/"+e.run+"/start", "", ok); rec.Code != 403 || errCode(rec) != "AGENT_SUSPENDED" {
-		t.Errorf("suspended: %d %s", rec.Code, rec.Body)
-	}
-	if _, err := e.db.Pool.Exec(context.Background(), `UPDATE agents SET suspended_at=NULL WHERE id=$1`, e.agent); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.db.Pool.Exec(context.Background(), `UPDATE runs SET status='completed' WHERE id=$1`, e.run); err != nil {
-		t.Fatal(err)
-	}
-	if rec := e.post("/v1/runs/"+e.run+"/start", "", ok); rec.Code != 409 || errCode(rec) != "RUN_NOT_RUNNING" {
-		t.Errorf("not running: %d %s", rec.Code, rec.Body)
-	}
-	*e.caller = "cli"
-	if rec := e.post("/v1/runs/"+e.run+"/start", "", ok); rec.Code != 403 {
-		t.Errorf("non-api: %d", rec.Code)
-	}
-	if n := e.tokenRows(t, ""); n != 0 {
-		t.Fatalf("%d token rows after rejected starts", n)
-	}
-	var qv *string
-	if err := e.db.Pool.QueryRow(context.Background(), `SELECT query_value_id FROM runs WHERE id=$1`, e.run).Scan(&qv); err != nil || qv != nil {
-		t.Fatalf("query value linked after rejection: %v %v", qv, err)
-	}
-}
-
-func TestRunStartEndAndKillSwitch(t *testing.T) {
-	e := newRunsEnv(t)
-	ctx := context.Background()
-	rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "list my unread mail"})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("start: %d %s", rec.Code, rec.Body)
-	}
-	var res capability.StartResult
-	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
-		t.Fatal(err)
-	}
-	c, err := e.rt.Verify(ctx, res.Capability, e.run)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(c.Tools, []string{"mail.send_email", "weather.get_forecast"}) || c.MaxToolCalls != 40 || c.MaxCostUSD != 0.5 ||
-		c.UserID != e.user || c.AgentID != e.agent || c.BundleSHA == "" || c.Constraints["mail.send_email"] == nil {
-		t.Fatalf("claims %+v", c)
-	}
-	if time := c.ExpiresAt.Sub(c.IssuedAt.Time); time != capability.TTL {
-		t.Fatalf("ttl %v", time)
-	}
-	m, err := e.vs.Meta(ctx, res.QueryValueID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m.ProducerKind != "user_query" || m.Label.Integrity != values.Trusted || m.Label.Confidentiality != values.ConfInternal ||
-		!slices.Equal(m.Label.Readers, []string{e.user}) {
-		t.Fatalf("query value %+v", m)
-	}
-	var linked string
-	if err := e.db.Pool.QueryRow(ctx, `SELECT query_value_id FROM runs WHERE id=$1`, e.run).Scan(&linked); err != nil || linked != res.QueryValueID {
-		t.Fatalf("runs.query_value_id %q %v", linked, err)
-	}
-	if rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "again"}); rec.Code != 409 || errCode(rec) != "RUN_ALREADY_STARTED" {
-		t.Fatalf("second start: %d %s", rec.Code, rec.Body)
-	}
-
-	// Kill switch: admin only, then the very next verify fails.
-	path := "/admin/agents/" + e.agent + "/revoke"
-	if rec := e.post(path, "alice", nil); rec.Code != 403 {
-		t.Fatalf("non-admin revoke: %d", rec.Code)
-	}
-	if rec := e.post(path, "", nil); rec.Code != 403 {
-		t.Fatalf("anonymous revoke: %d", rec.Code)
-	}
-	if rec := e.post("/admin/agents/agent:nope/revoke", "sec", nil); rec.Code != 404 {
-		t.Fatalf("unknown agent: %d", rec.Code)
-	}
-	if rec := e.post(path, "sec", nil); rec.Code != 200 {
-		t.Fatalf("revoke: %d %s", rec.Code, rec.Body)
-	}
-	_, err = e.rt.Verify(ctx, res.Capability, e.run)
-	if capability.CodeOf(err) != capability.CodeRevoked {
-		t.Fatalf("after kill switch: %v", err)
-	}
-	if !slices.Contains(e.closed.runs, e.run) {
-		t.Fatal("MCP sessions not closed")
-	}
-	var suspended bool
-	var reason string
-	var events int
-	if err := e.db.Pool.QueryRow(ctx, `SELECT suspended_at IS NOT NULL FROM agents WHERE id=$1`, e.agent).Scan(&suspended); err != nil || !suspended {
-		t.Fatalf("agent not suspended: %v", err)
-	}
-	if err := e.db.Pool.QueryRow(ctx, `SELECT revoked_reason FROM capability_tokens WHERE run_id=$1`, e.run).Scan(&reason); err != nil || reason != "kill_switch" {
-		t.Fatalf("reason %q %v", reason, err)
-	}
-	if err := e.db.Pool.QueryRow(ctx, `SELECT count(*) FROM security_events WHERE kind='kill_switch' AND details->>'agent_id'=$1`, e.agent).Scan(&events); err != nil || events != 1 {
-		t.Fatalf("events %d %v", events, err)
-	}
-	// Suspended agents cannot start new runs.
-	if rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "x"}); rec.Code != 403 {
-		t.Fatalf("start after kill: %d", rec.Code)
-	}
-
-	// A Redis that lost the kill-switch entry gets it back from the database (startup re-sync).
-	if err := e.rt.Redis.SRem(ctx, capability.RevokedAgents, e.agent).Err(); err != nil {
-		t.Fatal(err)
-	}
-	if n, err := e.rt.ResyncRevoked(ctx); err != nil || n < 1 {
-		t.Fatalf("resync: %d %v", n, err)
-	}
-	if in, err := e.rt.Redis.SIsMember(ctx, capability.RevokedAgents, e.agent).Result(); err != nil || !in {
-		t.Fatalf("resync did not restore the revoked entry: %v %v", in, err)
-	}
-	// The periodic watcher repairs it while running (a Redis flush after startup).
-	if err := e.rt.Redis.SRem(ctx, capability.RevokedAgents, e.agent).Err(); err != nil {
-		t.Fatal(err)
-	}
-	wctx, stopWatch := context.WithCancel(ctx)
-	go e.rt.WatchRevoked(wctx, 20*time.Millisecond, slog.Default())
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		in, err := e.rt.Redis.SIsMember(ctx, capability.RevokedAgents, e.agent).Result()
-		if err == nil && in {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("watcher did not repair the revoked entry: %v %v", in, err)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	stopWatch()
-	// Restore: admin only, reason required, audited as a security event; old tokens stay refused.
-	if in, err := e.rt.Redis.SIsMember(ctx, capability.RevokedAgents, e.agent).Result(); err != nil || !in {
-		t.Fatalf("kill switch did not put the agent in the revoked set: %v %v", in, err)
-	}
-	rpath := "/admin/agents/" + e.agent + "/restore"
-	if rec := e.post(rpath, "alice", map[string]string{"reason": "ok"}); rec.Code != 403 {
-		t.Fatalf("non-admin restore: %d", rec.Code)
-	}
-	for _, body := range []map[string]string{{}, {"reason": "  "}, {"reason": strings.Repeat("x", 501)}} {
-		if rec := e.post(rpath, "sec", body); rec.Code != 400 {
-			t.Fatalf("restore with bad reason: %d", rec.Code)
-		}
-	}
-	if rec := e.post("/admin/agents/agent:nope/restore", "sec", map[string]string{"reason": "ok"}); rec.Code != 404 {
-		t.Fatalf("restore unknown agent: %d", rec.Code)
-	}
-	if rec := e.post(rpath, "sec", map[string]string{"reason": "false alarm"}); rec.Code != 200 {
-		t.Fatalf("restore: %d %s", rec.Code, rec.Body)
-	}
-	var stillSuspended bool
-	var by, why string
-	if err := e.db.Pool.QueryRow(ctx, `SELECT suspended_at IS NOT NULL FROM agents WHERE id=$1`, e.agent).Scan(&stillSuspended); err != nil || stillSuspended {
-		t.Fatalf("agent still suspended: %v", err)
-	}
-	if err := e.db.Pool.QueryRow(ctx, `SELECT details->>'by', details->>'reason' FROM security_events WHERE kind='agent_restored' AND details->>'agent_id'=$1`, e.agent).Scan(&by, &why); err != nil || by != "sec" || why != "false alarm" {
-		t.Fatalf("restore event %q %q %v", by, why, err)
-	}
-	if _, err := e.rt.Verify(ctx, res.Capability, e.run); capability.CodeOf(err) != capability.CodeRevoked {
-		t.Fatalf("old token after restore: %v", err)
-	}
-	// The Redis kill-switch entry is gone, and a NEW run of the agent starts and its token passes S1.
-	if in, err := e.rt.Redis.SIsMember(ctx, capability.RevokedAgents, e.agent).Result(); err != nil || in {
-		t.Fatalf("agent still in the revoked set after restore: %v %v", in, err)
-	}
-	run2 := e.run + "b"
-	if _, err := e.db.Pool.Exec(ctx, `INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha) SELECT $1, agent_id, user_id, policy_bundle_sha FROM runs WHERE id = $2`, run2, e.run); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		for _, q := range []string{
-			`DELETE FROM capability_tokens WHERE run_id = $1`,
-			`UPDATE runs SET query_value_id = NULL WHERE id = $1`,
-			`DELETE FROM value_lineage WHERE child_id IN (SELECT id FROM "values" WHERE run_id = $1)`,
-			`DELETE FROM "values" WHERE run_id = $1`,
-			`DELETE FROM runs WHERE id = $1`,
+		for name, tc := range map[string]struct {
+			path string
+			body map[string]string
+			want int
+			code string
+		}{
+			"missing run": {"/v1/runs/run_nope/start", ok, 404, "RUN_NOT_FOUND"},
+			"wrong user":  {"/v1/runs/" + e.run + "/start", with("user_id", "alice"), 409, "RUN_MISMATCH"},
+			"wrong agent": {"/v1/runs/" + e.run + "/start", with("agent_id", "agent:other"), 409, "RUN_MISMATCH"},
+			"empty query": {"/v1/runs/" + e.run + "/start", with("query", ""), 400, "BAD_REQUEST"},
 		} {
-			if _, err := e.db.Pool.Exec(context.Background(), q, run2); err != nil {
-				t.Errorf("cleanup run2: %v", err)
+			rec := e.post(tc.path, "", tc.body)
+			if rec.Code != tc.want || errCode(rec) != tc.code {
+				t.Errorf("%s: %d %s", name, rec.Code, rec.Body)
 			}
 		}
+		if _, err := e.db.Pool.Exec(context.Background(), `UPDATE agents SET suspended_at=now() WHERE id=$1`, e.agent); err != nil {
+			t.Fatal(err)
+		}
+		if rec := e.post("/v1/runs/"+e.run+"/start", "", ok); rec.Code != 403 || errCode(rec) != "AGENT_SUSPENDED" {
+			t.Errorf("suspended: %d %s", rec.Code, rec.Body)
+		}
+		if _, err := e.db.Pool.Exec(context.Background(), `UPDATE agents SET suspended_at=NULL WHERE id=$1`, e.agent); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.db.Pool.Exec(context.Background(), `UPDATE runs SET status='completed' WHERE id=$1`, e.run); err != nil {
+			t.Fatal(err)
+		}
+		if rec := e.post("/v1/runs/"+e.run+"/start", "", ok); rec.Code != 409 || errCode(rec) != "RUN_NOT_RUNNING" {
+			t.Errorf("not running: %d %s", rec.Code, rec.Body)
+		}
+		*e.caller = "cli"
+		if rec := e.post("/v1/runs/"+e.run+"/start", "", ok); rec.Code != 403 {
+			t.Errorf("non-api: %d", rec.Code)
+		}
+		if n := e.tokenRows(t, ""); n != 0 {
+			t.Fatalf("%d token rows after rejected starts", n)
+		}
+		var qv *string
+		if err := e.db.Pool.QueryRow(context.Background(), `SELECT query_value_id FROM runs WHERE id=$1`, e.run).Scan(&qv); err != nil || qv != nil {
+			t.Fatalf("query value linked after rejection: %v %v", qv, err)
+		}
 	})
-	rec = e.post("/v1/runs/"+run2+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "after restore"})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("start a new run after restore: %d %s", rec.Code, rec.Body)
-	}
-	var res2 capability.StartResult
-	if err := json.Unmarshal(rec.Body.Bytes(), &res2); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.rt.Verify(ctx, res2.Capability, run2); err != nil {
-		t.Fatalf("new token after restore: %v", err)
-	}
-	if _, err := e.rt.Verify(ctx, res.Capability, e.run); capability.CodeOf(err) != capability.CodeRevoked {
-		t.Fatalf("old token after the new run started: %v", err)
-	}
+
+	t.Run("bundle changed", func(t *testing.T) {
+		e := newRunsEnv(t)
+		ctx := context.Background()
+		// Point the agent at a different (newly activated) bundle: the run's pinned sha no longer matches.
+		if _, err := e.db.Pool.Exec(ctx, `UPDATE agents SET policy_bundle_id='bundle:none' WHERE id=$1`, e.agent); err != nil {
+			t.Fatal(err)
+		}
+		rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "q"})
+		if rec.Code != 409 || errCode(rec) != "BUNDLE_CHANGED" {
+			t.Fatalf("start: %d %s", rec.Code, rec.Body)
+		}
+		if n := e.tokenRows(t, ""); n != 0 {
+			t.Fatalf("%d token rows", n)
+		}
+	})
 }
 
-func TestRunEnd(t *testing.T) {
-	e := newRunsEnv(t)
-	ctx := context.Background()
-	rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "q"})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("start: %d %s", rec.Code, rec.Body)
-	}
-	var res capability.StartResult
-	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
-		t.Fatal(err)
-	}
-	if rec := e.post("/v1/runs/run_nope/end", "", nil); rec.Code != 404 {
-		t.Fatalf("end missing: %d", rec.Code)
-	}
-	for i := 0; i < 2; i++ { // idempotent
+// Start mints the one live token, End and the kill switch revoke it, and an ended run cannot start.
+func TestRunEndAndKillSwitch(t *testing.T) {
+	t.Run("start, end and kill switch", func(t *testing.T) {
+		e := newRunsEnv(t)
+		ctx := context.Background()
+		rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "list my unread mail"})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("start: %d %s", rec.Code, rec.Body)
+		}
+		var res capability.StartResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		c, err := e.rt.Verify(ctx, res.Capability, e.run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(c.Tools, []string{"mail.send_email", "weather.get_forecast"}) || c.MaxToolCalls != 40 || c.MaxCostUSD != 0.5 ||
+			c.UserID != e.user || c.AgentID != e.agent || c.BundleSHA == "" || c.Constraints["mail.send_email"] == nil {
+			t.Fatalf("claims %+v", c)
+		}
+		if time := c.ExpiresAt.Sub(c.IssuedAt.Time); time != capability.TTL {
+			t.Fatalf("ttl %v", time)
+		}
+		m, err := e.vs.Meta(ctx, res.QueryValueID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.ProducerKind != "user_query" || m.Label.Integrity != values.Trusted || m.Label.Confidentiality != values.ConfInternal ||
+			!slices.Equal(m.Label.Readers, []string{e.user}) {
+			t.Fatalf("query value %+v", m)
+		}
+		var linked string
+		if err := e.db.Pool.QueryRow(ctx, `SELECT query_value_id FROM runs WHERE id=$1`, e.run).Scan(&linked); err != nil || linked != res.QueryValueID {
+			t.Fatalf("runs.query_value_id %q %v", linked, err)
+		}
+		if rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "again"}); rec.Code != 409 || errCode(rec) != "RUN_ALREADY_STARTED" {
+			t.Fatalf("second start: %d %s", rec.Code, rec.Body)
+		}
+
+		// Kill switch: admin only, then the very next verify fails.
+		path := "/admin/agents/" + e.agent + "/revoke"
+		if rec := e.post(path, "alice", nil); rec.Code != 403 {
+			t.Fatalf("non-admin revoke: %d", rec.Code)
+		}
+		if rec := e.post(path, "", nil); rec.Code != 403 {
+			t.Fatalf("anonymous revoke: %d", rec.Code)
+		}
+		if rec := e.post("/admin/agents/agent:nope/revoke", "sec", nil); rec.Code != 404 {
+			t.Fatalf("unknown agent: %d", rec.Code)
+		}
+		if rec := e.post(path, "sec", nil); rec.Code != 200 {
+			t.Fatalf("revoke: %d %s", rec.Code, rec.Body)
+		}
+		_, err = e.rt.Verify(ctx, res.Capability, e.run)
+		if capability.CodeOf(err) != capability.CodeRevoked {
+			t.Fatalf("after kill switch: %v", err)
+		}
+		if !slices.Contains(e.closed.runs, e.run) {
+			t.Fatal("MCP sessions not closed")
+		}
+		var suspended bool
+		var reason string
+		var events int
+		if err := e.db.Pool.QueryRow(ctx, `SELECT suspended_at IS NOT NULL FROM agents WHERE id=$1`, e.agent).Scan(&suspended); err != nil || !suspended {
+			t.Fatalf("agent not suspended: %v", err)
+		}
+		if err := e.db.Pool.QueryRow(ctx, `SELECT revoked_reason FROM capability_tokens WHERE run_id=$1`, e.run).Scan(&reason); err != nil || reason != "kill_switch" {
+			t.Fatalf("reason %q %v", reason, err)
+		}
+		if err := e.db.Pool.QueryRow(ctx, `SELECT count(*) FROM security_events WHERE kind='kill_switch' AND details->>'agent_id'=$1`, e.agent).Scan(&events); err != nil || events != 1 {
+			t.Fatalf("events %d %v", events, err)
+		}
+		// Suspended agents cannot start new runs.
+		if rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "x"}); rec.Code != 403 {
+			t.Fatalf("start after kill: %d", rec.Code)
+		}
+
+		// A Redis that lost the kill-switch entry gets it back from the database (startup re-sync).
+		if err := e.rt.Redis.SRem(ctx, capability.RevokedAgents, e.agent).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := e.rt.ResyncRevoked(ctx); err != nil || n < 1 {
+			t.Fatalf("resync: %d %v", n, err)
+		}
+		if in, err := e.rt.Redis.SIsMember(ctx, capability.RevokedAgents, e.agent).Result(); err != nil || !in {
+			t.Fatalf("resync did not restore the revoked entry: %v %v", in, err)
+		}
+		// The periodic watcher repairs it while running (a Redis flush after startup).
+		if err := e.rt.Redis.SRem(ctx, capability.RevokedAgents, e.agent).Err(); err != nil {
+			t.Fatal(err)
+		}
+		wctx, stopWatch := context.WithCancel(ctx)
+		go e.rt.WatchRevoked(wctx, 20*time.Millisecond, slog.Default())
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			in, err := e.rt.Redis.SIsMember(ctx, capability.RevokedAgents, e.agent).Result()
+			if err == nil && in {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("watcher did not repair the revoked entry: %v %v", in, err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		stopWatch()
+		// Restore: admin only, reason required, audited as a security event; old tokens stay refused.
+		if in, err := e.rt.Redis.SIsMember(ctx, capability.RevokedAgents, e.agent).Result(); err != nil || !in {
+			t.Fatalf("kill switch did not put the agent in the revoked set: %v %v", in, err)
+		}
+		rpath := "/admin/agents/" + e.agent + "/restore"
+		if rec := e.post(rpath, "alice", map[string]string{"reason": "ok"}); rec.Code != 403 {
+			t.Fatalf("non-admin restore: %d", rec.Code)
+		}
+		for _, body := range []map[string]string{{}, {"reason": "  "}, {"reason": strings.Repeat("x", 501)}} {
+			if rec := e.post(rpath, "sec", body); rec.Code != 400 {
+				t.Fatalf("restore with bad reason: %d", rec.Code)
+			}
+		}
+		if rec := e.post("/admin/agents/agent:nope/restore", "sec", map[string]string{"reason": "ok"}); rec.Code != 404 {
+			t.Fatalf("restore unknown agent: %d", rec.Code)
+		}
+		if rec := e.post(rpath, "sec", map[string]string{"reason": "false alarm"}); rec.Code != 200 {
+			t.Fatalf("restore: %d %s", rec.Code, rec.Body)
+		}
+		var stillSuspended bool
+		var by, why string
+		if err := e.db.Pool.QueryRow(ctx, `SELECT suspended_at IS NOT NULL FROM agents WHERE id=$1`, e.agent).Scan(&stillSuspended); err != nil || stillSuspended {
+			t.Fatalf("agent still suspended: %v", err)
+		}
+		if err := e.db.Pool.QueryRow(ctx, `SELECT details->>'by', details->>'reason' FROM security_events WHERE kind='agent_restored' AND details->>'agent_id'=$1`, e.agent).Scan(&by, &why); err != nil || by != "sec" || why != "false alarm" {
+			t.Fatalf("restore event %q %q %v", by, why, err)
+		}
+		if _, err := e.rt.Verify(ctx, res.Capability, e.run); capability.CodeOf(err) != capability.CodeRevoked {
+			t.Fatalf("old token after restore: %v", err)
+		}
+		// The Redis kill-switch entry is gone, and a NEW run of the agent starts and its token passes S1.
+		if in, err := e.rt.Redis.SIsMember(ctx, capability.RevokedAgents, e.agent).Result(); err != nil || in {
+			t.Fatalf("agent still in the revoked set after restore: %v %v", in, err)
+		}
+		run2 := e.run + "b"
+		if _, err := e.db.Pool.Exec(ctx, `INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha) SELECT $1, agent_id, user_id, policy_bundle_sha FROM runs WHERE id = $2`, run2, e.run); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			for _, q := range []string{
+				`DELETE FROM capability_tokens WHERE run_id = $1`,
+				`UPDATE runs SET query_value_id = NULL WHERE id = $1`,
+				`DELETE FROM value_lineage WHERE child_id IN (SELECT id FROM "values" WHERE run_id = $1)`,
+				`DELETE FROM "values" WHERE run_id = $1`,
+				`DELETE FROM runs WHERE id = $1`,
+			} {
+				if _, err := e.db.Pool.Exec(context.Background(), q, run2); err != nil {
+					t.Errorf("cleanup run2: %v", err)
+				}
+			}
+		})
+		rec = e.post("/v1/runs/"+run2+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "after restore"})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("start a new run after restore: %d %s", rec.Code, rec.Body)
+		}
+		var res2 capability.StartResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &res2); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.rt.Verify(ctx, res2.Capability, run2); err != nil {
+			t.Fatalf("new token after restore: %v", err)
+		}
+		if _, err := e.rt.Verify(ctx, res.Capability, e.run); capability.CodeOf(err) != capability.CodeRevoked {
+			t.Fatalf("old token after the new run started: %v", err)
+		}
+	})
+
+	t.Run("end is idempotent and closes sessions", func(t *testing.T) {
+		e := newRunsEnv(t)
+		ctx := context.Background()
+		rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "q"})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("start: %d %s", rec.Code, rec.Body)
+		}
+		var res capability.StartResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		if rec := e.post("/v1/runs/run_nope/end", "", nil); rec.Code != 404 {
+			t.Fatalf("end missing: %d", rec.Code)
+		}
+		for i := 0; i < 2; i++ { // idempotent
+			if rec := e.post("/v1/runs/"+e.run+"/end", "", nil); rec.Code != 200 {
+				t.Fatalf("end: %d %s", rec.Code, rec.Body)
+			}
+		}
+		if _, err := e.rt.Verify(ctx, res.Capability, e.run); capability.CodeOf(err) != capability.CodeRevoked {
+			t.Fatalf("after end: %v", err)
+		}
+		if n := e.tokenRows(t, "AND revoked_reason='run_end'"); n != 1 {
+			t.Fatalf("run_end rows %d", n)
+		}
+		if !slices.Contains(e.closed.runs, e.run) {
+			t.Fatal("MCP sessions not closed")
+		}
+	})
+
+	t.Run("start after end is refused", func(t *testing.T) {
+		e := newRunsEnv(t)
+		// End on a run that never started marks it ended; a later Start is 409 RUN_ENDED.
 		if rec := e.post("/v1/runs/"+e.run+"/end", "", nil); rec.Code != 200 {
 			t.Fatalf("end: %d %s", rec.Code, rec.Body)
 		}
-	}
-	if _, err := e.rt.Verify(ctx, res.Capability, e.run); capability.CodeOf(err) != capability.CodeRevoked {
-		t.Fatalf("after end: %v", err)
-	}
-	if n := e.tokenRows(t, "AND revoked_reason='run_end'"); n != 1 {
-		t.Fatalf("run_end rows %d", n)
-	}
-	if !slices.Contains(e.closed.runs, e.run) {
-		t.Fatal("MCP sessions not closed")
-	}
-}
-
-func TestStartAfterEndIsRefused(t *testing.T) {
-	e := newRunsEnv(t)
-	// End on a run that never started marks it ended; a later Start is 409 RUN_ENDED.
-	if rec := e.post("/v1/runs/"+e.run+"/end", "", nil); rec.Code != 200 {
-		t.Fatalf("end: %d %s", rec.Code, rec.Body)
-	}
-	rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "q"})
-	if rec.Code != 409 || errCode(rec) != "RUN_ENDED" {
-		t.Fatalf("start after end: %d %s", rec.Code, rec.Body)
-	}
-	if n := e.tokenRows(t, ""); n != 0 {
-		t.Fatalf("a token was minted for an ended run: %d", n)
-	}
-}
-
-func TestRunStartBundleChanged(t *testing.T) {
-	e := newRunsEnv(t)
-	ctx := context.Background()
-	// Point the agent at a different (newly activated) bundle: the run's pinned sha no longer matches.
-	if _, err := e.db.Pool.Exec(ctx, `UPDATE agents SET policy_bundle_id='bundle:none' WHERE id=$1`, e.agent); err != nil {
-		t.Fatal(err)
-	}
-	rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "q"})
-	if rec.Code != 409 || errCode(rec) != "BUNDLE_CHANGED" {
-		t.Fatalf("start: %d %s", rec.Code, rec.Body)
-	}
-	if n := e.tokenRows(t, ""); n != 0 {
-		t.Fatalf("%d token rows", n)
-	}
+		rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "q"})
+		if rec.Code != 409 || errCode(rec) != "RUN_ENDED" {
+			t.Fatalf("start after end: %d %s", rec.Code, rec.Body)
+		}
+		if n := e.tokenRows(t, ""); n != 0 {
+			t.Fatalf("a token was minted for an ended run: %d", n)
+		}
+	})
 }
 
 // Start and the kill switch racing never leave a token that is live in the database or passes S1
@@ -474,49 +480,92 @@ func (e *runsEnv) reissue(caller string) *httptest.ResponseRecorder {
 	return e.post("/v1/runs/"+e.run+"/reissue", "", map[string]string{"agent_id": e.agent, "user_id": e.user})
 }
 
+// Reissue mints a replacement capability for a parked run (api only), revokes the old one and
+// bounds its expiry by the approval window.
 func TestRunReissue(t *testing.T) {
-	e := newRunsEnv(t)
 	ctx := context.Background()
-	old := e.start(t)
-	seedApproval(t, e.db, e.run, "mail.send_email") // pending, parks the run in waiting_approval
-	if rec := e.reissue("cli"); rec.Code != 403 || errCode(rec) != "FORBIDDEN" {
-		t.Fatalf("cli reissue: %d %s", rec.Code, rec.Body)
-	}
-	rec := e.reissue("api")
-	if rec.Code != 200 {
-		t.Fatalf("reissue: %d %s", rec.Code, rec.Body)
-	}
-	var out struct{ Capability string }
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Capability == "" || out.Capability == old {
-		t.Fatalf("body %s %v", rec.Body, err)
-	}
-	c, err := e.rt.Verify(ctx, out.Capability, e.run)
-	if err != nil || c.UserID != e.user || c.AgentID != e.agent || !slices.Equal(c.Tools, []string{"mail.send_email", "weather.get_forecast"}) {
-		t.Fatalf("new token: %+v %v", c, err)
-	}
-	if _, err := e.rt.Verify(ctx, old, e.run); capability.CodeOf(err) != capability.CodeRevoked {
-		t.Fatalf("old token still honored: %v", err)
-	}
-	if brk, err := (&audit.Log{DB: e.db}).Verify(ctx, e.run); err != nil || brk != nil {
-		t.Fatalf("audit chain after the reissue record: %v %v", brk, err)
-	}
-	if live, all := e.tokenRows(t, "AND revoked_at IS NULL"), e.tokenRows(t, ""); live != 1 || all != 2 {
-		t.Fatalf("tokens live=%d all=%d", live, all)
-	}
-	var reason string
-	if err := e.db.Pool.QueryRow(ctx, `SELECT revoked_reason FROM capability_tokens WHERE run_id=$1 AND revoked_at IS NOT NULL`, e.run).Scan(&reason); err != nil || reason != "reissued" {
-		t.Fatalf("reason %q %v", reason, err)
-	}
-	var n int
-	var detail string
-	if err := e.db.Pool.QueryRow(ctx, `SELECT count(*), coalesce(max(input_redacted::text),'') FROM policy_decisions WHERE run_id=$1 AND 'capability_reissued' = ANY(reasons)`, e.run).Scan(&n, &detail); err != nil || n != 1 {
-		t.Fatalf("audit rows %d %v", n, err)
-	}
-	if !strings.Contains(detail, `"revoked_jtis": 1`) && !strings.Contains(detail, `"revoked_jtis":1`) || strings.Contains(detail, out.Capability) || !strings.Contains(detail, c.ID) {
-		t.Fatalf("audit payload %s", detail)
-	}
+	t.Run("replaces the token and audits it", func(t *testing.T) {
+		e := newRunsEnv(t)
+		ctx := context.Background()
+		old := e.start(t)
+		seedApproval(t, e.db, e.run, "mail.send_email") // pending, parks the run in waiting_approval
+		if rec := e.reissue("cli"); rec.Code != 403 || errCode(rec) != "FORBIDDEN" {
+			t.Fatalf("cli reissue: %d %s", rec.Code, rec.Body)
+		}
+		rec := e.reissue("api")
+		if rec.Code != 200 {
+			t.Fatalf("reissue: %d %s", rec.Code, rec.Body)
+		}
+		var out struct{ Capability string }
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Capability == "" || out.Capability == old {
+			t.Fatalf("body %s %v", rec.Body, err)
+		}
+		c, err := e.rt.Verify(ctx, out.Capability, e.run)
+		if err != nil || c.UserID != e.user || c.AgentID != e.agent || !slices.Equal(c.Tools, []string{"mail.send_email", "weather.get_forecast"}) {
+			t.Fatalf("new token: %+v %v", c, err)
+		}
+		if _, err := e.rt.Verify(ctx, old, e.run); capability.CodeOf(err) != capability.CodeRevoked {
+			t.Fatalf("old token still honored: %v", err)
+		}
+		if brk, err := (&audit.Log{DB: e.db}).Verify(ctx, e.run); err != nil || brk != nil {
+			t.Fatalf("audit chain after the reissue record: %v %v", brk, err)
+		}
+		if live, all := e.tokenRows(t, "AND revoked_at IS NULL"), e.tokenRows(t, ""); live != 1 || all != 2 {
+			t.Fatalf("tokens live=%d all=%d", live, all)
+		}
+		var reason string
+		if err := e.db.Pool.QueryRow(ctx, `SELECT revoked_reason FROM capability_tokens WHERE run_id=$1 AND revoked_at IS NOT NULL`, e.run).Scan(&reason); err != nil || reason != "reissued" {
+			t.Fatalf("reason %q %v", reason, err)
+		}
+		var n int
+		var detail string
+		if err := e.db.Pool.QueryRow(ctx, `SELECT count(*), coalesce(max(input_redacted::text),'') FROM policy_decisions WHERE run_id=$1 AND 'capability_reissued' = ANY(reasons)`, e.run).Scan(&n, &detail); err != nil || n != 1 {
+			t.Fatalf("audit rows %d %v", n, err)
+		}
+		if !strings.Contains(detail, `"revoked_jtis": 1`) && !strings.Contains(detail, `"revoked_jtis":1`) || strings.Contains(detail, out.Capability) || !strings.Contains(detail, c.ID) {
+			t.Fatalf("audit payload %s", detail)
+		}
+	})
+	t.Run("expiry: pending: deadline plus use window, never beyond the TTL", func(t *testing.T) {
+		e := newRunsEnv(t)
+		e.start(t)
+		seedApproval(t, e.db, e.run, "mail.send_email")
+		var deadline time.Time
+		if err := e.db.Pool.QueryRow(ctx, `UPDATE approvals SET expires_at = now() + interval '2 minutes' WHERE tool_call_id = 'tc_'||$1 RETURNING expires_at`, e.run).Scan(&deadline); err != nil {
+			t.Fatal(err)
+		}
+		exp := e.reissueExp(t)
+		if limit := deadline.Add(approvals.UseWindow); exp.After(limit.Add(time.Second)) || exp.Before(limit.Add(-time.Minute)) {
+			t.Fatalf("exp %v, want about %v", exp, limit)
+		}
+	})
+	t.Run("expiry: pending with a long deadline: the normal TTL", func(t *testing.T) {
+		e := newRunsEnv(t)
+		e.start(t)
+		seedApproval(t, e.db, e.run, "mail.send_email")
+		if exp := e.reissueExp(t); time.Until(exp) > capability.TTL+time.Second {
+			t.Fatalf("exp %v beyond the TTL", exp)
+		}
+	})
+	t.Run("expiry: approved and unused: the use deadline", func(t *testing.T) {
+		e := newRunsEnv(t)
+		e.start(t)
+		seedApproval(t, e.db, e.run, "mail.send_email")
+		var deadline time.Time
+		if err := e.db.Pool.QueryRow(ctx, `UPDATE approvals SET status='approved', decided_by='sec', decided_at=now(), expires_at = now() + interval '3 minutes' WHERE tool_call_id = 'tc_'||$1 RETURNING expires_at`, e.run).Scan(&deadline); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.db.Pool.Exec(ctx, `UPDATE runs SET status='running' WHERE id=$1`, e.run); err != nil { // the firewall unparks a decided run
+			t.Fatal(err)
+		}
+		if exp := e.reissueExp(t); exp.After(deadline.Add(time.Second)) {
+			t.Fatalf("exp %v after the approval's use deadline %v", exp, deadline)
+		}
+	})
 }
 
+// Reissue refuses a run that is not parked, ended, killed (RUN_KILLED, even after the agent is
+// restored), suspended, or whose bundle changed, and never replaces the token on a refusal.
 func TestRunReissueRefusals(t *testing.T) {
 	ctx := context.Background()
 	t.Run("not started", func(t *testing.T) {
@@ -538,7 +587,26 @@ func TestRunReissueRefusals(t *testing.T) {
 	t.Run("suspended agent", func(t *testing.T) {
 		e := newRunsEnv(t)
 		e.start(t)
-		if rec := e.post("/admin/agents/"+e.agent+"/revoke", "sec", nil); rec.Code != 200 {
+		// The revoke begins (and blocks on the agent row) before the run's start time is stamped:
+		// its event must still count as after the run started (clock_timestamp, not tx start).
+		lock, err := e.db.Pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = lock.Rollback(ctx) }()
+		if _, err := lock.Exec(ctx, `SELECT 1 FROM agents WHERE id=$1 FOR UPDATE`, e.agent); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() { done <- e.post("/admin/agents/"+e.agent+"/revoke", "sec", nil) }()
+		time.Sleep(300 * time.Millisecond)
+		if _, err := lock.Exec(ctx, `UPDATE runs SET started_at = clock_timestamp() WHERE id=$1`, e.run); err != nil {
+			t.Fatal(err)
+		}
+		if err := lock.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if rec := <-done; rec.Code != 200 {
 			t.Fatal(rec.Body)
 		}
 		if rec := e.reissue("api"); rec.Code != 403 || errCode(rec) != "AGENT_SUSPENDED" {
@@ -577,68 +645,6 @@ func TestRunReissueRefusals(t *testing.T) {
 			t.Fatalf("%d %s", rec.Code, rec.Body)
 		}
 	})
-}
-
-// reissueExp reissues and returns the new token's expiry.
-func (e *runsEnv) reissueExp(t *testing.T) time.Time {
-	t.Helper()
-	rec := e.reissue("api")
-	if rec.Code != 200 {
-		t.Fatalf("reissue: %d %s", rec.Code, rec.Body)
-	}
-	var out struct{ Capability string }
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
-	c, err := e.rt.Verify(context.Background(), out.Capability, e.run)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return c.ExpiresAt.Time
-}
-
-func TestRunReissueExpiryFollowsTheApprovalWindow(t *testing.T) {
-	ctx := context.Background()
-	t.Run("pending: deadline plus use window, never beyond the TTL", func(t *testing.T) {
-		e := newRunsEnv(t)
-		e.start(t)
-		seedApproval(t, e.db, e.run, "mail.send_email")
-		var deadline time.Time
-		if err := e.db.Pool.QueryRow(ctx, `UPDATE approvals SET expires_at = now() + interval '2 minutes' WHERE tool_call_id = 'tc_'||$1 RETURNING expires_at`, e.run).Scan(&deadline); err != nil {
-			t.Fatal(err)
-		}
-		exp := e.reissueExp(t)
-		if limit := deadline.Add(approvals.UseWindow); exp.After(limit.Add(time.Second)) || exp.Before(limit.Add(-time.Minute)) {
-			t.Fatalf("exp %v, want about %v", exp, limit)
-		}
-	})
-	t.Run("pending with a long deadline: the normal TTL", func(t *testing.T) {
-		e := newRunsEnv(t)
-		e.start(t)
-		seedApproval(t, e.db, e.run, "mail.send_email")
-		if exp := e.reissueExp(t); time.Until(exp) > capability.TTL+time.Second {
-			t.Fatalf("exp %v beyond the TTL", exp)
-		}
-	})
-	t.Run("approved and unused: the use deadline", func(t *testing.T) {
-		e := newRunsEnv(t)
-		e.start(t)
-		seedApproval(t, e.db, e.run, "mail.send_email")
-		var deadline time.Time
-		if err := e.db.Pool.QueryRow(ctx, `UPDATE approvals SET status='approved', decided_by='sec', decided_at=now(), expires_at = now() + interval '3 minutes' WHERE tool_call_id = 'tc_'||$1 RETURNING expires_at`, e.run).Scan(&deadline); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.db.Pool.Exec(ctx, `UPDATE runs SET status='running' WHERE id=$1`, e.run); err != nil { // the firewall unparks a decided run
-			t.Fatal(err)
-		}
-		if exp := e.reissueExp(t); exp.After(deadline.Add(time.Second)) {
-			t.Fatalf("exp %v after the approval's use deadline %v", exp, deadline)
-		}
-	})
-}
-
-func TestRunReissueNeedsALiveApproval(t *testing.T) {
-	ctx := context.Background()
 	t.Run("a running run with no approval is refused", func(t *testing.T) {
 		e := newRunsEnv(t)
 		e.start(t)
@@ -674,4 +680,22 @@ func TestRunReissueNeedsALiveApproval(t *testing.T) {
 			t.Fatalf("%d %s", rec.Code, rec.Body)
 		}
 	})
+}
+
+// reissueExp reissues and returns the new token's expiry.
+func (e *runsEnv) reissueExp(t *testing.T) time.Time {
+	t.Helper()
+	rec := e.reissue("api")
+	if rec.Code != 200 {
+		t.Fatalf("reissue: %d %s", rec.Code, rec.Body)
+	}
+	var out struct{ Capability string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	c, err := e.rt.Verify(context.Background(), out.Capability, e.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.ExpiresAt.Time
 }

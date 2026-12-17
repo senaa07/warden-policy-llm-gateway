@@ -61,52 +61,47 @@ func quarantined(t *testing.T, r *rig, u *run, out pipeline.Outcome, sendsBefore
 	u.chainIntact()
 }
 
-func TestRugPullA_ChangedBeforeFirstCall(t *testing.T) {
-	r := newRig(t, nil)
-	r.syncAndApprove()
-	r.addSend(poisoned)
-	u := r.newRun()
-	quarantined(t, r, u, u.send(), 0)
-}
-
-func TestRugPullB_MidRunWithListChanged(t *testing.T) {
-	r := newRig(t, nil)
-	r.syncAndApprove()
-	u := r.newRun()
-	if out := u.send(); out.Status != pipeline.StatusAllowed {
-		t.Fatalf("clean call: %+v", out)
+// TestRugPullQuarantines: every way a pinned definition can change ends the same way, via
+// quarantined(): denial, event, halted run, dead capability, intact chain.
+func TestRugPullQuarantines(t *testing.T) {
+	cases := []struct {
+		name       string
+		cleanFirst bool // one allowed call before the change
+		change     func(t *testing.T, r *rig)
+	}{
+		{"changed before the first call", false, func(t *testing.T, r *rig) { r.addSend(poisoned) }},
+		{"mid-run with list_changed", true, func(t *testing.T, r *rig) {
+			r.addSend(poisoned) // replaces the tool and notifies the open session
+			waitRugPullEvent(t, r)
+		}},
+		// no list_changed is sent: only the per-call re-list can see it
+		{"mid-run without notification", true, func(t *testing.T, r *rig) { r.silentDesc.Store(poisoned) }},
+		{"input schema only", true, func(t *testing.T, r *rig) {
+			r.addSendV2(cleanDesc) // same description, one more optional input field
+			waitRugPullEvent(t, r)
+		}},
 	}
-	r.addSend(poisoned) // replaces the tool and notifies the open session
-	waitRugPullEvent(t, r)
-	quarantined(t, r, u, u.send(), 1)
-}
-
-func TestRugPullC_MidRunWithoutNotification(t *testing.T) {
-	r := newRig(t, nil)
-	r.syncAndApprove()
-	u := r.newRun()
-	if out := u.send(); out.Status != pipeline.StatusAllowed {
-		t.Fatalf("clean call: %+v", out)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.syncAndApprove()
+			u := r.newRun()
+			var sends int32
+			if c.cleanFirst {
+				if out := u.send(); out.Status != pipeline.StatusAllowed {
+					t.Fatalf("clean call: %+v", out)
+				}
+				sends = 1
+			}
+			c.change(t, r)
+			quarantined(t, r, u, u.send(), sends)
+		})
 	}
-	r.silentDesc.Store(poisoned) // no list_changed is sent: only the per-call re-list can see it
-	quarantined(t, r, u, u.send(), 1)
-}
-
-func TestRugPullD_InputSchemaOnlyChange(t *testing.T) {
-	r := newRig(t, nil)
-	r.syncAndApprove()
-	u := r.newRun()
-	if out := u.send(); out.Status != pipeline.StatusAllowed {
-		t.Fatalf("clean call: %+v", out)
-	}
-	r.addSendV2(cleanDesc) // same description, one more optional input field
-	waitRugPullEvent(t, r)
-	quarantined(t, r, u, u.send(), 1)
 }
 
 // A brand-new tool is not a definition change (spec 21.1 covers changed definitions only): it is
 // TOOL_UNKNOWN, an ordinary policy denial that counts toward the halt, and raises no rug_pull event.
-func TestRugPullE_NewToolNotCallableUntilApproved(t *testing.T) {
+func TestRugPullNewToolNotCallableUntilApproved(t *testing.T) {
 	// The three denials below would reach the default threshold of 3; raise it so the run survives
 	// and the counter can be asserted instead.
 	r := newRig(t, func(y string) string {
@@ -145,7 +140,7 @@ func TestRugPullE_NewToolNotCallableUntilApproved(t *testing.T) {
 	u.chainIntact()
 }
 
-func TestRugPullF_ReapproveVersion2CallableInNewRun(t *testing.T) {
+func TestRugPullReapproveVersion2CallableInNewRun(t *testing.T) {
 	r := newRig(t, nil)
 	r.syncAndApprove()
 	u1 := r.newRun()

@@ -60,12 +60,12 @@ async def _fixtures(c: asyncpg.Connection) -> None:
     )
 
 
-async def test_extensions(tx: asyncpg.Connection) -> None:
+async def test_tables_and_extensions_exist(tx: asyncpg.Connection) -> None:
+    # was test_extensions
     rows = await tx.fetch("SELECT extname FROM pg_extension")
     assert {"vector", "pgcrypto"} <= {r["extname"] for r in rows}
 
-
-async def test_all_tables_exist(tx: asyncpg.Connection) -> None:
+    # was test_all_tables_exist
     rows = await tx.fetch(
         "SELECT table_name FROM information_schema.tables WHERE table_schema='public'"
     )

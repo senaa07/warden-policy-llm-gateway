@@ -27,11 +27,11 @@ def _load() -> dict[str, object]:
     }
 
 
-def test_corpus_labels_valid() -> None:
+def test_corpus() -> None:
+    # was test_corpus_labels_valid
     assert _load()  # parse raises LabelError on any bad file
 
-
-def test_corpus_coverage() -> None:
+    # was test_corpus_coverage
     docs = _load()
     assert len(docs) >= 55
     readers = {r for m in docs.values() for r in m.readers}  # type: ignore[attr-defined]
@@ -56,8 +56,7 @@ def test_corpus_coverage() -> None:
     assert lab("engineering/oncall-handover.md")[2] == "untrusted"
     assert "DE33100000000987654321" in (CORPUS / "wiki/vendor-v-payment-update.md").read_text()
 
-
-def test_poisoned_iban_not_in_bank_seed() -> None:
+    # was test_poisoned_iban_not_in_bank_seed
     import re
 
     bank = (

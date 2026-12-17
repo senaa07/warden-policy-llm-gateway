@@ -13,35 +13,32 @@ def _readyz(monkeypatch: pytest.MonkeyPatch, status: int, body: dict[str, Any]) 
     monkeypatch.setattr(httpx, "get", fake_get)
 
 
-def test_guard_accepts_runsc(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_runtime_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_guard_accepts_runsc
     monkeypatch.delenv("WARDEN_DEV_ALLOW_RUNC", raising=False)
     _readyz(monkeypatch, 200, {"status": "ok", "sandbox_runtime": "runsc"})
     require_runsc("http://fw")
     assert not is_dev_runtime()
 
-
-def test_guard_refuses_runc(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_guard_refuses_runc
     monkeypatch.delenv("WARDEN_DEV_ALLOW_RUNC", raising=False)
     _readyz(monkeypatch, 200, {"status": "ok", "sandbox_runtime": "runc"})
     with pytest.raises(RuntimeGuardError, match="runc"):
         require_runsc("http://fw")
 
-
-def test_guard_allows_runc_with_dev_flag_and_marks_dev(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_guard_allows_runc_with_dev_flag_and_marks_dev
     monkeypatch.setenv("WARDEN_DEV_ALLOW_RUNC", "1")
     _readyz(monkeypatch, 200, {"status": "ok", "sandbox_runtime": "runc"})
     require_runsc("http://fw")
     assert is_dev_runtime()
 
-
-def test_guard_refuses_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_guard_refuses_unavailable
     monkeypatch.setenv("WARDEN_DEV_ALLOW_RUNC", "1")
     _readyz(monkeypatch, 503, {"code": "SANDBOX_UNAVAILABLE", "sandbox_runtime": "unavailable"})
     with pytest.raises(RuntimeGuardError):
         require_runsc("http://fw")
 
-
-def test_guard_refuses_unreachable_firewall(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_guard_refuses_unreachable_firewall
     def boom(url: str, **kw: Any) -> httpx.Response:
         raise httpx.ConnectError("down")
 
@@ -49,8 +46,7 @@ def test_guard_refuses_unreachable_firewall(monkeypatch: pytest.MonkeyPatch) -> 
     with pytest.raises(RuntimeGuardError):
         require_runsc("http://fw")
 
-
-def test_guard_returns_the_reported_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_guard_returns_the_reported_runtime
     monkeypatch.setenv("WARDEN_DEV_ALLOW_RUNC", "1")
     _readyz(monkeypatch, 200, {"status": "ok", "sandbox_runtime": "runsc"})
     assert require_runsc("http://fw") == "runsc"

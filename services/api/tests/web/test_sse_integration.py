@@ -158,7 +158,7 @@ def seqs(frames: list[dict[str, Any]]) -> list[int]:
     return [f["data"]["seq"] for f in frames if "data" in f]
 
 
-async def test_replay_finished_run_then_close(env: Env) -> None:
+async def test_replay_reconnect_then_live_no_gap(env: Env) -> None:
     uid, c = await env.user()
     rid = await env.run(uid)
     await env.emit(rid, "plan", message="p")
@@ -192,8 +192,7 @@ async def test_replay_finished_run_then_close(env: Env) -> None:
     assert third["approval_id"] == "ap1"
     assert third["refs"] == [{"value_id": "v1", "label": "q", "integrity": "high"}]
 
-
-async def test_reconnect_last_event_id(env: Env) -> None:
+    # reconnect with Last-Event-ID
     uid, c = await env.user()
     rid = await env.run(uid)
     for _ in range(5):
@@ -218,9 +217,7 @@ async def test_reconnect_last_event_id(env: Env) -> None:
     assert seqs(await s.read(1)) == [5]
     await s.finish()
 
-
-async def test_live_events_no_gap_no_duplicate(env: Env) -> None:
-    uid, c = await env.user()
+    # live: events emitted while the replay query runs arrive once, in order
     rid = await env.run(uid)
     await env.emit(rid, "plan")
     # emit while the replay query is running: slow the first fetch, emit from a task meanwhile
@@ -257,9 +254,27 @@ async def test_live_events_no_gap_no_duplicate(env: Env) -> None:
     assert seqs(got) == [1, 2, 3, 4]
 
 
-async def test_heartbeat_and_session_revoked_ends_stream(
-    env: Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_run_visibility_and_login(env: Env) -> None:
+    owner, _ = await env.user()
+    _, other = await env.user()
+    rid = await env.run(owner)
+    mine = await other.get(f"/api/v1/runs/{rid}/events")
+    gone = await other.get("/api/v1/runs/zz-nope/events")
+    assert (mine.status_code, mine.content) == (gone.status_code, gone.content)
+    assert mine.status_code == 404 and mine.json()["code"] == "NOT_FOUND"
+
+    _, admin = await env.user(["admin"])
+    rid = await env.run(owner)
+    await env.emit(rid, "run_ended")
+    r = await admin.get(f"/api/v1/runs/{rid}/events")
+    assert r.status_code == 200 and "event: run_ended" in r.text
+
+    async with env.client() as c:
+        r = await c.get("/api/v1/runs/x/events")
+    assert r.status_code == 401 and r.json()["code"] == "SESSION_INVALID"
+
+
+async def test_session_revoked_ends_stream(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sse, "HEARTBEAT_S", 0.2)
     uid, c = await env.user()
     rid = await env.run(uid)
@@ -297,32 +312,7 @@ async def test_heartbeat_and_session_revoked_ends_stream(
     await s.finish()
 
 
-async def test_other_users_run_is_404_same_as_missing(env: Env) -> None:
-    owner, _ = await env.user()
-    _, other = await env.user()
-    rid = await env.run(owner)
-    mine = await other.get(f"/api/v1/runs/{rid}/events")
-    gone = await other.get("/api/v1/runs/zz-nope/events")
-    assert (mine.status_code, mine.content) == (gone.status_code, gone.content)
-    assert mine.status_code == 404 and mine.json()["code"] == "NOT_FOUND"
-
-
-async def test_admin_sees_any_run_and_visible_run(env: Env) -> None:
-    owner, _ = await env.user()
-    _, admin = await env.user(["admin"])
-    rid = await env.run(owner)
-    await env.emit(rid, "run_ended")
-    r = await admin.get(f"/api/v1/runs/{rid}/events")
-    assert r.status_code == 200 and "event: run_ended" in r.text
-
-
-async def test_requires_login(env: Env) -> None:
-    async with env.client() as c:
-        r = await c.get("/api/v1/runs/x/events")
-    assert r.status_code == 401 and r.json()["code"] == "SESSION_INVALID"
-
-
-async def test_stream_cap_and_release_on_disconnect(env: Env) -> None:
+async def test_stream_cap_and_release(env: Env) -> None:
     env.app.state.streams = sse.StreamCounter(limit=2)
     uid, c = await env.user()
     rid = await env.run(uid)
@@ -339,9 +329,7 @@ async def test_stream_cap_and_release_on_disconnect(env: Env) -> None:
     await b.disconnect()
     assert env.app.state.streams.open(uid) == 0
 
-
-async def test_slot_released_when_stream_finishes(env: Env) -> None:
-    uid, c = await env.user()
+    # a stream that finishes on its own releases its slot too
     rid = await env.run(uid)
     await env.emit(rid, "run_ended")
     s = await env.raw(c, rid).start()

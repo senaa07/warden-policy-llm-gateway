@@ -69,18 +69,18 @@ async def titles(conn: asyncpg.Connection, user: str, q: str, k: int = 5) -> set
     return {h.title for h in hits}
 
 
-async def test_non_reader_gets_nothing(conn: asyncpg.Connection) -> None:
+async def _non_reader(conn: asyncpg.Connection) -> None:
     got = await titles(conn, "bob", "payroll")
     assert "Payroll" not in got and "Vendor terms" not in got
     assert "Payroll" in await titles(conn, "priya", "payroll")
 
 
-async def test_kofi_no_all_staff_docs(conn: asyncpg.Connection) -> None:
+async def _kofi_no_all_staff(conn: asyncpg.Connection) -> None:
     got = await titles(conn, "kofi", "budget holiday handbook")
     assert got == {"Contractor guide", "Public FAQ"}
 
 
-async def test_public_doc_readable_by_any_enabled_user(conn: asyncpg.Connection) -> None:
+async def _public_readable(conn: asyncpg.Connection) -> None:
     for user in ("kofi", "bob", "priya"):
         assert "public" in await principals_of(conn, user)
         assert "Public FAQ" in await titles(conn, user, "public faq")
@@ -88,21 +88,37 @@ async def test_public_doc_readable_by_any_enabled_user(conn: asyncpg.Connection)
     assert await search(conn, FakeEmbedder(), "public faq", "kofi") == []
 
 
-async def test_corpus_public_docs_retrievable(conn: asyncpg.Connection) -> None:
-    await ingest(conn, Path(__file__).parents[3] / "rag" / "corpus", FakeEmbedder())
-    n = await conn.fetchval(
-        "SELECT count(*) FROM documents WHERE readers = '{public}' AND deleted_at IS NULL"
-    )
-    assert n >= 3
-    assert "Pricing" in await titles(conn, "kofi", "pricing")
+async def _missing_or_disabled_user(conn: asyncpg.Connection) -> None:
+    assert await search(conn, FakeEmbedder(), "budget", "nobody") == []
+    await conn.execute("UPDATE principals SET disabled_at = now() WHERE id = 'priya'")
+    assert await principals_of(conn, "priya") == []
+    assert await search(conn, FakeEmbedder(), "budget", "priya") == []
 
 
-async def test_soft_deleted_never_returned(conn: asyncpg.Connection) -> None:
+async def _disabled_group(conn: asyncpg.Connection) -> None:
+    assert "group:finance" in await principals_of(conn, "priya")
+    assert "Payroll" in await titles(conn, "priya", "payroll")
+    await conn.execute("UPDATE principals SET disabled_at = now() WHERE id = 'group:finance'")
+    assert "group:finance" not in await principals_of(conn, "priya")
+    assert "Payroll" not in await titles(conn, "priya", "payroll")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [_non_reader, _kofi_no_all_staff, _public_readable, _missing_or_disabled_user, _disabled_group],
+    ids=lambda f: f.__name__.lstrip("_"),
+)
+async def test_readers_enforced(conn: asyncpg.Connection, case) -> None:  # type: ignore[no-untyped-def]
+    await case(conn)
+
+
+async def test_soft_deleted_and_model_mismatch(conn: asyncpg.Connection) -> None:
+    # test_soft_deleted_never_returned
     await conn.execute("UPDATE documents SET deleted_at = now() WHERE path = 'fin1.md'")
     assert "Payroll" not in await titles(conn, "priya", "payroll budget")
 
-
-async def test_model_mismatch_refused(conn: asyncpg.Connection) -> None:
+    # test_model_mismatch_refused
+    await conn.execute("UPDATE documents SET deleted_at = NULL WHERE path = 'fin1.md'")
     await conn.execute("UPDATE documents SET embed_model = 'other@sha256:bbb' WHERE path='fin1.md'")
     with pytest.raises(RagError) as e:
         await search(conn, FakeEmbedder(), "payroll", "priya")
@@ -111,14 +127,36 @@ async def test_model_mismatch_refused(conn: asyncpg.Connection) -> None:
     assert await titles(conn, "kofi", "budget") == {"Contractor guide", "Public FAQ"}
 
 
-async def test_top5_limit(conn: asyncpg.Connection) -> None:
+async def test_ranking_and_limits(
+    conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # test_top5_limit
     hits = await search(conn, FakeEmbedder(), "budget", "dana", 5)
     assert len(hits) == 5
     assert all(h.uri.startswith("rag://") and h.score > 0 for h in hits)
 
+    # test_max_distance_env
+    monkeypatch.setenv("RAG_MAX_DISTANCE", "1.5")
+    assert await search(conn, QueryEmbedder(), "zzqx florp", "dana") != []
+    monkeypatch.setenv("RAG_MAX_DISTANCE", "abc")
+    with pytest.raises(RagError):
+        await search(conn, QueryEmbedder(), "zzqx", "dana")
+    monkeypatch.delenv("RAG_MAX_DISTANCE")
 
-async def test_punctuation_query_returns_nothing(conn: asyncpg.Connection) -> None:
+    # test_query_cap_and_k_clamp
+    with pytest.raises(RagError) as e:
+        await search(conn, FakeEmbedder(), "a" * 1001, "priya")
+    assert e.value.code == "RAG_QUERY_TOO_LONG"
+    assert len(await search(conn, FakeEmbedder(), "budget", "dana", -3)) == 1
+    assert len(await search(conn, FakeEmbedder(), "budget", "dana", 500)) <= 20
+
+
+async def test_irrelevant_queries_return_nothing(conn: asyncpg.Connection) -> None:
+    # test_punctuation_query_returns_nothing
     assert await search(conn, FakeEmbedder(), "?!... --", "priya") == []
+
+    # test_unrelated_query_returns_nothing
+    assert await search(conn, QueryEmbedder(), "zzqx florp", "dana") == []
 
 
 class QueryEmbedder:
@@ -129,43 +167,18 @@ class QueryEmbedder:
         return [[0.5] * 768 if t.startswith("close") else [0.5] * 384 + [-0.5] * 384 for t in texts]
 
 
-async def test_unrelated_query_returns_nothing(conn: asyncpg.Connection) -> None:
-    assert await search(conn, QueryEmbedder(), "zzqx florp", "dana") == []
-
-
-async def test_close_query_returns_hits(conn: asyncpg.Connection) -> None:
+async def test_close_and_keyword_hits(conn: asyncpg.Connection) -> None:
+    # test_close_query_returns_hits
     assert await search(conn, QueryEmbedder(), "close zzqx", "dana") != []
 
-
-async def test_keyword_only_match_is_a_hit(conn: asyncpg.Connection) -> None:
+    # test_keyword_only_match_is_a_hit
     hits = await search(conn, QueryEmbedder(), "payroll", "priya")
     assert {h.title for h in hits} == {"Payroll"}
 
-
-async def test_max_distance_env(conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("RAG_MAX_DISTANCE", "1.5")
-    assert await search(conn, QueryEmbedder(), "zzqx florp", "dana") != []
-    monkeypatch.setenv("RAG_MAX_DISTANCE", "abc")
-    with pytest.raises(RagError):
-        await search(conn, QueryEmbedder(), "zzqx", "dana")
-
-
-async def test_missing_or_disabled_user_gets_nothing(conn: asyncpg.Connection) -> None:
-    assert await search(conn, FakeEmbedder(), "budget", "nobody") == []
-    await conn.execute("UPDATE principals SET disabled_at = now() WHERE id = 'priya'")
-    assert await principals_of(conn, "priya") == []
-    assert await search(conn, FakeEmbedder(), "budget", "priya") == []
-
-
-async def test_disabled_group_confers_nothing(conn: asyncpg.Connection) -> None:
-    await conn.execute("UPDATE principals SET disabled_at = now() WHERE id = 'group:finance'")
-    assert "group:finance" not in await principals_of(conn, "priya")
-    assert "Payroll" not in await titles(conn, "priya", "payroll")
-
-
-async def test_query_cap_and_k_clamp(conn: asyncpg.Connection) -> None:
-    with pytest.raises(RagError) as e:
-        await search(conn, FakeEmbedder(), "a" * 1001, "priya")
-    assert e.value.code == "RAG_QUERY_TOO_LONG"
-    assert len(await search(conn, FakeEmbedder(), "budget", "dana", -3)) == 1
-    assert len(await search(conn, FakeEmbedder(), "budget", "dana", 500)) <= 20
+    # test_corpus_public_docs_retrievable
+    await ingest(conn, Path(__file__).parents[3] / "rag" / "corpus", FakeEmbedder())
+    n = await conn.fetchval(
+        "SELECT count(*) FROM documents WHERE readers = '{public}' AND deleted_at IS NULL"
+    )
+    assert n >= 3
+    assert "Pricing" in await titles(conn, "kofi", "pricing")

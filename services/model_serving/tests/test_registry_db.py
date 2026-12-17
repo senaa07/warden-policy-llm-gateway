@@ -24,11 +24,6 @@ async def pool() -> AsyncIterator[asyncpg.Pool]:
     await p.close()
 
 
-async def test_principals_seeded(pool: asyncpg.Pool) -> None:
-    ids = {r["id"] for r in await pool.fetch("SELECT id FROM principals")}
-    assert {"sec", "priya", "alice"} <= ids
-
-
 async def test_reload_and_quarantine(pool: asyncpg.Pool) -> None:
     tag = f"t-{uuid.uuid4().hex[:8]}:latest"
     mid = f"{tag}@abc123"

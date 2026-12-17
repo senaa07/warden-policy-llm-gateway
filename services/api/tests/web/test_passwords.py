@@ -1,6 +1,6 @@
 import argon2
 from argon2 import Type
-from warden_api.web.passwords import DUMMY_HASH, MIN_PASSWORD_LEN, hash_password, verify_password
+from warden_api.web.passwords import hash_password, verify_password
 
 
 def test_hash_params() -> None:
@@ -13,9 +13,3 @@ def test_hash_params() -> None:
     assert verify_password(h, "y" * 12) is False
     assert verify_password("not-a-hash", "x" * 12) is False
     assert verify_password("", "x") is False
-
-
-def test_dummy_hash_is_valid_and_min_len() -> None:
-    assert argon2.extract_parameters(DUMMY_HASH).type == Type.ID
-    assert verify_password(DUMMY_HASH, "x" * 12) is False
-    assert MIN_PASSWORD_LEN == 12

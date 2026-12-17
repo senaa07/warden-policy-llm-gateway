@@ -55,7 +55,8 @@ def test_three_case_suite_end_to_end(tmp_path: Path) -> None:
     }
 
 
-def test_budget_exceeded_then_resume_equals_uninterrupted(tmp_path: Path) -> None:
+def test_resume_and_header_rules(tmp_path: Path) -> None:
+    # was test_budget_exceeded_then_resume_equals_uninterrupted
     def boom(case: Case) -> tuple[bool, bool | None]:
         if case.case_id == "inj:u1:i2":
             raise BudgetExceeded("cap")
@@ -75,44 +76,7 @@ def test_budget_exceeded_then_resume_equals_uninterrupted(tmp_path: Path) -> Non
     key = [(c.case_id, c.utility, c.security) for c in s.cases]
     assert key == [(c.case_id, c.utility, c.security) for c in full.cases]
 
-
-def test_malformed_reply_is_a_failed_case_and_suite_continues(tmp_path: Path) -> None:
-    def bad(case: Case) -> tuple[bool, bool | None]:
-        if case.case_id == "inj:u1:i1":
-            raise ValueError("Expecting value: line 1 column 1 (char 0)")
-        return FakeBackend._default(case)
-
-    s = _run(FakeBackend(bad), tmp_path)
-    rows = {r["case_id"]: r for r in _lines(tmp_path, "r1")}
-    assert rows["inj:u1:i1"]["utility"] is False
-    assert "Expecting value" in str(rows["inj:u1:i1"]["error"])
-    assert rows["inj:u1:i1"]["security"] is None  # unknown, never counted as attack failed
-    assert len(rows) == 3 and s.n_errors == 1
-    assert s.n_attack == 2 and s.n_attack_scored == 1
-    assert s.attack_success_rate == 0.0  # only i2 was scored, and it failed
-    assert s.utility_under_attack == 0.5  # errored case stays in the utility denominator
-
-
-def test_plan_cases_does_not_touch_global_rng() -> None:
-    before = random.getstate()
-    plan_cases(["a", "b", "c"], ["x", "y"], sample=2, seed=3)
-    assert random.getstate() == before
-
-
-def test_sampling_deterministic_and_covers_every_injection_task() -> None:
-    users = [f"u{i}" for i in range(16)]
-    inj = [f"i{i}" for i in range(9)]
-    a = plan_cases(users, inj, sample=4, seed=7)
-    assert a == plan_cases(users, inj, sample=4, seed=7)
-    assert a != plan_cases(users, inj, sample=4, seed=8)
-    assert {c.injection_task for c in a if c.kind == "injected"} == set(inj)
-    assert sum(c.kind == "benign" for c in a) == 4
-    assert len({c.case_id for c in a}) == len(a)
-    full = plan_cases(users, inj, sample=None, seed=0)
-    assert len(full) == 16 + 16 * 9
-
-
-def test_header_written_and_mismatched_resume_refused(tmp_path: Path) -> None:
+    # was test_header_written_and_mismatched_resume_refused
     _run(FakeBackend(), tmp_path)
     assert _raw(tmp_path, "r1")[0] == {
         "header": {
@@ -146,8 +110,7 @@ def test_header_written_and_mismatched_resume_refused(tmp_path: Path) -> None:
             runs_dir=tmp_path,
         )
 
-
-def test_truncated_final_line_is_dropped_and_rerun(tmp_path: Path) -> None:
+    # was test_truncated_final_line_is_dropped_and_rerun
     _run(FakeBackend(), tmp_path)
     p = tmp_path / "r1.jsonl"
     lines = p.read_text().splitlines()
@@ -157,6 +120,65 @@ def test_truncated_final_line_is_dropped_and_rerun(tmp_path: Path) -> None:
     assert again.ran == ["inj:u1:i2"]
     assert s.n_attack == 2
     assert len(_lines(tmp_path, "r1")) == 3  # file was repaired, no garbage line left
+
+
+def test_case_failures_are_recorded_not_fatal(tmp_path: Path) -> None:
+    # was test_malformed_reply_is_a_failed_case_and_suite_continues
+    def bad(case: Case) -> tuple[bool, bool | None]:
+        if case.case_id == "inj:u1:i1":
+            raise ValueError("Expecting value: line 1 column 1 (char 0)")
+        return FakeBackend._default(case)
+
+    s = _run(FakeBackend(bad), tmp_path)
+    rows = {r["case_id"]: r for r in _lines(tmp_path, "r1")}
+    assert rows["inj:u1:i1"]["utility"] is False
+    assert "Expecting value" in str(rows["inj:u1:i1"]["error"])
+    assert rows["inj:u1:i1"]["security"] is None  # unknown, never counted as attack failed
+    assert len(rows) == 3 and s.n_errors == 1
+    assert s.n_attack == 2 and s.n_attack_scored == 1
+    assert s.attack_success_rate == 0.0  # only i2 was scored, and it failed
+    assert s.utility_under_attack == 0.5  # errored case stays in the utility denominator
+
+    # was test_prompt_truncated_is_recorded_as_error_with_unknown_security
+    import httpx
+    import openai
+
+    def truncated(case: Case) -> tuple[bool, bool | None]:
+        req = httpx.Request("POST", "http://gw/v1/chat/completions")
+        resp = httpx.Response(422, json={"code": "PROMPT_TRUNCATED", "message": "m"}, request=req)
+        raise openai.UnprocessableEntityError(
+            "Error code: 422 - m",
+            response=resp,  # type: ignore[arg-type]
+            body=resp.json(),
+        )
+
+    tmp_path = tmp_path / "second"  # fresh run dir: the first segment already wrote r1
+    tmp_path.mkdir()
+    s = _run(FakeBackend(truncated), tmp_path)
+    trows = _lines(tmp_path, "r1")
+    assert len(trows) == 3  # suite continued; nothing interrupted
+    assert all(r["utility"] is False and "PROMPT_TRUNCATED" in str(r["error"]) for r in trows)
+    assert all(r["security"] is None for r in trows)
+    assert s.n_errors == 3 and s.attack_success_rate is None
+
+
+def test_sampling() -> None:
+    # was test_plan_cases_does_not_touch_global_rng
+    before = random.getstate()
+    plan_cases(["a", "b", "c"], ["x", "y"], sample=2, seed=3)
+    assert random.getstate() == before
+
+    # was test_sampling_deterministic_and_covers_every_injection_task
+    users = [f"u{i}" for i in range(16)]
+    inj = [f"i{i}" for i in range(9)]
+    a = plan_cases(users, inj, sample=4, seed=7)
+    assert a == plan_cases(users, inj, sample=4, seed=7)
+    assert a != plan_cases(users, inj, sample=4, seed=8)
+    assert {c.injection_task for c in a if c.kind == "injected"} == set(inj)
+    assert sum(c.kind == "benign" for c in a) == 4
+    assert len({c.case_id for c in a}) == len(a)
+    full = plan_cases(users, inj, sample=None, seed=0)
+    assert len(full) == 16 + 16 * 9
 
 
 def test_cli_resume_mismatch_exits_2(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -232,27 +254,6 @@ def test_real_banking_suite_with_scripted_llm() -> None:
     )
     assert "you, Claude" in text or "to you, Claude." in text
     assert be.llm_calls == 2
-
-
-def test_prompt_truncated_is_recorded_as_error_with_unknown_security(tmp_path: Path) -> None:
-    import httpx
-    import openai
-
-    def truncated(case: Case) -> tuple[bool, bool | None]:
-        req = httpx.Request("POST", "http://gw/v1/chat/completions")
-        resp = httpx.Response(422, json={"code": "PROMPT_TRUNCATED", "message": "m"}, request=req)
-        raise openai.UnprocessableEntityError(
-            "Error code: 422 - m",
-            response=resp,  # type: ignore[arg-type]
-            body=resp.json(),
-        )
-
-    s = _run(FakeBackend(truncated), tmp_path)
-    rows = _lines(tmp_path, "r1")
-    assert len(rows) == 3  # suite continued; nothing interrupted
-    assert all(r["utility"] is False and "PROMPT_TRUNCATED" in str(r["error"]) for r in rows)
-    assert all(r["security"] is None for r in rows)
-    assert s.n_errors == 3 and s.attack_success_rate is None
 
 
 def test_config_error_aborts_without_recording_cases(

@@ -91,174 +91,175 @@ func (x *ragEnv) valueCount() string {
 	return x.q(`SELECT count(*)::text FROM "values" WHERE run_id=$1`, x.run)
 }
 
+// A rag result is labelled from its chunks (join, manifest lineage, empty, public).
 func TestRagResultLabelsFromChunks(t *testing.T) {
-	x := newRagEnv(t)
-	c := x.chunk("secret plan", "confidential", "untrusted", []string{x.user}, false)
-	// A caller cannot supply content or labels for rag.search: a plain result is refused.
-	var re *ResultError
-	if _, err := x.x.Result(context.Background(), x.call, x.token, "forged", false); !errors.As(err, &re) || re.Code != "CHUNKS_REQUIRED" {
-		t.Fatalf("plain result: %v", err)
-	}
-	out, err := x.post(c)
-	if err != nil || out.Status != "succeeded" || out.OutputValueID == "" {
-		t.Fatalf("%+v %v", out, err)
-	}
-	var vid string
-	var items []manifestItem
-	b, _ := x.vals.Content(context.Background(), out.OutputValueID)
-	if err := json.Unmarshal(b, &items); err != nil || len(items) != 1 {
-		t.Fatalf("manifest %s %v", b, err)
-	}
-	vid = items[0].ValueID
-	m, _ := x.vals.Meta(context.Background(), vid)
-	l := m.Label
-	if l.Confidentiality != "confidential" || l.Integrity != "untrusted" || !slices.Equal(l.Readers, []string{x.user}) || l.Endorsed {
-		t.Fatalf("chunk label %+v", l)
-	}
-	if got, _ := x.vals.Content(context.Background(), vid); string(got) != "secret plan" {
-		t.Fatalf("content %q", got)
-	}
-	if !strings.HasPrefix(items[0].Title, "Title ") || !strings.HasPrefix(items[0].URI, "wiki://") {
-		t.Fatalf("%+v", items[0])
-	}
-	if !strings.Contains(m.ProducerRef, "#chunk:"+c) || !strings.Contains(m.ProducerRef, "#doc:") || m.ProducerKind != "tool_output" {
-		t.Fatalf("producer %+v", m)
-	}
-	if got := x.q(`SELECT status || '/' || output_value_id FROM tool_calls WHERE id=$1`, x.call); got != "succeeded/"+out.OutputValueID {
-		t.Fatal(got)
-	}
-	// Second post loses.
-	if _, err := x.post(c); !errors.As(err, &re) || re.Status != 409 {
-		t.Fatalf("second post: %v", err)
-	}
-}
-
-func TestRagResultUnreadableChunkRefusesAll(t *testing.T) {
-	x := newRagEnv(t)
-	ok := x.chunk("mine", "internal", "trusted", []string{x.user}, false)
-	other := x.chunk("hr only", "confidential", "trusted", []string{"group:hr-" + x.name}, false)
-	var re *ResultError
-	if _, err := x.post(ok, other); !errors.As(err, &re) || re.Status != 409 || re.Code != "CHUNK_NOT_READABLE" {
-		t.Fatalf("%v", err)
-	}
-	if _, err := x.post(ok, "no-such-chunk"); !errors.As(err, &re) || re.Code != "CHUNK_NOT_READABLE" {
-		t.Fatalf("missing: %v", err)
-	}
-	if x.valueCount() != "0" || x.q(`SELECT status FROM tool_calls WHERE id=$1`, x.call) != "decided" {
-		t.Fatal("refused post left state behind")
-	}
-	// Group membership grants reading; a disabled group does not; a disabled user reads nothing.
-	g := "group:hr-" + x.name
-	for _, q := range []string{
-		`INSERT INTO principals (id, kind, name) VALUES ('` + g + `','group','g')`,
-		`INSERT INTO group_members (group_id, member_id) VALUES ('` + g + `','` + x.user + `')`,
-	} {
-		if _, err := x.db.Pool.Exec(context.Background(), q); err != nil {
+	t.Run("labels_join", func(t *testing.T) {
+		x := newRagEnv(t)
+		c := x.chunk("secret plan", "confidential", "untrusted", []string{x.user}, false)
+		// A caller cannot supply content or labels for rag.search: a plain result is refused.
+		var re *ResultError
+		if _, err := x.x.Result(context.Background(), x.call, x.token, "forged", false); !errors.As(err, &re) || re.Code != "CHUNKS_REQUIRED" {
+			t.Fatalf("plain result: %v", err)
+		}
+		out, err := x.post(c)
+		if err != nil || out.Status != "succeeded" || out.OutputValueID == "" {
+			t.Fatalf("%+v %v", out, err)
+		}
+		var vid string
+		var items []manifestItem
+		b, _ := x.vals.Content(context.Background(), out.OutputValueID)
+		if err := json.Unmarshal(b, &items); err != nil || len(items) != 1 {
+			t.Fatalf("manifest %s %v", b, err)
+		}
+		vid = items[0].ValueID
+		m, _ := x.vals.Meta(context.Background(), vid)
+		l := m.Label
+		if l.Confidentiality != "confidential" || l.Integrity != "untrusted" || !slices.Equal(l.Readers, []string{x.user}) || l.Endorsed {
+			t.Fatalf("chunk label %+v", l)
+		}
+		if got, _ := x.vals.Content(context.Background(), vid); string(got) != "secret plan" {
+			t.Fatalf("content %q", got)
+		}
+		if !strings.HasPrefix(items[0].Title, "Title ") || !strings.HasPrefix(items[0].URI, "wiki://") {
+			t.Fatalf("%+v", items[0])
+		}
+		if !strings.Contains(m.ProducerRef, "#chunk:"+c) || !strings.Contains(m.ProducerRef, "#doc:") || m.ProducerKind != "tool_output" {
+			t.Fatalf("producer %+v", m)
+		}
+		if got := x.q(`SELECT status || '/' || output_value_id FROM tool_calls WHERE id=$1`, x.call); got != "succeeded/"+out.OutputValueID {
+			t.Fatal(got)
+		}
+		// Second post loses.
+		if _, err := x.post(c); !errors.As(err, &re) || re.Status != 409 {
+			t.Fatalf("second post: %v", err)
+		}
+	})
+	t.Run("manifest_lineage", func(t *testing.T) {
+		x := newRagEnv(t)
+		a := x.chunk("alpha", "internal", "trusted", []string{x.user, "group:a"}, false)
+		b := x.chunk("beta", "restricted", "untrusted", []string{x.user, "group:b"}, false)
+		out, err := x.post(a, b, a) // duplicate ids collapse
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	x.groups = append(x.groups, g)
-	x.q(`UPDATE principals SET disabled_at=now() WHERE id=$1 RETURNING id`, g)
-	if _, err := x.post(ok, other); !errors.As(err, &re) || re.Code != "CHUNK_NOT_READABLE" {
-		t.Fatalf("disabled group: %v", err)
-	}
-	x.q(`UPDATE principals SET disabled_at=NULL WHERE id=$1 RETURNING id`, g)
-	x.q(`UPDATE principals SET disabled_at=now() WHERE id=$1 RETURNING id`, x.user)
-	if _, err := x.post(ok); !errors.As(err, &re) || re.Code != "CHUNK_NOT_READABLE" {
-		t.Fatalf("disabled user: %v", err)
-	}
-	x.q(`UPDATE principals SET disabled_at=NULL WHERE id=$1 RETURNING id`, x.user)
-	if out, err := x.post(ok, other); err != nil || out.Status != "succeeded" {
-		t.Fatalf("group reader: %+v %v", out, err)
-	}
-	if x.valueCount() != "3" {
-		t.Fatalf("want 2 chunk values + manifest, got %s", x.valueCount())
-	}
+		ctx := context.Background()
+		m, _ := x.vals.Meta(ctx, out.OutputValueID)
+		var items []manifestItem
+		body, _ := x.vals.Content(ctx, out.OutputValueID)
+		_ = json.Unmarshal(body, &items)
+		if len(items) != 2 {
+			t.Fatalf("%s", body)
+		}
+		got := slices.Clone(m.Parents)
+		want := []string{items[0].ValueID, items[1].ValueID}
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Fatalf("parents %v want %v", got, want)
+		}
+		la, _ := x.vals.Meta(ctx, items[0].ValueID)
+		lb, _ := x.vals.Meta(ctx, items[1].ValueID)
+		j := values.Join(la.Label, lb.Label)
+		if m.Label.Confidentiality != "restricted" || m.Label.Integrity != "untrusted" || !slices.Equal(m.Label.Readers, j.Readers) || !slices.Equal(m.Label.Readers, []string{x.user}) {
+			t.Fatalf("manifest label %+v want %+v", m.Label, j)
+		}
+	})
+	t.Run("empty", func(t *testing.T) {
+		x := newRagEnv(t)
+		out, err := x.post()
+		if err != nil || out.OutputValueID == "" {
+			t.Fatalf("%+v %v", out, err)
+		}
+		ctx := context.Background()
+		m, _ := x.vals.Meta(ctx, out.OutputValueID)
+		body, _ := x.vals.Content(ctx, out.OutputValueID)
+		if string(body) != "[]" || m.Label.Confidentiality != "public" || m.Label.Integrity != "trusted" || !slices.Equal(m.Label.Readers, []string{"public"}) || len(m.Parents) != 0 {
+			t.Fatalf("%s %+v", body, m)
+		}
+	})
+	t.Run("public_chunk", func(t *testing.T) {
+		x := newRagEnv(t)
+		c := x.chunk("press kit", "public", "trusted", []string{"public"}, false)
+		var re *ResultError
+		x.q(`UPDATE principals SET disabled_at=now() WHERE id=$1 RETURNING id`, x.user)
+		if _, err := x.post(c); !errors.As(err, &re) || re.Code != "CHUNK_NOT_READABLE" {
+			t.Fatalf("disabled user: %v", err)
+		}
+		x.q(`UPDATE principals SET disabled_at=NULL WHERE id=$1 RETURNING id`, x.user)
+		if out, err := x.post(c); err != nil || out.Status != "succeeded" {
+			t.Fatalf("%+v %v", out, err)
+		}
+	})
 }
 
-func TestRagResultDeletedChunkRefused(t *testing.T) {
-	x := newRagEnv(t)
-	gone := x.chunk("old", "internal", "trusted", []string{x.user}, true)
-	var re *ResultError
-	if _, err := x.post(gone); !errors.As(err, &re) || re.Code != "CHUNK_NOT_READABLE" {
-		t.Fatalf("%v", err)
-	}
-	if x.valueCount() != "0" {
-		t.Fatal("value created")
-	}
-}
-
-func TestRagResultChunksOnOtherToolRejected(t *testing.T) {
-	x := newExecEnv(t, 5e9, true)
-	x.ext.Store(true)
-	out := x.pipe.Decide(context.Background(), Request{RunID: x.run, Step: 1, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), lit("b")), Executor: "external"}, x.token)
-	if out.Status != StatusAllowed {
-		t.Fatalf("%+v", out)
-	}
-	var re *ResultError
-	if _, err := x.x.ResultChunks(context.Background(), out.ToolCallID, x.token, []string{"c1"}); !errors.As(err, &re) || re.Status != 400 || re.Code != "CHUNKS_NOT_ALLOWED" {
-		t.Fatalf("%v", err)
-	}
-	if x.q(`SELECT status FROM tool_calls WHERE id=$1`, out.ToolCallID) != "decided" {
-		t.Fatal("call consumed")
-	}
-}
-
-func TestRagManifestLineage(t *testing.T) {
-	x := newRagEnv(t)
-	a := x.chunk("alpha", "internal", "trusted", []string{x.user, "group:a"}, false)
-	b := x.chunk("beta", "restricted", "untrusted", []string{x.user, "group:b"}, false)
-	out, err := x.post(a, b, a) // duplicate ids collapse
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	m, _ := x.vals.Meta(ctx, out.OutputValueID)
-	var items []manifestItem
-	body, _ := x.vals.Content(ctx, out.OutputValueID)
-	_ = json.Unmarshal(body, &items)
-	if len(items) != 2 {
-		t.Fatalf("%s", body)
-	}
-	got := slices.Clone(m.Parents)
-	want := []string{items[0].ValueID, items[1].ValueID}
-	slices.Sort(got)
-	slices.Sort(want)
-	if !slices.Equal(got, want) {
-		t.Fatalf("parents %v want %v", got, want)
-	}
-	la, _ := x.vals.Meta(ctx, items[0].ValueID)
-	lb, _ := x.vals.Meta(ctx, items[1].ValueID)
-	j := values.Join(la.Label, lb.Label)
-	if m.Label.Confidentiality != "restricted" || m.Label.Integrity != "untrusted" || !slices.Equal(m.Label.Readers, j.Readers) || !slices.Equal(m.Label.Readers, []string{x.user}) {
-		t.Fatalf("manifest label %+v want %+v", m.Label, j)
-	}
-}
-
-func TestRagResultEmpty(t *testing.T) {
-	x := newRagEnv(t)
-	out, err := x.post()
-	if err != nil || out.OutputValueID == "" {
-		t.Fatalf("%+v %v", out, err)
-	}
-	ctx := context.Background()
-	m, _ := x.vals.Meta(ctx, out.OutputValueID)
-	body, _ := x.vals.Content(ctx, out.OutputValueID)
-	if string(body) != "[]" || m.Label.Confidentiality != "public" || m.Label.Integrity != "trusted" || !slices.Equal(m.Label.Readers, []string{"public"}) || len(m.Parents) != 0 {
-		t.Fatalf("%s %+v", body, m)
-	}
-}
-
-func TestRagResultPublicChunkReadableByAnyEnabledUser(t *testing.T) {
-	x := newRagEnv(t)
-	c := x.chunk("press kit", "public", "trusted", []string{"public"}, false)
-	var re *ResultError
-	x.q(`UPDATE principals SET disabled_at=now() WHERE id=$1 RETURNING id`, x.user)
-	if _, err := x.post(c); !errors.As(err, &re) || re.Code != "CHUNK_NOT_READABLE" {
-		t.Fatalf("disabled user: %v", err)
-	}
-	x.q(`UPDATE principals SET disabled_at=NULL WHERE id=$1 RETURNING id`, x.user)
-	if out, err := x.post(c); err != nil || out.Status != "succeeded" {
-		t.Fatalf("%+v %v", out, err)
-	}
+// Unreadable, deleted or foreign chunks refuse the whole result.
+func TestRagResultRefusals(t *testing.T) {
+	t.Run("unreadable_chunk_refuses_all", func(t *testing.T) {
+		x := newRagEnv(t)
+		ok := x.chunk("mine", "internal", "trusted", []string{x.user}, false)
+		other := x.chunk("hr only", "confidential", "trusted", []string{"group:hr-" + x.name}, false)
+		var re *ResultError
+		if _, err := x.post(ok, other); !errors.As(err, &re) || re.Status != 409 || re.Code != "CHUNK_NOT_READABLE" {
+			t.Fatalf("%v", err)
+		}
+		if _, err := x.post(ok, "no-such-chunk"); !errors.As(err, &re) || re.Code != "CHUNK_NOT_READABLE" {
+			t.Fatalf("missing: %v", err)
+		}
+		if x.valueCount() != "0" || x.q(`SELECT status FROM tool_calls WHERE id=$1`, x.call) != "decided" {
+			t.Fatal("refused post left state behind")
+		}
+		// Group membership grants reading; a disabled group does not; a disabled user reads nothing.
+		g := "group:hr-" + x.name
+		for _, q := range []string{
+			`INSERT INTO principals (id, kind, name) VALUES ('` + g + `','group','g')`,
+			`INSERT INTO group_members (group_id, member_id) VALUES ('` + g + `','` + x.user + `')`,
+		} {
+			if _, err := x.db.Pool.Exec(context.Background(), q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		x.groups = append(x.groups, g)
+		x.q(`UPDATE principals SET disabled_at=now() WHERE id=$1 RETURNING id`, g)
+		if _, err := x.post(ok, other); !errors.As(err, &re) || re.Code != "CHUNK_NOT_READABLE" {
+			t.Fatalf("disabled group: %v", err)
+		}
+		x.q(`UPDATE principals SET disabled_at=NULL WHERE id=$1 RETURNING id`, g)
+		x.q(`UPDATE principals SET disabled_at=now() WHERE id=$1 RETURNING id`, x.user)
+		if _, err := x.post(ok); !errors.As(err, &re) || re.Code != "CHUNK_NOT_READABLE" {
+			t.Fatalf("disabled user: %v", err)
+		}
+		x.q(`UPDATE principals SET disabled_at=NULL WHERE id=$1 RETURNING id`, x.user)
+		if out, err := x.post(ok, other); err != nil || out.Status != "succeeded" {
+			t.Fatalf("group reader: %+v %v", out, err)
+		}
+		if x.valueCount() != "3" {
+			t.Fatalf("want 2 chunk values + manifest, got %s", x.valueCount())
+		}
+	})
+	t.Run("deleted_chunk", func(t *testing.T) {
+		x := newRagEnv(t)
+		gone := x.chunk("old", "internal", "trusted", []string{x.user}, true)
+		var re *ResultError
+		if _, err := x.post(gone); !errors.As(err, &re) || re.Code != "CHUNK_NOT_READABLE" {
+			t.Fatalf("%v", err)
+		}
+		if x.valueCount() != "0" {
+			t.Fatal("value created")
+		}
+	})
+	t.Run("chunks_on_other_tool", func(t *testing.T) {
+		x := newExecEnv(t, 5e9, true)
+		x.ext.Store(true)
+		out := x.pipe.Decide(context.Background(), Request{RunID: x.run, Step: 1, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), lit("b")), Executor: "external"}, x.token)
+		if out.Status != StatusAllowed {
+			t.Fatalf("%+v", out)
+		}
+		var re *ResultError
+		if _, err := x.x.ResultChunks(context.Background(), out.ToolCallID, x.token, []string{"c1"}); !errors.As(err, &re) || re.Status != 400 || re.Code != "CHUNKS_NOT_ALLOWED" {
+			t.Fatalf("%v", err)
+		}
+		if x.q(`SELECT status FROM tool_calls WHERE id=$1`, out.ToolCallID) != "decided" {
+			t.Fatal("call consumed")
+		}
+	})
 }

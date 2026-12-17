@@ -45,8 +45,11 @@ _FILES = {
     **_env_file(ROOT / ".env"),
     **_env_file(ROOT / ".env.local"),
 }
-# conftest.py sets WARDEN_SERVICE_SECRET=test-secret for the unit tests: not the stack's secret
-ENV = {**_FILES, **{k: v for k, v in os.environ.items() if v != "test-secret"}}
+# conftest.py sets throwaway service secrets for the unit tests: not the stack's
+ENV = {
+    **_FILES,
+    **{k: v for k, v in os.environ.items() if v not in ("test-secret", "test-cli-secret")},
+}
 FIREWALL = ENV.get("FIREWALL_URL", f"http://127.0.0.1:{ENV.get('FIREWALL_HOST_PORT', '18080')}")
 if FIREWALL.startswith("http://firewall"):  # in-network name: this test runs on the host
     FIREWALL = f"http://127.0.0.1:{ENV.get('FIREWALL_HOST_PORT', '18080')}"
@@ -88,7 +91,7 @@ def warden(*args: str, principal: str = "sec") -> str:
         capture_output=True,
         text=True,
         check=False,
-        env={k: v for k, v in os.environ.items() if k != "WARDEN_SERVICE_SECRET"},  # conftest's
+        env={k: v for k, v in ENV.items() if k != "WARDEN_SERVICE_SECRET"},  # legacy name, unread
     )
     assert r.returncode == 0, f"warden {' '.join(args)}: {r.stdout}{r.stderr}"
     return r.stdout

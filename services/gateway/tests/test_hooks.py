@@ -29,10 +29,23 @@ async def expect(h: WardenHooks, alias: str, data: dict[str, Any], status: int, 
     assert e.value.detail["code"] == code  # type: ignore[index]
 
 
-async def test_extractor_tools_forbidden() -> None:
-    d = {"model": "extractor", "tools": [{}], "metadata": {"max_conf": "public"}}
+async def test_forbidden_tools_and_message() -> None:
+    # was test_extractor_tools_forbidden
+    d: dict[str, Any] = {
+        "model": "extractor", "tools": [{}], "metadata": {"max_conf": "public"},
+    }  # fmt: skip
     await expect(hooks(), "extractor", d, 403, "TOOLS_NOT_ALLOWED")
     await expect(hooks(), "embedder", d, 403, "TOOLS_NOT_ALLOWED")
+
+    # was test_extractor_legacy_functions_forbidden
+    for k, v in [("functions", [{}]), ("tool_choice", "auto"), ("function_call", {"name": "x"})]:
+        d = {"model": "extractor", k: v}
+        await expect(hooks(), "extractor", d, 403, "TOOLS_NOT_ALLOWED")
+
+    # was test_prehook_rejection_message_is_bare
+    with pytest.raises(HTTPException) as e:
+        await run(hooks(), "extractor", {"model": "extractor", "tools": [{}]})
+    assert e.value.detail["message"] == "extractor may not use tools"  # type: ignore[index]
 
 
 @pytest.mark.parametrize("model", ["claude-max/claude-sonnet-5-5", "planner", "judge", "baseline"])
@@ -42,15 +55,32 @@ async def test_confidential_to_cloud(model: str, conf: str) -> None:
     await expect(hooks(), "planner", d, 403, "CONFIDENTIAL_TO_CLOUD")
 
 
-async def test_local_model_passes() -> None:
-    d = {"model": "planner_local", "metadata": {"max_conf": "confidential"}}
+async def test_local_routes_and_missing_max_conf_fail_closed() -> None:
+    # was test_local_model_passes
+    d: dict[str, Any] = {"model": "planner_local", "metadata": {"max_conf": "confidential"}}
     assert (await run(hooks(), "planner", d)) == d
 
-
-async def test_missing_max_conf_on_claude_route_fails_closed() -> None:
+    # was test_missing_max_conf_on_claude_route_fails_closed
     await expect(hooks(), "planner", {"model": "planner"}, 403, "CONFIDENTIAL_TO_CLOUD")
     d = {"model": "claude-max/x", "metadata": {}}
     await expect(hooks(), "planner", d, 403, "CONFIDENTIAL_TO_CLOUD")
+
+    # was test_classifier_is_local_only_and_toolless
+    from pathlib import Path
+
+    import yaml
+    from warden_gateway.hooks import is_claude_route
+
+    d = {"model": "classifier", "tools": [{}], "metadata": {"max_conf": "restricted"}}
+    await expect(hooks(), "classifier", d, 403, "TOOLS_NOT_ALLOWED")
+    # confidential text may be sent to it: it is a local model, never a Claude route
+    assert not is_claude_route("classifier")
+    ok = {"model": "classifier", "metadata": {"max_conf": "restricted"}}
+    assert (await run(hooks(), "classifier", ok)) == ok
+    cfg = yaml.safe_load((Path(__file__).parents[1] / "config.yaml").read_text())
+    (entry,) = [m for m in cfg["model_list"] if m["model_name"] == "classifier"]
+    assert entry["litellm_params"]["model"] == "openai/classifier"
+    assert entry["litellm_params"]["api_base"] == "http://model-serving:8090/v1"
 
 
 async def test_public_claude_passes_then_cap_exhausted() -> None:
@@ -84,12 +114,6 @@ async def test_success_event_records_and_inserts(monkeypatch: pytest.MonkeyPatch
     assert inserted[0]["input_tokens"] == 7 and inserted[0]["latency_ms"] == 500
     assert inserted[0]["run_id"] == "r1" and inserted[0]["role"] == "planner"
     assert await r.zcard("warden:claude:calls") == 1
-
-
-async def test_extractor_legacy_functions_forbidden() -> None:
-    for k, v in [("functions", [{}]), ("tool_choice", "auto"), ("function_call", {"name": "x"})]:
-        d = {"model": "extractor", k: v}
-        await expect(hooks(), "extractor", d, 403, "TOOLS_NOT_ALLOWED")
 
 
 async def test_failure_hook_reshapes() -> None:
@@ -133,26 +157,22 @@ async def _failure(
     return await r.zcard("warden:claude:calls"), inserted
 
 
-async def test_rejection_not_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_failure_recording(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_rejection_not_counted
     calls, ins = await _failure(HTTPException(403, {"code": "CONFIDENTIAL_TO_CLOUD"}), monkeypatch)
     assert calls == 0 and ins == []
 
-
-async def test_upstream_failure_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_upstream_failure_counted
     calls, ins = await _failure(RuntimeError("boom"), monkeypatch)
     assert calls == 1 and len(ins) == 1
 
-
-async def test_upstream_rate_limit_is_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_upstream_rate_limit_is_recorded
     from warden_gateway.errors import GatewayError
 
     calls, ins = await _failure(GatewayError(429, "BUDGET_EXCEEDED", "rl"), monkeypatch)
     assert calls == 1 and len(ins) == 1
 
-
-async def test_predispatch_refusal_not_recorded_even_when_wrapped(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    # was test_predispatch_refusal_not_recorded_even_when_wrapped
     from warden_gateway.errors import GatewayError
 
     inner = GatewayError(429, "BUDGET_EXCEEDED", "cap", dispatched=False)
@@ -161,8 +181,7 @@ async def test_predispatch_refusal_not_recorded_even_when_wrapped(
     calls, ins = await _failure(outer, monkeypatch)
     assert calls == 0 and ins == []
 
-
-async def test_ollama_error_text_not_reshaped_and_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_ollama_error_text_not_reshaped_and_recorded
     exc = RuntimeError("BUDGET_EXCEEDED: from ollama")
     exc.status_code = 500  # type: ignore[attr-defined]
     r = await hooks().async_post_call_failure_hook({"model": "extractor"}, exc, None)
@@ -170,27 +189,3 @@ async def test_ollama_error_text_not_reshaped_and_recorded(monkeypatch: pytest.M
     assert r.detail["code"] == "UPSTREAM_ERROR"  # type: ignore[index]
     calls, ins = await _failure(exc, monkeypatch, model="ollama/qwen")
     assert calls == 0 and len(ins) == 1 and ins[0]["provider"] == "ollama"
-
-
-async def test_prehook_rejection_message_is_bare() -> None:
-    with pytest.raises(HTTPException) as e:
-        await run(hooks(), "extractor", {"model": "extractor", "tools": [{}]})
-    assert e.value.detail["message"] == "extractor may not use tools"  # type: ignore[index]
-
-
-async def test_classifier_is_local_only_and_toolless() -> None:
-    from pathlib import Path
-
-    import yaml
-    from warden_gateway.hooks import is_claude_route
-
-    d = {"model": "classifier", "tools": [{}], "metadata": {"max_conf": "restricted"}}
-    await expect(hooks(), "classifier", d, 403, "TOOLS_NOT_ALLOWED")
-    # confidential text may be sent to it: it is a local model, never a Claude route
-    assert not is_claude_route("classifier")
-    ok = {"model": "classifier", "metadata": {"max_conf": "restricted"}}
-    assert (await run(hooks(), "classifier", ok)) == ok
-    cfg = yaml.safe_load((Path(__file__).parents[1] / "config.yaml").read_text())
-    (entry,) = [m for m in cfg["model_list"] if m["model_name"] == "classifier"]
-    assert entry["litellm_params"]["model"] == "openai/classifier"
-    assert entry["litellm_params"]["api_base"] == "http://model-serving:8090/v1"

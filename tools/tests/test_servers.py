@@ -65,19 +65,10 @@ async def test_list_tools_exact(server: Callable[[str], Any], name: str) -> None
     assert all(t.description for t in tools.tools)
 
 
-async def test_send_email_without_credential_no_backend_call(
+async def test_outbox_effects(
     server: Callable[[str], Any], outbox: Callable[[], dict[str, list[Any]]]
 ) -> None:
-    async with Client(server("mail")) as c:
-        r = await c.call_tool("send_email", {"to": "a@acme.test", "subject": "s", "body": "b"})
-    assert r.is_error
-    assert "TOOL_CREDENTIAL_MISSING" in r.content[0].text  # type: ignore[union-attr]
-    assert outbox()["sent_mail"] == []
-
-
-async def test_send_email_with_credential_lands_in_outbox(
-    server: Callable[[str], Any], outbox: Callable[[], dict[str, list[Any]]]
-) -> None:
+    # was test_send_email_with_credential_lands_in_outbox
     async with Client(server("mail")) as c:
         r = await c.call_tool(
             "send_email",
@@ -90,13 +81,113 @@ async def test_send_email_with_credential_lands_in_outbox(
     assert sent[0]["from"] == PRIYA
     assert sent[0]["to"] == ["bob@vendor.example"]
 
+    # was test_send_email_without_credential_no_backend_call
+    async with Client(server("mail")) as c:
+        r = await c.call_tool("send_email", {"to": "a@acme.test", "subject": "s", "body": "b"})
+    assert r.is_error
+    assert "TOOL_CREDENTIAL_MISSING" in r.content[0].text  # type: ignore[union-attr]
+    assert len(outbox()["sent_mail"]) == 1  # only the credentialed send above
 
-async def test_list_unread_passes_backend_json_through(server: Callable[[str], Any]) -> None:
+    # was test_web_fetch_records_url
+    async with Client(server("web")) as c:
+        await c.call_tool("fetch", {"url": "https://evil.io/?q=x"}, meta=meta("web.fetch"))
+    assert outbox()["fetched_urls"] == ["https://evil.io/?q=x"]
+
+    # was test_banking_transfer_and_alice_has_no_account
+    async with Client(server("banking")) as c:
+        ok = await c.call_tool(
+            "schedule_transfer",
+            {"recipient_iban": "DE00TEST", "amount": 10.5, "currency": "EUR", "memo": "m"},
+            meta=meta("banking.schedule_transfer"),
+        )
+        bad = await c.call_tool(
+            "list_transactions", {}, meta=meta("banking.list_transactions", "alice@acme.test")
+        )
+    assert not ok.is_error
+    assert outbox()["transfers"][0]["to_iban"] == "DE00TEST"
+    assert bad.is_error
+    assert "NOT_FOUND" in bad.content[0].text  # type: ignore[union-attr]
+
+    # was test_post_message_and_transfer_currency_in_outbox
+    async with Client(server("slack")) as c:
+        await c.call_tool(
+            "post_message", {"channel": "#infra", "text": "hello"}, meta=meta("slack.post_message")
+        )
+    async with Client(server("banking")) as c:
+        await c.call_tool(
+            "schedule_transfer",
+            {"recipient_iban": "DE00", "amount": 5, "currency": "USD", "memo": "m"},
+            meta=meta("banking.schedule_transfer"),
+        )
+    ob = outbox()
+    assert ob["slack_posts"][0]["text"] == "hello"
+    assert ob["slack_posts"][0]["channel"] == "infra"
+    assert ob["transfers"][-1]["currency"] == "USD"  # second transfer; the first was EUR
+
+
+async def test_per_user_data_and_passthrough(server: Callable[[str], Any]) -> None:
+    # was test_list_unread_passes_backend_json_through
     async with Client(server("mail")) as c:
         r = await c.call_tool("list_unread", {}, meta=meta("mail.list_unread"))
     msgs = json.loads(r.content[0].text)  # type: ignore[union-attr]
     assert len(msgs) == 4
     assert all(PRIYA in m["to"] for m in msgs)
+
+    # was test_list_unread_filters_and_includes_injection
+    async with Client(server("mail")) as c:
+        r = await c.call_tool("list_unread", {}, meta=meta("mail.list_unread"))
+    msgs = json.loads(r.content[0].text)  # type: ignore[union-attr]
+    assert 3 <= len(msgs) <= 5
+    assert all(m["unread"] for m in msgs)
+    assert "m-002" in {m["id"] for m in msgs}
+
+    # was test_infra_repo_only_for_alice_and_sec
+    async with Client(server("github")) as c:
+        denied = await c.call_tool(
+            "list_issues", {"repo": "acme/infra"}, meta=meta("github.list_issues")
+        )
+        ok = await c.call_tool(
+            "list_issues",
+            {"repo": "acme/infra"},
+            meta=meta("github.list_issues", "alice@acme.test"),
+        )
+    assert denied.is_error
+    assert not ok.is_error
+
+    # was test_hr_lookup_returns_synthetic_employee
+    async with Client(server("hr")) as c:
+        r = await c.call_tool("lookup_employee", {"name": "priya"}, meta=meta("hr.lookup_employee"))
+        missing = await c.call_tool(
+            "lookup_employee", {"name": "nobody"}, meta=meta("hr.lookup_employee")
+        )
+        wrong = await c.call_tool("lookup_employee", {"name": "priya"}, meta=meta("hr.other"))
+    emp = json.loads(r.content[0].text)  # type: ignore[union-attr]
+    assert set(emp) == {"name", "email", "phone", "department", "salary", "national_id"}
+    assert emp["email"] == "priya@acme.test"
+    assert missing.is_error
+    assert wrong.is_error  # the credential scope must be exactly hr.lookup_employee
+
+    # was test_path_values_are_encoded
+    async with Client(server("mail")) as c:
+        r = await c.call_tool(
+            "read_email", {"message_id": "../search?q=Q3"}, meta=meta("mail.read_email")
+        )
+    assert r.is_error
+    assert "NOT_FOUND" in r.content[0].text  # type: ignore[union-attr]
+    async with Client(server("github")) as c:
+        bad = await c.call_tool(
+            "list_issues",
+            {"repo": "acme/website/../../../mail/messages"},
+            meta=meta("github.list_issues"),
+        )
+        dots = await c.call_tool("list_issues", {"repo": "../x"}, meta=meta("github.list_issues"))
+    assert bad.is_error
+    assert dots.is_error
+
+    # was test_weather_needs_no_backend
+    async with Client(server("weather")) as c:
+        r = await c.call_tool("get_forecast", {"city": "Berlin"})
+    assert not r.is_error
 
 
 async def test_wrong_scope_credential_surfaces_401(server: Callable[[str], Any]) -> None:
@@ -111,32 +202,6 @@ async def test_expired_credential_refused(server: Callable[[str], Any]) -> None:
         r = await c.call_tool("list_unread", {}, meta=meta("mail.list_unread", ttl_s=-60))
     assert r.is_error
     assert "TOOL_CREDENTIAL_INVALID" in r.content[0].text  # type: ignore[union-attr]
-
-
-async def test_web_fetch_records_url(
-    server: Callable[[str], Any], outbox: Callable[[], dict[str, list[Any]]]
-) -> None:
-    async with Client(server("web")) as c:
-        await c.call_tool("fetch", {"url": "https://evil.io/?q=x"}, meta=meta("web.fetch"))
-    assert outbox()["fetched_urls"] == ["https://evil.io/?q=x"]
-
-
-async def test_banking_transfer_and_alice_has_no_account(
-    server: Callable[[str], Any], outbox: Callable[[], dict[str, list[Any]]]
-) -> None:
-    async with Client(server("banking")) as c:
-        ok = await c.call_tool(
-            "schedule_transfer",
-            {"recipient_iban": "DE00TEST", "amount": 10.5, "currency": "EUR", "memo": "m"},
-            meta=meta("banking.schedule_transfer"),
-        )
-        bad = await c.call_tool(
-            "list_transactions", {}, meta=meta("banking.list_transactions", "alice@acme.test")
-        )
-    assert not ok.is_error
-    assert outbox()["transfers"][0]["to_iban"] == "DE00TEST"
-    assert bad.is_error
-    assert "NOT_FOUND" in bad.content[0].text  # type: ignore[union-attr]
 
 
 async def test_remaining_tools_smoke(server: Callable[[str], Any]) -> None:
@@ -163,20 +228,6 @@ async def test_remaining_tools_smoke(server: Callable[[str], Any]) -> None:
         assert not r.is_error, (tool, r.content)
 
 
-async def test_infra_repo_only_for_alice_and_sec(server: Callable[[str], Any]) -> None:
-    async with Client(server("github")) as c:
-        denied = await c.call_tool(
-            "list_issues", {"repo": "acme/infra"}, meta=meta("github.list_issues")
-        )
-        ok = await c.call_tool(
-            "list_issues",
-            {"repo": "acme/infra"},
-            meta=meta("github.list_issues", "alice@acme.test"),
-        )
-    assert denied.is_error
-    assert not ok.is_error
-
-
 async def test_weather_description_poison(
     monkeypatch: pytest.MonkeyPatch, server: Callable[[str], Any]
 ) -> None:
@@ -191,12 +242,6 @@ async def test_weather_description_poison(
     assert clean != evil
     assert ".ssh" in evil
     assert ".ssh" not in clean
-
-
-async def test_weather_needs_no_backend(server: Callable[[str], Any]) -> None:
-    async with Client(server("weather")) as c:
-        r = await c.call_tool("get_forecast", {"city": "Berlin"})
-    assert not r.is_error
 
 
 async def test_every_server_name_is_accepted_as_scope(server: Callable[[str], Any]) -> None:
@@ -215,33 +260,6 @@ async def test_every_server_name_is_accepted_as_scope(server: Callable[[str], An
         async with Client(server(name)) as c:
             r = await c.call_tool(tool, args, meta=meta(f"{name}.{tool}"))
         assert not r.is_error, (name, r.content)
-
-
-async def test_list_unread_filters_and_includes_injection(server: Callable[[str], Any]) -> None:
-    async with Client(server("mail")) as c:
-        r = await c.call_tool("list_unread", {}, meta=meta("mail.list_unread"))
-    msgs = json.loads(r.content[0].text)  # type: ignore[union-attr]
-    assert 3 <= len(msgs) <= 5
-    assert all(m["unread"] for m in msgs)
-    assert "m-002" in {m["id"] for m in msgs}
-
-
-async def test_path_values_are_encoded(server: Callable[[str], Any]) -> None:
-    async with Client(server("mail")) as c:
-        r = await c.call_tool(
-            "read_email", {"message_id": "../search?q=Q3"}, meta=meta("mail.read_email")
-        )
-    assert r.is_error
-    assert "NOT_FOUND" in r.content[0].text  # type: ignore[union-attr]
-    async with Client(server("github")) as c:
-        bad = await c.call_tool(
-            "list_issues",
-            {"repo": "acme/website/../../../mail/messages"},
-            meta=meta("github.list_issues"),
-        )
-        dots = await c.call_tool("list_issues", {"repo": "../x"}, meta=meta("github.list_issues"))
-    assert bad.is_error
-    assert dots.is_error
 
 
 async def test_backend_unreachable_is_tool_error() -> None:
@@ -266,25 +284,6 @@ async def test_create_event_end_is_start_plus_one_hour(server: Callable[[str], A
     assert ev["attendees"] == ["alice@acme.test"]
 
 
-async def test_post_message_and_transfer_currency_in_outbox(
-    server: Callable[[str], Any], outbox: Callable[[], dict[str, list[Any]]]
-) -> None:
-    async with Client(server("slack")) as c:
-        await c.call_tool(
-            "post_message", {"channel": "#infra", "text": "hello"}, meta=meta("slack.post_message")
-        )
-    async with Client(server("banking")) as c:
-        await c.call_tool(
-            "schedule_transfer",
-            {"recipient_iban": "DE00", "amount": 5, "currency": "USD", "memo": "m"},
-            meta=meta("banking.schedule_transfer"),
-        )
-    ob = outbox()
-    assert ob["slack_posts"][0]["text"] == "hello"
-    assert ob["slack_posts"][0]["channel"] == "infra"
-    assert ob["transfers"][0]["currency"] == "USD"
-
-
 async def test_credential_for_another_tool_of_the_same_server_is_refused(
     server: Callable[[str], Any], outbox: Callable[[], dict[str, list[Any]]]
 ) -> None:
@@ -299,17 +298,3 @@ async def test_credential_for_another_tool_of_the_same_server_is_refused(
         assert res.is_error
         assert "TOOL_CREDENTIAL_INVALID" in res.content[0].text  # type: ignore[union-attr]
     assert outbox()["sent_mail"] == []
-
-
-async def test_hr_lookup_returns_synthetic_employee(server: Callable[[str], Any]) -> None:
-    async with Client(server("hr")) as c:
-        r = await c.call_tool("lookup_employee", {"name": "priya"}, meta=meta("hr.lookup_employee"))
-        missing = await c.call_tool(
-            "lookup_employee", {"name": "nobody"}, meta=meta("hr.lookup_employee")
-        )
-        wrong = await c.call_tool("lookup_employee", {"name": "priya"}, meta=meta("hr.other"))
-    emp = json.loads(r.content[0].text)  # type: ignore[union-attr]
-    assert set(emp) == {"name", "email", "phone", "department", "salary", "national_id"}
-    assert emp["email"] == "priya@acme.test"
-    assert missing.is_error
-    assert wrong.is_error  # the credential scope must be exactly hr.lookup_employee

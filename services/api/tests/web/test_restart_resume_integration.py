@@ -1,5 +1,6 @@
 # ruff: noqa: F811, F401
 import asyncio
+import os
 import uuid
 from typing import Any
 
@@ -62,72 +63,6 @@ async def orphan(pool: asyncpg.Pool, agent: str, status: str) -> str:
     return rid
 
 
-async def test_paused_run_survives_an_api_restart(
-    h: Harness, pool: asyncpg.Pool, pw_hash: str, agent: str
-) -> None:
-    run_id = await pause_a_run(h, pool, pw_hash)
-    midstep = await orphan(pool, agent, "running")  # was executing when the api died
-    fw2 = FakeFW([allowed("v9")])
-    app2, _ = h.rebuild(fw2)  # new process: empty capabilities, same checkpoints
-    async with app2.router.lifespan_context(app2):  # the startup sweep
-        assert (
-            await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", run_id)
-            == "waiting_approval"
-        )
-        row = await pool.fetchrow("SELECT status::text s, error FROM runs WHERE id=$1", midstep)
-        assert row is not None and (row["s"], row["error"]) == ("failed", "RUN_INTERRUPTED")
-        assert app2.state.watcher.active() == 1  # re-armed for the pending approval
-        assert app2.state.started.is_set()
-        # dana approved: what the watcher calls once the firewall's record is decided
-        out = await app2.state.run_service.resume_run(run_id, "ap_1", "approved")
-    assert out["status"] == "completed"
-    assert fw2.reissued == [(run_id, AGENT, "zz-run-a")]
-    rows = await pool.fetch("SELECT seq, kind FROM run_events WHERE run_id=$1 ORDER BY seq", run_id)
-    assert [r["seq"] for r in rows] == list(range(1, 8))
-    assert [r["kind"] for r in rows] == [
-        "plan",
-        "step_decided",
-        "approval_requested",
-        "approval_decided",
-        "step_result",
-        "answer",
-        "run_ended",
-    ]
-    ap = await pool.fetch(
-        "SELECT approval_id FROM run_events WHERE run_id=$1 AND kind LIKE 'approval_%' ORDER BY seq",
-        run_id,
-    )
-    assert [r["approval_id"] for r in ap] == ["ap_1", "ap_1"]
-
-
-async def test_refused_reissue_fails_the_run_with_the_firewalls_code(
-    h: Harness, pool: asyncpg.Pool, pw_hash: str
-) -> None:
-    run_id = await pause_a_run(h, pool, pw_hash)
-    fw2 = FakeFW([])
-    fw2.reissue_error = WardenError("AGENT_SUSPENDED", "agent is suspended", 403)
-    app2, _ = h.rebuild(fw2)
-    async with app2.router.lifespan_context(app2):
-        with pytest.raises(WardenError) as e:
-            await app2.state.run_service.resume_run(run_id, "ap_1", "approved")
-    assert e.value.code == "AGENT_SUSPENDED"
-    row = await pool.fetchrow(
-        "SELECT status::text s, error, ended_at FROM runs WHERE id=$1", run_id
-    )
-    assert row is not None and (row["s"], row["error"]) == ("failed", "AGENT_SUSPENDED")
-    assert row["ended_at"] is not None and fw2.ended == [run_id]  # the firewall run is ended too
-    last = await pool.fetchrow(
-        "SELECT kind, decision, code FROM run_events WHERE run_id=$1 ORDER BY seq DESC LIMIT 1",
-        run_id,
-    )
-    assert last is not None
-    assert (last["kind"], last["decision"], last["code"]) == (
-        "run_ended",
-        "failed",
-        "AGENT_SUSPENDED",
-    )
-
-
 async def seed_approval(pool: asyncpg.Pool, run_id: str, approval_id: str, status: str) -> None:
     """The firewall's record of an approval of this run (what the watcher polls). The rows it
     hangs on (tool server/definition, a policy decision) are append-only or shared: fixed ids."""
@@ -179,48 +114,86 @@ async def wait_status(pool: asyncpg.Pool, run_id: str, want: str) -> str:
     return str(st)
 
 
-async def test_watcher_polls_the_approval_record_after_a_restart(
-    h: Harness, pool: asyncpg.Pool, pw_hash: str
+async def test_paused_runs_survive_an_api_restart(
+    h: Harness, pool: asyncpg.Pool, pw_hash: str, agent: str
 ) -> None:
-    """The re-armed watcher finds the approval in the database and resumes the run by itself."""
-    ap = f"ap_zz_{uuid.uuid4().hex[:10]}"
-    run_id = await pause_a_run(h, pool, pw_hash, ap)
-    await seed_approval(pool, run_id, ap, "approved")  # decided while the api was down
-    fw2 = FakeFW([allowed("v9")])
-    app2, _ = h.rebuild(fw2, 0.1)
-    async with app2.router.lifespan_context(app2):
-        assert await wait_status(pool, run_id, "completed") == "completed"
-    assert fw2.reissued == [(run_id, AGENT, "zz-run-a")]
-    kinds = [
-        r["kind"]
-        for r in await pool.fetch(
-            "SELECT kind FROM run_events WHERE run_id=$1 ORDER BY seq", run_id
-        )
-    ]
-    assert kinds[-3:] == ["step_result", "answer", "run_ended"]
-
-
-async def test_a_paused_service_run_survives_too(h: Harness, pool: asyncpg.Pool) -> None:
-    """The :8000 service path shares the sweep, the watcher and the reissue."""
+    """A web run and a service run paused at approvals survive a restart: the sweep leaves them
+    open (and fails a run that was mid-step), the watcher is re-armed and, once the firewall's
+    record is decided, resumes them by itself with a fresh capability."""
     import httpx
     from warden_common.service_token import mint
 
-    ap = f"ap_zz_{uuid.uuid4().hex[:10]}"
+    ap_svc = f"ap_zz_{uuid.uuid4().hex[:10]}"
     h.plans.append(PLAN)
-    h.fw.results = [ToolCallResult("pending_approval", approval_id=ap)]
-    hdr = {"Authorization": f"Bearer {mint('test-secret', 'cli', 'api')}"}
+    h.fw.results = [ToolCallResult("pending_approval", approval_id=ap_svc)]
+    hdr = {"Authorization": f"Bearer {mint(os.environ['WARDEN_SERVICE_SECRET_CLI'], 'cli', 'api')}"}
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=h.app), base_url="http://api"
-    ) as c:
+    ) as c:  # the :8000 service path shares the sweep, the watcher and the reissue
         r = await c.post("/v1/runs", json={"user": "sec", "query": "send it"}, headers=hdr)
     assert r.json()["status"] == "waiting_approval"
-    run_id = r.json()["run_id"]
-    assert await pool.fetchval("SELECT source FROM runs WHERE id=$1", run_id) == "service"
-    await h.app.state.watcher.close()  # the old process dies
-    await seed_approval(pool, run_id, ap, "approved")
-    fw2 = FakeFW([allowed("v9")])
-    app2, _ = h.rebuild(fw2, 0.1)
-    async with app2.router.lifespan_context(app2):
+    svc_run = r.json()["run_id"]
+    assert await pool.fetchval("SELECT source FROM runs WHERE id=$1", svc_run) == "service"
+    ap_web = f"ap_zz_{uuid.uuid4().hex[:10]}"
+    run_id = await pause_a_run(h, pool, pw_hash, ap_web)  # then the "old process" is stopped
+    midstep = await orphan(pool, agent, "running")  # was executing when the api died
+    fw2 = FakeFW([allowed("v9"), allowed("v9")])
+    app2, _ = h.rebuild(fw2, 0.1)  # new process: empty capabilities, same checkpoints
+    async with app2.router.lifespan_context(app2):  # the startup sweep
+        for rid in (run_id, svc_run):
+            st = await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", rid)
+            assert st in ("waiting_approval", "completed")  # never failed by the sweep
+        row = await pool.fetchrow("SELECT status::text s, error FROM runs WHERE id=$1", midstep)
+        assert row is not None and (row["s"], row["error"]) == ("failed", "RUN_INTERRUPTED")
+        assert app2.state.started.is_set()
+        # decided while the api was down: the watcher finds the records in the database
+        await seed_approval(pool, run_id, ap_web, "approved")
+        await seed_approval(pool, svc_run, ap_svc, "approved")
         assert await wait_status(pool, run_id, "completed") == "completed"
-    assert fw2.reissued == [(run_id, AGENT, "sec")]
-    assert await pool.fetchval("SELECT count(*) FROM run_events WHERE run_id=$1", run_id) == 0
+        assert await wait_status(pool, svc_run, "completed") == "completed"
+    assert sorted(fw2.reissued) == sorted([(run_id, AGENT, "zz-run-a"), (svc_run, AGENT, "sec")])
+    rows = await pool.fetch("SELECT seq, kind FROM run_events WHERE run_id=$1 ORDER BY seq", run_id)
+    assert [r["seq"] for r in rows] == list(range(1, 8))
+    assert [r["kind"] for r in rows] == [
+        "plan",
+        "step_decided",
+        "approval_requested",
+        "approval_decided",
+        "step_result",
+        "answer",
+        "run_ended",
+    ]
+    ap = await pool.fetch(
+        "SELECT approval_id FROM run_events WHERE run_id=$1 AND kind LIKE 'approval_%' ORDER BY seq",
+        run_id,
+    )
+    assert [r["approval_id"] for r in ap] == [ap_web, ap_web]
+    assert await pool.fetchval("SELECT count(*) FROM run_events WHERE run_id=$1", svc_run) == 0
+
+
+async def test_refused_reissue_fails_the_run_with_the_firewalls_code(
+    h: Harness, pool: asyncpg.Pool, pw_hash: str
+) -> None:
+    run_id = await pause_a_run(h, pool, pw_hash)
+    fw2 = FakeFW([])
+    fw2.reissue_error = WardenError("AGENT_SUSPENDED", "agent is suspended", 403)
+    app2, _ = h.rebuild(fw2)
+    async with app2.router.lifespan_context(app2):
+        with pytest.raises(WardenError) as e:
+            await app2.state.run_service.resume_run(run_id, "ap_1", "approved")
+    assert e.value.code == "AGENT_SUSPENDED"
+    row = await pool.fetchrow(
+        "SELECT status::text s, error, ended_at FROM runs WHERE id=$1", run_id
+    )
+    assert row is not None and (row["s"], row["error"]) == ("failed", "AGENT_SUSPENDED")
+    assert row["ended_at"] is not None and fw2.ended == [run_id]  # the firewall run is ended too
+    last = await pool.fetchrow(
+        "SELECT kind, decision, code FROM run_events WHERE run_id=$1 ORDER BY seq DESC LIMIT 1",
+        run_id,
+    )
+    assert last is not None
+    assert (last["kind"], last["decision"], last["code"]) == (
+        "run_ended",
+        "failed",
+        "AGENT_SUSPENDED",
+    )

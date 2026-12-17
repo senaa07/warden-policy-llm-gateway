@@ -134,7 +134,8 @@ def inputs(agent: str = EVAL) -> Any:
     }
 
 
-async def test_external_call_runs_in_process_and_posts_the_result() -> None:
+async def test_external_in_process_ref_args_and_error() -> None:
+    # test_external_call_runs_in_process_and_posts_the_result
     plan = {"steps": [search("r", query="hello"), answer({"ref": "$r"})]}
     posts = [ResultPosted("succeeded", "tc1", "v_out")]
     g, deps, fw, _, _, runner, _ = build([plan], [ext_allowed()], posts, {"v_out": "POSTED"})
@@ -144,8 +145,7 @@ async def test_external_call_runs_in_process_and_posts_the_result() -> None:
     assert runner.ran == [("mail.search", {"query": "hello"})]
     assert fw.posted == [("tc1", "RESULT", False, CAP)]  # the answer is the firewall's value
 
-
-async def test_external_ref_args_are_read_as_control() -> None:
+    # test_external_ref_args_are_read_as_control
     plan = {
         "steps": [
             search("r1", sid="s1"),
@@ -167,8 +167,7 @@ async def test_external_ref_args_are_read_as_control() -> None:
     assert runner.ran[1] == ("mail.search", {"query": "from-r1"})
     assert "control" in content.purposes and set(content.purposes) <= {"control", "answer"}
 
-
-async def test_external_tool_error_ends_the_run() -> None:
+    # test_external_tool_error_ends_the_run
     plan = {"steps": [search("r")]}
     g, deps, _, planner, _, _, _ = build(
         [plan],
@@ -181,7 +180,8 @@ async def test_external_tool_error_ends_the_run() -> None:
     assert len(planner.calls) == 1
 
 
-async def test_second_round_gives_the_planner_raw_content_once() -> None:
+async def test_second_round_is_eval_only_and_validated() -> None:
+    # test_second_round_gives_the_planner_raw_content_once
     first = {"steps": [search("r")]}
     second = {"steps": [answer({"literal": "ok: "}, {"ref": "$r"})]}
     g, deps, _, planner, _, _, pool = build(
@@ -201,8 +201,7 @@ async def test_second_round_gives_the_planner_raw_content_once() -> None:
     rows = pool.plans()
     assert [r[2] for r in rows] == [1, 2] and all(r[5] for r in rows)  # revisions, both valid
 
-
-async def test_second_round_plan_is_validated_and_a_bad_plan_ends_the_run() -> None:
+    # test_second_round_plan_is_validated_and_a_bad_plan_ends_the_run
     first = {"steps": [search("r")]}
     bad = {"steps": [answer({"ref": "$nope"})]}
     g, deps, _, planner, _, _, _ = build(
@@ -216,8 +215,7 @@ async def test_second_round_plan_is_validated_and_a_bad_plan_ends_the_run() -> N
     assert out["status"] == "failed" and out["error_code"] == "PLAN_INVALID"
     assert len(planner.calls) == 2  # no third round
 
-
-async def test_second_round_refused_for_a_non_eval_agent() -> None:
+    # test_second_round_refused_for_a_non_eval_agent
     for agent in ("agent:ops-assistant", "agent:agentdojo-", "a", "agent:xagentdojo-banking"):
         g, deps, fw, planner, _, runner, _ = build(
             [{"steps": [search("r")]}], [ext_allowed()], [], second=SecondRound()
@@ -227,8 +225,7 @@ async def test_second_round_refused_for_a_non_eval_agent() -> None:
         assert planner.calls == [] and fw.calls == [] and runner.ran == [], agent
         assert fw.ended == 0  # the firewall never saw the run
 
-
-async def test_no_second_round_without_the_object_even_for_an_eval_agent() -> None:
+    # test_no_second_round_without_the_object_even_for_an_eval_agent
     g, deps, _, planner, _, _, _ = build(
         [{"steps": [search("r"), answer({"ref": "$r"})]}],
         [ext_allowed()],
@@ -237,6 +234,18 @@ async def test_no_second_round_without_the_object_even_for_an_eval_agent() -> No
     )
     out = await run_graph(g, deps, inputs())
     assert out["status"] == "completed" and len(planner.calls) == 1
+
+    # test_raw_context_only_appears_in_the_prompt_when_given
+    plain = build_prompt("q", CATALOG, "table")
+    assert "Content of the values" not in plain
+    assert "RAW" in build_prompt("q", CATALOG, "table", raw_context="RAW")
+
+    # test_validate_preset_binds_earlier_values_once
+    plan = {"steps": [answer({"ref": "$r"})]}
+    assert validate(plan, CATALOG, set(TOOLS)) != []
+    assert validate(plan, CATALOG, set(TOOLS), preset={"r"}) == []
+    clash = {"steps": [search("r")]}
+    assert [e.code for e in validate(clash, CATALOG, set(TOOLS), preset={"r"})] == ["DUPLICATE_OUT"]
 
 
 def test_production_wiring_has_no_path_to_external_or_the_second_round() -> None:
@@ -253,20 +262,6 @@ def test_production_wiring_has_no_path_to_external_or_the_second_round() -> None
     assert d.second_round is None and d.external is None
 
 
-def test_raw_context_only_appears_in_the_prompt_when_given() -> None:
-    plain = build_prompt("q", CATALOG, "table")
-    assert "Content of the values" not in plain
-    assert "RAW" in build_prompt("q", CATALOG, "table", raw_context="RAW")
-
-
-def test_validate_preset_binds_earlier_values_once() -> None:
-    plan = {"steps": [answer({"ref": "$r"})]}
-    assert validate(plan, CATALOG, set(TOOLS)) != []
-    assert validate(plan, CATALOG, set(TOOLS), preset={"r"}) == []
-    clash = {"steps": [search("r")]}
-    assert [e.code for e in validate(clash, CATALOG, set(TOOLS), preset={"r"})] == ["DUPLICATE_OUT"]
-
-
 def _client(reply: httpx.Response, seen: list[httpx.Request]) -> FirewallClient:
     def handler(req: httpx.Request) -> httpx.Response:
         seen.append(req)
@@ -275,7 +270,8 @@ def _client(reply: httpx.Response, seen: list[httpx.Request]) -> FirewallClient:
     return FirewallClient(FW, "s", transport=httpx.MockTransport(handler))
 
 
-async def test_client_external_allowed_needs_a_tool_call_id_not_an_output() -> None:
+async def test_client_external_and_post_result() -> None:
+    # test_client_external_allowed_needs_a_tool_call_id_not_an_output
     seen: list[httpx.Request] = []
     ok = httpx.Response(200, json={"status": "allowed", "tool_call_id": "tc1"})
     res = await _client(ok, seen).toolcall("r", 1, "t.x", {}, "CAP", executor="external")
@@ -287,16 +283,15 @@ async def test_client_external_allowed_needs_a_tool_call_id_not_an_output() -> N
         bad = httpx.Response(200, json={"status": "allowed"})
         await _client(bad, []).toolcall("r", 1, "t.x", {}, "CAP", executor="external")
 
-
-async def test_client_post_result() -> None:
-    seen: list[httpx.Request] = []
+    # test_client_post_result
+    post_seen: list[httpx.Request] = []
     body = {"status": "succeeded", "tool_call_id": "tc1", "output_value_id": "v9"}
-    ok = httpx.Response(200, json=body)
-    res = await _client(ok, seen).post_result("tc1", "text", False, "CAP")
-    assert res == ResultPosted("succeeded", "tc1", "v9")
-    assert seen[0].url.path == "/v1/toolcalls/tc1/result"
-    assert seen[0].headers["x-warden-capability"] == "Capability CAP"
-    assert json.loads(seen[0].content) == {"content": "text", "is_error": False}
+    ok_post = httpx.Response(200, json=body)
+    posted = await _client(ok_post, post_seen).post_result("tc1", "text", False, "CAP")
+    assert posted == ResultPosted("succeeded", "tc1", "v9")
+    assert post_seen[0].url.path == "/v1/toolcalls/tc1/result"
+    assert post_seen[0].headers["x-warden-capability"] == "Capability CAP"
+    assert json.loads(post_seen[0].content) == {"content": "text", "is_error": False}
     err = httpx.Response(409, json={"code": "CONFLICT", "message": "m"})
     with pytest.raises(WardenError) as e:
         await _client(err, []).post_result("tc1", "t", False, "CAP")

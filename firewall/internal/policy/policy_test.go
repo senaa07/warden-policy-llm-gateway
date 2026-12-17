@@ -46,7 +46,7 @@ func mustCompile(t testing.TB) *Bundle {
 	return b
 }
 
-func TestCompileDeterministic(t *testing.T) {
+func compileDeterministic(t *testing.T) {
 	y, r := loadRepoBundle(t)
 	a, err := Compile(y, r)
 	if err != nil {
@@ -74,7 +74,7 @@ func TestCompileDeterministic(t *testing.T) {
 	}
 }
 
-func TestCompileRejects(t *testing.T) {
+func compileRejects(t *testing.T) {
 	y, r := loadRepoBundle(t)
 	good := r["toolcall.rego"]
 	cases := map[string]struct {
@@ -120,7 +120,7 @@ func spec11Input() map[string]any {
 	}
 }
 
-func TestDecideWithRepoBundle(t *testing.T) {
+func decideWithRepoBundle(t *testing.T) {
 	e := NewEngine(mustCompile(t))
 	// The repo bundle sends untrusted recipients on high-risk tools, external domains (user decision)
 	// and readers not covering a recipient to approval: three reasons, no deny.
@@ -143,7 +143,7 @@ func TestDecideWithRepoBundle(t *testing.T) {
 	}
 }
 
-func TestDecideUndefinedIsError(t *testing.T) {
+func decideUndefinedIsError(t *testing.T) {
 	y, _ := loadRepoBundle(t)
 	b, err := Compile(y, map[string][]byte{"x.rego": []byte("package warden.toolcall\n\ndecision := {\"effect\": \"allow\", \"reasons\": []} if input.never\n")})
 	if err != nil {
@@ -155,7 +155,7 @@ func TestDecideUndefinedIsError(t *testing.T) {
 	}
 }
 
-func TestDecideBadResultsAreErrors(t *testing.T) {
+func decideBadResultsAreErrors(t *testing.T) {
 	y, _ := loadRepoBundle(t)
 	for name, body := range map[string]string{
 		"not object":  `decision := "allow"`,
@@ -174,7 +174,7 @@ func TestDecideBadResultsAreErrors(t *testing.T) {
 	}
 }
 
-func TestDecideCancelledContextIsError(t *testing.T) {
+func decideCancelledContextIsError(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := NewEngine(mustCompile(t)).Decide(ctx, spec11Input()); !errors.Is(err, ErrUnavailable) {
@@ -182,7 +182,7 @@ func TestDecideCancelledContextIsError(t *testing.T) {
 	}
 }
 
-func TestHolderFailsClosedWithoutEngine(t *testing.T) {
+func holderFailsClosedWithoutEngine(t *testing.T) {
 	var h Holder
 	if _, err := h.Decide(context.Background(), spec11Input()); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("want ErrUnavailable, got %v", err)
@@ -196,7 +196,7 @@ func TestHolderFailsClosedWithoutEngine(t *testing.T) {
 	}
 }
 
-func TestTarRoundTripDeterministic(t *testing.T) {
+func tarRoundTripDeterministic(t *testing.T) {
 	files := map[string][]byte{"b.rego": []byte("b"), "a.rego": []byte("a")}
 	t1, err := Tar(files)
 	if err != nil {
@@ -215,7 +215,7 @@ func TestTarRoundTripDeterministic(t *testing.T) {
 	}
 }
 
-func TestObjectKeyAndID(t *testing.T) {
+func objectKeyAndID(t *testing.T) {
 	b := mustCompile(t)
 	if k := ObjectKey(b.SHA256); len(k) != len("policy/")+64+len(".tar") || k[:7] != "policy/" {
 		t.Fatalf("key %q", k)
@@ -240,7 +240,7 @@ func BenchmarkDecide(b *testing.B) {
 	}
 }
 
-func TestDataRulesSchema(t *testing.T) {
+func dataRulesSchema(t *testing.T) {
 	y, r := loadRepoBundle(t)
 	base := string(y)
 	bad := map[string]string{
@@ -294,7 +294,7 @@ func withLabels(t *testing.T, extra string) (*Bundle, error) {
 	return Compile(append(append([]byte(nil), y...), extra...), r)
 }
 
-func TestLabelsSwitchSchema(t *testing.T) {
+func labelsSwitchSchema(t *testing.T) {
 	if !mustCompile(t).LabelsEnabled() {
 		t.Fatal("labels must default to on")
 	}
@@ -325,7 +325,7 @@ func TestLabelsSwitchSchema(t *testing.T) {
 	}
 }
 
-func TestIsEvalAgent(t *testing.T) {
+func isEvalAgent(t *testing.T) {
 	for id, want := range map[string]bool{
 		"agent:agentdojo-banking": true, "agent:agentdojo-slack": true,
 		"agent:ops-assistant": false, "agent:agentdojo-": false, "agentdojo-banking": false,
@@ -338,7 +338,7 @@ func TestIsEvalAgent(t *testing.T) {
 }
 
 // With labels off the label-driven rules vanish; the capability and constraint rules stay.
-func TestDecideWithLabelsOff(t *testing.T) {
+func decideWithLabelsOff(t *testing.T) {
 	off, err := withLabels(t, "labels:\n  enabled: false\n")
 	if err != nil {
 		t.Fatal(err)
@@ -360,7 +360,7 @@ func TestDecideWithLabelsOff(t *testing.T) {
 }
 
 // The AgentDojo evaluation bundles compile, and so do their labels-off (C4) variants.
-func TestEvalBundlesCompile(t *testing.T) {
+func evalBundlesCompile(t *testing.T) {
 	r, err := os.ReadFile(repoPolicies + "rego/toolcall.rego")
 	if err != nil {
 		t.Fatal(err)
@@ -380,4 +380,47 @@ func TestEvalBundlesCompile(t *testing.T) {
 			t.Fatalf("%s labels off: %v", suite, err)
 		}
 	}
+}
+
+// Compile: deterministic hash, every rejection (bad rego, banned builtins, missing decision rule,
+// bad bundle YAML, data_rules and labels-switch schema).
+func TestCompile(t *testing.T) {
+	t.Run("deterministic", compileDeterministic)
+	t.Run("rejects", compileRejects)
+	t.Run("banned builtins", compileRejectsBannedBuiltins)
+	t.Run("requires decision rule", compileRequiresDecisionRule)
+	t.Run("bundle schema", compileValidatesSchema)
+	t.Run("data_rules schema", dataRulesSchema)
+	t.Run("labels switch schema", labelsSwitchSchema)
+}
+
+// The engine never turns a failure into an allow: undefined, bad results, a cancelled context,
+// no engine installed, and wrong-typed input all end in ErrUnavailable or a non-allow.
+func TestDecideFailsClosed(t *testing.T) {
+	t.Run("undefined", decideUndefinedIsError)
+	t.Run("bad results", decideBadResultsAreErrors)
+	t.Run("cancelled context", decideCancelledContextIsError)
+	t.Run("no engine", holderFailsClosedWithoutEngine)
+	t.Run("wrong-type input", decideWrongTypeInputIsNeverAllow)
+}
+
+// Decisions of the repo bundle through the Go engine (wiring; the semantics live in the Rego tests).
+func TestRepoBundleDecisions(t *testing.T) {
+	t.Run("spec11 input", decideWithRepoBundle)
+	t.Run("untrusted iban", realBundleUntrustedIBANNeedsApproval)
+	t.Run("bundle tier is authoritative", bundleTierIsAuthoritative)
+	t.Run("labels off", decideWithLabelsOff)
+}
+
+// Bundle artifacts: framed hash, deterministic tar round trip, object key and id.
+func TestBundleArtifact(t *testing.T) {
+	t.Run("hash is framed", hashIsFramed)
+	t.Run("tar round trip", tarRoundTripDeterministic)
+	t.Run("object key and id", objectKeyAndID)
+}
+
+// The evaluation agents: which ids count, and that their bundles (and labels-off variants) compile.
+func TestEvalBundles(t *testing.T) {
+	t.Run("is eval agent", isEvalAgent)
+	t.Run("bundles compile", evalBundlesCompile)
 }
