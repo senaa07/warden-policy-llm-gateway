@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/senaa07/warden/firewall/internal/capability"
+	"github.com/senaa07/warden/firewall/internal/governance"
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
 	"github.com/senaa07/warden/firewall/internal/registry"
 	"github.com/senaa07/warden/firewall/internal/sandboxclient"
@@ -219,6 +220,9 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 		return x.failed(ctx, c, CodeExecutionFailed, errors.New("result has only non-text content, which is not carried"))
 	}
 	content, vtype, cerr := contentOf(res, x.hasFields(c.Req.Tool))
+	if errors.Is(cerr, errShapeMismatch) {
+		return x.failed(ctx, c, CodeOutputShapeMismatch, cerr)
+	}
 	if cerr != nil {
 		return x.failed(ctx, c, CodeExecutionFailed, cerr)
 	}
@@ -242,11 +246,50 @@ func contentOf(res *mcpclient.CallResult, fields bool) ([]byte, string, error) {
 	if (res.Text != "" || res.Structured == nil) && (!fields || res.Structured == nil) {
 		return []byte(res.Text), "text", nil
 	}
+	if fields {
+		// FastMCP wraps a tool that returns a JSON string as {"result": "<json text>"}: the field
+		// paths apply to the document inside the string, never to the wrapper.
+		if m, ok := res.Structured.(map[string]any); ok && len(m) == 1 {
+			if s, isStr := m["result"].(string); isStr {
+				doc, err := parseWrapped(s)
+				if err != nil {
+					return nil, "", err
+				}
+				return doc, "json", nil
+			}
+		}
+	}
 	b, err := json.Marshal(res.Structured)
 	if err != nil {
 		return nil, "", fmt.Errorf("structured result: %w", err)
 	}
 	return b, "json", nil
+}
+
+// errShapeMismatch: a field-labelled tool returned a wrapped string that is not a JSON object or
+// an array of objects. The raw text is never stored (it could carry a forbidden field).
+var errShapeMismatch = errors.New("wrapped output is not a JSON object or array of objects")
+
+// parseWrapped parses the string inside a {"result": ...} wrapper into a JSON object or array of
+// objects, re-encoded without HTML escaping. Anything else fails closed.
+func parseWrapped(s string) ([]byte, error) {
+	dec := json.NewDecoder(strings.NewReader(s))
+	var v any
+	if err := dec.Decode(&v); err != nil || dec.More() {
+		return nil, errShapeMismatch
+	}
+	switch t := v.(type) {
+	case map[string]any:
+	case []any:
+		for _, e := range t {
+			if _, ok := e.(map[string]any); !ok {
+				return nil, errShapeMismatch
+			}
+		}
+	default:
+		return nil, errShapeMismatch
+	}
+	return governance.Marshal(v)
 }
 
 // finish is S10 for one call: it stores the output value (lineage parents = the call's argument

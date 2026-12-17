@@ -44,6 +44,9 @@ const (
 	CodeSandboxUnavailable = "SANDBOX_UNAVAILABLE"
 	CodeToolError          = "TOOL_ERROR"
 	CodeExecutionFailed    = "EXECUTION_FAILED"
+	// CodeOutputShapeMismatch: a field-labelled tool's wrapped output could not be read as the
+	// annotated JSON shape, so nothing was stored.
+	CodeOutputShapeMismatch = "OUTPUT_SHAPE_MISMATCH"
 	// Recovery codes: a call found executing after a restart, and an external call whose result
 	// never arrived.
 	// CodeNotExecutable: the call is no longer decided (already failed by a sweep, say).
@@ -112,6 +115,7 @@ var safeMessages = map[string]string{
 	CodeSandboxTimeout:                "The tool did not finish in time; whether it ran is unknown, and the call was not retried.",
 	CodeToolError:                     "The tool reported an error; its message is stored as an untrusted value.",
 	CodeExecutionFailed:               "The call was allowed but could not be executed; it was not retried.",
+	CodeOutputShapeMismatch:           "The tool's output did not have the shape its data labels describe, so it was not stored.",
 	CodeNotExecutable:                 "The call is no longer in a state that can be executed.",
 	CodeExecInterrupted:               "The firewall restarted while the call was running; whether it ran is unknown, and it was not retried.",
 	CodeExternalResultTimeout:         "No result was posted for this externally executed call in time.",

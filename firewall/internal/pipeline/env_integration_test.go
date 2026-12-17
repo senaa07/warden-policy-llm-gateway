@@ -74,6 +74,7 @@ type env struct {
 	srv    *mcp.Server
 	srvDsc atomic.Value
 	hrOut  atomic.Value // overrides hrJSON
+	hrWrap atomic.Bool  // return it as the FastMCP {"result": "<text>"} structured wrapper
 	hrFail atomic.Bool  // lookup_employee returns an error that echoes its record
 	name   string
 	run    string
@@ -342,6 +343,9 @@ func (e *env) addTools() {
 			}
 			if e.hrFail.Load() {
 				return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "validation failed for record " + out}}}, nil, nil
+			}
+			if e.hrWrap.Load() {
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: out}}, StructuredContent: map[string]any{"result": out}}, nil, nil
 			}
 			return text(out)
 		})

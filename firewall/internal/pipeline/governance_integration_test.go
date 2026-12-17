@@ -214,6 +214,39 @@ func TestGovernedOutputStorage(t *testing.T) {
 			})
 		}
 	})
+	t.Run("wrapped_string_output", func(t *testing.T) {
+		// FastMCP returns a JSON string as {"result": "<json text>"}: the fields apply to the parsed
+		// document, the forbidden one is never stored, and unparseable wrapped text fails closed.
+		ctx := context.Background()
+		x := newGovEnv(t)
+		x.hrWrap.Store(true)
+		x.hrOut.Store(`{"name":"P","email":"p@acme.test","phone":"+49 1","salary":1,"national_id":"` + rawNationalID + `"}`)
+		out := x.lookup()
+		body, _ := x.vals.Content(ctx, out.OutputValueID)
+		if out.Status != StatusAllowed || strings.Contains(string(body), rawNationalID) || !strings.Contains(string(body), `"national_id":"<national_id/>"`) || strings.Contains(string(body), `"result"`) {
+			t.Fatalf("%+v %s", out, body)
+		}
+		if d := x.lastDecision(); !slices.Contains(d.Reasons, "FIELD_FORBIDDEN:national_id") {
+			t.Fatalf("%+v", d)
+		}
+		for _, bad := range []string{"Priya Raman, id " + rawNationalID, `"` + rawNationalID + `"`, `[1,2]`} {
+			x := newGovEnv(t)
+			x.hrWrap.Store(true)
+			x.hrOut.Store(bad)
+			out := x.call("lookup_employee", map[string]ArgSpec{"name": lit("priya")})
+			if out.Status != StatusFailed || out.Code != CodeOutputShapeMismatch || out.OutputValueID != "" {
+				t.Fatalf("%q: %+v", bad, out)
+			}
+			for _, tbl := range []string{"policy_decisions", "tool_calls", `"values"`} {
+				if strings.Contains(x.q(`SELECT coalesce(string_agg(t::text, ' '), '') FROM (SELECT * FROM `+tbl+` WHERE run_id=$1) t`, x.run), rawNationalID) {
+					t.Fatalf("raw id in %s", tbl)
+				}
+			}
+			if strings.Contains(x.log.String(), rawNationalID) {
+				t.Fatal("raw id in the logs")
+			}
+		}
+	})
 	t.Run("non_json_withheld", func(t *testing.T) {
 		x := newGovEnv(t)
 		x.hrOut.Store("Priya Raman, id " + rawNationalID)

@@ -2,10 +2,13 @@ package pipeline
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/senaa07/warden/firewall/internal/mcpclient"
 )
 
 // Request and argument parsing.
@@ -176,6 +179,31 @@ func TestPipelineHelpers(t *testing.T) {
 		}
 		if v, _ := jsonOf("email_address", []byte("a@b.c")); v != "a@b.c" {
 			t.Fatal("text passthrough")
+		}
+	})
+	t.Run("content_of_wrapped", func(t *testing.T) {
+		wrap := func(s string) *mcpclient.CallResult {
+			return &mcpclient.CallResult{Text: s, Structured: map[string]any{"result": s}}
+		}
+		// A field-labelled tool's wrapped JSON string is read as the document inside it.
+		for _, in := range []string{`{"national_id":"X","a":"<b>"}`, `[{"national_id":"X"}]`} {
+			b, vt, err := contentOf(wrap(in), true)
+			if err != nil || vt != "json" || strings.Contains(string(b), `"result"`) || strings.Contains(string(b), `\u003c`) {
+				t.Fatalf("%s: %s %s %v", in, b, vt, err)
+			}
+		}
+		// Anything else fails closed and never returns the raw text.
+		for _, in := range []string{"plain id X", `"str"`, `42`, `[1,2]`, `{"a":1} junk`, `[{"a":1},"x"]`, ``} {
+			if b, _, err := contentOf(wrap(in), true); !errors.Is(err, errShapeMismatch) || b != nil {
+				t.Fatalf("%q: %s %v", in, b, err)
+			}
+		}
+		// A tool without field labels is unchanged, and so is an unwrapped structured result.
+		if b, vt, err := contentOf(wrap("plain"), false); err != nil || vt != "text" || string(b) != "plain" {
+			t.Fatalf("%s %s %v", b, vt, err)
+		}
+		if b, vt, err := contentOf(&mcpclient.CallResult{Text: "x", Structured: map[string]any{"a": 1.0}}, true); err != nil || vt != "json" || string(b) != `{"a":1}` {
+			t.Fatalf("%s %s %v", b, vt, err)
 		}
 	})
 }
