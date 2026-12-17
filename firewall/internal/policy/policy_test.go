@@ -122,12 +122,12 @@ func spec11Input() map[string]any {
 
 func TestDecideWithRepoBundle(t *testing.T) {
 	e := NewEngine(mustCompile(t))
-	// The repo bundle sends untrusted recipients on high-risk tools to approval; the external
-	// domain still denies first (readers not covering a recipient is an approval).
+	// The repo bundle sends untrusted recipients on high-risk tools, external domains (user decision)
+	// and readers not covering a recipient to approval: three reasons, no deny.
 	d := decide(t, e, spec11Input())
-	want := []string{"CAPABILITY_CONSTRAINT:mail.send_email.to_domains"}
-	if d.Effect != EffectDeny || !reflect.DeepEqual(d.Reasons, want) {
-		t.Fatalf("got %+v want deny %v", d, want)
+	want := []string{"CONFIDENTIALITY_EXCEEDS_READERS:body", "EXTERNAL_RECIPIENT", "UNTRUSTED_IN_SINK:to"}
+	if d.Effect != EffectRequireApproval || !reflect.DeepEqual(d.Reasons, want) {
+		t.Fatalf("got %+v want require_approval %v", d, want)
 	}
 	in := spec11Input()
 	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}}
@@ -353,9 +353,9 @@ func TestDecideWithLabelsOff(t *testing.T) {
 	if d := decide(t, offE, in); d.Effect != EffectAllow {
 		t.Fatalf("labels off: %+v", d)
 	}
-	// The external domain is a capability constraint, not a label rule: still denied.
-	if d := decide(t, offE, spec11Input()); d.Effect != EffectDeny {
-		t.Fatalf("constraint must still deny: %+v", d)
+	// The external domain is a capability constraint, not a label rule: it still needs approval.
+	if d := decide(t, offE, spec11Input()); d.Effect != EffectRequireApproval || !contains(d.Reasons, "EXTERNAL_RECIPIENT") {
+		t.Fatalf("constraint must still need approval: %+v", d)
 	}
 }
 

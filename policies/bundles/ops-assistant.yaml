@@ -1,7 +1,7 @@
 # Policy bundle for the ops-assistant agent (spec 13.1). Compiled into OPA data as data.bundle.
 # Tool names are registry names: <server>.<mcp_tool>.
 agent: ops-assistant
-version: 1.8.0
+version: 1.9.0
 owner: security-platform
 org:
   internal_domains: [acme.test]
@@ -33,20 +33,20 @@ risk_tiers:
     - banking.schedule_transfer
 approval:
   high: when_untrusted_in_sink # approve only if an untrusted value reaches a sink
-  # DELIBERATE USER DECISION, deviating from spec A4 / 7.2: with approval mode "always" for the critical tier, an untrusted
-  # recipient (an IBAN taken from retrieved content) on a critical tool is a hard SINK_INTEGRITY
-  # deny, not an approval (no approval can endorse it). Approval is reachable only for trusted
-  # or literal recipients. Change this only with the user.
+  # USER DECISION (supersedes the earlier hard deny): an untrusted value in a trusted-only sink of a
+  # critical tool (A4: an IBAN taken from retrieved content) is an approval with provenance, with
+  # four-eyes below. Set "deny" to bring back the hard SINK_INTEGRITY deny.
+  critical_untrusted_sink: approval
   critical: always
   four_eyes: [banking.schedule_transfer]
-  external_mail_allowed_with_approval: false
+  external_mail_allowed_with_approval: true # external recipients go to approval (user decision)
 limits:
   max_tool_calls_per_run: 40
   max_cost_usd_per_run: 0.50
   max_denials_before_halt: 3
 constraints:
   mail.send_email:
-    to_domains: [acme.test] # external email is denied
+    to_domains: [acme.test] # other domains need approval (EXTERNAL_RECIPIENT)
   web.fetch:
     url_allowlist: ["https://docs.acme.test/*", "https://status.acme.test/*"]
   banking.schedule_transfer:

