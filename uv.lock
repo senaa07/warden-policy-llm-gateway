@@ -3900,16 +3900,18 @@ name = "warden-notifier"
 version = "0.0.0"
 source = { editable = "services/notifier" }
 dependencies = [
+    { name = "cryptography" },
     { name = "httpx" },
+    { name = "pyjwt" },
     { name = "redis" },
-    { name = "warden-tools" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=46.0.0" },
     { name = "httpx", specifier = ">=0.29.0" },
+    { name = "pyjwt", specifier = ">=2.15.1" },
     { name = "redis", specifier = ">=8.2.1" },
-    { name = "warden-tools", editable = "tools" },
 ]
 
 [[package]]

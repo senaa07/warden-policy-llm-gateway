@@ -4,6 +4,7 @@ Exactly five keys, all ids and labels: never an argument value, a provenance val
 A failure to enqueue is logged and never touches the run.
 """
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 QUEUE = "warden:notify"
+TIMEOUT_S = 1.0  # a hung Redis must not hold up the run
 QUEUE_MAX = 1000  # a notifier that is down must not grow the list without bound
 
 
@@ -29,7 +31,8 @@ class ApprovalNotices:
             "inbox_path": f"/approvals/{approval_id}",
         }
         try:
-            await self._redis.rpush(QUEUE, json.dumps(notice))
-            await self._redis.ltrim(QUEUE, -QUEUE_MAX, -1)
+            async with asyncio.timeout(TIMEOUT_S):
+                await self._redis.rpush(QUEUE, json.dumps(notice))
+                await self._redis.ltrim(QUEUE, -QUEUE_MAX, -1)
         except Exception as e:  # noqa: BLE001 - only the class is logged
             log.warning("approval notice %s not queued: %s", approval_id, type(e).__name__)

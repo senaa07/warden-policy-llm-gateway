@@ -198,16 +198,16 @@ services:
       retries: 10
 
   # Slack approval notice (M5): BLPOPs warden:notify (core) and posts to the fake Slack through the
-  # mock backend's slack.acme.test alias (fakenet): no other route. A real webhook is used only when
-  # WARDEN_SLACK_WEBHOOK_URL is set; this service has no internet route, so that needs one provisioned.
+  # mock backend's slack.acme.test alias (fakenet): no other route. Real Slack is not wired in M5:
+  # WARDEN_SLACK_WEBHOOK_URL is logged once and ignored.
   notifier:
     build:
       context: .
       dockerfile: services/notifier/Dockerfile
     environment:
       REDIS_URL: ${REDIS_URL}
-      TOOLS_DEV_SIGNING_KEY: ${TOOLS_DEV_SIGNING_KEY}
-      WARDEN_SLACK_WEBHOOK_URL: ${WARDEN_SLACK_WEBHOOK_URL:-}
+      NOTIFIER_SIGNING_KEY: ${NOTIFIER_SIGNING_KEY}
+      WARDEN_SLACK_WEBHOOK_URL: ${WARDEN_SLACK_WEBHOOK_URL:-}  # not wired yet: logged once, ignored
     depends_on:
       redis:
         condition: service_healthy
@@ -370,6 +370,7 @@ services:
       dockerfile: tools/Dockerfile
     environment:
       TOOLS_VERIFY_KEY: ${TOOLS_VERIFY_KEY}
+      NOTIFIER_VERIFY_KEY: ${NOTIFIER_VERIFY_KEY}  # accepted only for POST #approvals messages
     networks:
       toolnet: {}
       fakenet:

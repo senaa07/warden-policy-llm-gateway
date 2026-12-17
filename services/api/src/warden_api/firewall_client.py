@@ -304,6 +304,8 @@ class FirewallClient:
         The firewall's answer is returned as parsed JSON; its refusals (FOUR_EYES_REQUIRED,
         APPROVER_REQUIRED, ALREADY_DECIDED, ...) are raised unchanged with its code and status."""
         r = await self._send(method, path, body, {**self._auth(), "X-Warden-Principal": principal})
+        if r.status_code == 401:  # our service token was refused: not the browser's session
+            raise WardenError("FIREWALL_ERROR", "firewall refused the api's service token", 502)
         if r.status_code != 200:
             code, message = _error_code(r)
             raise WardenError(code, message, r.status_code)
