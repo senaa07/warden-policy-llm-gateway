@@ -12,10 +12,10 @@ def hash_password(pw: str) -> str:
     return _hasher.hash(pw)
 
 
-def verify_password(hash: str, pw: str) -> bool:
+def verify_password(password_hash: str, pw: str) -> bool:
     """True only for a matching password; a wrong password or a malformed hash is False."""
     try:
-        return _hasher.verify(hash, pw)
+        return _hasher.verify(password_hash, pw)
     except (VerificationError, InvalidHashError):
         return False
 

@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import asyncpg
 from fastapi import FastAPI
@@ -23,6 +24,21 @@ class WebSettings:
     def __post_init__(self) -> None:
         if not self.ui_origin.strip():
             raise ValueError("WARDEN_UI_ORIGIN is empty: set the site origin of the browser app")
+        u = urlsplit(self.ui_origin)
+        # exactly scheme://host[:port]: the CSRF check compares the Origin header to this string
+        if (
+            u.scheme not in ("http", "https")
+            or not u.hostname
+            or u.path
+            or u.query
+            or u.fragment
+            or u.username
+            or self.ui_origin != f"{u.scheme}://{u.netloc}"
+        ):
+            raise ValueError(
+                "WARDEN_UI_ORIGIN must be scheme://host[:port] (http or https, no path or "
+                f"trailing slash), got {self.ui_origin!r}"
+            )
 
 
 def create_browser_app(
@@ -39,7 +55,9 @@ def create_browser_app(
         yield
         await redis.aclose()
 
-    app = FastAPI(title="warden-api-web", lifespan=lifespan, docs_url=None, redoc_url=None)
+    app = FastAPI(
+        title="warden-api-web", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
+    )
     app.state.get_pool = get_pool
     app.state.redis = redis
     app.state.firewall = firewall

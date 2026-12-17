@@ -158,8 +158,8 @@ services:
       # check). No default in the app: it refuses to start without it. The nginx of branch 3 sets the
       # real value; 18443 is a placeholder until then.
       WARDEN_UI_ORIGIN: ${WARDEN_UI_ORIGIN:-http://127.0.0.1:18443}
-      # Shared demo password for the 14 seeded users (12+ chars, .env only); read by `make ui-users`.
-      WARDEN_UI_PASSWORD: ${WARDEN_UI_PASSWORD:-}
+      # :8001 binds to this core address only (core has a fixed subnet below); toolnet cannot reach it.
+      WARDEN_WEB_BIND_HOST: 10.231.78.200
       # C0 baseline agent (M1): LLM via the gateway, tools called directly on toolnet.
       GATEWAY_URL: http://gateway:4000
       LITELLM_KEY_BASELINE: ${LITELLM_KEY_BASELINE:-}  # from .env.local (make bootstrap-gateway)
@@ -184,12 +184,28 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    networks: [core, toolnet]  # temporary: the firewall fronts tools from M2
+    networks:  # toolnet is temporary: the firewall fronts tools from M2
+      core:
+        ipv4_address: 10.231.78.200  # fixed, outside core's dynamic ip_range
+      toolnet:
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
       interval: 5s
       timeout: 4s
       retries: 10
+
+  # Seeds the 14 org users' credentials (M5), run by `make ui-users` (profile tools). The shared demo
+  # password is passed to this one-shot only, never to the running api.
+  ui-users:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    entrypoint: ["python", "-m", "warden_api.web.seed"]
+    environment:
+      WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
+      WARDEN_UI_PASSWORD: ${WARDEN_UI_PASSWORD:-}
+    networks: [core]
 
   # Labeled RAG ingest (M5): one-shot on core, run by `make rag-ingest` (profile tools). Embeds through
   # the gateway `embedder` key (same path as the api). The corpus is mounted read-only.
@@ -553,8 +569,14 @@ services:
 
 networks:
   # No route out: only the gateway (llm-egress) reaches the internet. Host ports still publish.
+  # Fixed subnet so the api can bind the browser app (:8001) to its core address only. Dynamic
+  # addresses come from the lower half; the api has the fixed 10.231.78.200.
   core:
     internal: true
+    ipam:
+      config:
+        - subnet: 10.231.78.0/24
+          ip_range: 10.231.78.0/25
   toolnet:
     internal: true
   # The fake internet: egress, mock-backend (acme.test aliases) and evil-io. Fixed subnet so the

@@ -1,11 +1,13 @@
 """Serve the service-token app on :8000 and the browser app on :8001 in one event loop.
 
 `python -m warden_api.serve`. :8001 stays on the core network (not published, not in the edge
-relay). Without WARDEN_UI_ORIGIN the process refuses to start.
+relay). Without a valid WARDEN_UI_ORIGIN the process refuses to start. :8001 binds to
+WARDEN_WEB_BIND_HOST (the api's core address) only: the api is also on toolnet.
 """
 
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import os
 import signal
@@ -31,6 +33,16 @@ class _Server(uvicorn.Server):
         yield
 
 
+def web_bind_host() -> str:
+    """The address :8001 binds to: the api's core address (compose sets it), never 0.0.0.0 (the api
+    is also on toolnet). Default loopback; ValueError when it is not an IP address."""
+    host = os.environ.get("WARDEN_WEB_BIND_HOST", "127.0.0.1")
+    ipaddress.ip_address(host)  # ValueError names the bad value
+    if ipaddress.ip_address(host).is_unspecified:
+        raise ValueError("WARDEN_WEB_BIND_HOST must be the core address, not 0.0.0.0")
+    return host
+
+
 def build_browser_app(main_app: FastAPI) -> FastAPI:
     """Raises ValueError when WARDEN_UI_ORIGIN is empty."""
     settings = WebSettings(ui_origin=os.environ.get("WARDEN_UI_ORIGIN", ""))
@@ -43,11 +55,15 @@ def build_browser_app(main_app: FastAPI) -> FastAPI:
     )
 
 
-async def serve(main_app: FastAPI, web_app: FastAPI) -> None:
-    servers = [
+def build_servers(main_app: FastAPI, web_app: FastAPI, web_host: str) -> list[_Server]:
+    return [
         _Server(uvicorn.Config(main_app, host="0.0.0.0", port=8000, log_level="info")),
-        _Server(uvicorn.Config(web_app, host="0.0.0.0", port=8001, log_level="info")),
+        _Server(uvicorn.Config(web_app, host=web_host, port=8001, log_level="info")),
     ]
+
+
+async def serve(main_app: FastAPI, web_app: FastAPI, web_host: str) -> None:
+    servers = build_servers(main_app, web_app, web_host)
 
     def stop() -> None:
         for s in servers:
@@ -66,11 +82,12 @@ def main() -> None:
     from warden_api.main import app as main_app
 
     try:
+        web_host = web_bind_host()
         web_app = build_browser_app(main_app)
     except ValueError as e:
         print(f"refusing to start the browser app: {e}", file=sys.stderr)
         sys.exit(2)
-    asyncio.run(serve(main_app, web_app))
+    asyncio.run(serve(main_app, web_app, web_host))
 
 
 if __name__ == "__main__":

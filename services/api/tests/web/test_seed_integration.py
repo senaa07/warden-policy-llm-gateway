@@ -70,3 +70,32 @@ async def test_auth_events_append_only(conn: asyncpg.Connection) -> None:
     await conn.execute("INSERT INTO auth_events (kind) VALUES ('t')")
     with pytest.raises(asyncpg.RaiseError, match="append-only"):
         await conn.execute("UPDATE auth_events SET kind = 'u'")
+
+
+async def test_auth_events_no_delete_or_truncate(conn: asyncpg.Connection) -> None:
+    await conn.execute("INSERT INTO auth_events (kind) VALUES ('t')")
+    for stmt in ("DELETE FROM auth_events", "TRUNCATE auth_events"):
+        with pytest.raises(asyncpg.RaiseError, match="append-only"):
+            async with conn.transaction():  # savepoint: the failed statement aborts only this
+                await conn.execute(stmt)
+
+
+async def test_run_normal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    c = await asyncpg.connect(db_url())
+    existing = await c.fetch("SELECT * FROM user_credentials")
+    await c.execute("DELETE FROM user_credentials")
+    monkeypatch.setenv("WARDEN_UI_PASSWORD", "x" * 12)
+    monkeypatch.setenv("WARDEN_DATABASE_URL", db_url())
+    try:
+        assert await run([]) == 0
+        assert "14 credential(s) created" in capsys.readouterr().out
+        assert await c.fetchval("SELECT count(*) FROM user_credentials") == 14
+        assert await run([]) == 0
+        assert "0 credential(s) created" in capsys.readouterr().out
+    finally:  # put the dev stack's real credentials back exactly as they were
+        await c.execute("DELETE FROM user_credentials")
+        for r in existing:
+            await c.execute("INSERT INTO user_credentials VALUES ($1, $2, $3, $4, $5)", *r.values())
+        await c.close()

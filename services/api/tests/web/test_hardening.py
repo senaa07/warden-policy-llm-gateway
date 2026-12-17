@@ -99,3 +99,42 @@ async def test_no_store_everywhere_and_no_cors(client: httpx.AsyncClient) -> Non
 def test_settings_refuse_empty_origin() -> None:
     with pytest.raises(ValueError, match="WARDEN_UI_ORIGIN"):
         WebSettings("")
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://testserver/",
+        "https://testserver/app",
+        "testserver",
+        "ftp://x",
+        "https://u@x",
+        "https://x?q=1",
+        " ",
+    ],
+)
+def test_settings_refuse_bad_origin(origin: str) -> None:
+    with pytest.raises(ValueError, match="WARDEN_UI_ORIGIN"):
+        WebSettings(origin)
+
+
+@pytest.mark.parametrize("origin", ["https://testserver", "http://127.0.0.1:18443"])
+def test_settings_accept_origin(origin: str) -> None:
+    assert WebSettings(origin).ui_origin == origin
+
+
+async def test_error_shapes_and_no_openapi(client: httpx.AsyncClient) -> None:
+    r = await client.get("/nope")
+    assert (r.status_code, r.json()["code"], set(r.json())) == (
+        404,
+        "NOT_FOUND",
+        {"code", "message"},
+    )
+    r = await client.get("/t")  # POST-only route
+    assert (r.status_code, r.json()["code"], set(r.json())) == (
+        405,
+        "METHOD_NOT_ALLOWED",
+        {"code", "message"},
+    )
+    for path in ("/openapi.json", "/docs", "/redoc"):
+        assert (await client.get(path)).status_code == 404
