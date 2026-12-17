@@ -36,6 +36,11 @@ export default tseslint.config(
         "error",
         {
           selector:
+            "CallExpression[callee.object.name=/^(window|globalThis|self)$/][callee.property.name=/^(setTimeout|setInterval)$/][arguments.0.type=/^(Literal|TemplateLiteral)$/]",
+          message: "string-form setTimeout/setInterval is eval",
+        },
+        {
+          selector:
             "CallExpression[callee.name=/^(setTimeout|setInterval)$/][arguments.0.type='Literal']",
           message: "string-form setTimeout/setInterval is eval",
         },

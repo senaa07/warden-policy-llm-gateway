@@ -33,13 +33,32 @@ export function useRunEvents(runId: string): {
     for (const k of EVENT_KINDS) es.addEventListener(k, onFrame as EventListener);
     es.addEventListener("open", () => setError(null));
     es.addEventListener("error", () => {
-      if (done || es.readyState !== EventSource.CLOSED) return; // CONNECTING: it retries itself
-      // The stream was refused or ended for good: a 401 means the session is gone (the client
-      // runs onUnauthorized); anything else is shown.
-      void api("/api/v1/session").then(
-        () => setError("The live stream was closed."),
+      if (done) return;
+      // The browser retries a dropped stream itself, but a run that ended without a run_ended
+      // event is closed cleanly by the server and would be retried forever: ask the run.
+      // A 401 goes through onUnauthorized in the client.
+      api<{ ended_at: string | null }>(`/api/v1/runs/${encodeURIComponent(runId)}`).then(
+        (r) => {
+          if (done) return;
+          if (r.ended_at !== null) {
+            done = true;
+            setEnded(true);
+            es.close();
+          } else if (es.readyState === EventSource.CLOSED) {
+            setError("The live stream was closed.");
+          }
+        },
         (e: unknown) => {
-          if (!(e instanceof ApiError && e.status === 401)) setError("The live stream was closed.");
+          if (done || (e instanceof ApiError && e.status === 401)) return;
+          if (es.readyState === EventSource.CLOSED || (e instanceof ApiError && e.status === 404)) {
+            done = true;
+            es.close();
+            setError(
+              e instanceof ApiError && e.status === 404
+                ? "Run not found."
+                : "The live stream was closed.",
+            );
+          }
         },
       );
     });

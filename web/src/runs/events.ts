@@ -72,6 +72,19 @@ export function badgeFor(e: RunEvent): { text: string; variant: BadgeVariant } {
   return { text: d ?? e.kind, variant: "outline" };
 }
 
+function isRef(x: unknown): x is Ref {
+  if (!x || typeof x !== "object") return false;
+  const r = x as Record<string, unknown>;
+  return (
+    typeof r.value_id === "string" &&
+    typeof r.label === "string" &&
+    typeof r.integrity === "string" &&
+    typeof r.confidentiality === "string" &&
+    Array.isArray(r.readers) &&
+    r.readers.every((v) => typeof v === "string")
+  );
+}
+
 // A frame is only used when it has the shape the timeline reads; anything else is ignored.
 export function parseEvent(raw: string): RunEvent | null {
   try {
@@ -89,7 +102,7 @@ export function parseEvent(raw: string): RunEvent | null {
       decision: str(o.decision),
       code: str(o.code),
       message: str(o.message),
-      refs: Array.isArray(o.refs) ? (o.refs as Ref[]) : [],
+      refs: Array.isArray(o.refs) ? o.refs.filter(isRef) : [],
       approval_id: str(o.approval_id),
     };
   } catch {
