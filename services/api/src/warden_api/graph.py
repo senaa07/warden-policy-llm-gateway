@@ -1,5 +1,6 @@
 """The Warden run graph (design 7.1):
 
+start -(my access)-> finalize, or
 start -> select_skills -> plan -> validate_plan -> execute_step -(approve)-> execute_step ... -> finalize,
 One plan per run (user decision): an invalid plan, a block, a failure or a local error ends the
 run with its code.
@@ -48,6 +49,7 @@ from warden_api.executor import (
 )
 from warden_api.extractor import Extractor
 from warden_api.firewall_client import FirewallClient, ValueMeta
+from warden_api.my_access import is_my_access, my_access_text
 from warden_api.plan.validate import Catalog, validate
 from warden_api.planner import PLANNERS
 from warden_api.second_round import SecondRound, is_eval_agent
@@ -249,17 +251,21 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         except WardenError as e:
             return _fail(e.code)
         deps.capabilities[s["run_id"]] = rs.capability
+        # "What access do I have": answered from Warden's own records, no skills, planner or tools.
+        mine = is_my_access(s["query"])
+        text = await my_access_text(deps.pool, s["user_id"]) if mine else ""
         return {
             "started": True,
             "query_value_id": rs.query_value_id,
-            "route": "select_skills",
+            "route": "finalize" if mine else "select_skills",
+            **({"status": "completed"} if mine else {}),
             "revision": 0,
             "round": 1,
             "env": {},
             "todo": [],
             "step_no": 1,
             "executed": 0,
-            "answer": [],
+            "answer": [{"literal": text, "from_retrieved_content": False}] if mine else [],
             "pending_args": None,
             "approval_id": "",
             "resubmit": False,

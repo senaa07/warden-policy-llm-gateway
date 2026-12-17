@@ -9,6 +9,7 @@ from warden_api.content import ContentClient
 from warden_api.extractor import ExtractionFailed, Extractor
 from warden_api.firewall_client import FirewallClient, RunStart, ToolCallResult, ValueMeta
 from warden_api.graph import Deps, build_graph, resume_graph, run_graph
+from warden_api.my_access import is_my_access
 from warden_api.skills import Selection, Skill
 from warden_common.errors import WardenError
 
@@ -950,3 +951,31 @@ async def test_trace_failure_never_stops_a_run(monkeypatch: pytest.MonkeyPatch) 
     waits = [s for s in spans if s.name == "approval-wait"]
     assert len(waits) == 2 and all("ap_1" in str(w.attributes) for w in waits)
     assert canary not in repr([(s.name, dict(s.attributes or {}), s.events) for s in spans])
+
+
+async def test_my_access_answers_without_planner(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake(db: Any, user: str) -> str:
+        assert user == "u"
+        return "Groups: All staff (group:all-staff)"
+
+    monkeypatch.setattr("warden_api.graph.my_access_text", fake)
+    g, deps, fw, pool, planner, _ = make([], [])
+    start = inputs()
+    start["query"] = "Which groups am I in?"
+    out = await run_graph(g, deps, start, timeout=5)
+    assert out["status"] == "completed" and out["answer"] == "Groups: All staff (group:all-staff)"
+    assert not planner.seen and fw.calls == [] and fw.ended == 1
+    assert pool.final()[1] == "completed"
+
+    assert all(
+        is_my_access(q)
+        for q in ["what access do I have?", "My groups", "which team am I in", "list my roles"]
+    )
+    assert not any(
+        is_my_access(q)
+        for q in [
+            "send my groups' notes to bob",
+            "what is the weather",
+            "summarize the access policy doc for my team and email it to dana",
+        ]
+    )

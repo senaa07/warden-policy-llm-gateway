@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 
 import asyncpg
 import pytest
+from warden_api.my_access import my_access_text
 
 pytestmark = pytest.mark.integration
 
@@ -85,3 +86,25 @@ async def test_org_seeded(conn: asyncpg.Connection) -> None:
     for u in set(USERS) - {"priya", "alice", "sec"}:
         assert attrs[u]["email"] == f"{u}@acme.test"
         assert attrs[u]["title"]
+
+    # "my access" lists only the caller's own groups and readable areas (rolled back afterwards)
+    class _Rollback(Exception):
+        pass
+
+    with pytest.raises(_Rollback):
+        async with conn.transaction():
+            for path, readers in (("finance/x.md", ["group:finance"]), ("hr/y.md", ["group:hr"])):
+                await conn.execute(
+                    "INSERT INTO documents (id, source, uri, title, confidentiality, readers,"
+                    " integrity, sha256, path) VALUES ($1, 'wiki', $2, 't', 'internal', $3,"
+                    " 'trusted', '\\x00', $1)",
+                    path,
+                    f"rag://{path}",
+                    readers,
+                )
+            text = await my_access_text(conn, "priya")
+            assert "group:finance" in text and "group:all-staff" in text and "group:hr" not in text
+            areas = text.split("Document areas")[1]
+            assert "finance" in areas and "hr" not in areas
+            assert "group:all-staff" not in await my_access_text(conn, "kofi")
+            raise _Rollback
