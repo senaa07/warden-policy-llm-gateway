@@ -85,6 +85,8 @@ class WebSettings:
     firewall_url: str = "http://firewall:8080"
     gateway_url: str = "http://gateway:4000"
     model_serving_url: str = "http://model-serving:8090"
+    mock_backend_url: str = "http://mock-backend:8100"  # WARDEN_MOCK_BACKEND_URL (demo reset)
+    demo_reset_signing_key: str = ""  # DEMO_RESET_SIGNING_KEY; empty: the reset is disabled
     claude_max_calls_5h: int = 50  # WARDEN_CLAUDE_MAX_CALLS_PER_5H (the gateway's own setting)
     claude_max_tokens_day: int = 500000  # WARDEN_CLAUDE_MAX_TOKENS_PER_DAY
 

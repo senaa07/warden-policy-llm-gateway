@@ -12,8 +12,10 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
+from warden_common.errors import WardenError
+from warden_tools import creds
 
-from warden_api.firewall_client import probe_health
+from warden_api.firewall_client import post_demo_reset, probe_health
 from warden_api.web import auth_events as ev
 from warden_api.web.app_state import pool_of, settings_of
 from warden_api.web.auth_events import record_auth_event
@@ -191,6 +193,28 @@ async def health(request: Request, _: Admin) -> dict[str, str]:
         },
         request.app.state.health_transport,
     )
+
+
+# --- demo reset ----------------------------------------------------------------------------------
+
+DEMO_RESET_SUB = "warden-api-demo@acme.test"
+
+
+@router.post("/demo/reset")
+async def demo_reset(request: Request, admin: Admin) -> dict[str, str]:
+    """Empties the mock backend's outbox and restores its seed, with a 60 s credential signed by a
+    key only this route holds (the backend accepts it for POST /demo/reset and nothing else)."""
+    s = settings_of(request)
+    if not s.demo_reset_signing_key:
+        raise WardenError("DEMO_RESET_DISABLED", "demo reset is not configured", 503)
+    token = creds.mint(DEMO_RESET_SUB, "demo.reset", ttl_s=60, key=s.demo_reset_signing_key)
+    ok = await post_demo_reset(
+        f"{s.mock_backend_url}/demo/reset", token, request.app.state.health_transport
+    )
+    if not ok:
+        raise WardenError("DEMO_RESET_FAILED", "the mock backend did not reset", 502)
+    await _event(request, ev.DEMO_RESET, admin, {})
+    return {"status": "reset"}
 
 
 # --- settings ------------------------------------------------------------------------------------

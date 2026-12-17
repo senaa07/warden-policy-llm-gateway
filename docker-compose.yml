@@ -175,6 +175,7 @@ services:
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       FIREWALL_URL: http://firewall:8080
+      DEMO_RESET_SIGNING_KEY: ${DEMO_RESET_SIGNING_KEY}  # signs only the admin demo reset
       LANGSMITH_TRACING: "false"  # nothing in the stack sends traces out (ADR-0028)
       # Browser app (:8001, core only, never published): the one site origin it serves (CSRF Origin
       # check). No default in the app: it refuses to start without it. The nginx of branch 3 sets the
@@ -420,6 +421,7 @@ services:
     environment:
       TOOLS_VERIFY_KEY: ${TOOLS_VERIFY_KEY}
       NOTIFIER_VERIFY_KEY: ${NOTIFIER_VERIFY_KEY}  # accepted only for POST #approvals messages
+      DEMO_RESET_VERIFY_KEY: ${DEMO_RESET_VERIFY_KEY}  # accepted only for POST /demo/reset
     networks:
       toolnet: {}
       fakenet:

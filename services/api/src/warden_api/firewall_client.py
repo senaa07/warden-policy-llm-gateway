@@ -352,6 +352,18 @@ async def probe_health(
     return {k: "ok" if ok else "down" for k, ok in zip(urls, oks, strict=True)}
 
 
+async def post_demo_reset(
+    url: str, token: str, transport: httpx.AsyncBaseTransport | None = None
+) -> bool:
+    """POST the signed demo-reset credential to the mock backend (5 s): True only on a 200."""
+    try:
+        async with httpx.AsyncClient(timeout=5, transport=transport) as c:
+            r = await c.post(url, headers={"Authorization": f"Bearer {token}"})
+        return r.status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
 def _error_code(r: httpx.Response) -> tuple[str, str]:
     """The firewall's {"code","message"} envelope; anything else is reported as such."""
     try:

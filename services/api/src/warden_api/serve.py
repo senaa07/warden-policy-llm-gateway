@@ -69,6 +69,10 @@ def build_browser_app(main_app: FastAPI) -> FastAPI:
         model_serving_url=os.environ.get("MODEL_SERVING_URL", "http://model-serving:8090").rstrip(
             "/"
         ),
+        mock_backend_url=os.environ.get(
+            "WARDEN_MOCK_BACKEND_URL", "http://mock-backend:8100"
+        ).rstrip("/"),
+        demo_reset_signing_key=os.environ.get("DEMO_RESET_SIGNING_KEY", ""),
         claude_max_calls_5h=_int_env("WARDEN_CLAUDE_MAX_CALLS_PER_5H", 50),
         claude_max_tokens_day=_int_env("WARDEN_CLAUDE_MAX_TOKENS_PER_DAY", 500000),
     )
