@@ -7,7 +7,7 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: labels-invalidate rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: ui-users labels-invalidate rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
 	uv run pytest -m "not integration and not live and not sandbox"
@@ -119,6 +119,13 @@ up:
 	if [ "$$e" = "1" ]; then $(MAKE) rag-ingest; \
 	elif [ "$$e" -gt 1 ]; then echo "More than one approved embedder ($$e): leave exactly one (make models ARGS=\"list\"), then run make rag-ingest"; \
 	else echo "No approved embedder: approve it (see docs/runbooks/m5-rag-local-testing.md), then run make rag-ingest"; fi
+	@# An unset password is a hint (make up still finishes); a too-short one fails.
+	$(MAKE) ui-users UI_USERS_ARGS=--hint-if-unset
+
+# Seeds a credential for each of the 14 org users that has none (never overwrites): one shared demo
+# password from WARDEN_UI_PASSWORD in .env (12+ chars). One-shot in the api image on core.
+ui-users:
+	$(COMPOSE) run --rm --no-deps api python -m warden_api.web.seed $(UI_USERS_ARGS)
 
 # Tell every firewall that group membership or a principal's disabled state changed (drops its cached labels).
 labels-invalidate:

@@ -154,6 +154,12 @@ services:
       REDIS_URL: ${REDIS_URL}
       FIREWALL_URL: http://firewall:8080
       LANGSMITH_TRACING: "false"  # nothing in the stack sends traces out (ADR-0028)
+      # Browser app (:8001, core only, never published): the one site origin it serves (CSRF Origin
+      # check). No default in the app: it refuses to start without it. The nginx of branch 3 sets the
+      # real value; 18443 is a placeholder until then.
+      WARDEN_UI_ORIGIN: ${WARDEN_UI_ORIGIN:-http://127.0.0.1:18443}
+      # Shared demo password for the 14 seeded users (12+ chars, .env only); read by `make ui-users`.
+      WARDEN_UI_PASSWORD: ${WARDEN_UI_PASSWORD:-}
       # C0 baseline agent (M1): LLM via the gateway, tools called directly on toolnet.
       GATEWAY_URL: http://gateway:4000
       LITELLM_KEY_BASELINE: ${LITELLM_KEY_BASELINE:-}  # from .env.local (make bootstrap-gateway)
