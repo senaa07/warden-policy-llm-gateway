@@ -144,124 +144,6 @@ func (p *pyEnv) effective(id string) values.Label {
 
 const sumCode = "total = 1 + 2\nprint('sum=' + str(total))\n"
 
-func TestPyexecOutputLabelsJoin(t *testing.T) {
-	p := newPyEnv(t)
-	a := p.val("1", "text", values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfConfidential, Readers: []string{p.user}})
-	b := p.val("2", "text", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{p.user, "alice"}})
-	out := p.call(1, sumCode, a, b)
-	if out.Status != StatusAllowed || out.OutputValueID == "" {
-		t.Fatalf("%+v", out)
-	}
-	// What the manager received: the argument names as file names, plain bytes, the code.
-	got := map[string]string{}
-	for _, in := range p.runner.inputs {
-		raw, _ := base64.StdEncoding.DecodeString(in.B64)
-		got[in.Name] = string(raw)
-	}
-	if p.runner.run != p.run || p.runner.code != sumCode || p.runner.call != out.ToolCallID || got["input1"] != "1" || got["input2"] != "2" || len(got) != 2 {
-		t.Fatalf("manager got run=%q call=%q code=%q inputs=%v", p.runner.run, p.runner.call, p.runner.code, got)
-	}
-	want := values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfConfidential, Readers: []string{p.user}}
-	var manifest struct {
-		ExitCode int    `json:"exit_code"`
-		Stdout   string `json:"stdout"`
-		Stderr   string `json:"stderr"`
-		Files    []struct{ Name, Value string }
-	}
-	content, err := p.vals.Content(context.Background(), out.OutputValueID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(content, &manifest); err != nil || len(manifest.Files) != 2 {
-		t.Fatalf("manifest %s: %v", content, err)
-	}
-	ids := []string{out.OutputValueID, manifest.Stdout, manifest.Stderr, manifest.Files[0].Value, manifest.Files[1].Value}
-	for _, id := range ids {
-		l := p.effective(id)
-		if l.Integrity != want.Integrity || l.Confidentiality != want.Confidentiality || !slices.Equal(l.Readers, want.Readers) || l.Endorsed {
-			t.Errorf("%s label %+v, want %+v", id, l, want)
-		}
-		if m := p.meta(id); !slices.Contains(m.Parents, a) || !slices.Contains(m.Parents, b) {
-			t.Errorf("%s parents %v", id, m.Parents)
-		}
-	}
-	so, _ := p.vals.Content(context.Background(), manifest.Stdout)
-	if string(so) != "sum=3\n" {
-		t.Errorf("stdout %q", so)
-	}
-	if p.meta(manifest.Files[1].Value).ValueType != "json" || p.meta(manifest.Files[0].Value).ValueType != "text" {
-		t.Error("file value types")
-	}
-	if got := p.q(`SELECT output_value_id FROM tool_calls WHERE id=$1`, out.ToolCallID); got != out.OutputValueID {
-		t.Errorf("tool_calls.output_value_id = %q", got)
-	}
-}
-
-// A trusted public input gives a trusted public output; with no inputs the label of the code alone.
-func TestPyexecLabelWithoutUntrustedInputs(t *testing.T) {
-	p := newPyEnv(t)
-	pub := values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}}
-	out := p.call(1, sumCode, p.val("x", "text", pub))
-	if out.Status != StatusAllowed {
-		t.Fatalf("%+v", out)
-	}
-	if l := p.effective(out.OutputValueID); l.Integrity != values.Trusted || l.Confidentiality != values.ConfPublic {
-		t.Errorf("%+v", l)
-	}
-	if out2 := p.call(2, sumCode); out2.Status != StatusAllowed {
-		t.Fatalf("no inputs: %+v", out2)
-	}
-}
-
-// An input value from another run is as good as missing; nothing reaches the sandbox.
-func TestPyexecInputFromAnotherRunRefused(t *testing.T) {
-	p := newPyEnv(t)
-	other := testenv.Run(t, p.db)
-	id, err := p.vals.Create(context.Background(), values.NewValue{RunID: other, ProducerKind: "tool_output", ProducerRef: "x#1",
-		ValueType: "text", Content: []byte("secret"), Label: internalAlice})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// S3 refuses it before the decision, like any tool's ref argument.
-	out := p.call(1, sumCode, id)
-	if out.Status != StatusBlocked || out.Code != CodeValueNotFound {
-		t.Fatalf("%+v", out)
-	}
-	if p.runner.call != "" {
-		t.Fatal("sandbox was called")
-	}
-	if out := p.call(2, sumCode, "v_00000000000000000000000000"); out.Status != StatusBlocked || out.Code != CodeValueNotFound {
-		t.Fatalf("missing: %+v", out)
-	}
-}
-
-func TestPyexecFailureCodes(t *testing.T) {
-	p := newPyEnv(t)
-	cases := []struct {
-		name string
-		res  *sandboxclient.ExecResult
-		err  error
-		code string
-	}{
-		{"manager down", nil, fmt.Errorf("%w: dial", sandboxclient.ErrUnavailable), CodeSandboxUnavailable},
-		{"wall clock", &sandboxclient.ExecResult{KilledReason: "timeout"}, nil, CodeSandboxTimeout},
-		{"other error", nil, errors.New("boom"), CodeExecutionFailed},
-	}
-	for i, c := range cases {
-		p.runner.res, p.runner.err = c.res, c.err
-		if out := p.call(i+1, sumCode); out.Status != StatusFailed || out.Code != c.code {
-			t.Errorf("%s: %+v", c.name, out)
-		}
-	}
-	// oom: the call fails TOOL_ERROR but what was printed is still stored.
-	r := okResult()
-	r.KilledReason = "oom"
-	p.runner.res, p.runner.err = r, nil
-	if out := p.call(9, sumCode); out.Status != StatusFailed || out.Code != CodeToolError || out.OutputValueID == "" {
-		t.Errorf("oom: %+v", out)
-	}
-}
-
 // The tool definition is pinned like any other: changing the annotation quarantines it and halts.
 func TestPyexecDefinitionChangeHalts(t *testing.T) {
 	p := newPyEnv(t)
@@ -275,39 +157,160 @@ func TestPyexecDefinitionChangeHalts(t *testing.T) {
 	}
 }
 
-// OPA sees each input's label (they are ordinary arguments), and a planner literal input is a file too.
-func TestPyexecInputLabelsReachPolicy(t *testing.T) {
-	p := newPyEnv(t)
-	a := p.val("secret numbers", "text", values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfConfidential, Readers: []string{p.user}})
-	args := map[string]ArgSpec{"code": lit(sumCode), "input1": ref(a), "input2": lit("literal data")}
-	out := p.pipe.Decide(context.Background(), Request{RunID: p.run, Step: 1, Tool: p.py + ".run", Args: args}, p.token)
-	if out.Status != StatusAllowed {
-		t.Fatalf("%+v", out)
-	}
-	var in string
-	if err := p.db.Pool.QueryRow(context.Background(), `SELECT input_redacted::text FROM policy_decisions WHERE run_id=$1 ORDER BY chain_seq DESC LIMIT 1`, p.run).Scan(&in); err != nil {
-		t.Fatal(err)
-	}
-	var doc struct {
-		Args map[string]struct {
-			Label values.Label `json:"label"`
-		} `json:"args"`
-	}
-	if err := json.Unmarshal([]byte(in), &doc); err != nil {
-		t.Fatal(err)
-	}
-	if l := doc.Args["input1"].Label; l.Integrity != values.Untrusted || l.Confidentiality != values.ConfConfidential {
-		t.Errorf("policy input of input1: %+v", doc.Args["input1"])
-	}
-	if _, ok := doc.Args["input2"]; !ok {
-		t.Error("policy input has no input2")
-	}
-	got := map[string]string{}
-	for _, in := range p.runner.inputs {
-		raw, _ := base64.StdEncoding.DecodeString(in.B64)
-		got[in.Name] = string(raw)
-	}
-	if got["input1"] != "secret numbers" || got["input2"] != "literal data" {
-		t.Errorf("manager got %v", got)
-	}
+// Pyexec output labels join the inputs' labels and reach the policy.
+func TestPyexecLabels(t *testing.T) {
+	t.Run("output_join", func(t *testing.T) {
+		p := newPyEnv(t)
+		a := p.val("1", "text", values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfConfidential, Readers: []string{p.user}})
+		b := p.val("2", "text", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{p.user, "alice"}})
+		out := p.call(1, sumCode, a, b)
+		if out.Status != StatusAllowed || out.OutputValueID == "" {
+			t.Fatalf("%+v", out)
+		}
+		// What the manager received: the argument names as file names, plain bytes, the code.
+		got := map[string]string{}
+		for _, in := range p.runner.inputs {
+			raw, _ := base64.StdEncoding.DecodeString(in.B64)
+			got[in.Name] = string(raw)
+		}
+		if p.runner.run != p.run || p.runner.code != sumCode || p.runner.call != out.ToolCallID || got["input1"] != "1" || got["input2"] != "2" || len(got) != 2 {
+			t.Fatalf("manager got run=%q call=%q code=%q inputs=%v", p.runner.run, p.runner.call, p.runner.code, got)
+		}
+		want := values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfConfidential, Readers: []string{p.user}}
+		var manifest struct {
+			ExitCode int    `json:"exit_code"`
+			Stdout   string `json:"stdout"`
+			Stderr   string `json:"stderr"`
+			Files    []struct{ Name, Value string }
+		}
+		content, err := p.vals.Content(context.Background(), out.OutputValueID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(content, &manifest); err != nil || len(manifest.Files) != 2 {
+			t.Fatalf("manifest %s: %v", content, err)
+		}
+		ids := []string{out.OutputValueID, manifest.Stdout, manifest.Stderr, manifest.Files[0].Value, manifest.Files[1].Value}
+		for _, id := range ids {
+			l := p.effective(id)
+			if l.Integrity != want.Integrity || l.Confidentiality != want.Confidentiality || !slices.Equal(l.Readers, want.Readers) || l.Endorsed {
+				t.Errorf("%s label %+v, want %+v", id, l, want)
+			}
+			if m := p.meta(id); !slices.Contains(m.Parents, a) || !slices.Contains(m.Parents, b) {
+				t.Errorf("%s parents %v", id, m.Parents)
+			}
+		}
+		so, _ := p.vals.Content(context.Background(), manifest.Stdout)
+		if string(so) != "sum=3\n" {
+			t.Errorf("stdout %q", so)
+		}
+		if p.meta(manifest.Files[1].Value).ValueType != "json" || p.meta(manifest.Files[0].Value).ValueType != "text" {
+			t.Error("file value types")
+		}
+		if got := p.q(`SELECT output_value_id FROM tool_calls WHERE id=$1`, out.ToolCallID); got != out.OutputValueID {
+			t.Errorf("tool_calls.output_value_id = %q", got)
+		}
+	})
+	// A trusted public input gives a trusted public output; with no inputs the label of the code alone.
+	t.Run("no_untrusted_inputs", func(t *testing.T) {
+		p := newPyEnv(t)
+		pub := values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}}
+		out := p.call(1, sumCode, p.val("x", "text", pub))
+		if out.Status != StatusAllowed {
+			t.Fatalf("%+v", out)
+		}
+		if l := p.effective(out.OutputValueID); l.Integrity != values.Trusted || l.Confidentiality != values.ConfPublic {
+			t.Errorf("%+v", l)
+		}
+		if out2 := p.call(2, sumCode); out2.Status != StatusAllowed {
+			t.Fatalf("no inputs: %+v", out2)
+		}
+	})
+	// OPA sees each input's label (they are ordinary arguments), and a planner literal input is a file too.
+	t.Run("labels_reach_policy", func(t *testing.T) {
+		p := newPyEnv(t)
+		a := p.val("secret numbers", "text", values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfConfidential, Readers: []string{p.user}})
+		args := map[string]ArgSpec{"code": lit(sumCode), "input1": ref(a), "input2": lit("literal data")}
+		out := p.pipe.Decide(context.Background(), Request{RunID: p.run, Step: 1, Tool: p.py + ".run", Args: args}, p.token)
+		if out.Status != StatusAllowed {
+			t.Fatalf("%+v", out)
+		}
+		var in string
+		if err := p.db.Pool.QueryRow(context.Background(), `SELECT input_redacted::text FROM policy_decisions WHERE run_id=$1 ORDER BY chain_seq DESC LIMIT 1`, p.run).Scan(&in); err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Args map[string]struct {
+				Label values.Label `json:"label"`
+			} `json:"args"`
+		}
+		if err := json.Unmarshal([]byte(in), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if l := doc.Args["input1"].Label; l.Integrity != values.Untrusted || l.Confidentiality != values.ConfConfidential {
+			t.Errorf("policy input of input1: %+v", doc.Args["input1"])
+		}
+		if _, ok := doc.Args["input2"]; !ok {
+			t.Error("policy input has no input2")
+		}
+		got := map[string]string{}
+		for _, in := range p.runner.inputs {
+			raw, _ := base64.StdEncoding.DecodeString(in.B64)
+			got[in.Name] = string(raw)
+		}
+		if got["input1"] != "secret numbers" || got["input2"] != "literal data" {
+			t.Errorf("manager got %v", got)
+		}
+	})
+}
+
+// Inputs from another run and failure codes are refused without reaching the sandbox.
+func TestPyexecRefusals(t *testing.T) {
+	// An input value from another run is as good as missing; nothing reaches the sandbox.
+	t.Run("input_from_other_run", func(t *testing.T) {
+		p := newPyEnv(t)
+		other := testenv.Run(t, p.db)
+		id, err := p.vals.Create(context.Background(), values.NewValue{RunID: other, ProducerKind: "tool_output", ProducerRef: "x#1",
+			ValueType: "text", Content: []byte("secret"), Label: internalAlice})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// S3 refuses it before the decision, like any tool's ref argument.
+		out := p.call(1, sumCode, id)
+		if out.Status != StatusBlocked || out.Code != CodeValueNotFound {
+			t.Fatalf("%+v", out)
+		}
+		if p.runner.call != "" {
+			t.Fatal("sandbox was called")
+		}
+		if out := p.call(2, sumCode, "v_00000000000000000000000000"); out.Status != StatusBlocked || out.Code != CodeValueNotFound {
+			t.Fatalf("missing: %+v", out)
+		}
+	})
+	t.Run("failure_codes", func(t *testing.T) {
+		p := newPyEnv(t)
+		cases := []struct {
+			name string
+			res  *sandboxclient.ExecResult
+			err  error
+			code string
+		}{
+			{"manager down", nil, fmt.Errorf("%w: dial", sandboxclient.ErrUnavailable), CodeSandboxUnavailable},
+			{"wall clock", &sandboxclient.ExecResult{KilledReason: "timeout"}, nil, CodeSandboxTimeout},
+			{"other error", nil, errors.New("boom"), CodeExecutionFailed},
+		}
+		for i, c := range cases {
+			p.runner.res, p.runner.err = c.res, c.err
+			if out := p.call(i+1, sumCode); out.Status != StatusFailed || out.Code != c.code {
+				t.Errorf("%s: %+v", c.name, out)
+			}
+		}
+		// oom: the call fails TOOL_ERROR but what was printed is still stored.
+		r := okResult()
+		r.KilledReason = "oom"
+		p.runner.res, p.runner.err = r, nil
+		if out := p.call(9, sumCode); out.Status != StatusFailed || out.Code != CodeToolError || out.OutputValueID == "" {
+			t.Errorf("oom: %+v", out)
+		}
+	})
 }
