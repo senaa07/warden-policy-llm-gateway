@@ -25,7 +25,7 @@ from warden_api.web.sessions import (
     revoke_session,
     revoke_sessions,
 )
-from warden_api.web.throttle import Throttle
+from warden_api.web.throttle import Throttle, mirror_failed, mirror_succeeded
 
 router = APIRouter(prefix="/api/v1")
 
@@ -83,8 +83,8 @@ async def _verify(password_hash: str, password: str) -> bool:
         _argon_slots.release()
 
 
-def _throttle(request: Request, pool: asyncpg.Pool) -> Throttle:
-    return Throttle(request.app.state.redis, pool)
+def _throttle(request: Request) -> Throttle:
+    return Throttle(request.app.state.redis)
 
 
 async def _checked(
@@ -94,8 +94,29 @@ async def _checked(
     try:
         await throttle.check(username, ip)
     except WardenError:
-        await record_auth_event(pool, ev.LOGIN_BLOCKED, principal, None, ip)
+        if await throttle.first_blocked_log(username, ip):  # bounded: once per key and window
+            await record_auth_event(pool, ev.LOGIN_BLOCKED, principal, None, ip)
         raise
+
+
+async def _record_failure(
+    pool: asyncpg.Pool,
+    throttle: Throttle,
+    username: str,
+    principal: str | None,
+    ip: str,
+    kind: str,
+    actor: str | None,
+) -> None:
+    """Count a failed attempt: the mirror update and the audit events are one transaction (one
+    commit) whether or not the username exists, so both paths cost the same."""
+    locked = await throttle.failed(username, ip)
+    count = await throttle.failure_count(username)
+    async with pool.acquire() as conn, conn.transaction():
+        await mirror_failed(conn, username, count, locked)
+        await record_auth_event(conn, kind, principal, actor, ip)
+        if locked:
+            await record_auth_event(conn, ev.LOCKOUT, principal, actor, ip)
 
 
 async def _verified(
@@ -113,7 +134,7 @@ async def login(body: LoginBody, request: Request) -> Response:
     check_same_origin(request)
     pool = await pool_of(request)
     ip = _ip(request)
-    throttle = _throttle(request, pool)
+    throttle = _throttle(request)
     await _checked(throttle, pool, body.username, None, ip)
     row = await pool.fetchrow(
         "SELECT c.password_hash, p.attributes->'roles' AS roles FROM user_credentials c "
@@ -132,22 +153,22 @@ async def login(body: LoginBody, request: Request) -> Response:
     )
     known = body.username if row is not None else None
     if row is None or not ok:
-        locked = await throttle.failed(body.username, ip)
-        await record_auth_event(pool, ev.LOGIN_FAILED, known, None, ip)
-        if locked:
-            await record_auth_event(pool, ev.LOCKOUT, known, None, ip)
+        await _record_failure(pool, throttle, body.username, known, ip, ev.LOGIN_FAILED, None)
         raise _login_failed()
     # insert only if the credential is still the one verified: a password change landing in
     # between has already revoked, and must not be outlived by this login
     raw = await create_session(pool, body.username, row["password_hash"])
     if raw is None:
-        await throttle.failed(body.username, ip)
-        await record_auth_event(pool, ev.LOGIN_FAILED, body.username, None, ip)
+        await _record_failure(
+            pool, throttle, body.username, body.username, ip, ev.LOGIN_FAILED, None
+        )
         raise _login_failed()
     await throttle.succeeded(body.username, ip)
     if old := request.cookies.get(COOKIE):
         await revoke_session(pool, hash_session_id(old))  # a re-login ends the presented session
-    await record_auth_event(pool, ev.LOGIN_OK, body.username, body.username, ip)
+    async with pool.acquire() as conn, conn.transaction():
+        await mirror_succeeded(conn, body.username)
+        await record_auth_event(conn, ev.LOGIN_OK, body.username, body.username, ip)
     out = JSONResponse({"principal_id": body.username, "roles": sorted(parse_roles(row["roles"]))})
     _set_cookie(out, raw)
     return out
@@ -180,7 +201,7 @@ async def change_password(
 ) -> Response:
     pool = await pool_of(request)
     ip = _ip(request)
-    throttle = _throttle(request, pool)
+    throttle = _throttle(request)
     # a stolen session must not be able to guess the current password: same throttle as login
     await _checked(throttle, pool, user.principal_id, user.principal_id, ip)
     current = await pool.fetchval(
@@ -190,9 +211,10 @@ async def change_password(
         await throttle.release(user.principal_id, ip)
         raise WardenError("PASSWORD_INVALID", "current password is wrong", 403)
     if not await _verified(throttle, pool, user.principal_id, ip, current, body.current_password):
-        if await throttle.failed(user.principal_id, ip):
-            await record_auth_event(pool, ev.LOCKOUT, user.principal_id, user.principal_id, ip)
-        await record_auth_event(pool, ev.PASSWORD_FAILED, user.principal_id, user.principal_id, ip)
+        await _record_failure(
+            pool, throttle, user.principal_id, user.principal_id, ip, ev.PASSWORD_FAILED,
+            user.principal_id,
+        )  # fmt: skip
         raise WardenError("PASSWORD_INVALID", "current password is wrong", 403)
     new_hash = await asyncio.to_thread(hash_password, body.new_password)
     async with pool.acquire() as conn, conn.transaction():

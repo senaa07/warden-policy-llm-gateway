@@ -10,7 +10,6 @@ users the state is mirrored to user_credentials.failed_count / locked_until for 
 
 from typing import Any
 
-import asyncpg
 from warden_common.errors import WardenError
 
 TTL_S = 15 * 60
@@ -29,6 +28,16 @@ redis.call('EXPIRE', KEYS[1], ARGV[3], 'NX')
 redis.call('INCR', KEYS[2])
 redis.call('EXPIRE', KEYS[2], ARGV[3], 'NX')
 return u
+"""
+
+# KEYS: user counter, lock flag. ARGV: user limit, ttl. Once the counter is at the limit the lock
+# runs 15 min from now; returns 1 only for the failure that sets the flag (reported once).
+_FAILED = """
+local n = tonumber(redis.call('GET', KEYS[1]) or '0')
+if n < tonumber(ARGV[1]) then return 0 end
+redis.call('EXPIRE', KEYS[1], ARGV[2])
+if redis.call('SET', KEYS[2], '1', 'EX', ARGV[2], 'NX') then return 1 end
+return 0
 """
 
 # Give a reservation back, never below zero (KEYS: user, ip; either may be absent).
@@ -54,9 +63,8 @@ def lock_key(username: str) -> str:
 
 
 class Throttle:
-    def __init__(self, redis: Any, pool: asyncpg.Pool | None = None) -> None:
+    def __init__(self, redis: Any) -> None:
         self.r = redis
-        self.pool = pool
 
     async def check(self, username: str, ip: str) -> None:
         """Reserve an attempt or raise 429 LOGIN_LOCKED (locked username or blocked IP)."""
@@ -74,33 +82,47 @@ class Throttle:
 
     async def failed(self, username: str, ip: str) -> bool:
         """The reserved attempt failed (it stays counted). True when this failure is the one
-        that locked the username (so the caller records the lockout once)."""
-        n = int(await self.r.get(user_key(username)) or 0)
-        locked = False
-        if n >= USER_LIMIT:
-            # the lock lasts 15 min from now, not from the first failure
-            await self.r.expire(user_key(username), TTL_S)
-            locked = bool(await self.r.set(lock_key(username), "1", ex=TTL_S, nx=True))
-        if self.pool is not None:
-            await self.pool.execute(
-                "UPDATE user_credentials SET failed_count = $2, "
-                "locked_until = CASE WHEN $3 THEN now() + make_interval(secs => $4) "
-                "ELSE locked_until END WHERE principal_id = $1",
-                username,
-                n,
-                n >= USER_LIMIT,
-                float(TTL_S),
-            )
-        return locked
+        that locked the username (so the caller records the lockout once). Redis only: the
+        caller mirrors the state to the database in the same transaction as its audit event
+        (mirror_failed), identically for known and unknown usernames."""
+        locked = await self.r.eval(
+            _FAILED, 2, user_key(username), lock_key(username), USER_LIMIT, TTL_S
+        )
+        return bool(locked)
+
+    async def failure_count(self, username: str) -> int:
+        return int(await self.r.get(user_key(username)) or 0)
 
     async def succeeded(self, username: str, ip: str | None = None) -> None:
         """A verified login: clear the username's counter and give its IP slot back."""
         await self.r.delete(user_key(username), lock_key(username))
         if ip is not None:
             await self.r.eval(_RELEASE, 1, ip_key(ip))
-        if self.pool is not None:
-            await self.pool.execute(
-                "UPDATE user_credentials SET failed_count = 0, locked_until = NULL "
-                "WHERE principal_id = $1",
-                username,
-            )
+
+    async def first_blocked_log(self, username: str, ip: str) -> bool:
+        """True at most once per username and per IP per window: whether a refused attempt is
+        written to auth_events (the table is append-only, so a flood must not grow it)."""
+        u = await self.r.set(f"warden:login:blocked-logged:user:{username}", "1", ex=TTL_S, nx=True)
+        i = await self.r.set(f"warden:login:blocked-logged:ip:{ip}", "1", ex=TTL_S, nx=True)
+        return bool(u or i)
+
+
+async def mirror_failed(conn: Any, username: str, count: int, locked: bool) -> None:
+    """user_credentials.failed_count / locked_until for the admin view. Always executed, so
+    a known and an unknown username do the same statements (0 rows for unknown)."""
+    await conn.execute(
+        "UPDATE user_credentials SET failed_count = $2, "
+        "locked_until = CASE WHEN $3 THEN now() + make_interval(secs => $4) ELSE locked_until END "
+        "WHERE principal_id = $1",
+        username,
+        count,
+        locked,
+        float(TTL_S),
+    )
+
+
+async def mirror_succeeded(conn: Any, username: str) -> None:
+    await conn.execute(
+        "UPDATE user_credentials SET failed_count = 0, locked_until = NULL WHERE principal_id = $1",
+        username,
+    )

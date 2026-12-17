@@ -146,3 +146,115 @@ async def test_no_session_created_when_locked(
         await pool.fetchval("SELECT count(*) FROM user_sessions WHERE principal_id=$1", user) == 0
     )
     assert COOKIE not in client.cookies
+
+
+class SpyConn:
+    def __init__(self, conn: Any, log: list[Any]) -> None:
+        self.conn, self.log = conn, log
+
+    def transaction(self) -> Any:
+        self.log.append("TRANSACTION")
+        return self.conn.transaction()
+
+    async def execute(self, sql: str, *args: Any) -> Any:
+        self.log.append(" ".join(sql.split()))
+        return await self.conn.execute(sql, *args)
+
+
+class SpyPool:
+    """Records every statement and transaction the app runs against the pool."""
+
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self.pool, self.log = pool, []  # type: ignore[var-annotated]
+
+    def acquire(self) -> Any:
+        spy = self
+
+        class Ctx:
+            async def __aenter__(self) -> SpyConn:
+                self.c = await spy.pool.acquire()
+                return SpyConn(self.c, spy.log)
+
+            async def __aexit__(self, *exc: object) -> None:
+                await spy.pool.release(self.c)
+
+        return Ctx()
+
+    def __getattr__(self, name: str) -> Any:
+        fn = getattr(self.pool, name)
+
+        async def call(sql: str, *args: Any) -> Any:
+            self.log.append(" ".join(sql.split()))
+            return await fn(sql, *args)
+
+        return call
+
+
+async def test_known_and_unknown_failure_do_the_same_db_work(
+    pool: asyncpg.Pool, redis: Any, user: str
+) -> None:
+    async def one_failure(name: str) -> tuple[list[Any], httpx.Response]:
+        spy = SpyPool(pool)
+        async with make_client(spy, redis) as c:  # type: ignore[arg-type]
+            r = await login(c, name, WRONG)
+        return spy.log, r
+
+    known_log, known = await one_failure(user)
+    unknown_log, unknown = await one_failure("zz-ghost")
+    assert known.content == unknown.content and known.status_code == 401
+    assert known_log == unknown_log  # identical statements, in order
+    assert known_log.count("TRANSACTION") == 1  # mirror update and audit insert: one commit
+    assert any("UPDATE user_credentials" in s for s in known_log if s != "TRANSACTION")
+
+
+async def test_blocked_audit_is_bounded(
+    client: httpx.AsyncClient, user: str, pool: asyncpg.Pool
+) -> None:
+    for _ in range(5):
+        await login(client, user, WRONG)
+    before = await pool.fetchval("SELECT count(*) FROM auth_events WHERE kind='login_blocked'")
+    for _ in range(50):
+        assert (await login(client, user, WRONG)).status_code == 429
+    after = await pool.fetchval("SELECT count(*) FROM auth_events WHERE kind='login_blocked'")
+    assert after - before <= 2
+    principals = await pool.fetch(
+        "SELECT principal_id FROM auth_events WHERE kind='login_blocked' AND ip = '10.0.0.7' "
+        "AND at > now() - interval '1 minute' AND principal_id IS NOT NULL AND principal_id = $1",
+        user,
+    )
+    assert principals == []  # a refused login never names the user
+
+
+async def test_locked_known_and_unknown_bodies_identical(
+    client: httpx.AsyncClient, user: str
+) -> None:
+    for name in (user, "zz-ghost"):
+        for _ in range(5):
+            await login(client, name, WRONG)
+    # the IP is at 10 of 20 here, the usernames are locked
+    a, b = await login(client, user, WRONG), await login(client, "zz-ghost", WRONG)
+    assert a.status_code == b.status_code == 429 and a.content == b.content
+
+
+async def test_redis_down_fails_closed_without_verify(
+    pool: asyncpg.Pool, user: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Down:
+        async def eval(self, *a: Any) -> Any:
+            raise ConnectionError("redis down")
+
+        async def aclose(self) -> None:
+            pass
+
+    called = False
+
+    def verify(*a: Any) -> bool:
+        nonlocal called
+        called = True
+        return True
+
+    monkeypatch.setattr(auth_routes, "verify_password", verify)
+    async with make_client(pool, Down()) as c:
+        r = await login(c, user)
+    assert r.status_code == 500 and r.json()["code"] == "INTERNAL"
+    assert not called and COOKIE not in c.cookies
