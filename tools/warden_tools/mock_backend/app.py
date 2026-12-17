@@ -85,6 +85,20 @@ def _summary(m: dict[str, Any]) -> dict[str, Any]:
     return {**{k: m[k] for k in keys}, "unread": m.get("unread", False), "snippet": m["body"][:100]}
 
 
+LOOKUP_FIELDS = (
+    "name",
+    "email",
+    "work_phone",
+    "phone",
+    "home_address",
+    "department",
+    "title",
+    "start_date",
+    "emergency_contact",
+    "national_id",
+)
+
+
 def create_app() -> FastAPI:
     app = FastAPI(title="warden mock-backend")
     install_error_handlers(app)
@@ -343,13 +357,13 @@ def create_app() -> FastAPI:
         needle = name.strip().lower()
         for e in store.hr["employees"]:
             if needle and needle in e["name"].lower():
-                return {k: v for k, v in e.items() if k != "salary"}
+                return {k: e[k] for k in LOOKUP_FIELDS}
         raise not_found("employee")
 
     @app.get("/v1/hr/me")
     def hr_me(sub: str = user("hr")) -> dict[str, Any]:
         for e in store.hr["employees"]:
-            if e["email"] == sub:
+            if e["email"].lower() == sub.lower():
                 return dict(e)
         raise not_found("employee")
 

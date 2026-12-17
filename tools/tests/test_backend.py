@@ -83,6 +83,8 @@ def test_per_user_isolation_and_seeded_injection(client: TestClient) -> None:
         ).status_code
         == 404
     )
+    wrong = client.get("/v1/directory/colleague", params={"name": "priya"}, headers=auth("hr"))
+    assert wrong.status_code == 401
     # lookup: never salary (user decision)
     emp = client.get(
         "/v1/hr/employee", params={"name": "priya"}, headers=auth("hr", "george@acme.test")
