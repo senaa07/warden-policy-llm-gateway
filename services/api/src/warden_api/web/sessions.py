@@ -29,27 +29,34 @@ def hash_session_id(raw: str) -> str:
 
 
 def csrf_token_for(raw_session_id: str) -> str:
-    """The session's CSRF token: HMAC of its 256-bit secret id, so it is per-session, stable
-    across tabs and not guessable without the cookie. Only its sha256 is stored (csrf_hash)."""
+    """The session's CSRF token: HMAC-SHA256 keyed with the raw 256-bit session id (decision of
+    2026-12-16, to be recorded in the ADR). It is per-session, stable across tabs and not
+    guessable without the cookie, and is recomputed from the cookie, never stored:
+    user_sessions.csrf_hash is unused (left in the schema, always NULL)."""
     return hmac.new(raw_session_id.encode(), b"warden-csrf-v1", hashlib.sha256).hexdigest()
 
 
-def hash_csrf(token: str) -> bytes:
-    return hashlib.sha256(token.encode()).digest()
+async def create_session(
+    conn: Db, principal_id: str, verified_password_hash: str | None = None
+) -> str | None:
+    """New session (new id every login: no fixation); returns the raw id for the cookie.
 
-
-async def create_session(conn: Db, principal_id: str) -> str:
-    """New session (new id every login: no fixation); returns the raw id for the cookie."""
+    With verified_password_hash the insert happens only while the principal is still an enabled
+    user whose credential hash is still that value, in the same statement: a password change that
+    landed after the verify (and already revoked) leaves no session behind. None when refused."""
     raw = secrets.token_urlsafe(32)  # 256 random bits
-    await conn.execute(
-        "INSERT INTO user_sessions (id, principal_id, expires_at, csrf_hash) "
-        "VALUES ($1, $2, now() + make_interval(secs => $3), $4)",
+    r = await conn.execute(
+        "INSERT INTO user_sessions (id, principal_id, expires_at) "
+        "SELECT $1, c.principal_id, now() + make_interval(secs => $3) "
+        "FROM user_credentials c JOIN principals p ON p.id = c.principal_id "
+        "WHERE c.principal_id = $2 AND p.kind = 'user' AND p.disabled_at IS NULL "
+        "AND ($4::text IS NULL OR c.password_hash = $4)",
         hash_session_id(raw),
         principal_id,
         float(ABSOLUTE_SECONDS),
-        hash_csrf(csrf_token_for(raw)),
+        verified_password_hash,
     )
-    return raw
+    return raw if r.endswith(" 1") else None
 
 
 async def touch_session(pool: asyncpg.Pool, session_hash: str) -> SessionUser | None:

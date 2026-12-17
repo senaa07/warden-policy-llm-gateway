@@ -323,3 +323,48 @@ async def test_auth_events_no_secrets(pool: asyncpg.Pool, redis: Any, user: str)
     blob = json.dumps([[str(v) for v in r.values()] for r in rows])
     for secret in (PW, new_pw, "wrong password!!", cookie, sha(cookie)):
         assert secret not in blob
+
+
+async def test_password_change_between_verify_and_insert_leaves_no_session(
+    client: httpx.AsyncClient,
+    user: str,
+    pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from warden_api.web import auth_routes
+
+    real = auth_routes._verify
+
+    async def verify_then_change(password_hash: str, password: str) -> bool:
+        ok = await real(password_hash, password)
+        await pool.execute(  # the password change commits after the verify
+            "UPDATE user_credentials SET password_hash = $2 WHERE principal_id = $1",
+            user,
+            hash_password("a brand new passphrase"),
+        )
+        return ok
+
+    monkeypatch.setattr(auth_routes, "_verify", verify_then_change)
+    r = await login(client, user)
+    assert r.status_code == 401 and r.json()["code"] == "LOGIN_FAILED"
+    assert "set-cookie" not in r.headers
+    assert (
+        await pool.fetchval("SELECT count(*) FROM user_sessions WHERE principal_id=$1", user) == 0
+    )
+
+
+async def test_user_without_credentials_cannot_log_in(
+    client: httpx.AsyncClient, user: str, pool: asyncpg.Pool
+) -> None:
+    await pool.execute("DELETE FROM user_credentials WHERE principal_id = $1", user)
+    r = await login(client, user)
+    assert r.status_code == 401 and r.json()["code"] == "LOGIN_FAILED"
+
+
+async def test_relogin_revokes_the_presented_session(client: httpx.AsyncClient, user: str) -> None:
+    await login(client, user)
+    old = client.cookies[COOKIE]
+    await login(client, user)  # sends the old cookie
+    assert client.cookies[COOKIE] != old
+    client.cookies.set(COOKIE, old)
+    assert (await client.get("/api/v1/session")).status_code == 401

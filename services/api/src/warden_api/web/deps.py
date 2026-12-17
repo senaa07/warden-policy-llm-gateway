@@ -8,7 +8,13 @@ from fastapi import Depends, Request
 from warden_common.errors import WardenError
 
 from warden_api.web.app_state import pool_of, settings_of
-from warden_api.web.sessions import COOKIE, SessionUser, hash_csrf, hash_session_id, touch_session
+from warden_api.web.sessions import (
+    COOKIE,
+    SessionUser,
+    csrf_token_for,
+    hash_session_id,
+    touch_session,
+)
 
 _SAFE = {"GET", "HEAD", "OPTIONS"}
 
@@ -48,11 +54,8 @@ async def csrf_checked(
         return user
     check_same_origin(request)
     token = request.headers.get("x-csrf-token", "")
-    row = await (await pool_of(request)).fetchrow(
-        "SELECT csrf_hash FROM user_sessions WHERE id = $1", user.session_hash
-    )
-    stored = row["csrf_hash"] if row else None
-    if not token or stored is None or not hmac.compare_digest(hash_csrf(token), bytes(stored)):
+    expected = csrf_token_for(request.cookies[COOKIE])  # current_user saw the cookie
+    if not token or not hmac.compare_digest(token.encode(), expected.encode()):
         raise csrf_failed("missing or wrong CSRF token")
     return user
 

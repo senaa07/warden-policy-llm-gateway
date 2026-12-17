@@ -19,6 +19,7 @@ from warden_api.web.sessions import (
     SessionUser,
     create_session,
     csrf_token_for,
+    hash_session_id,
     parse_roles,
     revoke_session,
     revoke_sessions,
@@ -27,6 +28,7 @@ from warden_api.web.throttle import LoginThrottle
 
 router = APIRouter(prefix="/api/v1")
 
+_argon_slots = asyncio.Semaphore(4)
 _COOKIE_ATTRS = "HttpOnly; Secure; SameSite=Strict; Path=/"
 
 
@@ -65,7 +67,8 @@ def _locked() -> WardenError:
 
 
 async def _verify(password_hash: str, password: str) -> bool:
-    return await asyncio.to_thread(verify_password, password_hash, password)  # argon2 is ~100 ms
+    async with _argon_slots:  # each verify holds 64 MiB: bound how many run at once
+        return await asyncio.to_thread(verify_password, password_hash, password)
 
 
 def _throttle(request: Request) -> LoginThrottle:
@@ -96,7 +99,14 @@ async def login(body: LoginBody, request: Request) -> Response:
             await record_auth_event(pool, ev.LOCKOUT, known, None, ip)
         raise _login_failed()
     await throttle.success(body.username)
-    raw = await create_session(pool, body.username)
+    # insert only if the credential is still the one verified: a password change landing in
+    # between has already revoked, and must not be outlived by this login
+    raw = await create_session(pool, body.username, row["password_hash"])
+    if raw is None:
+        await record_auth_event(pool, ev.LOGIN_FAILED, body.username, None, ip)
+        raise _login_failed()
+    if old := request.cookies.get(COOKIE):
+        await revoke_session(pool, hash_session_id(old))  # a re-login ends the presented session
     await record_auth_event(pool, ev.LOGIN_OK, body.username, body.username, ip)
     out = JSONResponse({"principal_id": body.username, "roles": sorted(parse_roles(row["roles"]))})
     _set_cookie(out, raw)
@@ -140,6 +150,7 @@ async def change_password(
     if current is None or not await _verify(current, body.current_password):
         if await throttle.failure(user.principal_id, ip):
             await record_auth_event(pool, ev.LOCKOUT, user.principal_id, user.principal_id, ip)
+        await record_auth_event(pool, ev.PASSWORD_FAILED, user.principal_id, user.principal_id, ip)
         raise WardenError("PASSWORD_INVALID", "current password is wrong", 403)
     new_hash = await asyncio.to_thread(hash_password, body.new_password)
     async with pool.acquire() as conn, conn.transaction():

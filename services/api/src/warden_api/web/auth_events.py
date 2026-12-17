@@ -13,6 +13,7 @@ LOGIN_FAILED = "login_failed"
 LOCKOUT = "lockout"
 LOGOUT = "logout"
 PASSWORD_CHANGED = "password_changed"
+PASSWORD_FAILED = "password_failed"
 
 
 async def record_auth_event(
