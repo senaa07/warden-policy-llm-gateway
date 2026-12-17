@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -530,6 +531,24 @@ func (r *Runs) ResyncRevoked(ctx context.Context) (int, error) {
 		}
 	}
 	return len(ids), nil
+}
+
+// WatchRevoked runs ResyncRevoked every interval until ctx ends, so a Redis flush or a revoke whose
+// Redis write failed is repaired while the firewall runs, not only at startup. A failure is logged
+// and retried on the next tick (the next sync is the repair; S1 keeps failing closed meanwhile).
+func (r *Runs) WatchRevoked(ctx context.Context, interval time.Duration, log *slog.Logger) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if _, err := r.ResyncRevoked(ctx); err != nil && ctx.Err() == nil {
+				log.Error("periodic revoked-agent re-sync failed", "err", err)
+			}
+		}
+	}
 }
 
 func jtiList(tokens []Revoked) []string {

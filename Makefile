@@ -31,6 +31,9 @@ opa-test:
 # The test database warden_test: built only from db/migrations (never a copy of the dev data), plus the
 # demo users' credentials from the seed path. Idempotent: applies only what is pending.
 test-db:
+	@# never build or migrate a database whose name does not end in _test (a stray WARDEN_TEST_DATABASE_URL)
+	@u="$$($(COMPOSE) --profile tools config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["migrate-test"]["environment"]["DATABASE_URL"])')"; \
+	n="$${u##*/}"; n="$${n%%\?*}"; case "$$n" in *_test) ;; *) echo "make test-db: refusing database '$$n': the name must end in _test" >&2; exit 1;; esac
 	$(COMPOSE) up -d --wait postgres
 	@$(COMPOSE) exec -T postgres psql -U warden -d warden -Atq -c "SELECT 1 FROM pg_database WHERE datname = 'warden_test'" | grep -q 1 \
 		|| $(COMPOSE) exec -T postgres psql -U warden -d warden -q -v ON_ERROR_STOP=1 -c "CREATE DATABASE warden_test OWNER warden"

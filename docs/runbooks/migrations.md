@@ -23,6 +23,12 @@ Migrations are plain SQL in `db/migrations`, applied by dbmate (ADR-0015). They 
 - A `transaction:false` file uses plain `SET`, which stays on dbmate's connection for the migrations that run after it in the same run: end such a file with `RESET lock_timeout; RESET statement_timeout;`.
 - If `make migrate` says "another migration is running" and none is, a killed run left its lock session: `make psql`, then `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(3600)%' AND pid <> pg_backend_pid();`.
 
+## Data fixes
+
+A repair of existing rows (not a schema change) is never typed into `psql`. Take a dump first (`make migrate` writes one only when migrations are pending; otherwise `pg_dump -Fc` into `backups/warden-prepurge-<UTC>.dump` yourself), then run a committed, reviewed script, so the change can be read, repeated and undone from the dump. Append-only tables (`policy_decisions`, `audit_anchors`) are changed only inside one transaction that disables and re-enables their trigger, as `testenv.PurgeRunAudit` does.
+
+Example, 2026-12-17: 43 fabricated audit rows in the dev database, left by tests that ran against it before `warden_test` existed, were purged. The dump `backups/warden-prepurge-*.dump` was taken first and `warden audit verify` confirmed an intact chain afterwards. Tests now run on `warden_test`, and the live suite deletes the runs it creates.
+
 ## Steps
 
 1. `make migrate-new NAME=<what>` (the new file sorts after every existing one).

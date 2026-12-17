@@ -292,6 +292,10 @@ func run(log *slog.Logger) error {
 	}
 
 	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		runsAPI.Runs.WatchRevoked(gctx, revokedResyncInterval, log)
+		return nil
+	})
 	for _, s := range []*http.Server{api, metricsSrv} {
 		g.Go(func() error {
 			log.Info("listening", "addr", s.Addr, "version", version.Version)
@@ -416,6 +420,9 @@ func recoverOnStart(ctx context.Context, log *slog.Logger, r recoverer) error {
 	}
 	return nil
 }
+
+// revokedResyncInterval is how often the revoked-agent set is repaired from the database.
+const revokedResyncInterval = 30 * time.Second
 
 func resyncRevoked(ctx context.Context, log *slog.Logger, runs *capability.Runs) error {
 	var err error

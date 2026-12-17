@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -271,6 +272,24 @@ func TestRunStartEndAndKillSwitch(t *testing.T) {
 	if in, err := e.rt.Redis.SIsMember(ctx, capability.RevokedAgents, e.agent).Result(); err != nil || !in {
 		t.Fatalf("resync did not restore the revoked entry: %v %v", in, err)
 	}
+	// The periodic watcher repairs it while running (a Redis flush after startup).
+	if err := e.rt.Redis.SRem(ctx, capability.RevokedAgents, e.agent).Err(); err != nil {
+		t.Fatal(err)
+	}
+	wctx, stopWatch := context.WithCancel(ctx)
+	go e.rt.WatchRevoked(wctx, 20*time.Millisecond, slog.Default())
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		in, err := e.rt.Redis.SIsMember(ctx, capability.RevokedAgents, e.agent).Result()
+		if err == nil && in {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("watcher did not repair the revoked entry: %v %v", in, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	stopWatch()
 	// Restore: admin only, reason required, audited as a security event; old tokens stay refused.
 	if in, err := e.rt.Redis.SIsMember(ctx, capability.RevokedAgents, e.agent).Result(); err != nil || !in {
 		t.Fatalf("kill switch did not put the agent in the revoked set: %v %v", in, err)

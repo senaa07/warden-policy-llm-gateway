@@ -6,7 +6,7 @@ Status: Accepted
 Go and Python services share one Postgres schema.
 
 ## Decision
-Plain SQL migrations in `db/migrations`, applied by dbmate (pinned image `ghcr.io/amacneil/dbmate`) via the compose `migrate` service and in CI.
+Plain SQL migrations in `db/migrations`, applied by dbmate (pinned image `ghcr.io/amacneil/dbmate`) via `make migrate` (`scripts/migrate.sh`: lock, dump, apply), which `make up` runs first, and in CI. The compose `migrate` service only checks that nothing is pending.
 
 ## Consequences
 - Language-neutral; no ORM-owned schema.
