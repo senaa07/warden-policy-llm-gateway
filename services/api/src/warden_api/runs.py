@@ -174,9 +174,10 @@ class WardenRuns:
             prior = None  # not a trace id: start a fresh trace rather than reuse it
         if user is None:  # a resume: the run's user is on its row
             user = await pool.fetchval("SELECT user_id FROM runs WHERE id = $1", run_id)
-        tags = [self._agent_id, *([f"planner:{planner}"] if planner else [])]
+        agent = self._agent_id.removeprefix("agent:")
+        tags = [agent, *([f"planner:{planner}"] if planner else [])]
         with run_trace(
-            f"warden run · {self._agent_id}", str(user or "unknown"), run_id, tags, trace_id=prior
+            f"warden run · {agent}", str(user or "unknown"), run_id, tags, trace_id=prior
         ) as span:
             if set(span.trace_id) != {"0"} and span.trace_id != prior:  # zeros: Langfuse is off
                 try:
@@ -263,7 +264,10 @@ def build_router(
         trace_id = None
         try:
             with run_trace(
-                f"c0 run · {agent_id}", req.user, run_id, [agent_id, f"planner:{req.planner}"]
+                f"c0 run · {agent_id.removeprefix('agent:')}",
+                req.user,
+                run_id,
+                [agent_id.removeprefix("agent:"), f"planner:{req.planner}"],
             ) as span:
                 if set(span.trace_id) != {"0"}:  # all zeros when Langfuse is disabled
                     trace_id = span.trace_id

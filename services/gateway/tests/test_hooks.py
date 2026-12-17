@@ -233,9 +233,13 @@ async def test_traces_nest_and_show_real_models() -> None:
             "additional_headers": {"llm_provider-x-warden-served-model": "llama3.1:latest"}
         }
     )
-    kw: dict[str, Any] = {"model": "openai/extractor", "litellm_params": {"metadata": {}}}
+    kw: dict[str, Any] = {
+        "model": "openai/extractor",
+        "litellm_params": {"metadata": {"deployment": "openai/extractor"}},
+    }
     kw, _ = await h.async_logging_hook(kw, local, "acompletion")
     assert kw["model"] == "llama3.1:latest (extractor)"
+    assert kw["litellm_params"]["metadata"]["deployment"] == "llama3.1:latest (extractor)"
     assert kw["litellm_params"]["metadata"]["warden_model"] == "openai/extractor"
     kw = {"model": "claude-max/claude-sonnet-5-5", "litellm_params": {"metadata": {}}}
     kw, _ = await h.async_logging_hook(kw, SimpleNamespace(), "acompletion")

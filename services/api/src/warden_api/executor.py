@@ -310,7 +310,8 @@ class Executor:
         await self._trace_decided(step["tool"], res, fw_args, resubmit)
         if res.status == "allowed":
             if is_rag:
-                out_id = await self._run_rag(res.tool_call_id, fw_args, n, state)
+                with span("rag search"):
+                    out_id = await self._run_rag(res.tool_call_id, fw_args, n, state)
             elif ext:
                 assert self._external is not None
                 out_id = await self._run_external(step["tool"], res.tool_call_id, fw_args, n, state)

@@ -207,6 +207,8 @@ class WardenHooks(CustomLogger):
                 if shown:
                     meta["warden_model"] = model
                     kwargs["model"] = shown
+                    if "deployment" in meta:  # the Langfuse logger prefers a "provider/name" here
+                        meta["deployment"] = shown
         return kwargs, result
 
     async def _enforce(self, key: Any, data: dict[str, Any]) -> None:
