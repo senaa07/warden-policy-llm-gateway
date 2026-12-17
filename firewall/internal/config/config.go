@@ -4,7 +4,9 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -98,6 +100,15 @@ func Load() (Config, error) {
 		if c.CallerSecrets[caller] == "" {
 			errs = append(errs, fmt.Errorf("WARDEN_SERVICE_SECRET_%s is required", strings.ToUpper(caller)))
 		}
+	}
+	// One key per caller: two callers sharing a key could impersonate each other.
+	seen := map[string]string{}
+	for _, caller := range slices.Sorted(maps.Keys(c.CallerSecrets)) {
+		key := c.CallerSecrets[caller]
+		if other, dup := seen[key]; dup {
+			errs = append(errs, fmt.Errorf("WARDEN_SERVICE_SECRET_%s and WARDEN_SERVICE_SECRET_%s must differ", strings.ToUpper(other), strings.ToUpper(caller)))
+		}
+		seen[key] = caller
 	}
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)

@@ -71,6 +71,9 @@ func run(args []string, out, errw io.Writer, env func(string) string, client *ht
 		a.errf("%s", usage)
 		return exitUsage
 	}
+	if env("WARDEN_SERVICE_SECRET") != "" {
+		a.errln("warden: warning: WARDEN_SERVICE_SECRET is set but no longer read; the cli signs with WARDEN_SERVICE_SECRET_CLI")
+	}
 	a.url = strings.TrimRight(firstNonEmpty(url, env("FIREWALL_URL"), "http://127.0.0.1:"+firstNonEmpty(env("FIREWALL_HOST_PORT"), "18080")), "/")
 	a.principal = firstNonEmpty(principal, env("WARDEN_PRINCIPAL"))
 

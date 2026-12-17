@@ -538,7 +538,26 @@ func TestRunReissueRefusals(t *testing.T) {
 	t.Run("suspended agent", func(t *testing.T) {
 		e := newRunsEnv(t)
 		e.start(t)
-		if rec := e.post("/admin/agents/"+e.agent+"/revoke", "sec", nil); rec.Code != 200 {
+		// The revoke begins (and blocks on the agent row) before the run's start time is stamped:
+		// its event must still count as after the run started (clock_timestamp, not tx start).
+		lock, err := e.db.Pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = lock.Rollback(ctx) }()
+		if _, err := lock.Exec(ctx, `SELECT 1 FROM agents WHERE id=$1 FOR UPDATE`, e.agent); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() { done <- e.post("/admin/agents/"+e.agent+"/revoke", "sec", nil) }()
+		time.Sleep(300 * time.Millisecond)
+		if _, err := lock.Exec(ctx, `UPDATE runs SET started_at = clock_timestamp() WHERE id=$1`, e.run); err != nil {
+			t.Fatal(err)
+		}
+		if err := lock.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if rec := <-done; rec.Code != 200 {
 			t.Fatal(rec.Body)
 		}
 		if rec := e.reissue("api"); rec.Code != 403 || errCode(rec) != "AGENT_SUSPENDED" {

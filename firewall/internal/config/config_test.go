@@ -34,6 +34,11 @@ func TestLoad(t *testing.T) {
 	if c.CallerSecrets["egress"] != "k-EGRESS" {
 		t.Fatalf("caller secrets: %v", c.CallerSecrets)
 	}
+	t.Setenv("WARDEN_SERVICE_SECRET_CLI", "k-API")
+	if _, err := Load(); err == nil {
+		t.Fatal("want error for two callers sharing a key")
+	}
+	t.Setenv("WARDEN_SERVICE_SECRET_CLI", "k-CLI")
 	t.Setenv("WARDEN_CAPABILITY_SIGNING_KEY", "")
 	if _, err := Load(); err == nil {
 		t.Fatal("want error for missing WARDEN_CAPABILITY_SIGNING_KEY")

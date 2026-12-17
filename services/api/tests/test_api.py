@@ -38,6 +38,18 @@ async def test_healthz(client: httpx.AsyncClient) -> None:
     assert (await client.get("/healthz")).status_code == 200
 
 
+def test_refuses_to_start_without_a_distinct_cli_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WARDEN_SERVICE_SECRET", "api-key")
+    monkeypatch.delenv("WARDEN_SERVICE_SECRET_CLI")
+    with pytest.raises(RuntimeError, match="WARDEN_SERVICE_SECRET_CLI is required"):
+        create_app()  # no silent fallback to the api's own key on :8000
+    monkeypatch.setenv("WARDEN_SERVICE_SECRET_CLI", "api-key")
+    with pytest.raises(RuntimeError, match="must differ"):
+        create_app()
+    monkeypatch.setenv("WARDEN_SERVICE_SECRET_CLI", "cli-key")
+    create_app()
+
+
 async def test_readyz_firewall_down(
     client: httpx.AsyncClient, respx_mock: respx.MockRouter
 ) -> None:

@@ -77,9 +77,14 @@ def create_app(
     svc_secret = secret if secret is not None else settings.service_secret.get_secret_value()
     firewall = firewall or FirewallClient(fw_url, svc_secret)
     # Tokens coming in on :8000 are the cli's (its own key); the api's own key signs only outbound.
+    # No fallback to the api's own key: an unset CLI key refuses to start, and so does one equal to it.
     inbound_secret = (
-        secret if secret is not None else os.environ.get("WARDEN_SERVICE_SECRET_CLI") or svc_secret
+        secret if secret is not None else os.environ.get("WARDEN_SERVICE_SECRET_CLI", "")
     )
+    if not inbound_secret:
+        raise RuntimeError("WARDEN_SERVICE_SECRET_CLI is required (the key the cli signs with)")
+    if secret is None and inbound_secret == svc_secret:
+        raise RuntimeError("WARDEN_SERVICE_SECRET_CLI must differ from the api's own key")
 
     async def pg_check() -> None:
         conn = await asyncpg.connect(settings.database_url, timeout=3)

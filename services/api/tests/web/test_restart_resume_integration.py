@@ -1,5 +1,6 @@
 # ruff: noqa: F811, F401
 import asyncio
+import os
 import uuid
 from typing import Any
 
@@ -208,7 +209,7 @@ async def test_a_paused_service_run_survives_too(h: Harness, pool: asyncpg.Pool)
     ap = f"ap_zz_{uuid.uuid4().hex[:10]}"
     h.plans.append(PLAN)
     h.fw.results = [ToolCallResult("pending_approval", approval_id=ap)]
-    hdr = {"Authorization": f"Bearer {mint('test-secret', 'cli', 'api')}"}
+    hdr = {"Authorization": f"Bearer {mint(os.environ['WARDEN_SERVICE_SECRET_CLI'], 'cli', 'api')}"}
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=h.app), base_url="http://api"
     ) as c:

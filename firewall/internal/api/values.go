@@ -191,6 +191,12 @@ type valueView struct {
 
 func (v *Values) get(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	// Labels and lineage are metadata, but only the api service (and the operator cli) need them.
+	if caller := auth.Caller(r.Context()); caller != "api" && caller != "cli" {
+		v.logger().Warn("value metadata read denied", "caller", caller, "value_id", id)
+		httpx.WriteError(w, http.StatusForbidden, "FORBIDDEN", "only the api service and the cli may read value metadata")
+		return
+	}
 	m, err := v.Store.Meta(r.Context(), id)
 	if errors.Is(err, values.ErrNotFound) {
 		httpx.WriteError(w, http.StatusNotFound, "VALUE_NOT_FOUND", "value not found")

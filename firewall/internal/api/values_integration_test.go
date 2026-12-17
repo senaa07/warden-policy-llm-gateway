@@ -213,6 +213,14 @@ func TestValuesEndpoints(t *testing.T) {
 	if rec := doAs(viewPath, "alice"); rec.Code != 403 {
 		t.Fatalf("non-api view: %d", rec.Code)
 	}
+	if rec := do("GET", "/v1/values/"+m.ID, nil); rec.Code != 200 {
+		t.Fatalf("cli metadata read: %d", rec.Code)
+	}
+	caller = "egress"
+	if rec := do("GET", "/v1/values/"+m.ID, nil); rec.Code != 403 {
+		t.Fatalf("egress metadata read: %d", rec.Code)
+	}
+	caller = "cli"
 	// Retention removed the content: 410 VALUE_EXPIRED, while the metadata stays readable.
 	caller = "api"
 	if _, err := db.Pool.Exec(context.Background(),

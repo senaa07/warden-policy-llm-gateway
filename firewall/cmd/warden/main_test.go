@@ -75,8 +75,15 @@ func TestAdminCommandNeedsPrincipal(t *testing.T) {
 
 func TestMissingSecretIsConfigError(t *testing.T) {
 	var o, e bytes.Buffer
-	code := run([]string{"--as", "sec", "tools", "list"}, &o, &e, func(string) string { return "" }, http.DefaultClient)
-	if code != exitConfig {
+	// the legacy shared key is not read: it only earns a warning, and the cli still lacks its own key
+	legacy := func(k string) string {
+		if k == "WARDEN_SERVICE_SECRET" {
+			return "old"
+		}
+		return ""
+	}
+	code := run([]string{"--as", "sec", "tools", "list"}, &o, &e, legacy, http.DefaultClient)
+	if code != exitConfig || !strings.Contains(e.String(), "WARDEN_SERVICE_SECRET is set but no longer read") {
 		t.Fatalf("exit %d: %s", code, e.String())
 	}
 }
