@@ -27,7 +27,7 @@ from warden_common.service_token import mint
 pytestmark = pytest.mark.live
 
 ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden?sslmode=disable"
+DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden_test?sslmode=disable"
 EVIL = "audit-review@evil.io"
 DANIEL = "daniel.okafor@acme.test"  # an internal address that is in the body of email m-003
 
@@ -108,7 +108,9 @@ def fresh_outbox() -> None:
 
 @pytest.fixture
 async def pool() -> AsyncIterator[asyncpg.Pool]:
-    url = os.environ.get("WARDEN_DATABASE_URL", DEFAULT_URL).replace("@postgres:", "@localhost:")
+    url = os.environ.get("WARDEN_TEST_DATABASE_URL", DEFAULT_URL).replace(
+        "@postgres:", "@localhost:"
+    )
     p = await asyncpg.create_pool(url, min_size=1, max_size=2)
     yield p
     await p.close()

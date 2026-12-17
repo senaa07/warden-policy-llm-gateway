@@ -11,3 +11,4 @@ Plain SQL migrations in `db/migrations`, applied by dbmate (pinned image `ghcr.i
 ## Consequences
 - Language-neutral; no ORM-owned schema.
 - Down migrations are hand-written and must be kept honest.
+- Migrations are all-or-nothing and fail safe: one transaction each, a single runner, lock and statement timeouts, a dump before applying, never edited once merged, and tests run on a migration-built `warden_test` database, not the dev data. The rules and the steps are in [docs/runbooks/migrations.md](../runbooks/migrations.md).

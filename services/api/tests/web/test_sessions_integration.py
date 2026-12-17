@@ -16,13 +16,15 @@ pytestmark = pytest.mark.integration
 
 ORIGIN = "https://testserver"
 PW = "correct horse battery"
-DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden?sslmode=disable"
+DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden_test?sslmode=disable"
 REDIS_URL = os.environ.get("WARDEN_TEST_REDIS_URL", "redis://localhost:6379/15")
 COOKIE = "__Host-warden_session"
 
 
 def db_url() -> str:
-    return os.environ.get("WARDEN_DATABASE_URL", DEFAULT_URL).replace("@postgres:", "@localhost:")
+    return os.environ.get("WARDEN_TEST_DATABASE_URL", DEFAULT_URL).replace(
+        "@postgres:", "@localhost:"
+    )
 
 
 @pytest.fixture(scope="module")

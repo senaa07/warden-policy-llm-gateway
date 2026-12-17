@@ -11,6 +11,15 @@ permissions:
 
 # No Claude or Ollama calls in CI (ADR-009): tests use scripted/fake LLMs only.
 jobs:
+  migrations-immutable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # a merged migration is never edited, renamed or deleted: fix forward with a new one
+      - run: MIGRATIONS_BASE_REF=origin/${{ github.base_ref || 'dev' }} ./scripts/check_migrations_immutable.sh
+
   python:
     runs-on: ubuntu-latest
     steps:
@@ -85,6 +94,8 @@ jobs:
     env:
       WARDEN_DATABASE_URL: postgres://warden:ci-only@localhost:5432/warden?sslmode=disable
       WARDEN_ADMIN_DATABASE_URL: postgres://warden:ci-only@localhost:5432/warden?sslmode=disable # warden-models CLI (host-side admin URL)
+      WARDEN_TEST_DATABASE_URL: postgres://warden:ci-only@localhost:5432/warden?sslmode=disable # CI's own fresh database
+      WARDEN_TEST_SANDBOXMGR_DATABASE_URL: postgres://warden_sandboxmgr:sandboxmgr-dev-only@localhost:5432/warden?sslmode=disable
       REDIS_URL: redis://localhost:6379/0
     steps:
       - uses: actions/checkout@v4

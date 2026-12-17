@@ -1,6 +1,7 @@
 """Needs the compose postgres (`make up-infra && make migrate`). Cleans up all rows it makes."""
 
 import asyncio
+import os
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any, TypeVar
@@ -17,7 +18,10 @@ T = TypeVar("T")
 
 @pytest.fixture
 def url() -> str:
-    return cli.admin_database_url(cli.load_env()).replace("@postgres:", "@127.0.0.1:")
+    return os.environ.get(
+        "WARDEN_TEST_DATABASE_URL",
+        "postgres://warden:warden-dev-only@127.0.0.1:5432/warden_test?sslmode=disable",
+    ).replace("@postgres:", "@127.0.0.1:")
 
 
 def run[T](url: str, fn: Callable[[asyncpg.Connection], Awaitable[T]]) -> T:

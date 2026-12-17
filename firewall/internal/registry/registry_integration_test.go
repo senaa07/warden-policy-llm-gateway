@@ -366,7 +366,7 @@ func TestSandboxMgrRoleGrants(t *testing.T) {
 	ctx := context.Background()
 	url := os.Getenv("WARDEN_TEST_SANDBOXMGR_DATABASE_URL")
 	if url == "" {
-		url = "postgres://warden_sandboxmgr:sandboxmgr-dev-only@127.0.0.1:5432/warden?sslmode=disable" //nolint:gosec // G101: dev-only env.example default
+		url = "postgres://warden_sandboxmgr:sandboxmgr-dev-only@127.0.0.1:5432/warden_test?sslmode=disable" //nolint:gosec // G101: dev-only env.example default
 	}
 	c, err := pgx.Connect(ctx, url)
 	if err != nil {

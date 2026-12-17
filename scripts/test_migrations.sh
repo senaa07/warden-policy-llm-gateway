@@ -2,6 +2,7 @@
 # Migration round trip on a throwaway Postgres container (never the compose database): apply every
 # migration, add rows the M4 down migration must delete (sandbox rows with proxy egress events),
 # roll the M5 run_events, M5 auth, M5 rag, M5 org and M4 migrations back, check what is left, and apply them again.
+# Also checks make migrate (single runner, dump before apply) and the immutability check.
 # warden_sandboxmgr is a cluster-wide role, which is why this does not use a scratch database in
 # the compose cluster. Needs docker; run with `make test-migrations`.
 set -euo pipefail
@@ -38,3 +39,26 @@ echo "rolled back M4 with egress rows present: ok"
 dbmate up
 echo "re-applied: $(psql -c 'SELECT count(*) FROM schema_migrations') migrations, profiles: $(psql -c "SELECT string_agg(id, ',' ORDER BY id) FROM sandbox_profiles WHERE id IN ('tool-readonly','tool-egress','code-exec')")"
 echo "migration round trip ok"
+
+# make migrate: one runner at a time (a held lock refuses a second), a dump before applying, nothing
+# pending means no dump.
+export MIGRATE_PSQL="docker exec -i $pg psql -U postgres -d warden"
+export MIGRATE_DUMP="docker exec -i $pg pg_dump -U postgres -Fc warden"
+export MIGRATE_DBMATE="docker run --rm --network $net -v $PWD/db:/db:ro -e DATABASE_URL=$url ghcr.io/amacneil/dbmate:2.39.0 --no-dump-schema"
+bk=$(mktemp -d)
+export MIGRATE_BACKUP_DIR="$bk"
+dbmate down
+# a held lock must refuse a second runner (held from a sleeping session: a one-shot psql releases at exit)
+docker exec -d "$pg" psql -U postgres -d warden -Atq -c "SELECT pg_advisory_lock(7264301)" -c "SELECT pg_sleep(60)"
+sleep 1
+rc=0; ./scripts/migrate.sh >/dev/null 2>&1 || rc=$?
+[ "$rc" = 3 ] || { echo "migrate.sh must exit 3 (another migration is running) while the lock is held, got $rc" >&2; exit 1; }
+docker exec "$pg" psql -U postgres -d warden -Atq -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(60)%' AND pid <> pg_backend_pid()" >/dev/null
+sleep 1
+./scripts/migrate.sh
+[ "$(ls "$bk" | wc -l | tr -d ' ')" = 1 ] || { echo "make migrate must leave exactly one dump" >&2; exit 1; }
+./scripts/migrate.sh | grep -q "no pending migrations"
+[ "$(ls "$bk" | wc -l | tr -d ' ')" = 1 ] || { echo "no pending migrations must not dump" >&2; exit 1; }
+rm -rf "$bk"
+echo "safe migrate ok: refuses a concurrent run, dumps once, no dump when nothing is pending"
+./scripts/check_migrations_immutable.sh --self-test

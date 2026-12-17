@@ -74,6 +74,21 @@ services:
     networks: [core]
     restart: "no"
 
+  # Same migrations on the warden_test database (`make test-db`, profile tools); never part of `make up`.
+  migrate-test:
+    profiles: [tools]
+    image: ghcr.io/amacneil/dbmate:2.39.0
+    command: ["--no-dump-schema", "--wait", "up"]
+    environment:
+      DATABASE_URL: ${WARDEN_TEST_DATABASE_URL}
+    volumes:
+      - ./db:/db:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [core]
+    restart: "no"
+
   # Sets the warden_sandboxmgr role password (the migration creates the role with a placeholder, so
   # no secret is committed). It runs before sandboxmgr starts, so a fresh volume comes up in one
   # `make up`. The password comes from the environment only.
@@ -228,6 +243,14 @@ services:
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
       WARDEN_UI_PASSWORD: ${WARDEN_UI_PASSWORD:-}
     networks: [core]
+
+  # The same seed on warden_test (`make test-db`), with a fixed throwaway password: it is a test database.
+  ui-users-test:
+    extends:
+      service: ui-users
+    environment:
+      WARDEN_DATABASE_URL: ${WARDEN_TEST_DATABASE_URL}
+      WARDEN_UI_PASSWORD: warden-test-db-only
 
   # Labeled RAG ingest (M5): one-shot on core, run by `make rag-ingest` (profile tools). Embeds through
   # the gateway `embedder` key (same path as the api). The corpus is mounted read-only.

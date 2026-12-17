@@ -8,11 +8,13 @@ from warden_api.web.seed import ORG_USERS, run, seed
 
 pytestmark = pytest.mark.integration
 
-DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden?sslmode=disable"
+DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden_test?sslmode=disable"
 
 
 def db_url() -> str:
-    return os.environ.get("WARDEN_DATABASE_URL", DEFAULT_URL).replace("@postgres:", "@localhost:")
+    return os.environ.get("WARDEN_TEST_DATABASE_URL", DEFAULT_URL).replace(
+        "@postgres:", "@localhost:"
+    )
 
 
 @pytest.fixture

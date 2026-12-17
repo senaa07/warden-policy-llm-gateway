@@ -9,7 +9,7 @@ import pytest
 
 pytestmark = pytest.mark.integration
 
-DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden?sslmode=disable"
+DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden_test?sslmode=disable"
 
 # user -> groups (without the `group:` prefix), design 4.1
 USERS: dict[str, list[str]] = {
@@ -38,7 +38,9 @@ ADMINS = {"lena", "sec"}
 
 @pytest.fixture
 async def conn() -> AsyncIterator[asyncpg.Connection]:
-    url = os.environ.get("WARDEN_DATABASE_URL", DEFAULT_URL).replace("@postgres:", "@localhost:")
+    url = os.environ.get("WARDEN_TEST_DATABASE_URL", DEFAULT_URL).replace(
+        "@postgres:", "@localhost:"
+    )
     c = await asyncpg.connect(url)
     try:
         yield c

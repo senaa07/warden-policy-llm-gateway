@@ -383,7 +383,7 @@ func TestJoinLabelsKeepsIdenticalReaderSets(t *testing.T) {
 func TestJoinLabelsInTransactionDoesNotNeedASecondConnection(t *testing.T) {
 	url := os.Getenv("WARDEN_TEST_DATABASE_URL")
 	if url == "" {
-		url = "postgres://warden:warden-dev-only@127.0.0.1:5432/warden?sslmode=disable"
+		url = "postgres://warden:warden-dev-only@127.0.0.1:5432/warden_test?sslmode=disable"
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()

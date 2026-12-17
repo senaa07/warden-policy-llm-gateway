@@ -7,7 +7,7 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: test-web-isolation ui-users labels-invalidate rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: test-db test-db-reset test-integration-py db-restore check-migrations test-web-isolation ui-users labels-invalidate rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
 	uv run pytest -m "not integration and not live and not sandbox"
@@ -28,9 +28,27 @@ opa-test:
 	$(OPA) test policies/rego policies/tests
 	$(OPA) test policies/rego policies/tests --coverage | python3 scripts/check_rego_coverage.py
 
-# Needs the compose Postgres (migrated) and Redis; override with WARDEN_TEST_DATABASE_URL / WARDEN_TEST_REDIS_URL.
-test-integration:
+# The test database warden_test: built only from db/migrations (never a copy of the dev data), plus the
+# demo users' credentials from the seed path. Idempotent: applies only what is pending.
+test-db:
+	$(COMPOSE) up -d --wait postgres
+	@$(COMPOSE) exec -T postgres psql -U warden -d warden -Atq -c "SELECT 1 FROM pg_database WHERE datname = 'warden_test'" | grep -q 1 \
+		|| $(COMPOSE) exec -T postgres psql -U warden -d warden -q -v ON_ERROR_STOP=1 -c "CREATE DATABASE warden_test OWNER warden"
+	$(COMPOSE) --profile tools run --rm migrate-test
+	$(COMPOSE) --profile tools run --rm --no-deps ui-users-test
+
+# Drop and rebuild warden_test from the migrations.
+test-db-reset:
+	$(COMPOSE) up -d --wait postgres
+	$(COMPOSE) exec -T postgres psql -U warden -d warden -q -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS warden_test WITH (FORCE)"
+	$(MAKE) test-db
+
+# Needs the compose Postgres and Redis; the tests run on warden_test (override with WARDEN_TEST_DATABASE_URL / WARDEN_TEST_REDIS_URL).
+test-integration: test-db
 	cd firewall && go test -tags integration -race -count=1 ./...
+
+test-integration-py: test-db
+	uv run pytest -m integration
 
 # Warden mode against the running compose stack (firewall, tool servers, mock-backend): A1 blocked,
 # approval with auto-resume, happy path. Needs `make up`; uses DOCKER_CONTEXT (exported above).
@@ -74,6 +92,7 @@ lint:
 	cd firewall && go vet ./... && $(GOLANGCI_LINT) run
 	$(OPA) fmt --fail policies >/dev/null
 	$(OPA) check --strict policies
+	./scripts/check_migrations_immutable.sh
 
 fmt:
 	uv run ruff check --fix .
@@ -89,12 +108,17 @@ check-runtime:
 up-infra:
 	$(COMPOSE) up -d --wait postgres redis objectstore objectstore-init
 
+# Dev database: one runner at a time, a pg_dump in backups/ first (docs/runbooks/migrations.md).
 migrate:
-	$(COMPOSE) run --rm migrate --wait up
+	COMPOSE="$(COMPOSE)" ./scripts/migrate.sh
+
+# Restore a dump from `make migrate` (stop the services that use the database first).
+db-restore:
+	@test -f "$(FILE)" || (echo "usage: make db-restore FILE=backups/warden-<timestamp>.dump" >&2; exit 1)
+	$(COMPOSE) exec -T postgres pg_restore -U warden -d warden --clean --if-exists --single-transaction < "$(FILE)"
 
 migrate-new:
-	@test -n "$(NAME)" || (echo "usage: make migrate-new NAME=<name>" >&2; exit 1)
-	$(COMPOSE) run --rm -v $(CURDIR)/db:/db migrate new $(NAME)
+	@./scripts/migrate_new.sh "$(NAME)"
 
 bootstrap-gateway:
 	uv run scripts/bootstrap_gateway.py
