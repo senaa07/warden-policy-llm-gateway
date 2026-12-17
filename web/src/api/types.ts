@@ -245,6 +245,14 @@ export interface ToolDiff {
   annotation_sha256?: string;
   previous: { id: string; version: number; status: string } | null;
   changes: ToolFieldChange[];
+  current?: {
+    description: string;
+    input_schema: unknown;
+    risk: string;
+    output_confidentiality: string;
+    sinks: unknown;
+    annotation: unknown;
+  };
 }
 export interface ToolSyncReport {
   server: string;

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { badgeFor, mergeEvents } from "./events";
 import type { RunEvent } from "./events";
 import { RunTimeline } from "./RunTimeline";
+import { labelLines, schemaRows } from "@/pages/admin/toolView";
 import { classifyRevealed, parseSources, sourceLabel } from "./format";
 
 function ev(seq: number, over: Partial<RunEvent> = {}): RunEvent {
@@ -84,5 +85,37 @@ describe("run timeline", () => {
     expect(classifyRevealed('[{"title":"T","uri":"rag://policy/r.md"}]').kind).toBe("sources");
     expect(sourceLabel("rag://policy/refund-policy.md")).toBe("policy · refund-policy.md");
     expect(sourceLabel("https://x.test/a")).toBe("https://x.test/a");
+  });
+});
+
+describe("tool definition view helpers", () => {
+  it("schema rows and label lines, with fallbacks", () => {
+    expect(
+      schemaRows({
+        type: "object",
+        required: ["to"],
+        properties: { to: { type: "string", description: "who" }, n: { type: ["integer", "null"] } },
+      }),
+    ).toEqual([
+      { name: "to", type: "string", required: true, description: "who" },
+      { name: "n", type: "integer | null", required: false, description: "" },
+    ]);
+    expect(schemaRows("x")).toBeNull();
+    const lines = labelLines({
+      tool: {
+        Risk: "low",
+        Output: {
+          Readers: ["group:hr"],
+          Confidentiality: "internal",
+          Integrity: "untrusted",
+          Fields: { national_id: { Forbidden: true } },
+        },
+        Sinks: [{ param: "to", kind: "recipient" }],
+      },
+    });
+    expect(lines).toContain("Output readers: group:hr");
+    expect(lines).toContain("Field national_id: blocked, never stored");
+    expect(lines).toContain("Sinks: to (recipient)");
+    expect(labelLines({ server: null, tool: null })).toBeNull();
   });
 });

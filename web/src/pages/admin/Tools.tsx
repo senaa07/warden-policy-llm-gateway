@@ -11,8 +11,67 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { AdminError } from "@/pages/admin/AdminLayout";
+import { compactJson, labelLines, schemaRows } from "@/pages/admin/toolView";
 
 const base = "/api/v1/admin/tools";
+
+function Definition({ d }: { d: ToolDiff }) {
+  const c = d.current;
+  if (!c) return null;
+  const rows = schemaRows(c.input_schema);
+  const lines = labelLines(c.annotation);
+  return (
+    <>
+      <section className="flex flex-col gap-1">
+        <h3 className="font-medium">Description</h3>
+        <p className="text-xs text-muted-foreground">Written by the tool server: untrusted text.</p>
+        <p className="whitespace-pre-wrap">{c.description}</p>
+      </section>
+      <section className="flex flex-col gap-1">
+        <h3 className="font-medium">Inputs</h3>
+        {rows && rows.length > 0 ? (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Name</TableHead>
+                <TableHead>Type</TableHead>
+                <TableHead>Required</TableHead>
+                <TableHead>Description</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map((r) => (
+                <TableRow key={r.name}>
+                  <TableCell className="font-mono">{r.name}</TableCell>
+                  <TableCell>{r.type}</TableCell>
+                  <TableCell>{r.required ? "yes" : "no"}</TableCell>
+                  <TableCell className="whitespace-pre-wrap">{r.description}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        ) : rows ? (
+          <p>No inputs.</p>
+        ) : (
+          <p className="font-mono text-xs break-all">{compactJson(c.input_schema)}</p>
+        )}
+      </section>
+      <section className="flex flex-col gap-1">
+        <h3 className="font-medium">Labels</h3>
+        {lines ? (
+          <ul className="list-disc pl-5">
+            {lines.map((l) => (
+              <li key={l}>{l}</li>
+            ))}
+          </ul>
+        ) : (
+          <p className="font-mono text-xs break-all">{compactJson(c.annotation)}</p>
+        )}
+        {!lines && <p className="font-mono text-xs break-all">sinks {compactJson(c.sinks)}</p>}
+      </section>
+    </>
+  );
+}
 
 function DiffCard({ tool, onClose }: { tool: ToolDef; onClose: () => void }) {
   const qc = useQueryClient();
@@ -54,28 +113,31 @@ function DiffCard({ tool, onClose }: { tool: ToolDef; onClose: () => void }) {
           <>
             <p>
               Status {d.status}.{" "}
-              {d.previous
-                ? `Compared with v${d.previous.version} (${d.previous.status}).`
-                : "First version: nothing to compare."}
+              {d.previous ? `Compared with v${d.previous.version} (${d.previous.status}).` : "First version."}
             </p>
-            <p className="font-mono text-xs break-all">definition {d.definition_sha256}</p>
-            <p className="font-mono text-xs break-all">annotation {d.annotation_sha256 ?? "(none)"}</p>
+            <Definition d={d} />
+            {d.previous && d.changes.length > 0 && (
+              <section className="flex flex-col gap-2">
+                <h3 className="font-medium">What changed since v{d.previous.version}</h3>
+                {d.changes.map((c) => (
+                  <p key={c.field} className="break-all">
+                    <span className="font-medium">{c.field}</span>: <span className="font-mono text-xs">{compactJson(c.old)}</span>{" "}
+                    {"\u2192"} <span className="font-mono text-xs">{compactJson(c.new)}</span>
+                  </p>
+                ))}
+              </section>
+            )}
             {d.changes.length === 0 && d.previous && <p>No field changed.</p>}
-            {d.changes.map((c) => (
-              <div key={c.field} className="flex flex-col gap-1">
-                <p className="font-medium">{c.field}</p>
-                <div className="grid gap-2 md:grid-cols-2">
-                  <div>
-                    <p className="text-xs text-muted-foreground">old</p>
-                    <JsonText value={c.old} />
-                  </div>
-                  <div>
-                    <p className="text-xs text-muted-foreground">new</p>
-                    <JsonText value={c.new} />
-                  </div>
-                </div>
-              </div>
-            ))}
+            <section className="flex flex-col gap-1">
+              <h3 className="font-medium">Fingerprints</h3>
+              <p className="text-xs">Current definition fingerprint (SHA-256)</p>
+              <p className="font-mono text-xs break-all">{d.definition_sha256}</p>
+              <p className="text-xs">Current labels fingerprint (SHA-256)</p>
+              <p className="font-mono text-xs break-all">{d.annotation_sha256 ?? "(none)"}</p>
+              <p className="text-xs text-muted-foreground">
+                Approving pins exactly these fingerprints; any later change quarantines the tool and asks again.
+              </p>
+            </section>
             {approve.isSuccess && <p>Approved.</p>}
             {approve.isError &&
               (changed ? (
