@@ -97,3 +97,18 @@ async def revoke_session(conn: Db, session_hash: str) -> None:
         "UPDATE user_sessions SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL",
         session_hash,
     )
+
+
+async def session_alive(pool: asyncpg.Pool, session_hash: str) -> bool:
+    """Read-only: still revoked-free, inside the absolute limit, principal enabled. Ignores the
+    idle limit and does not bump last_seen_at: a long-lived stream checks this, it is not a request."""
+    return bool(
+        await pool.fetchval(
+            "SELECT 1 FROM user_sessions s JOIN principals p ON p.id = s.principal_id "
+            "WHERE s.id = $1 AND s.revoked_at IS NULL AND s.expires_at > now() "
+            "AND s.created_at > now() - make_interval(hours => $2) "
+            "AND p.disabled_at IS NULL AND p.kind = 'user'",
+            session_hash,
+            ABSOLUTE_HOURS,
+        )
+    )

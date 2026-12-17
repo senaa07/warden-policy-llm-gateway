@@ -14,6 +14,8 @@ from warden_api.runs import WardenRuns
 from warden_api.web.auth_routes import router as auth_router
 from warden_api.web.hardening import install_hardening
 from warden_api.web.runs_routes import router as runs_router
+from warden_api.web.sse import StreamCounter
+from warden_api.web.sse import router as sse_router
 from warden_api.web.worker import RunWorker, WebRuns
 
 GetPool = Callable[[], Awaitable[asyncpg.Pool]]
@@ -79,9 +81,11 @@ def create_browser_app(
     app.state.firewall = firewall
     app.state.settings = settings
     app.state.web_runs = web_runs
+    app.state.streams = StreamCounter()
     app.state.ready = ready  # runs are refused (503 STARTING) until the main app's sweep is done
     install_hardening(app)
     app.include_router(auth_router)
+    app.include_router(sse_router)
     if web_runs is not None:
         app.include_router(runs_router)
     return app
