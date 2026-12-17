@@ -62,6 +62,14 @@ def lock_key(username: str) -> str:
     return f"warden:login:lock:{username}"  # set once per lockout so it is reported once
 
 
+class LoginLocked(WardenError):
+    """429 LOGIN_LOCKED; `reason` is what refused it: "user" (locked username) or "ip"."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__("LOGIN_LOCKED", "too many failed attempts, try again later", 429)
+        self.reason = reason
+
+
 class Throttle:
     def __init__(self, redis: Any) -> None:
         self.r = redis
@@ -74,7 +82,7 @@ class Throttle:
             )
         )
         if res < 0:
-            raise WardenError("LOGIN_LOCKED", "too many failed attempts, try again later", 429)
+            raise LoginLocked("user" if res == -1 else "ip")
 
     async def release(self, username: str, ip: str) -> None:
         """The reserved attempt never reached a verify (server busy): it does not count."""
@@ -99,12 +107,17 @@ class Throttle:
         if ip is not None:
             await self.r.eval(_RELEASE, 1, ip_key(ip))
 
-    async def first_blocked_log(self, username: str, ip: str) -> bool:
-        """True at most once per username and per IP per window: whether a refused attempt is
-        written to auth_events (the table is append-only, so a flood must not grow it)."""
-        u = await self.r.set(f"warden:login:blocked-logged:user:{username}", "1", ex=TTL_S, nx=True)
-        i = await self.r.set(f"warden:login:blocked-logged:ip:{ip}", "1", ex=TTL_S, nx=True)
-        return bool(u or i)
+    async def first_blocked_log(self, username: str, ip: str, reason: str) -> bool:
+        """True at most once per refusal key and window: whether a refused attempt is written to
+        auth_events (append-only, so a flood must not grow it). The key is the actual reason: a
+        blocked IP dedupes on the IP alone, so random usernames from it create no keys or rows;
+        a locked username (IP not blocked) dedupes on the username."""
+        key = (
+            f"warden:login:blocked-logged:ip:{ip}"
+            if reason == "ip"
+            else f"warden:login:blocked-logged:user:{username}"
+        )
+        return bool(await self.r.set(key, "1", ex=TTL_S, nx=True))
 
 
 async def mirror_failed(conn: Any, username: str, count: int, locked: bool) -> None:

@@ -25,7 +25,7 @@ from warden_api.web.sessions import (
     revoke_session,
     revoke_sessions,
 )
-from warden_api.web.throttle import Throttle, mirror_failed, mirror_succeeded
+from warden_api.web.throttle import LoginLocked, Throttle, mirror_failed, mirror_succeeded
 
 router = APIRouter(prefix="/api/v1")
 
@@ -93,8 +93,10 @@ async def _checked(
     """Reserve an attempt before any slow work; a refused one is audited (no secrets)."""
     try:
         await throttle.check(username, ip)
-    except WardenError:
-        if await throttle.first_blocked_log(username, ip):  # bounded: once per key and window
+    except LoginLocked as e:
+        if await throttle.first_blocked_log(
+            username, ip, e.reason
+        ):  # bounded: once per key and window
             await record_auth_event(pool, ev.LOGIN_BLOCKED, principal, None, ip)
         raise
 

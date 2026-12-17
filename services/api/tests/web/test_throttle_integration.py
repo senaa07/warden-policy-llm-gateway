@@ -258,3 +258,17 @@ async def test_redis_down_fails_closed_without_verify(
         r = await login(c, user)
     assert r.status_code == 500 and r.json()["code"] == "INTERNAL"
     assert not called and COOKIE not in c.cookies
+
+
+async def test_blocked_ip_with_random_usernames_writes_one_row_and_no_user_keys(
+    client: httpx.AsyncClient, pool: asyncpg.Pool, redis: Any
+) -> None:
+    for i in range(20):
+        await login(client, f"zz-fill-{i}", WRONG)  # the IP is now at its limit
+    before = await pool.fetchval("SELECT count(*) FROM auth_events WHERE kind='login_blocked'")
+    for i in range(50):
+        assert (await login(client, f"zz-rand-{i}", WRONG)).status_code == 429
+    after = await pool.fetchval("SELECT count(*) FROM auth_events WHERE kind='login_blocked'")
+    assert after - before <= 1
+    assert [k async for k in redis.scan_iter("warden:login:blocked-logged:user:*")] == []
+    assert [k async for k in redis.scan_iter("warden:login:user:zz-rand-*")] == []
