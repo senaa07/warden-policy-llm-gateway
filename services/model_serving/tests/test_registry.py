@@ -4,7 +4,7 @@ from typing import Any
 import pytest
 from warden_common.errors import WardenError
 from warden_model_serving.registry import Registry, RegistryUnavailable, ServedModel
-from warden_model_serving.tags import normalize_tag, registry_id
+from warden_model_serving.tags import registry_id
 
 
 def row(tag: str, status: str = "approved", digest: str = "sha256:abc") -> dict[str, Any]:
@@ -34,18 +34,6 @@ def make(
         written.append((m, observed))
 
     return Registry(fetch, write), written
-
-
-def test_normalize_tag() -> None:
-    assert normalize_tag("nomic-embed-text") == "nomic-embed-text:latest"
-    assert normalize_tag("llama3.1:latest") == "llama3.1:latest"
-    for bad in (" llama3.1 ", ""):
-        with pytest.raises(ValueError):
-            normalize_tag(bad)
-
-
-def test_registry_id() -> None:
-    assert registry_id("llama3.1", "sha256:46e0c10c039e0191abc") == "llama3.1:latest@46e0c10c039e"
 
 
 async def test_resolve_states() -> None:

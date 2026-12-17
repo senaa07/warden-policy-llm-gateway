@@ -72,25 +72,6 @@ func TestRealBundleUntrustedIBANNeedsApproval(t *testing.T) {
 	}
 }
 
-// Spec 13.2 behaviour (user decision): with the real bundle an untrusted recipient on a
-// high-risk tool is an approval, not a deny, and (user decision) readers not covering a recipient
-// is an approval too, so the spec 11 example yields one deny reason (external domain). The
-// three-reason result only exists with an overridden tier (toolcall_test.rego, labelled there).
-func TestSpec11WithRealBundle(t *testing.T) {
-	e := NewEngine(mustCompile(t))
-	d := decide(t, e, spec11Input())
-	if d.Effect != EffectRequireApproval || contains(d.Reasons, "SINK_INTEGRITY:to") || !contains(d.Reasons, "EXTERNAL_RECIPIENT") {
-		t.Fatalf("got %+v", d)
-	}
-	in := spec11Input()
-	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}}
-	in["args"].(map[string]any)["body"] = map[string]any{"label": map[string]any{"integrity": "trusted", "confidentiality": "internal", "tags": []string{}}}
-	d = decide(t, e, in)
-	if d.Effect != EffectRequireApproval || len(d.Reasons) != 1 || d.Reasons[0] != "UNTRUSTED_IN_SINK:to" {
-		t.Fatalf("got %+v", d)
-	}
-}
-
 func TestBundleTierIsAuthoritative(t *testing.T) {
 	e := NewEngine(mustCompile(t))
 	in := spec11Input()

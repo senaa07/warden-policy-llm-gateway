@@ -182,7 +182,9 @@ def test_failed_suite_not_masked_by_later_passing_suite(
         assert cli.main(["approve", tag, "--by", "sec"], db) == 0
 
 
-def test_approve_role_conflict_refused_then_replace(url: str, tag: str) -> None:
+def test_approve_role_conflict_refused_then_replace(
+    url: str, tag: str, capsys: pytest.CaptureFixture[str]
+) -> None:
     db = cli.PgDb(url)
     other = f"cli-{uuid.uuid4().hex[:8]}:latest"
     try:
@@ -195,7 +197,10 @@ def test_approve_role_conflict_refused_then_replace(url: str, tag: str) -> None:
             second = _ollama(m, other, "2")
             assert cli.main(["register", other, "--roles", "extractor"], db) == 0
             _pass(url, second, "extractor")
+            capsys.readouterr()
             assert cli.main(["approve", other, "--by", "sec"], db) == 2  # tag holds extractor
+            err = capsys.readouterr().err
+            assert tag in err and "--replace" in err  # names the holder and the way out
             assert _status(url, second)["status"] == "candidate"
             assert cli.main(["approve", other, "--by", "sec", "--replace"], db) == 0
         assert _status(url, second)["status"] == "approved"

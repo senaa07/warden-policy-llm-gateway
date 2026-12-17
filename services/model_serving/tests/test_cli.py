@@ -121,26 +121,6 @@ def test_approve_ok(respx_mock: respx.MockRouter) -> None:
     assert db.writes == [("approve", (MID, "sec", ["embedder"]))]
 
 
-def test_approve_refused_when_role_held_by_other_model(
-    respx_mock: respx.MockRouter, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _tags(respx_mock)
-    db = FakeDb(rows=[_row(768, ["embedder"])], bench=EMB_OK)
-    db.holders = [{"id": "other:latest@bbb", "roles": ["embedder"]}]
-    assert cli.main(["approve", "nomic-embed-text", "--by", "sec"], db) == 2
-    err = capsys.readouterr().err
-    assert "other:latest@bbb" in err and "--replace" in err
-    assert db.writes == []
-
-
-def test_approve_replace_passes_flag(respx_mock: respx.MockRouter) -> None:
-    _tags(respx_mock)
-    db = FakeDb(rows=[_row(768, ["embedder"])], bench=EMB_OK)
-    db.holders = [{"id": "other:latest@bbb", "roles": ["embedder"]}]
-    assert cli.main(["approve", "nomic-embed-text", "--by", "sec", "--replace"], db) == 0
-    assert db.writes == [("approve", (MID, "sec", ["embedder"], True))]
-
-
 class _Stream(httpx.SyncByteStream):
     def __init__(self, lines: list[bytes]) -> None:
         self.lines = lines
@@ -230,16 +210,6 @@ def test_pull_success(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPa
 
 def _extractor_db(bench: dict[str, bool]) -> FakeDb:
     return FakeDb(rows=[_row(None, ["extractor"])], bench={"extractor": bench})
-
-
-def test_approve_failed_suite_not_masked_by_later_pass(
-    respx_mock: respx.MockRouter, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _tags(respx_mock)
-    db = _extractor_db({"extraction_v1": False, "throughput": True})
-    assert cli.main(["approve", "nomic-embed-text", "--by", "sec"], db) == 2
-    assert "extraction_v1" in capsys.readouterr().err
-    assert db.writes == []
 
 
 def test_approve_all_suites_pass(respx_mock: respx.MockRouter) -> None:

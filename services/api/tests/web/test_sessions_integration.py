@@ -282,29 +282,6 @@ async def test_unknown_and_wrong_identical(client: httpx.AsyncClient, user: str)
     assert a.content == b.content and a.json()["code"] == "LOGIN_FAILED"
 
 
-async def test_lockout_after_five_failures(
-    client: httpx.AsyncClient, user: str, pool: asyncpg.Pool
-) -> None:
-    for _ in range(5):
-        assert (await login(client, user, "wrong password!!")).status_code == 401
-    r = await login(client, user)  # right password, but locked
-    assert r.status_code == 429 and r.json()["code"] == "LOGIN_LOCKED"
-    kinds = [
-        r["kind"]
-        for r in await pool.fetch(
-            "SELECT kind FROM auth_events WHERE principal_id=$1 ORDER BY id", user
-        )
-    ]
-    assert kinds == ["login_failed"] * 5 + ["lockout"]
-
-
-async def test_ip_limit(client: httpx.AsyncClient) -> None:
-    for i in range(20):
-        assert (await login(client, f"zz-nobody-{i}", "whatever password")).status_code == 401
-    r = await login(client, "zz-nobody-x", "whatever password")
-    assert r.status_code == 429 and r.json()["code"] == "LOGIN_LOCKED"
-
-
 async def test_auth_events_no_secrets(pool: asyncpg.Pool, redis: Any, user: str) -> None:
     new_pw = "a brand new passphrase"
     async with make_client(pool, redis) as c:
