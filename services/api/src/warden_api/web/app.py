@@ -11,6 +11,8 @@ import asyncpg
 from fastapi import FastAPI
 
 from warden_api.runs import WardenRuns
+from warden_api.web.admin_ops import router as admin_ops_router
+from warden_api.web.admin_users import router as admin_users_router
 from warden_api.web.app_state import Viewer
 from warden_api.web.approvals_routes import router as approvals_router
 from warden_api.web.auth_routes import router as auth_router
@@ -94,6 +96,8 @@ def create_browser_app(
     app.include_router(sse_router)
     app.include_router(views_router)
     app.include_router(approvals_router)
+    app.include_router(admin_users_router)
+    app.include_router(admin_ops_router)
     if web_runs is not None:
         app.include_router(runs_router)
     return app

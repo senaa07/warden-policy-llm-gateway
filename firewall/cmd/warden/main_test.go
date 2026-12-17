@@ -57,7 +57,7 @@ func cli(t *testing.T, srv *httptest.Server, args ...string) (code int, out, err
 func TestUsageErrors(t *testing.T) {
 	for _, args := range [][]string{
 		{}, {"bogus"}, {"tools"}, {"tools", "nope"}, {"tools", "approve"}, {"approvals", "decide", "a1", "maybe"},
-		{"approvals", "decide", "a1"}, {"agents", "revoke"}, {"audit", "verify", "extra"}, {"--as"}, {"policy", "activate"},
+		{"approvals", "decide", "a1"}, {"agents", "revoke"}, {"agents", "restore", "a1"}, {"audit", "verify", "extra"}, {"--as"}, {"policy", "activate"},
 	} {
 		if code, _, _ := cli(t, nil, args...); code != exitUsage {
 			t.Errorf("%v: exit %d, want %d", args, code, exitUsage)
@@ -174,6 +174,9 @@ func TestAgentsRevoke(t *testing.T) {
 	srv, got := fakeFirewall(t, 200, `{"revoked_jtis":2,"runs":["r1"]}`)
 	if code, _, _ := cli(t, srv, "--as", "sec", "agents", "revoke", "agent:ops-assistant"); code != 0 || got.method != "POST" || got.path != "/admin/agents/agent:ops-assistant/revoke" {
 		t.Fatalf("revoke: %d %+v", code, got)
+	}
+	if code, _, _ := cli(t, srv, "--as", "sec", "agents", "restore", "agent:ops-assistant", "--reason", "false alarm"); code != 0 || got.path != "/admin/agents/agent:ops-assistant/restore" {
+		t.Fatalf("restore: %d %+v", code, got)
 	}
 }
 

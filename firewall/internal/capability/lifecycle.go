@@ -387,7 +387,7 @@ type RevokeResult struct {
 // regardless of enumeration. If Redis fails the suspension and the event are still committed
 // (tokens stay unmarked in the DB so a retry finds them) and the error is returned for a retry.
 // Afterwards the MCP sessions of all the agent's live runs are closed.
-func (r *Runs) RevokeAgent(ctx context.Context, agentID, principal string) (RevokeResult, error) {
+func (r *Runs) RevokeAgent(ctx context.Context, agentID, principal, reason string) (RevokeResult, error) {
 	var res RevokeResult
 	var redisErr error
 	err := r.DB.Tx(ctx, func(tx pgx.Tx) error {
@@ -432,7 +432,7 @@ func (r *Runs) RevokeAgent(ctx context.Context, agentID, principal string) (Revo
 			}
 		}
 		details, err := json.Marshal(map[string]any{
-			"agent_id": agentID, "revoked_jtis": len(jtis), "runs": runs, "by": principal, "redis_ok": redisErr == nil,
+			"agent_id": agentID, "revoked_jtis": len(jtis), "runs": runs, "by": principal, "reason": reason, "redis_ok": redisErr == nil,
 		})
 		if err != nil {
 			return fmt.Errorf("capability: event details: %w", err)
@@ -454,6 +454,35 @@ func (r *Runs) RevokeAgent(ctx context.Context, agentID, principal string) (Revo
 		return RevokeResult{}, redisErr
 	}
 	return res, nil
+}
+
+// RestoreAgent undoes the kill switch for the agent: clears suspended_at and writes an
+// agent_restored security event (who, which agent, why) in one transaction, then removes the agent
+// from the Redis revoked set. Capability tokens revoked by the kill switch stay revoked. If Redis
+// fails the agent stays blocked at S1 (fail closed) and a retry finishes the job.
+func (r *Runs) RestoreAgent(ctx context.Context, agentID, principal, reason string) error {
+	err := r.DB.Tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE agents SET suspended_at = NULL WHERE id = $1`, agentID)
+		if err != nil {
+			return fmt.Errorf("capability: restore agent: %w", err)
+		}
+		if tag.RowsAffected() != 1 {
+			return ErrAgentNotFound
+		}
+		details, err := json.Marshal(map[string]any{"agent_id": agentID, "by": principal, "reason": reason})
+		if err != nil {
+			return fmt.Errorf("capability: event details: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO security_events (kind, severity, details) VALUES ('agent_restored', 'high', $1)`, details); err != nil {
+			return fmt.Errorf("capability: security event: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return r.RestoreAgentKey(ctx, agentID)
 }
 
 func jtiList(tokens []Revoked) []string {

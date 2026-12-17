@@ -34,3 +34,13 @@ async def record_auth_event(
         ip,
         json.dumps(detail or {}),
     )
+
+
+USER_CREATED = "user_created"
+ROLE_CHANGED = "role_changed"
+GROUPS_CHANGED = "groups_changed"
+USER_DISABLED = "user_disabled"
+USER_ENABLED = "user_enabled"
+PASSWORD_RESET = "password_reset"
+AGENT_REVOKED = "agent_revoked"
+AGENT_RESTORED = "agent_restored"

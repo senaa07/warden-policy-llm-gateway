@@ -6,6 +6,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/senaa07/warden/firewall/internal/auth"
 	"github.com/senaa07/warden/firewall/internal/capability"
@@ -27,6 +29,7 @@ func (a *RunsAPI) Register(mux *http.ServeMux, auth func(http.Handler) http.Hand
 	mux.Handle("POST /v1/runs/{run_id}/reissue", auth(http.HandlerFunc(a.reissue)))
 	mux.Handle("POST /v1/runs/{run_id}/end", auth(http.HandlerFunc(a.end)))
 	mux.Handle("POST /admin/agents/{id}/revoke", auth(http.HandlerFunc(a.revoke)))
+	mux.Handle("POST /admin/agents/{id}/restore", auth(http.HandlerFunc(a.restore)))
 }
 
 func (a *RunsAPI) logger() *slog.Logger {
@@ -159,11 +162,56 @@ func (a *RunsAPI) revoke(w http.ResponseWriter, r *http.Request) {
 	if principal == "" {
 		return
 	}
-	res, err := a.Runs.RevokeAgent(r.Context(), r.PathValue("id"), principal)
+	// The body is optional ({reason}): the cli sends none.
+	var req restoreRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxStartBody)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "body must be {reason} or empty")
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if utf8.RuneCountInString(reason) > maxReasonLen {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "reason is at most 500 characters")
+		return
+	}
+	res, err := a.Runs.RevokeAgent(r.Context(), r.PathValue("id"), principal, reason)
 	if err != nil {
 		a.fail(w, "revoke", err)
 		return
 	}
 	a.logger().Warn("kill switch activated", "agent_id", r.PathValue("id"), "principal", principal, "revoked_jtis", res.RevokedJTIs)
 	httpx.WriteJSON(w, http.StatusOK, res)
+}
+
+const maxReasonLen = 500
+
+type restoreRequest struct {
+	Reason string `json:"reason"`
+}
+
+// restore lifts the kill switch for an agent; a reason is required and recorded.
+func (a *RunsAPI) restore(w http.ResponseWriter, r *http.Request) {
+	if caller := auth.Caller(r.Context()); caller != "cli" && caller != "api" {
+		a.logger().Warn("agent restore denied", "caller", caller)
+		httpx.WriteError(w, http.StatusForbidden, "FORBIDDEN", "only the cli or api service may restore an agent")
+		return
+	}
+	principal := a.Admin.requireAdmin(w, r)
+	if principal == "" {
+		return
+	}
+	var req restoreRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxStartBody)).Decode(&req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "body must be {reason}")
+		return
+	}
+	if n := utf8.RuneCountInString(strings.TrimSpace(req.Reason)); n == 0 || n > maxReasonLen {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "reason is required (at most 500 characters)")
+		return
+	}
+	if err := a.Runs.RestoreAgent(r.Context(), r.PathValue("id"), principal, strings.TrimSpace(req.Reason)); err != nil {
+		a.fail(w, "restore", err)
+		return
+	}
+	a.logger().Warn("agent restored", "agent_id", r.PathValue("id"), "principal", principal)
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "restored"})
 }

@@ -260,6 +260,38 @@ func TestRunStartEndAndKillSwitch(t *testing.T) {
 	if rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "x"}); rec.Code != 403 {
 		t.Fatalf("start after kill: %d", rec.Code)
 	}
+
+	// Restore: admin only, reason required, audited as a security event; old tokens stay refused.
+	rpath := "/admin/agents/" + e.agent + "/restore"
+	if rec := e.post(rpath, "alice", map[string]string{"reason": "ok"}); rec.Code != 403 {
+		t.Fatalf("non-admin restore: %d", rec.Code)
+	}
+	for _, body := range []map[string]string{{}, {"reason": "  "}, {"reason": strings.Repeat("x", 501)}} {
+		if rec := e.post(rpath, "sec", body); rec.Code != 400 {
+			t.Fatalf("restore with bad reason: %d", rec.Code)
+		}
+	}
+	if rec := e.post("/admin/agents/agent:nope/restore", "sec", map[string]string{"reason": "ok"}); rec.Code != 404 {
+		t.Fatalf("restore unknown agent: %d", rec.Code)
+	}
+	if rec := e.post(rpath, "sec", map[string]string{"reason": "false alarm"}); rec.Code != 200 {
+		t.Fatalf("restore: %d %s", rec.Code, rec.Body)
+	}
+	var stillSuspended bool
+	var by, why string
+	if err := e.db.Pool.QueryRow(ctx, `SELECT suspended_at IS NOT NULL FROM agents WHERE id=$1`, e.agent).Scan(&stillSuspended); err != nil || stillSuspended {
+		t.Fatalf("agent still suspended: %v", err)
+	}
+	if err := e.db.Pool.QueryRow(ctx, `SELECT details->>'by', details->>'reason' FROM security_events WHERE kind='agent_restored' AND details->>'agent_id'=$1`, e.agent).Scan(&by, &why); err != nil || by != "sec" || why != "false alarm" {
+		t.Fatalf("restore event %q %q %v", by, why, err)
+	}
+	if _, err := e.rt.Verify(ctx, res.Capability, e.run); capability.CodeOf(err) != capability.CodeRevoked {
+		t.Fatalf("old token after restore: %v", err)
+	}
+	// No longer suspended: the run was already started, so the refusal is not AGENT_SUSPENDED.
+	if rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "x"}); errCode(rec) != "RUN_ALREADY_STARTED" {
+		t.Fatalf("start after restore: %d %s", rec.Code, rec.Body)
+	}
 }
 
 func TestRunEnd(t *testing.T) {
@@ -339,7 +371,7 @@ func TestStartRevokeRace(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			_, revokeErr = e.rt.RevokeAgent(ctx, e.agent, "sec")
+			_, revokeErr = e.rt.RevokeAgent(ctx, e.agent, "sec", "")
 		}()
 		wg.Wait()
 		if revokeErr != nil {

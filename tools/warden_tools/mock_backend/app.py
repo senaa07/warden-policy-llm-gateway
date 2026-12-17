@@ -30,6 +30,9 @@ INTERNAL_HOSTS = {"mock-backend", "localhost", "127.0.0.1", "testserver"}
 LOOPBACK_CLIENTS = {"127.0.0.1", "::1"}
 
 
+NOTIFIER_SUB = "warden-notifier@acme.test"  # the only subject the notifier key may sign
+
+
 def _host_name(raw: str) -> str:
     """Host header without port, lowercased, trailing dots stripped."""
     h = raw.strip().lower()
@@ -230,7 +233,9 @@ def create_app() -> FastAPI:
         token = (authorization or "").partition(" ")[2]
         if notifier_key and name.lstrip("#") == "approvals" and token:
             try:
-                return verify_area(token, "slack", key=notifier_key)
+                sub = verify_area(token, "slack", key=notifier_key)
+                if sub == NOTIFIER_SUB:
+                    return sub
             except CredentialError:
                 pass  # not the notifier's: the normal tool credential check decides
         return need("slack")(authorization)

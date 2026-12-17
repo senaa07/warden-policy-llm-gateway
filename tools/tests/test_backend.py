@@ -120,6 +120,20 @@ def test_slack_post_and_bank_transfer_recorded(client: TestClient) -> None:
         )
         assert client.get("/v1/slack/channels/approvals/messages", headers=hdr).status_code == 401
         assert client.get("/v1/mail/messages", headers=hdr).status_code == 401
+        other = {
+            "Authorization": "Bearer "
+            + mint(
+                "mallory@acme.test",
+                "slack",
+                key=base64.b64encode(nk.private_bytes_raw()).decode(),
+            )
+        }  # right key, wrong subject
+        assert (
+            client.post(
+                "/v1/slack/channels/approvals/messages", json={"text": "n"}, headers=other
+            ).status_code
+            == 401
+        )
     finally:
         del os.environ["NOTIFIER_VERIFY_KEY"]
     txs = client.get("/v1/bank/transactions", headers=auth("banking")).json()

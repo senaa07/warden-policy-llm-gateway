@@ -235,6 +235,15 @@ func (s *Service) Revoke(ctx context.Context, tokens []Revoked) error {
 	return nil
 }
 
+// RestoreAgentKey removes the agent from the revoked-agent set. Tokens revoked by the kill switch
+// keep their own revoked-jti keys, so they stay dead.
+func (s *Service) RestoreAgentKey(ctx context.Context, agentID string) error {
+	if err := s.Redis.SRem(ctx, RevokedAgents, agentID).Err(); err != nil {
+		return fmt.Errorf("%w: restore agent: %w", ErrRedis, err)
+	}
+	return nil
+}
+
 // RevokeAgentKey adds the agent to the revoked-agent set (kill switch, S1 checks it).
 func (s *Service) RevokeAgentKey(ctx context.Context, agentID string) error {
 	if err := s.Redis.SAdd(ctx, RevokedAgents, agentID).Err(); err != nil {
