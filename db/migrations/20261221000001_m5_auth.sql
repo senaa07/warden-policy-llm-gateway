@@ -1,4 +1,6 @@
 -- migrate:up
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
 -- M5 secured browser API (design 5): password credentials, server-side sessions, auth events.
 CREATE TABLE user_credentials (
     principal_id        TEXT PRIMARY KEY REFERENCES principals(id),
@@ -35,6 +37,8 @@ CREATE TRIGGER auth_events_append_only
     FOR EACH ROW EXECUTE FUNCTION forbid_mutation();
 
 -- migrate:down
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
 DROP TABLE auth_events;
 ALTER TABLE user_sessions
     DROP COLUMN csrf_hash,

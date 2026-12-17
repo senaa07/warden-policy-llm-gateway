@@ -141,6 +141,8 @@ Everything else the user checks in the UI.
 
 ## 5. Branch 2: `feature/m5-approvals` (secured user API in the api service)
 
+> Superseded in part by ADR-0030 (`docs/adr/0030-browser-api-sessions.md`): one shared demo password (`WARDEN_UI_PASSWORD`) instead of per-user ones, no real Slack webhook (a fake Slack only), the `approver` role instead of `group:approvers`, and per-caller service secrets. Where they differ, the ADR wins.
+
 User decisions (2026-12-16, plan review): one shared demo password for all 14 seeded users (`WARDEN_UI_PASSWORD`, ≥ 12 chars) instead of one per user, with login/auth otherwise built fully as below; the run worker lives inside the api process; runs paused at an approval survive an api restart (the firewall reissues the run's capability, revoking the old one; runs mid-step fail RUN_INTERRUPTED) (2026-12-17); this branch adds the admin routes only (the pages are branch 3).
 
 All under `/api/v1/*` in the api service; browser-facing; never exposed directly (only via the gateway).

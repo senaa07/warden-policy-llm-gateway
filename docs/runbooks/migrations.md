@@ -29,6 +29,8 @@ A repair of existing rows (not a schema change) is never typed into `psql`. Take
 
 Example, 2026-12-17: 43 fabricated audit rows in the dev database, left by tests that ran against it before `warden_test` existed, were purged. The dump `backups/warden-prepurge-*.dump` was taken first and `warden audit verify` confirmed an intact chain afterwards. Tests now run on `warden_test`, and the live suite deletes the runs it creates.
 
+Example, 2026-12-17: 220 test principals (`zz-*` users and the firewall tests' `user:t-*` user) in the dev database, left by tests that ran against it before `warden_test` existed, were live logins with a password committed in the repo (33 had the admin role). `make purge-test-principals` (`scripts/purge_test_principals.sh`) took the dump `backups/warden-prepurge-*.dump`, then in one transaction removed 433 sessions and 210 credentials, deleted 67 principals and disabled the 153 that runs still reference (no login, rows kept), and published `warden:labels`. It is idempotent and never touches the 14 seed users, `eval-*`, groups or agents. No test creates `zz-*` principals on the dev database any more; run the script again if one ever appears.
+
 ## Steps
 
 1. `make migrate-new NAME=<what>` (the new file sorts after every existing one).

@@ -1,4 +1,6 @@
 -- migrate:up
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
 -- Where a run came from: the service-token api (:8000) or a logged-in browser user (:8001).
 ALTER TABLE runs ADD COLUMN source TEXT NOT NULL DEFAULT 'service' CHECK (source IN ('service', 'web'));
 
@@ -29,5 +31,7 @@ CREATE TRIGGER run_events_append_only
     FOR EACH ROW EXECUTE FUNCTION forbid_mutation();
 
 -- migrate:down
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
 DROP TABLE run_events;
 ALTER TABLE runs DROP COLUMN source;
