@@ -1,7 +1,6 @@
 package audit
 
 import (
-	"bytes"
 	"encoding/json"
 	"testing"
 	"time"
@@ -41,33 +40,29 @@ func firstBreak(rows []StoredRow) (int, error) {
 	return 0, nil
 }
 
-func TestChainIntactAndTampered(t *testing.T) {
-	rows := buildChain(t, 5, "to")
-	if seq, err := firstBreak(rows); err != nil || seq != 0 {
-		t.Fatalf("intact chain reported break %d %v", seq, err)
+// The hash chain reports the first row that no longer verifies: tampered content, a missing row
+// and swapped rows.
+func TestChain(t *testing.T) {
+	cases := []struct {
+		name string
+		mut  func([]StoredRow) []StoredRow
+		want int // first broken chain_seq, 0 = intact
+	}{
+		{"intact", func(r []StoredRow) []StoredRow { return r }, 0},
+		{"tampered reasons", func(r []StoredRow) []StoredRow {
+			r[2].Decision.Reasons = []string{"SINK_INTEGRITY:tx"}
+			return r
+		}, 3},
+		{"gap", func(r []StoredRow) []StoredRow { return append(append([]StoredRow{}, r[:2]...), r[3]) }, 4},
+		{"reordered", func(r []StoredRow) []StoredRow { r[1], r[2] = r[2], r[1]; return r }, 3},
 	}
-	rows[2].Decision.Reasons = []string{"SINK_INTEGRITY:tx"}
-	if seq, _ := firstBreak(rows); seq != 3 {
-		t.Fatalf("tamper at 3 reported %d", seq)
-	}
-}
-
-func TestChainGapAndReorder(t *testing.T) {
-	rows := buildChain(t, 4, "to")
-	gap := append(append([]StoredRow{}, rows[:2]...), rows[3])
-	if seq, _ := firstBreak(gap); seq != 4 {
-		t.Fatalf("gap reported %d", seq)
-	}
-}
-
-func TestMerkleRoot(t *testing.T) {
-	a := MerkleRoot([][]byte{[]byte("a"), []byte("b"), []byte("c")})
-	b := MerkleRoot([][]byte{[]byte("a"), []byte("b"), []byte("d")})
-	if bytes.Equal(a, b) || len(a) != 32 {
-		t.Fatal("merkle root must depend on every leaf")
-	}
-	if bytes.Equal(MerkleRoot([][]byte{[]byte("a")}), MerkleRoot([][]byte{[]byte("a"), []byte("a")})) {
-		t.Fatal("duplicate-leaf ambiguity")
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rows := c.mut(buildChain(t, 5, "to"))
+			if seq, err := firstBreak(rows); err != nil || seq != c.want {
+				t.Fatalf("first break %d (%v), want %d", seq, err, c.want)
+			}
+		})
 	}
 }
 

@@ -40,44 +40,47 @@ func probeStatusAs(mux *http.ServeMux, caller, body string) int {
 
 func probeStatus(mux *http.ServeMux, body string) int { return probeStatusAs(mux, "cli", body) }
 
-func TestSandboxProbeAbsentUnlessRegistered(t *testing.T) {
-	mux := http.NewServeMux() // main registers the probe only with WARDEN_DEV_SANDBOX_PROBES=1
-	if got := probeStatus(mux, `{"run_id":"r","server":"mail","argv":["id"]}`); got != http.StatusNotFound {
-		t.Fatalf("status = %d, want 404", got)
-	}
-}
-
-func TestSandboxProbeBodies(t *testing.T) {
-	f := &fakeProbe{}
-	mux := http.NewServeMux()
-	(&SandboxProbe{Client: f}).Register(mux, probeVerifier().Middleware)
-	cases := []struct {
-		body string
-		want int
-	}{
-		{`{"run_id":"r","server":"mail","argv":["id"]}`, http.StatusOK},
-		{`{"run_id":"r","call_id":"c","code":"print(1)"}`, http.StatusOK},
-		{`{"run_id":"r","server":"mail"}`, http.StatusBadRequest},                                 // neither argv nor code
-		{`{"run_id":"r","server":"mail","argv":["id"],"code":"x"}`, http.StatusBadRequest},        // both
-		{`{"run_id":"r","server":"mail","argv":["id"],"privileged":true}`, http.StatusBadRequest}, // unknown field
-	}
-	for _, c := range cases {
-		if got := probeStatus(mux, c.body); got != c.want {
-			t.Errorf("%s: status = %d, want %d", c.body, got, c.want)
+// The probe route is absent unless registered, validates its bodies, and only the cli may call it.
+func TestSandboxProbe(t *testing.T) {
+	t.Run("absent unless registered", func(t *testing.T) {
+		mux := http.NewServeMux() // main registers the probe only with WARDEN_DEV_SANDBOX_PROBES=1
+		if got := probeStatus(mux, `{"run_id":"r","server":"mail","argv":["id"]}`); got != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", got)
 		}
-	}
-}
+	})
 
-func TestSandboxProbeOnlyCli(t *testing.T) {
-	mux := http.NewServeMux()
-	(&SandboxProbe{Client: &fakeProbe{}}).Register(mux, probeVerifier().Middleware)
-	body := `{"run_id":"r","server":"mail","argv":["id"]}`
-	for _, caller := range []string{"api", "adapter", "egress", "firewall"} {
-		if got := probeStatusAs(mux, caller, body); got != http.StatusForbidden {
-			t.Errorf("caller %s: status = %d, want 403", caller, got)
+	t.Run("bodies", func(t *testing.T) {
+		f := &fakeProbe{}
+		mux := http.NewServeMux()
+		(&SandboxProbe{Client: f}).Register(mux, probeVerifier().Middleware)
+		cases := []struct {
+			body string
+			want int
+		}{
+			{`{"run_id":"r","server":"mail","argv":["id"]}`, http.StatusOK},
+			{`{"run_id":"r","call_id":"c","code":"print(1)"}`, http.StatusOK},
+			{`{"run_id":"r","server":"mail"}`, http.StatusBadRequest},                                 // neither argv nor code
+			{`{"run_id":"r","server":"mail","argv":["id"],"code":"x"}`, http.StatusBadRequest},        // both
+			{`{"run_id":"r","server":"mail","argv":["id"],"privileged":true}`, http.StatusBadRequest}, // unknown field
 		}
-	}
-	if got := probeStatusAs(mux, "", body); got != http.StatusUnauthorized {
-		t.Errorf("no token: status = %d, want 401", got)
-	}
+		for _, c := range cases {
+			if got := probeStatus(mux, c.body); got != c.want {
+				t.Errorf("%s: status = %d, want %d", c.body, got, c.want)
+			}
+		}
+	})
+
+	t.Run("only the cli", func(t *testing.T) {
+		mux := http.NewServeMux()
+		(&SandboxProbe{Client: &fakeProbe{}}).Register(mux, probeVerifier().Middleware)
+		body := `{"run_id":"r","server":"mail","argv":["id"]}`
+		for _, caller := range []string{"api", "adapter", "egress", "firewall"} {
+			if got := probeStatusAs(mux, caller, body); got != http.StatusForbidden {
+				t.Errorf("caller %s: status = %d, want 403", caller, got)
+			}
+		}
+		if got := probeStatusAs(mux, "", body); got != http.StatusUnauthorized {
+			t.Errorf("no token: status = %d, want 401", got)
+		}
+	})
 }
