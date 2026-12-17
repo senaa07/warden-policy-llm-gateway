@@ -223,6 +223,31 @@ services:
       timeout: 4s
       retries: 10
 
+  # Web gateway (M5): hardened unprivileged nginx. Serves the built React app and proxies /api/ to the
+  # api's core-only :8001. On core only and publishes nothing itself: the edge relay is the one
+  # host-port path (127.0.0.1:${WEB_HOST_PORT}). /healthz is on 127.0.0.1:8081 inside the container.
+  web:
+    build: ./web
+    read_only: true
+    # conf.d is rendered at start from /etc/nginx/templates (uid 101 owns the tmpfs)
+    tmpfs: ["/tmp", "/etc/nginx/conf.d:uid=101,gid=101,mode=755"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 128m
+    environment:
+      WEB_HOST_PORT: ${WEB_HOST_PORT:-18000}
+      NGINX_ENVSUBST_FILTER: "^WEB_HOST_PORT$$"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks: [core]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   # Slack approval notice (M5): BLPOPs warden:notify (core) and posts to the fake Slack through the
   # mock backend's slack.acme.test alias (fakenet): no other route. Real Slack is not wired in M5:
   # WARDEN_SLACK_WEBHOOK_URL is logged once and ignored.
@@ -382,6 +407,7 @@ services:
     ports:
       - "127.0.0.1:${FIREWALL_HOST_PORT:-18080}:18080"
       - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
+      - "127.0.0.1:${WEB_HOST_PORT:-18000}:18000"  # the web gateway (M5)
       - "127.0.0.1:${MODEL_SERVING_HOST_PORT:-8090}:8090"
       - "127.0.0.1:${LANGFUSE_HOST_PORT:-13000}:13000"
       - "127.0.0.1:8333:8333"

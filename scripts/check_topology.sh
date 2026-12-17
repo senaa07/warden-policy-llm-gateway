@@ -23,7 +23,7 @@ check_blocked() { # <label> <docker network args...>
   if probe "$@" "$URL"; then echo "$label: FAIL (reached $URL)" >&2; fail=1; else echo "$label: ok (no internet)"; fi
 }
 
-for svc in firewall api model-serving; do
+for svc in firewall api model-serving web; do
   id=$(cid "$svc")
   if [ -z "$id" ]; then echo "$svc: FAIL (container not running)" >&2; fail=1; continue; fi
   check_blocked "$svc" --network "container:$id"

@@ -7,7 +7,7 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: purge-test-principals recreate test-web-live test-db test-db-reset test-integration-py db-restore check-migrations test-web-isolation ui-users labels-invalidate rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: web purge-test-principals recreate test-web-live test-db test-db-reset test-integration-py db-restore check-migrations test-web-isolation ui-users labels-invalidate rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
 	uv run pytest -m "not integration and not live and not sandbox"
@@ -71,6 +71,10 @@ recreate:
 test-web-live:
 	$(COMPOSE) --profile tools build web-live
 	uv run pytest -m live tests/web_live -q
+
+# Rebuild and restart the web gateway only (the UI is served at http://localhost:18000).
+web:
+	$(COMPOSE) up -d --build --wait web
 
 # The four live RAG scenario checks of the M5 design (local planner, real stack): needs `make up`,
 # `make images`, `make tools-sync`, `make rag-ingest` and rag.search approved by you
