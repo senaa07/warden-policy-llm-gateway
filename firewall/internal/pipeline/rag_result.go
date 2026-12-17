@@ -115,7 +115,11 @@ func (x *ToolExecutor) ResultChunks(ctx context.Context, toolCallID, token strin
 		if len(mparents) == 0 {
 			mparents = c.parents // an empty result still carries the query's lineage
 		}
-		manifest, err = put(RagSearchTool+"#"+toolCallID, values.Join(labels...), "json", body, mparents)
+		ml, err := x.Values.JoinLabels(ctx, labels...)
+		if err != nil {
+			return err
+		}
+		manifest, err = put(RagSearchTool+"#"+toolCallID, ml, "json", body, mparents)
 		if err != nil {
 			return err
 		}

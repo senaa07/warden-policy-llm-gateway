@@ -294,7 +294,10 @@ func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 	if len(ls) == 0 {
 		return Label{}, ErrNotFound
 	}
-	out := Join(ls...)
+	out, err := s.JoinLabels(ctx, ls...)
+	if err != nil {
+		return Label{}, err
+	}
 	s.mu.Lock()
 	if len(s.cache) >= maxCache {
 		for k := range s.cache { // evict one arbitrary entry

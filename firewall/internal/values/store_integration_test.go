@@ -321,3 +321,57 @@ func TestNonPublicFingerprintDetectsExpiryPlusInsert(t *testing.T) {
 		t.Fatalf("stale snapshot: got %v want %v (%v)", ids(got), []string{v0, v2}, err)
 	}
 }
+
+func TestJoinLabelsExpandsGroupsToEnabledMembers(t *testing.T) {
+	s, db, _ := newStore(t)
+	ctx := t.Context()
+	ghost := "zz-disabled-" + strings.ToLower(fmt.Sprint(time.Now().UnixNano()))
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO principals (id, kind, name, disabled_at) VALUES ($1, 'user', $1, now())`, ghost); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Pool.Exec(context.Background(), `DELETE FROM group_members WHERE member_id = $1`, ghost)
+		_, _ = db.Pool.Exec(context.Background(), `DELETE FROM principals WHERE id = $1`, ghost)
+	})
+	for _, g := range []string{"group:finance", "group:all-staff"} {
+		if _, err := db.Pool.Exec(ctx, `INSERT INTO group_members (group_id, member_id) VALUES ($1, $2)`, g, ghost); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lab := func(readers ...string) values.Label {
+		return values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: readers}
+	}
+	cases := []struct {
+		name string
+		in   []values.Label
+		want []string
+	}{
+		{"all-staff and finance", []values.Label{lab("group:all-staff"), lab("group:finance")}, []string{"dana", "evan", "priya"}},
+		{"public and finance", []values.Label{lab(values.Public), lab("group:finance")}, []string{"dana", "evan", "priya"}},
+		{"public and public", []values.Label{lab(values.Public), lab(values.Public)}, []string{values.Public}},
+		{"user and group", []values.Label{lab("priya"), lab("group:finance")}, []string{"priya"}},
+		{"disjoint groups", []values.Label{lab("group:finance"), lab("group:contractors")}, []string{}},
+	}
+	for _, c := range cases {
+		got, err := s.JoinLabels(ctx, c.in...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got.Readers, c.want) {
+			t.Errorf("%s: readers %v, want %v", c.name, got.Readers, c.want)
+		}
+	}
+	one, err := s.JoinLabels(ctx, lab("group:finance"))
+	if err != nil || !slices.Equal(one.Readers, []string{"group:finance"}) {
+		t.Fatalf("a single label is not expanded: %v %v", one.Readers, err)
+	}
+}
+
+func TestJoinLabelsKeepsIdenticalReaderSets(t *testing.T) {
+	s, _, _ := newStore(t)
+	l := values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{"group:hr"}}
+	got, err := s.JoinLabels(t.Context(), l, l)
+	if err != nil || !slices.Equal(got.Readers, []string{"group:hr"}) {
+		t.Fatalf("%v %v", got.Readers, err)
+	}
+}
