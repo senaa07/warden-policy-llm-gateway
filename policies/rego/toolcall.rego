@@ -91,6 +91,7 @@ deny contains sprintf("GROUP_REQUIRED:%s", [input.tool.name]) if {
 }
 
 in_allowed_group(allowed) if {
+	is_array(input.run.groups)
 	some g in input.run.groups
 	g in allowed
 }

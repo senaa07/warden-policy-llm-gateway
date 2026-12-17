@@ -104,7 +104,7 @@ var safeMessages = map[string]string{
 	CodeLLMConfidentialityExceeded:    "This value is too confidential to be read by a language model.",
 	"CAPABILITY_CONSTRAINT":           "The call violates a limit of this run's capability.",
 	"TOOL_NOT_IN_CAPABILITY":          "This run is not allowed to use that tool.",
-	"GROUP_REQUIRED":                  "This tool is limited to certain groups (HR records: HR and leadership), and you are not a member.",
+	"GROUP_REQUIRED":                  "This tool is limited to certain groups, and you are not a member.",
 	"UNANNOTATED_HIGH_RISK_TOOL":      "The tool is high risk and has no safety annotation.",
 	"TOOL_RISK_UNKNOWN":               "The tool's risk tier is unknown.",
 	"INPUT_INCOMPLETE":                "The policy input was incomplete, so the call is refused.",

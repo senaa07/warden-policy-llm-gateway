@@ -165,6 +165,7 @@ capability_cases := {
 	"group_tool_non_member_denied": cb(hr_lookup_input({"run": {"groups": ["group:all-staff", "group:finance"]}}), groups_bundle, {"deny": {"GROUP_REQUIRED:hr.lookup_employee"}}),
 	"group_tool_groups_missing_denied": cb(hr_lookup_input({}), groups_bundle, {"deny": {"GROUP_REQUIRED:hr.lookup_employee"}}),
 	"group_tool_groups_wrong_type_denied": cb(hr_lookup_input({"run": {"groups": "group:hr"}}), groups_bundle, {"deny": {"GROUP_REQUIRED:hr.lookup_employee"}}),
+	"group_tool_groups_object_denied": cb(hr_lookup_input({"run": {"groups": {"k": "group:hr"}}}), groups_bundle, {"deny": {"GROUP_REQUIRED:hr.lookup_employee"}}),
 	"tool_outside_capability_denied": cb(
 		{
 			"tool": {"name": "banking.schedule_transfer", "risk": "critical", "sinks": []},
