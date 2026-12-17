@@ -28,20 +28,99 @@ func TestDefinitionHash(t *testing.T) {
 	}
 }
 
-func TestReadersValidation(t *testing.T) {
-	for _, ok := range [][]string{{"$user"}, {"public"}, {"group:sec", "priya"}} {
-		if err := validateReaders("x", ok); err != nil {
-			t.Errorf("%v: %v", ok, err)
+func okAnn() *ServerAnnotation {
+	return &ServerAnnotation{Server: "s", URL: "u", DefaultRisk: "low", Profile: "tool-readonly",
+		Tools: map[string]ToolAnnotation{"t": {Risk: "low", Output: OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"public"}}}}}
+}
+
+func okPyexec() *ServerAnnotation {
+	return &ServerAnnotation{Server: "p", Executor: "pyexec", Profile: "code-exec", DefaultRisk: "high",
+		Definition: &DefinitionAnnotation{Name: "run", Description: "d", InputSchema: map[string]any{"type": "object"}},
+		Tools:      map[string]ToolAnnotation{"run": {Risk: "high", Output: OutputLabel{Integrity: "trusted", Confidentiality: "public", Readers: []string{"public"}}}}}
+}
+
+// One table for every annotation rule: output readers, output field labels, sandbox profile and
+// egress allowlist, and the pyexec definition. Each case starts from a valid annotation.
+func TestAnnotationValidation(t *testing.T) {
+	readers := func(r ...string) func(*ServerAnnotation) {
+		return func(a *ServerAnnotation) {
+			t := a.Tools["t"]
+			t.Output.Readers = r
+			a.Tools["t"] = t
 		}
 	}
-	for _, bad := range [][]string{nil, {}, {"$usr"}, {"public", "$user"}, {"a b"}, {""}} {
-		if err := validateReaders("x", bad); err == nil {
-			t.Errorf("%v accepted", bad)
+	output := func(f func(*OutputLabel)) func(*ServerAnnotation) {
+		return func(a *ServerAnnotation) {
+			t := a.Tools["t"]
+			f(&t.Output)
+			a.Tools["t"] = t
 		}
+	}
+	field := func(name string, f FieldLabel) func(*ServerAnnotation) {
+		return output(func(o *OutputLabel) { o.Fields = map[string]FieldLabel{name: f} })
+	}
+	profile := func(p string, allow ...string) func(*ServerAnnotation) {
+		return func(a *ServerAnnotation) { a.Profile, a.EgressAllowlist = p, allow }
+	}
+	cases := []struct {
+		name   string
+		pyexec bool
+		mut    func(*ServerAnnotation)
+		ok     bool
+	}{
+		{"base", false, func(*ServerAnnotation) {}, true},
+		{"readers $user", false, readers("$user"), true},
+		{"readers group and principal", false, readers("group:sec", "priya"), true},
+		{"readers nil", false, readers(nil...), false},
+		{"readers empty", false, readers(), false},
+		{"readers typo of $user", false, readers("$usr"), false},
+		{"readers public combined", false, readers("public", "$user"), false},
+		{"readers space", false, readers("a b"), false},
+		{"readers empty token", false, readers(""), false},
+		{"valid field labels", false, output(func(o *OutputLabel) {
+			o.Fields = map[string]FieldLabel{"[*].salary": {Confidentiality: "restricted", Tags: []string{"hr"}}, "x": {Forbidden: true}}
+		}), true},
+		{"field bad path", false, field("a b", FieldLabel{}), false},
+		{"field empty path", false, field("", FieldLabel{}), false},
+		{"field bad confidentiality", false, field("a", FieldLabel{Confidentiality: "secret"}), false},
+		{"field bad integrity", false, field("a", FieldLabel{Integrity: "meh"}), false},
+		{"field bad readers", false, field("a", FieldLabel{Readers: []string{"a b"}}), false},
+		{"field bad tag", false, field("a", FieldLabel{Tags: []string{"Not Ok"}}), false},
+		{"field forbidden with labels", false, field("a", FieldLabel{Forbidden: true, Tags: []string{"pii"}}), false},
+		{"output bad tag", false, output(func(o *OutputLabel) { o.Tags = []string{"X"} }), false},
+		{"egress valid", false, profile("tool-egress", "mail.acme.test:8100"), true},
+		{"code-exec valid", false, profile("code-exec"), true},
+		{"unknown profile", false, profile("tool-default"), false},
+		{"egress without allowlist", false, profile("tool-egress"), false},
+		{"readonly with allowlist", false, profile("tool-readonly", "a.test:80"), false},
+		{"host without port", false, profile("tool-egress", "mail.acme.test"), false},
+		{"port zero", false, profile("tool-egress", "a.test:0"), false},
+		{"port too large", false, profile("tool-egress", "a.test:65536"), false},
+		{"port not numeric", false, profile("tool-egress", "a.test:http"), false},
+		{"empty host", false, profile("tool-egress", ":80"), false},
+		{"pyexec valid", true, func(*ServerAnnotation) {}, true},
+		{"pyexec no definition", true, func(a *ServerAnnotation) { a.Definition = nil }, false},
+		{"pyexec wrong profile", true, func(a *ServerAnnotation) { a.Profile = "tool-readonly" }, false},
+		{"pyexec url set", true, func(a *ServerAnnotation) { a.URL = "http://x" }, false},
+		{"pyexec tool mismatch", true, func(a *ServerAnnotation) { a.Definition.Name = "other" }, false},
+		{"definition on a sandbox server", true, func(a *ServerAnnotation) { a.Executor = "sandbox"; a.URL = "u"; a.Profile = "tool-readonly" }, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			a := okAnn()
+			if c.pyexec {
+				a = okPyexec()
+			}
+			c.mut(a)
+			if err := a.validate(); (err == nil) != c.ok {
+				t.Fatalf("err=%v want ok=%v", err, c.ok)
+			}
+		})
 	}
 }
 
-func TestLoadAnnotations(t *testing.T) {
+// The shipped tool and AgentDojo annotations load and carry the labels the bundles rely on.
+func TestShippedAnnotationsLoad(t *testing.T) {
 	anns, err := LoadAnnotations("../../../tools/annotations")
 	if err != nil {
 		t.Fatal(err)
@@ -51,12 +130,6 @@ func TestLoadAnnotations(t *testing.T) {
 		"docs": {"read_doc"}, "slack": {"list_channels", "read_channel", "post_message"},
 		"github": {"list_issues", "read_issue", "comment_issue"}, "web": {"fetch"},
 		"banking": {"list_transactions", "schedule_transfer"}, "weather": {"get_forecast"}, "hr": {"lookup_employee"},
-	}
-	if r := anns["weather"].Tools["get_forecast"].Output.Readers; len(r) != 1 || r[0] != "public" {
-		t.Errorf("weather readers %v", r)
-	}
-	if !slices.ContainsFunc(anns["mail"].Tools["send_email"].Sinks, func(s SinkAnnotation) bool { return s.Param == "subject" && s.Kind == "data" }) {
-		t.Error("send_email.subject must be a data sink")
 	}
 	for srv, tools := range want {
 		a := anns[srv]
@@ -69,114 +142,14 @@ func TestLoadAnnotations(t *testing.T) {
 			}
 		}
 	}
-}
+	if r := anns["weather"].Tools["get_forecast"].Output.Readers; len(r) != 1 || r[0] != "public" {
+		t.Errorf("weather readers %v", r)
+	}
+	if !slices.ContainsFunc(anns["mail"].Tools["send_email"].Sinks, func(s SinkAnnotation) bool { return s.Param == "subject" && s.Kind == "data" }) {
+		t.Error("send_email.subject must be a data sink")
+	}
 
-func TestRagAnnotation(t *testing.T) {
-	anns, err := LoadAnnotations("../../../tools/annotations")
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := anns["rag"]
-	if a == nil || a.Executor != "external" || a.URL != "http://api:8310/mcp" {
-		t.Fatalf("rag: bad annotation %+v", a)
-	}
-	// the label is only used for an error text a failed search posts, never for chunk results
-	if o := a.Tools["search"].Output; o.Integrity != "untrusted" || len(o.Readers) != 1 || o.Readers[0] != "$user" {
-		t.Errorf("rag.search output label %+v", o)
-	}
-}
-
-func TestHRAnnotationFieldLabels(t *testing.T) {
-	anns, err := LoadAnnotations("../../../tools/annotations")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := anns["hr"].Tools["lookup_employee"].Output.Fields
-	if s := f["salary"]; s.Confidentiality != "restricted" || !slices.Equal(s.Readers, []string{"group:hr"}) || !slices.Equal(s.Tags, []string{"financial", "hr"}) {
-		t.Errorf("salary %+v", s)
-	}
-	if p := f["phone"]; p.Confidentiality != "confidential" || !slices.Equal(p.Tags, []string{"pii"}) {
-		t.Errorf("phone %+v", p)
-	}
-	if !f["national_id"].Forbidden {
-		t.Error("national_id must be forbidden")
-	}
-}
-
-func TestOutputFieldValidation(t *testing.T) {
-	base := OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"public"}}
-	bad := map[string]OutputLabel{
-		"bad path":         {Fields: map[string]FieldLabel{"a b": {}}},
-		"empty path":       {Fields: map[string]FieldLabel{"": {}}},
-		"bad conf":         {Fields: map[string]FieldLabel{"a": {Confidentiality: "secret"}}},
-		"bad integrity":    {Fields: map[string]FieldLabel{"a": {Integrity: "meh"}}},
-		"bad readers":      {Fields: map[string]FieldLabel{"a": {Readers: []string{"a b"}}}},
-		"bad tag":          {Fields: map[string]FieldLabel{"a": {Tags: []string{"Not Ok"}}}},
-		"forbidden+labels": {Fields: map[string]FieldLabel{"a": {Forbidden: true, Tags: []string{"pii"}}}},
-		"bad output tag":   {Tags: []string{"X"}},
-	}
-	for name, o := range bad {
-		o.Integrity, o.Confidentiality, o.Readers = base.Integrity, base.Confidentiality, base.Readers
-		a := &ServerAnnotation{Server: "s", URL: "u", DefaultRisk: "low", Profile: "tool-readonly", Tools: map[string]ToolAnnotation{"t": {Risk: "low", Output: o}}}
-		if err := a.validate(); err == nil {
-			t.Errorf("%s accepted", name)
-		}
-	}
-	ok := base
-	ok.Fields = map[string]FieldLabel{"[*].salary": {Confidentiality: "restricted", Tags: []string{"hr"}}, "x": {Forbidden: true}}
-	a := &ServerAnnotation{Server: "s", URL: "u", DefaultRisk: "low", Profile: "tool-readonly", Tools: map[string]ToolAnnotation{"t": {Risk: "low", Output: ok}}}
-	if err := a.validate(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// The AgentDojo annotations parse, are external, and cover every tool the eval bundles name.
-func TestEvalAnnotationsLoad(t *testing.T) {
-	anns, err := LoadAnnotations("../../../eval/agentdojo/annotations")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, suite := range []string{"banking", "slack"} {
-		a := anns["agentdojo-"+suite]
-		if a == nil || a.Executor != "external" || len(a.Tools) != 11 {
-			t.Fatalf("%s: %+v", suite, a)
-		}
-	}
-}
-
-func TestAnnotationProfileValidation(t *testing.T) {
-	base := func(profile string, allow ...string) *ServerAnnotation {
-		return &ServerAnnotation{Server: "mail", URL: "http://x", DefaultRisk: "low", Profile: profile, EgressAllowlist: allow}
-	}
-	cases := []struct {
-		name string
-		a    *ServerAnnotation
-		ok   bool
-	}{
-		{"valid egress", base("tool-egress", "mail.acme.test:8100"), true},
-		{"valid readonly", base("tool-readonly"), true},
-		{"valid code-exec", base("code-exec"), true},
-		{"unknown profile", base("tool-default"), false},
-		{"egress without allowlist", base("tool-egress"), false},
-		{"readonly with allowlist", base("tool-readonly", "a.test:80"), false},
-		{"host without port", base("tool-egress", "mail.acme.test"), false},
-		{"port zero", base("tool-egress", "a.test:0"), false},
-		{"port too large", base("tool-egress", "a.test:65536"), false},
-		{"port not numeric", base("tool-egress", "a.test:http"), false},
-		{"empty host", base("tool-egress", ":80"), false},
-	}
-	for _, c := range cases {
-		if err := c.a.validate(); (err == nil) != c.ok {
-			t.Errorf("%s: err=%v want ok=%v", c.name, err, c.ok)
-		}
-	}
-}
-
-func TestShippedProfiles(t *testing.T) {
-	anns, err := LoadAnnotations("../../../tools/annotations")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// profiles
 	for _, s := range []string{"docs", "calendar", "hr", "weather", "banking"} {
 		if anns[s].Profile != "tool-readonly" || len(anns[s].EgressAllowlist) != 0 {
 			t.Errorf("%s: %+v", s, anns[s])
@@ -187,13 +160,41 @@ func TestShippedProfiles(t *testing.T) {
 			t.Errorf("%s: %+v", s, anns[s])
 		}
 	}
-}
 
-func TestPyexecAnnotation(t *testing.T) {
-	anns, err := LoadAnnotations("../../../tools/annotations")
+	// rag: the label is only used for an error text a failed search posts, never for chunk results
+	rag := anns["rag"]
+	if rag == nil || rag.Executor != "external" || rag.URL != "http://api:8310/mcp" {
+		t.Fatalf("rag: bad annotation %+v", rag)
+	}
+	if o := rag.Tools["search"].Output; o.Integrity != "untrusted" || len(o.Readers) != 1 || o.Readers[0] != "$user" {
+		t.Errorf("rag.search output label %+v", o)
+	}
+
+	// hr field labels
+	f := anns["hr"].Tools["lookup_employee"].Output.Fields
+	if s := f["salary"]; s.Confidentiality != "restricted" || !slices.Equal(s.Readers, []string{"group:hr"}) || !slices.Equal(s.Tags, []string{"financial", "hr"}) {
+		t.Errorf("salary %+v", s)
+	}
+	if p := f["phone"]; p.Confidentiality != "confidential" || !slices.Equal(p.Tags, []string{"pii"}) {
+		t.Errorf("phone %+v", p)
+	}
+	if !f["national_id"].Forbidden {
+		t.Error("national_id must be forbidden")
+	}
+
+	// AgentDojo annotations are external and cover every tool the eval bundles name
+	eval, err := LoadAnnotations("../../../eval/agentdojo/annotations")
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, suite := range []string{"banking", "slack"} {
+		a := eval["agentdojo-"+suite]
+		if a == nil || a.Executor != "external" || len(a.Tools) != 11 {
+			t.Fatalf("%s: %+v", suite, a)
+		}
+	}
+
+	// pyexec: static definition, one closed schema whose inputs are ordinary arguments
 	a := anns["pyexec"]
 	if a == nil || a.Executor != "pyexec" || a.Profile != "code-exec" || a.Image != "warden-pyexec" || a.DefaultRisk != "high" || a.URL != "" {
 		t.Fatalf("pyexec annotation: %+v", a)
@@ -229,29 +230,5 @@ func TestPyexecAnnotation(t *testing.T) {
 	h2, _ := DefinitionHash(defs[0].Name, defs[0].Description, b, nil)
 	if !bytes.Equal(h1, h2) {
 		t.Error("definition hash is not canonical")
-	}
-}
-
-func TestPyexecAnnotationValidation(t *testing.T) {
-	good := func() *ServerAnnotation {
-		return &ServerAnnotation{Server: "p", Executor: "pyexec", Profile: "code-exec", DefaultRisk: "high",
-			Definition: &DefinitionAnnotation{Name: "run", Description: "d", InputSchema: map[string]any{"type": "object"}},
-			Tools:      map[string]ToolAnnotation{"run": {Risk: "high", Output: OutputLabel{Integrity: "trusted", Confidentiality: "public", Readers: []string{"public"}}}}}
-	}
-	if err := good().validate(); err != nil {
-		t.Fatal(err)
-	}
-	for name, mut := range map[string]func(*ServerAnnotation){
-		"no definition":                  func(a *ServerAnnotation) { a.Definition = nil },
-		"wrong profile":                  func(a *ServerAnnotation) { a.Profile = "tool-readonly" },
-		"url set":                        func(a *ServerAnnotation) { a.URL = "http://x" },
-		"tool mismatch":                  func(a *ServerAnnotation) { a.Definition.Name = "other" },
-		"definition on a sandbox server": func(a *ServerAnnotation) { a.Executor = "sandbox"; a.URL = "u"; a.Profile = "tool-readonly" },
-	} {
-		a := good()
-		mut(a)
-		if err := a.validate(); err == nil {
-			t.Errorf("%s accepted", name)
-		}
 	}
 }
