@@ -342,6 +342,13 @@ untrusted_sink_needs_approval if {
 	data.bundle.approval[risk] == "when_untrusted_in_sink"
 }
 
+# Spec A4 (user decision): on a critical tool an untrusted value in a trusted-only sink (the
+# recipient IBAN) is an approval with provenance, not a hard deny, once the bundle says "approval".
+untrusted_sink_needs_approval if {
+	risk == "critical"
+	data.bundle.approval.critical_untrusted_sink == "approval"
+}
+
 approval contains sprintf("UNTRUSTED_IN_SINK:%s", [sink.param]) if {
 	labels_on
 	untrusted_sink_needs_approval
