@@ -909,3 +909,58 @@ async def test_rejected_or_expired_approval_needs_no_capability_after_a_restart(
         fw.reissue_error = WardenError("AGENT_SUSPENDED", "agent is suspended", 403)  # not asked
         out = await resume_graph(g, deps, "run_1", "ap_1", decision)  # type: ignore[arg-type]
         assert out["error_code"] == code and fw.reissued == [] and fw.ended == 1
+
+
+async def test_per_step_spans_share_one_trace_and_carry_no_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from langfuse import Langfuse
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from warden_common.tracing import mask_value
+
+    mem = InMemorySpanExporter()
+    # the in-memory exporter replaces Langfuse's own: nothing leaves the process
+    lf = Langfuse(public_key="pk", secret_key="sk", span_exporter=mem, mask=mask_value)
+    monkeypatch.setattr("warden_api.spans.get_langfuse", lambda: lf)
+    canary = "SPAN-CANARY-5521"
+    plan = {
+        "steps": [
+            search("r", query=canary),
+            {
+                "id": "e",
+                "op": "extract",
+                "from": ["$r"],
+                "schema": {"type": "object"},
+                "instruction": f"find {canary}",
+                "out": "x",
+            },
+            {
+                "id": "m",
+                "op": "call",
+                "tool": "mail.send",
+                "args": {"to": {"literal": "a@b.co"}, "body": {"literal": canary}},
+                "out": "m",
+            },
+            answer({"literal": canary}),
+        ]
+    }
+    pend = ToolCallResult("pending_approval", approval_id="ap_1")
+    g, deps, _, _, _, _ = make([plan], [allowed("v1"), pend, allowed("v9")], {"v1": canary})
+    with lf.start_as_current_observation(name="warden-run"):
+        await run_graph(g, deps, inputs())
+        out = await resume_graph(g, deps, "run_1", "ap_1", "approved")
+    assert out["status"] == "completed"
+    lf.flush()
+    spans = mem.get_finished_spans()
+    names = [s.name for s in spans]
+    for want in ("plan", "tool:mail.search", "extract", "tool:mail.send", "approval-wait"):
+        assert want in names, names
+    assert len({s.context.trace_id for s in spans}) == 1  # one trace, the run's
+    root = next(s for s in spans if s.name == "warden-run")
+    assert all(s.parent is not None for s in spans if s is not root)
+    send = next(s for s in spans if s.name == "tool:mail.send")
+    attrs = {k: v for k, v in (send.attributes or {}).items() if "metadata" in k}
+    assert "pending_approval" in str(attrs) and "high" in str(attrs)
+    waits = [s for s in spans if s.name == "approval-wait"]
+    assert all("ap_1" in str(w.attributes) for w in waits)
+    assert canary not in repr([(s.name, dict(s.attributes or {}), s.events) for s in spans])

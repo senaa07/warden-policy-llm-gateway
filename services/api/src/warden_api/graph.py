@@ -32,7 +32,7 @@ from typing import Any, Literal, Protocol, TypedDict
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from langgraph.errors import GraphBubbleUp
+from langgraph.errors import GraphBubbleUp, GraphInterrupt
 from langgraph.graph import END, StateGraph
 from langgraph.types import Command, interrupt
 from warden_common.errors import WardenError
@@ -52,6 +52,7 @@ from warden_api.plan.validate import Catalog, validate
 from warden_api.planner import PLANNERS
 from warden_api.second_round import SecondRound, is_eval_agent
 from warden_api.skills import Selection, Skill
+from warden_api.spans import span
 from warden_api.web.run_events import label_refs
 
 log = logging.getLogger(__name__)
@@ -281,14 +282,15 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             metas: list[ValueMeta] = [
                 await deps.firewall.value_meta(s["query_value_id"], ref=QUERY_REF)
             ]
-            out = await deps.plan_fn(
-                s["query"],
-                catalog,
-                metas,
-                s["planner"],
-                run_id=s["run_id"],
-                skills=guides,
-            )
+            with span("plan", revision=s["revision"] + 1):
+                out = await deps.plan_fn(
+                    s["query"],
+                    catalog,
+                    metas,
+                    s["planner"],
+                    run_id=s["run_id"],
+                    skills=guides,
+                )
         except WardenError as e:
             return _fail(e.code)
         await _emit_refs(deps, s, "plan", [("query", s["query_value_id"])])
@@ -423,7 +425,14 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
 
     async def approve(state: RunState) -> dict[str, Any]:
         s = state
-        decision = interrupt({"approval_id": s["approval_id"]})
+        try:
+            decision = interrupt({"approval_id": s["approval_id"]})
+        except GraphInterrupt:  # the run pauses here: a span marks the start of the wait
+            with span("approval-wait", approval_id=s["approval_id"], decision="pending"):
+                pass
+            raise
+        with span("approval-wait", approval_id=s["approval_id"], decision=str(decision)[:20]):
+            pass
         # a resume re-enters this node from the top: this line runs once, after the decision
         valid = decision in ("approved", "rejected", "expired")
         if _traced(deps, s):

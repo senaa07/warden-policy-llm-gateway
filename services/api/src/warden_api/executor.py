@@ -26,6 +26,7 @@ from warden_api.extractor import ExtractionFailed, Extractor
 from warden_api.firewall_client import FirewallClient, ToolCallResult
 from warden_api.plan.validate import Catalog
 from warden_api.rag_manifest import chunk_values_of, parse_manifest
+from warden_api.spans import span
 
 MAX_EXECUTED = 20  # calls + extracts + answers actually run (same bound as the validator)
 # A denial with one of these codes ends the run: the firewall refuses everything after it.
@@ -159,12 +160,13 @@ class Executor:
         if op == "call":
             return await self._call(step, rest, env, state, approval_id)
         if op == "extract":
-            vid = await self._extractor.extract(
-                state["run_id"],
-                [env[r[1:]] for r in step["from"]],
-                step["schema"],
-                step["instruction"],
-            )
+            with span("extract", parents=len(step["from"])):
+                vid = await self._extractor.extract(
+                    state["run_id"],
+                    [env[r[1:]] for r in step["from"]],
+                    step["schema"],
+                    step["instruction"],
+                )
             env[step["out"]] = vid
             return StepOutcome(
                 "continue",
@@ -290,15 +292,17 @@ class Executor:
         if is_rag and self._rag is None:
             raise RunStop("failed", "RAG_UNAVAILABLE")
         ext = is_rag or (self._external is not None and self._external.handles(step["tool"]))
-        res: ToolCallResult = await self._fw.toolcall(
-            state["run_id"],
-            n,
-            step["tool"],
-            fw_args,
-            self._capability_for(state["run_id"]),
-            executor="external" if ext else "sandbox",
-            approval_id=approval_id or None,
-        )
+        with span(f"tool:{step['tool']}", risk_tier=tool.risk) as sp:
+            res: ToolCallResult = await self._fw.toolcall(
+                state["run_id"],
+                n,
+                step["tool"],
+                fw_args,
+                self._capability_for(state["run_id"]),
+                executor="external" if ext else "sandbox",
+                approval_id=approval_id or None,
+            )
+            sp.set(decision=res.status, code=res.code or None, risk_tier=tool.risk)
         await self._trace_decided(step["tool"], res, fw_args, resubmit)
         if res.status == "allowed":
             if is_rag:
