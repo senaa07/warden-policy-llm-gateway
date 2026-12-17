@@ -104,7 +104,7 @@ make test-integration     # Go integration tests (needs the compose Postgres, Re
 
 Editing the Rego or the bundle YAML without bumping the bundle `version` makes `policy activate` (and so `make up`) fail with `ErrVersionConflict`: the same name and version must have the same content. Bump `version` in `policies/bundles/ops-assistant.yaml`.
 
-Exit codes: 0 ok, 1 failed (API error, audit break), 2 usage, 3 firewall unreachable or not configured. Settings come from the environment, then `.env`, then `env.example` (`WARDEN_SERVICE_SECRET`, `FIREWALL_URL`).
+Exit codes: 0 ok, 1 failed (API error, audit break), 2 usage, 3 firewall unreachable or not configured. Settings come from the environment, then `.env`, then `env.example` (`WARDEN_SERVICE_SECRET_CLI`, `FIREWALL_URL`).
 
 ## M3: plan-then-execute (warden mode)
 

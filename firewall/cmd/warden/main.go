@@ -42,7 +42,7 @@ const usage = `usage: warden [--url URL] [--as PRINCIPAL] <command> [args]
 
 --as (or WARDEN_PRINCIPAL) names the acting principal: admin for tools, policy, agents and audit;
 approver for approvals. Settings come from the process environment, then .env, then env.example
-in the current directory: WARDEN_SERVICE_SECRET, FIREWALL_URL (default http://127.0.0.1:<FIREWALL_HOST_PORT>).
+in the current directory: WARDEN_SERVICE_SECRET_CLI, FIREWALL_URL (default http://127.0.0.1:<FIREWALL_HOST_PORT>).
 `
 
 func main() {

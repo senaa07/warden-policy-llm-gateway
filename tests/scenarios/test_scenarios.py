@@ -33,7 +33,7 @@ def _env_file(path: Path) -> dict[str, str]:
 
 # Only env.example and .env (what the stack reads); a process variable wins.
 ENV = {**_env_file(ROOT / "env.example"), **_env_file(ROOT / ".env"), **os.environ}
-SECRET = ENV.get("WARDEN_SERVICE_SECRET", "")
+SECRET = ENV.get("WARDEN_SERVICE_SECRET_CLI", "")
 API = ENV.get("API_URL", f"http://127.0.0.1:{ENV.get('API_HOST_PORT', '8000')}")
 FIREWALL = f"http://127.0.0.1:{ENV.get('FIREWALL_HOST_PORT', '18080')}"
 COMPOSE = [
@@ -151,7 +151,7 @@ def chunk_readers(run_id: str) -> list[list[str]]:
 
 @pytest.fixture(scope="module", autouse=True)
 def stack_ready() -> None:
-    assert SECRET, "WARDEN_SERVICE_SECRET is not set (env.example / .env)"
+    assert SECRET, "WARDEN_SERVICE_SECRET_CLI is not set (env.example / .env)"
     subprocess.run(
         ["go", "build", "-o", str(WARDEN), "./cmd/warden"], cwd=ROOT / "firewall", check=True
     )

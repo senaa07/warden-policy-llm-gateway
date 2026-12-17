@@ -38,9 +38,9 @@ func (e *apiError) Error() string {
 // call sends one authenticated request. asPrincipal=true adds X-Warden-Principal and requires
 // --as. A 2xx body is returned; any other status is an *apiError.
 func (a *app) call(method, path string, query url.Values, body any, asPrincipal bool) ([]byte, error) {
-	secret := a.env("WARDEN_SERVICE_SECRET")
+	secret := a.env("WARDEN_SERVICE_SECRET_CLI")
 	if secret == "" {
-		return nil, &configError{"WARDEN_SERVICE_SECRET is not set (process env, .env or env.example)"}
+		return nil, &configError{"WARDEN_SERVICE_SECRET_CLI is not set (process env, .env or env.example)"}
 	}
 	if asPrincipal && a.principal == "" {
 		return nil, usagef("this command needs --as <principal> (or WARDEN_PRINCIPAL)")

@@ -50,7 +50,7 @@ ENV = {**_FILES, **{k: v for k, v in os.environ.items() if v != "test-secret"}}
 FIREWALL = ENV.get("FIREWALL_URL", f"http://127.0.0.1:{ENV.get('FIREWALL_HOST_PORT', '18080')}")
 if FIREWALL.startswith("http://firewall"):  # in-network name: this test runs on the host
     FIREWALL = f"http://127.0.0.1:{ENV.get('FIREWALL_HOST_PORT', '18080')}"
-SECRET = ENV.get("WARDEN_SERVICE_SECRET", "")
+SECRET = ENV.get("WARDEN_SERVICE_SECRET_API", "")
 COMPOSE = [  # the docker context comes from DOCKER_CONTEXT (make test-live exports it)
     "docker",
     "compose",
@@ -96,7 +96,7 @@ def warden(*args: str, principal: str = "sec") -> str:
 
 @pytest.fixture(scope="module", autouse=True)
 def cli() -> None:
-    assert SECRET, "WARDEN_SERVICE_SECRET is not set (.env)"
+    assert SECRET, "WARDEN_SERVICE_SECRET_API is not set (.env)"
     subprocess.run(
         ["go", "build", "-o", str(WARDEN), "./cmd/warden"], cwd=ROOT / "firewall", check=True
     )

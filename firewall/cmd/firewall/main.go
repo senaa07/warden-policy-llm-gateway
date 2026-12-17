@@ -140,7 +140,11 @@ func run(log *slog.Logger) error {
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	metrics := telemetry.NewMetrics(reg)
 
-	verifier := auth.Verifier{Secret: []byte(cfg.ServiceSecret), Audience: serviceName}
+	callerKeys := make(map[string][]byte, len(cfg.CallerSecrets))
+	for caller, key := range cfg.CallerSecrets {
+		callerKeys[caller] = []byte(key)
+	}
+	verifier := auth.Verifier{Secrets: callerKeys, Audience: serviceName}
 
 	anns, err := registry.LoadAnnotations(cfg.AnnotationsDir)
 	if err != nil {

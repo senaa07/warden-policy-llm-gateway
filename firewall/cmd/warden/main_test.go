@@ -45,7 +45,7 @@ func fakeFirewall(t *testing.T, status int, body string) (*httptest.Server, *see
 
 func cli(t *testing.T, srv *httptest.Server, args ...string) (code int, out, errOut string) {
 	t.Helper()
-	env := map[string]string{"WARDEN_SERVICE_SECRET": secret}
+	env := map[string]string{"WARDEN_SERVICE_SECRET_CLI": secret}
 	if srv != nil {
 		env["FIREWALL_URL"] = srv.URL
 	}

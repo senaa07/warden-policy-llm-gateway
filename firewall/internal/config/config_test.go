@@ -18,12 +18,21 @@ func TestLoad(t *testing.T) {
 		t.Fatal("want error for missing REDIS_URL")
 	}
 	t.Setenv("REDIS_URL", "redis://r:6379/0")
+	if _, err := Load(); err == nil {
+		t.Fatal("want error for missing per-caller service secrets")
+	}
+	for _, caller := range []string{"API", "CLI", "EGRESS"} {
+		t.Setenv("WARDEN_SERVICE_SECRET_"+caller, "k-"+caller)
+	}
 	c, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.ListenAddr != ":8080" || c.MetricsAddr != "127.0.0.1:9090" {
 		t.Fatalf("defaults wrong: %+v", c)
+	}
+	if c.CallerSecrets["egress"] != "k-EGRESS" {
+		t.Fatalf("caller secrets: %v", c.CallerSecrets)
 	}
 	t.Setenv("WARDEN_CAPABILITY_SIGNING_KEY", "")
 	if _, err := Load(); err == nil {

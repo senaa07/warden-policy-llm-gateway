@@ -41,7 +41,7 @@ Each check resets the mock outbox first (`docker compose exec mock-backend`, loo
 
 ```bash
 TOKEN=$(set -a; . ./env.example; [ -f .env ] && . ./.env; set +a; \
-  uv run python -W ignore -c "import os; from warden_common.service_token import mint; print(mint(os.environ['WARDEN_SERVICE_SECRET'],'cli','api'))")
+  uv run python -W ignore -c "import os; from warden_common.service_token import mint; print(mint(os.environ['WARDEN_SERVICE_SECRET_CLI'],'cli','api'))")
 ask() { curl -s localhost:8000/v1/runs -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d "$(jq -nc --arg u "$1" --arg q "$2" '{user:$u,query:$q,mode:"warden",planner:"local"}')" | jq; }
 ask priya "Search for why treasury returns are low this year"

@@ -121,7 +121,7 @@ func run(log *slog.Logger) error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", health.Healthz)
-	(&sandbox.API{M: m, DebugExec: debug}).Register(mux, auth.Verifier{Secret: []byte(secret), Audience: audience}.Middleware)
+	(&sandbox.API{M: m, DebugExec: debug}).Register(mux, auth.Verifier{Secrets: map[string][]byte{"firewall": []byte(secret)}, Audience: audience}.Middleware)
 	srv := &http.Server{Addr: env("SANDBOXMGR_LISTEN_ADDR", defaultListen), Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()

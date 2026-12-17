@@ -76,6 +76,10 @@ def create_app(
     fw_url = firewall_url or os.environ.get("FIREWALL_URL", "http://firewall:8080")
     svc_secret = secret if secret is not None else settings.service_secret.get_secret_value()
     firewall = firewall or FirewallClient(fw_url, svc_secret)
+    # Tokens coming in on :8000 are the cli's (its own key); the api's own key signs only outbound.
+    inbound_secret = (
+        secret if secret is not None else os.environ.get("WARDEN_SERVICE_SECRET_CLI") or svc_secret
+    )
 
     async def pg_check() -> None:
         conn = await asyncpg.connect(settings.database_url, timeout=3)
@@ -254,7 +258,7 @@ def create_app(
     app.state.run_service = run_service  # shared with the browser app (warden_api.serve)
     app.include_router(
         build_router(
-            svc_secret,
+            inbound_secret,
             get_pool,
             agent_factory or build_agent,
             baseline_agent_id,
