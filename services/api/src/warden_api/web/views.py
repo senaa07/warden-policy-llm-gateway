@@ -122,7 +122,7 @@ async def get_run(
         run_id,
     )
     plan = await pool.fetchrow(
-        "SELECT planner_model, plan_json FROM plans WHERE run_id = $1"
+        "SELECT planner_model, plan_json FROM plans WHERE run_id = $1 AND valid"
         " ORDER BY revision DESC LIMIT 1",
         run_id,
     )

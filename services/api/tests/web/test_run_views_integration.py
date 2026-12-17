@@ -78,6 +78,14 @@ async def test_run_views_trace_and_reveal(env: Env) -> None:
     env.app.state.firewall, env.app.state.viewer = audit, view
     env.app.state.settings = WebSettings((ORIGIN,), langfuse_public_url="https://lf.test")
 
+    await env.pool.execute(  # a later revision that failed validation is not shown
+        "INSERT INTO plans (id, run_id, revision, plan_json, planner_model, valid)"
+        " VALUES ($1, $2, 2, $3::jsonb, 'bad-planner', false)",
+        f"pl2_{rid}",
+        rid,
+        json.dumps({"steps": [{"tool": "evil.tool"}]}),
+    )
+
     # lists: own runs for an employee, everything for an admin; paging and bounds
     assert rid in [r["run_id"] for r in (await mine.get("/api/v1/runs")).json()["runs"]]
     assert rid not in [r["run_id"] for r in (await bob.get("/api/v1/runs")).json()["runs"]]

@@ -1,6 +1,7 @@
 """The browser app (`/api/v1/*`, :8001): factory with the hardening middleware installed."""
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -27,6 +28,17 @@ from warden_api.web.worker import RunWorker, WebRuns
 GetPool = Callable[[], Awaitable[asyncpg.Pool]]
 
 
+_HOST = re.compile(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?|\[[0-9a-f:.]+\]")
+
+
+def _port_ok(u: Any) -> bool:
+    try:
+        port = u.port  # raises ValueError when out of range or not a number
+    except ValueError:
+        return False
+    return port is None or port > 0
+
+
 def parse_origins(raw: str) -> tuple[str, ...]:
     """WARDEN_UI_ORIGIN: comma-separated exact origins (scheme://host[:port]). Fails closed: an
     empty list, an empty entry, a malformed entry or a duplicate raises ValueError."""
@@ -42,7 +54,12 @@ def parse_origins(raw: str) -> tuple[str, ...]:
             or u.path
             or u.query
             or u.fragment
-            or u.username
+            or u.username is not None
+            or "@" in u.netloc
+            or origin.endswith(":")
+            or origin != origin.lower()
+            or not _HOST.fullmatch(u.hostname)
+            or not _port_ok(u)
             or origin != f"{u.scheme}://{u.netloc}"
         ):
             raise ValueError(

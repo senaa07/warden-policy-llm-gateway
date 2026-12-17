@@ -173,6 +173,7 @@ async def test_csrf_derived_token_and_origin(client: httpx.AsyncClient, user: st
         {**good, "Origin": "https://evil.test"},
         {**good, "Origin": "https://testserver:8444"},  # not configured
         {**good, "Origin": "HTTPS://TESTSERVER"},  # exact match only
+        {**good, "Origin": "null"},  # opaque origins
         {**good, "Sec-Fetch-Site": "cross-site"},
     ):
         r = await client.post(url, headers=headers)

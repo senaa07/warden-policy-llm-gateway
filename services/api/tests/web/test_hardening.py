@@ -104,6 +104,13 @@ async def test_error_shapes_headers_and_no_openapi(client: httpx.AsyncClient) ->
         "https://a,",
         "https://a,https://a",
         "https://a, https://b/",
+        "null",
+        "https://A",
+        "HTTP://a",
+        "https://a:",
+        "https://a:99999",
+        "https://:@a",
+        "https://*",
     ],
 )
 def test_settings_refuse_bad_origin(origin: str) -> None:
