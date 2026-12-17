@@ -38,7 +38,7 @@ export function MyRuns() {
   const runs = q.data?.pages.flatMap((p) => p.runs) ?? [];
   return (
     <div className="flex flex-col gap-4">
-      <h1 className="text-xl font-semibold">My runs</h1>
+      <h1 className="text-xl font-semibold">{hasRole("admin") ? "All runs" : "My runs"}</h1>
       <Table>
         <TableHeader>
           <TableRow>

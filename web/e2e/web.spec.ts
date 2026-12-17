@@ -24,7 +24,7 @@ async function open(browser: Browser): Promise<{ ctx: BrowserContext; page: Page
     );
   });
   const page = await ctx.newPage();
-  page.on("console", (m) => {
+  ctx.on("console", (m) => {
     if (m.type() === "error" && m.text().includes("Content Security Policy")) {
       violations.push(m.text());
     }
@@ -35,14 +35,15 @@ async function open(browser: Browser): Promise<{ ctx: BrowserContext; page: Page
 async function login(page: Page, user: string) {
   await page.goto("/login");
   await page.getByLabel("Username").fill(user);
-  await page.getByLabel("Password").fill(PASSWORD);
-  await page.getByRole("button", { name: "Log in" }).click();
-  // waitFor is not a matcher: a matcher failure would snapshot the form with the typed password
-  // into the failure artefact. On failure the field is cleared before the error is reported.
+  // The password is typed and submitted inside the try, and the waits are not matchers: a matcher
+  // failure would snapshot the form with the typed password into the failure artefact. On any
+  // failure the field is cleared before the error is reported.
   try {
+    await page.getByLabel("Password").fill(PASSWORD);
+    await page.getByRole("button", { name: "Log in" }).click();
     await page.getByRole("button", { name: "Log out" }).waitFor({ timeout: 20_000 });
   } catch (e) {
-    await page.getByLabel("Password").fill("").catch(() => undefined);
+    await page.getByLabel("Password").fill("", { timeout: 2_000 }).catch(() => undefined);
     throw e;
   }
 }
@@ -67,7 +68,11 @@ test.beforeAll(() => {
   expect(PASSWORD, "WARDEN_UI_PASSWORD must be set (make test-web sources it)").not.toBe("");
 });
 
-test.afterEach(() => {
+test.afterEach(async ({ browser }) => {
+  // Flush binding calls still in flight on open pages before reading the list.
+  for (const c of browser.contexts()) {
+    await Promise.all(c.pages().map((p) => p.evaluate(() => 0).catch(() => 0)));
+  }
   const seen = violations.splice(0);
   expect(seen, "CSP violations").toEqual([]);
 });
@@ -208,8 +213,11 @@ test("session end fails closed", async ({ browser }) => {
   await b.goto("/");
   await b.getByRole("button", { name: "Log out" }).click();
   await expect(b).toHaveURL(/\/login$/);
-  // Tab A's next navigation fails closed.
-  await a.page.goto("/runs");
+  // Tab A's next in-app navigation fails closed.
+  // In-app links only (no page.goto): the cached runs are still in memory, so the 401 must make
+  // the app clear them and redirect.
+  await a.page.getByRole("link", { name: "Chat" }).click();
+  await a.page.getByRole("link", { name: "Runs" }).click();
   await expect(a.page).toHaveURL(/\/login$/);
   await expect(a.page.getByRole("heading", { name: "My runs" })).toHaveCount(0);
   await expect(a.page.getByText(approvalRunId)).toHaveCount(0);

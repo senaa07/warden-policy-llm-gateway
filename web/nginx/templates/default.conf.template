@@ -1,11 +1,10 @@
 # Rendered with envsubst limited to ${WEB_HOST_PORT} (NGINX_ENVSUBST_FILTER); every nginx $variable
 # below is left alone.
 
-# R3: exactly these two Host values; anything else is 421 (DNS rebinding).
+# R3: exactly these two Host values (a case-sensitive regex; plain map strings ignore case); anything else is 421 (DNS rebinding).
 map $http_host $host_ok {
     default 0;
-    "localhost:${WEB_HOST_PORT}" 1;
-    "127.0.0.1:${WEB_HOST_PORT}" 1;
+    "~^(localhost|127\.0\.0\.1):${WEB_HOST_PORT}$" 1;
 }
 
 server {
