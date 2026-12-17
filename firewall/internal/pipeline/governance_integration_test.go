@@ -281,13 +281,77 @@ func TestGovernedOutputStorage(t *testing.T) {
 		t.Run("too deep", func(t *testing.T) {
 			x := newGovEnv(t)
 			x.hrOut.Store(decoyText)
-			x.hrStruct.Store(structBox{map[string]any{"result": nest(6), "x": 1}})
+			x.hrStruct.Store(structBox{map[string]any{"result": nest(4), "x": 1}})
 			out := x.lookup()
 			if body, _ := x.vals.Content(ctx, out.OutputValueID); string(body) != governance.Withheld {
 				t.Fatalf("%s", body)
 			}
 			leak(x, "too deep")
 			verifyChain(t, x.env)
+		})
+		// A string in a non-exact wrapper that is not one strict JSON document and names the forbidden
+		// field is withheld whole (the same fail closed as the exact wrapper), never stored.
+		withheldShapes := map[string]string{
+			"ndjson":         `{"national_id":"` + rawNationalID + `"}` + "\n" + `{"national_id":"S2"}`,
+			"python repr":    `{'national_id': '` + rawNationalID + `'}`,
+			"trailing comma": `{"national_id":"` + rawNationalID + `",}`,
+			"leading text":   "Record: " + rec,
+			"bom":            "\ufeff" + rec,
+			"trailing text":  rec + " trailing",
+		}
+		for name, txt := range withheldShapes {
+			t.Run("withheld "+name, func(t *testing.T) {
+				x := newGovEnv(t)
+				x.hrOut.Store(decoyText)
+				x.hrStruct.Store(structBox{map[string]any{"result": txt, "x": 1}})
+				out := x.lookup()
+				if body, _ := x.vals.Content(ctx, out.OutputValueID); string(body) != governance.Withheld {
+					t.Fatalf("%s", body)
+				}
+				if m, _ := x.vals.Meta(ctx, out.OutputValueID); m.Label.Confidentiality != "restricted" {
+					t.Fatalf("label %+v", m.Label)
+				}
+				leak(x, name)
+				verifyChain(t, x.env)
+			})
+		}
+		// Benign text without a forbidden name stays as it is.
+		t.Run("benign text stays", func(t *testing.T) {
+			x := newGovEnv(t)
+			x.hrOut.Store(decoyText)
+			x.hrStruct.Store(structBox{map[string]any{"result": rec, "note": "out of office until Monday", "x": 1}})
+			out := x.lookup()
+			if body, _ := x.vals.Content(ctx, out.OutputValueID); !strings.Contains(string(body), "out of office until Monday") {
+				t.Fatalf("%s", body)
+			}
+			verifyChain(t, x.env)
+		})
+		// If the audit row of an OUTPUT_SHAPE_MISMATCH cannot be written, the call is still closed
+		// (failed, AUDIT_UNAVAILABLE), never left executing, and nothing is stored.
+		t.Run("audit failure closes the call", func(t *testing.T) {
+			x := newGovEnv(t)
+			x.hrWrap.Store(true)
+			x.hrOut.Store("plain " + rawNationalID)
+			pool := x.db.Pool
+			for _, q := range []string{
+				`CREATE OR REPLACE FUNCTION test_block_s10() RETURNS trigger AS $$ BEGIN IF NEW.reasons @> ARRAY['OUTPUT_SHAPE_MISMATCH'] THEN RAISE EXCEPTION 'blocked'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql`,
+				`CREATE TRIGGER test_block_s10 BEFORE INSERT ON policy_decisions FOR EACH ROW EXECUTE FUNCTION test_block_s10()`} {
+				if _, err := pool.Exec(ctx, q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Cleanup(func() {
+				_, _ = pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS test_block_s10 ON policy_decisions`)
+				_, _ = pool.Exec(context.Background(), `DROP FUNCTION IF EXISTS test_block_s10()`)
+			})
+			out := x.call("lookup_employee", map[string]ArgSpec{"name": lit("priya")})
+			if out.Status != StatusFailed || out.Code != CodeAuditUnavailable || out.OutputValueID != "" {
+				t.Fatalf("%+v", out)
+			}
+			if st := x.q(`SELECT status || ':' || coalesce(error_code,'') FROM tool_calls WHERE run_id=$1`, x.run); st != "failed:"+CodeAuditUnavailable {
+				t.Fatalf("tool call = %s", st)
+			}
+			leak(x, "audit failure")
 		})
 		// The exact FastMCP wrapper is read as the document: forbidden field stripped, the other
 		// fields extracted with their own labels, no wrapper, no decoy text.
@@ -322,7 +386,9 @@ func TestGovernedOutputStorage(t *testing.T) {
 		})
 		// A one-key wrapper whose string is not a JSON object or array of objects fails closed, and
 		// leaves an audit row without content.
-		for _, bad := range []string{"Priya Raman, id " + rawNationalID, enc(rawNationalID), `[1,2]`, rec + "] junk", `{"national_id":"` + rawNationalID + `"`} {
+		for _, bad := range []string{"Priya Raman, id " + rawNationalID, enc(rawNationalID), `[1,2]`, rec + "] junk", `{"national_id":"` + rawNationalID + `"`,
+			`{"national_id":"` + rawNationalID + `"}` + "\n" + `{"national_id":"S2"}`, `{'national_id': '` + rawNationalID + `'}`,
+			`{"national_id":"` + rawNationalID + `",}`, "\ufeff" + rec} {
 			x := newGovEnv(t)
 			x.hrWrap.Store(true)
 			x.hrOut.Store(bad)

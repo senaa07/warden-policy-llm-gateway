@@ -152,6 +152,15 @@ func (x *ToolExecutor) failed(ctx context.Context, c *Call, code string, cause e
 	})
 	if err != nil {
 		x.logger().Error("tool_calls update after failure", "tool_call", c.ToolCallID, "err", err)
+		if code == CodeOutputShapeMismatch {
+			// The audit row could not be written, so the status update rolled back with it. Never leave
+			// the call executing: close it on its own as AUDIT_UNAVAILABLE (the output is never stored).
+			code = CodeAuditUnavailable
+			if _, uerr := x.DB.Pool.Exec(ctx, `UPDATE tool_calls SET status='failed', error_code=$2, finished_at=now()
+				WHERE id=$1 AND status IN ('decided','executing')`, c.ToolCallID, code); uerr != nil {
+				x.logger().Error("tool_calls fallback update", "tool_call", c.ToolCallID, "err", uerr)
+			}
+		}
 	}
 	x.Metrics.ToolCall(c.Req.Tool, "failed")
 	return Outcome{Status: StatusFailed, Code: code, SafeMessage: SafeMessage(code), ToolCallID: c.ToolCallID}
