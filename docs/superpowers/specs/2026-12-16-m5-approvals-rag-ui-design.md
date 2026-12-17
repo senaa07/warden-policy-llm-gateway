@@ -141,6 +141,8 @@ Everything else the user checks in the UI.
 
 ## 5. Branch 2: `feature/m5-approvals` (secured user API in the api service)
 
+User decisions (2026-12-16, plan review): one shared demo password for all 14 seeded users (`WARDEN_UI_PASSWORD`, ≥ 12 chars) instead of one per user, with login/auth otherwise built fully as below; the run worker lives inside the api process; this branch adds the admin routes only (the pages are branch 3).
+
 All under `/api/v1/*` in the api service; browser-facing; never exposed directly (only via the gateway).
 
 Identity and sessions
