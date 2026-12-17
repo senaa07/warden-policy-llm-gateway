@@ -10,6 +10,7 @@ the wording of an answer. The checks clean up after themselves: the lockout, any
 import json
 import os
 import subprocess
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -97,7 +98,11 @@ class Relay:
     def close(self) -> None:
         if self.p.stdin:
             self.p.stdin.close()
-        self.p.wait(timeout=30)
+        try:
+            self.p.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            raise
 
 
 def reject_pending(r: Relay) -> None:
@@ -118,8 +123,10 @@ def reset_lockout(user: str) -> None:
         "redis",
         "redis-cli",
         "EVAL",
-        "for _,k in ipairs(redis.call('keys','warden:login:*')) do redis.call('del',k) end",
+        "for _,k in ipairs(redis.call('keys','warden:login:*:'..ARGV[1])) do redis.call('del',k) end"
+        " for _,k in ipairs(redis.call('keys','warden:login:ip:*')) do redis.call('del',k) end",
         "0",
+        user,
     )
     on(
         "postgres",
@@ -182,7 +189,7 @@ def test_external_mail_waits_for_approval_then_runs(relay: Relay) -> None:
         posts = backend("outbox")["slack_posts"]
         if any(approval_id in p["text"] for p in posts):
             break
-        sh(["sleep", "1"])
+        time.sleep(1)
     assert any(approval_id in p["text"] for p in posts), posts
     assert all(RECIPIENT not in p["text"] for p in posts)  # a notice never carries arguments
 

@@ -112,15 +112,15 @@ func TestPolicyActivateEndpoint(t *testing.T) {
 		t.Fatalf("re-activate: %d %s", rec.Code, rec.Body)
 	}
 	// every activation leaves a firewall-side security event: who, which bundle, from -> to
-	var n int
-	if err := db.Pool.QueryRow(t.Context(), `SELECT count(*) FROM security_events WHERE kind='policy_activated' AND details->>'name'=$1 AND details->>'by'='sec' AND details->>'to'=$2 AND details->>'from'=$2`, name, ver).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("re-activation event count %d %v", n, err)
-	}
 	t.Cleanup(func() {
 		if _, err := db.Pool.Exec(context.Background(), `DELETE FROM security_events WHERE kind='policy_activated' AND details->>'name'=$1`, name); err != nil {
 			t.Errorf("cleanup: %v", err)
 		}
 	})
+	var n int
+	if err := db.Pool.QueryRow(t.Context(), `SELECT count(*) FROM security_events WHERE kind='policy_activated' AND details->>'name'=$1 AND details->>'by'='sec' AND details->>'to'=$2 AND details->>'from'=$2`, name, ver).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("re-activation event count %d %v", n, err)
+	}
 	// a caller that is neither cli nor api is refused whatever the principal
 	req := httptest.NewRequest(http.MethodPost, "/admin/policy/"+name+"/activate", strings.NewReader(`{"version":"`+ver+`"}`))
 	req.Header.Set(PrincipalHeader, "sec")

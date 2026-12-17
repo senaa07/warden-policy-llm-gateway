@@ -84,12 +84,6 @@ func (p *PolicyAdmin) activate(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "POLICY_INVALID", "bundle agent does not match the URL name")
 		return
 	}
-	var from string
-	if err := p.Admin.DB.Pool.QueryRow(r.Context(), `SELECT COALESCE(max(version), '') FROM policy_bundles WHERE name=$1 AND status='active'`, b.Name).Scan(&from); err != nil {
-		p.logger().Error("policy activate: reading the active version", "err", err, "principal", principal)
-		httpx.WriteError(w, http.StatusInternalServerError, "POLICY_ACTIVATION_FAILED", "activation failed; the previous bundle stays active")
-		return
-	}
 	id, err := p.Act.Activate(r.Context(), b, "agent:"+b.Name, principal)
 	switch {
 	case err == nil:
@@ -115,11 +109,6 @@ func (p *PolicyAdmin) activate(w http.ResponseWriter, r *http.Request) {
 	}
 	if b.Name == p.LiveName {
 		p.Live.Set(policy.NewEngine(b))
-	}
-	// Who moved which bundle from which version to which (a rollback to a weaker one shows here).
-	details, _ := json.Marshal(map[string]string{"by": principal, "name": b.Name, "from": from, "to": b.Version, "sha256": b.Hex()})
-	if _, err := p.Admin.DB.Pool.Exec(r.Context(), `INSERT INTO security_events (kind, severity, details) VALUES ('policy_activated', 'high', $1)`, details); err != nil {
-		p.logger().Error("policy activate: security event not written", "err", err, "bundle", b.Name, "version", b.Version, "principal", principal)
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"bundle_id": id, "sha256": b.Hex()})
 }

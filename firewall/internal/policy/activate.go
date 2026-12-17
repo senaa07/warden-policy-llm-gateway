@@ -68,6 +68,12 @@ func (a *Activator) Activate(ctx context.Context, b *Bundle, agentID, principal 
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "policy:"+b.Name); err != nil {
 			return fmt.Errorf("policy: lock: %w", err)
 		}
+		var from string // the version being replaced, read under the lock
+		if err := tx.QueryRow(ctx,
+			`SELECT COALESCE(max(version), '') FROM policy_bundles WHERE name=$1 AND status='active'`,
+			b.Name).Scan(&from); err != nil {
+			return fmt.Errorf("policy: active version: %w", err)
+		}
 		var existingSHA []byte
 		switch err := tx.QueryRow(ctx,
 			`SELECT sha256 FROM policy_bundles WHERE name=$1 AND version=$2 FOR UPDATE`,
@@ -99,6 +105,19 @@ func (a *Activator) Activate(ctx context.Context, b *Bundle, agentID, principal 
 		}
 		if tag.RowsAffected() != 1 {
 			return fmt.Errorf("%w %q", ErrUnknownAgent, agentID)
+		}
+		// Who moved which bundle from which version to which (a rollback to a weaker one shows here),
+		// in the activation's own transaction: no event, no activation.
+		ev, err := json.Marshal(map[string]string{
+			"by": principal, "name": b.Name, "from": from, "to": b.Version, "sha256": b.Hex(),
+		})
+		if err != nil {
+			return fmt.Errorf("policy: activation event: %w", err)
+		}
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO security_events (kind, severity, details) VALUES ('policy_activated', 'high', $1)`,
+			ev); err != nil {
+			return fmt.Errorf("policy: activation event: %w", err)
 		}
 		if labelsOff {
 			// Every activation with labels off is audited, in the activation's own transaction.
