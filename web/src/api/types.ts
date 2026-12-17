@@ -96,8 +96,15 @@ export interface RunTrace {
 }
 
 // firewall approvals View (served through /api/v1/approvals)
+export interface ProvenanceLabel {
+  integrity?: string;
+  confidentiality?: string;
+  readers?: string[];
+  endorsed?: boolean;
+  tags?: string[];
+}
 export interface ProvenanceArg {
-  label?: unknown;
+  label?: ProvenanceLabel;
   producer?: string;
   literal?: boolean;
   type?: string;

@@ -3,6 +3,8 @@ import { Layout } from "@/app/Layout";
 import { RequireRole } from "@/app/RequireRole";
 import { SessionProvider } from "@/auth/session";
 import { Login } from "@/pages/Login";
+import { ApprovalDetail } from "@/pages/ApprovalDetail";
+import { Approvals } from "@/pages/Approvals";
 import { Chat } from "@/pages/Chat";
 import { MyRuns } from "@/pages/MyRuns";
 import { Placeholder } from "@/pages/Placeholder";
@@ -27,7 +29,7 @@ export function App() {
             path="approvals"
             element={
               <RequireRole role="approver">
-                <Placeholder title="Approvals" />
+                <Approvals />
               </RequireRole>
             }
           />
@@ -35,7 +37,7 @@ export function App() {
             path="approvals/:approvalId"
             element={
               <RequireRole role="approver">
-                <Placeholder title="Approval" />
+                <ApprovalDetail />
               </RequireRole>
             }
           />
