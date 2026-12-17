@@ -50,7 +50,7 @@ func TestPolicyActivateEndpoint(t *testing.T) {
 	admin := &ToolsAdmin{Reg: registry.New(db, rdb, nil, nil, nil), DB: db}
 	pa := &PolicyAdmin{Admin: admin, Act: &policy.Activator{DB: db, Objects: testenv.S3(t)}, Live: live, LiveName: name}
 	mux := http.NewServeMux()
-	pa.Register(mux, func(h http.Handler) http.Handler { return h })
+	pa.Register(mux, asCaller)
 
 	post := func(principal, bundleName, y, r string) *httptest.ResponseRecorder {
 		body, _ := json.Marshal(map[string]any{"yaml": y, "rego": map[string]string{"toolcall.rego": r}})
@@ -111,6 +111,23 @@ func TestPolicyActivateEndpoint(t *testing.T) {
 	if rec := byVersion("sec", ver); rec.Code != http.StatusOK {
 		t.Fatalf("re-activate: %d %s", rec.Code, rec.Body)
 	}
+	// every activation leaves a firewall-side security event: who, which bundle, from -> to
+	var n int
+	if err := db.Pool.QueryRow(t.Context(), `SELECT count(*) FROM security_events WHERE kind='policy_activated' AND details->>'name'=$1 AND details->>'by'='sec' AND details->>'to'=$2 AND details->>'from'=$2`, name, ver).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("re-activation event count %d %v", n, err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.Pool.Exec(context.Background(), `DELETE FROM security_events WHERE kind='policy_activated' AND details->>'name'=$1`, name); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
+	// a caller that is neither cli nor api is refused whatever the principal
+	req := httptest.NewRequest(http.MethodPost, "/admin/policy/"+name+"/activate", strings.NewReader(`{"version":"`+ver+`"}`))
+	req.Header.Set(PrincipalHeader, "sec")
+	req.Header.Set("X-Test-Caller", "sandboxmgr")
+	if rec := httptest.NewRecorder(); func() int { mux.ServeHTTP(rec, req); return rec.Code }() != http.StatusForbidden {
+		t.Fatalf("wrong caller: %d", rec.Code)
+	}
 }
 
 func TestPolicyActivateErrorCodes(t *testing.T) {
@@ -126,7 +143,7 @@ func TestPolicyActivateErrorCodes(t *testing.T) {
 	pa := &PolicyAdmin{Admin: &ToolsAdmin{Reg: registry.New(db, testenv.Redis(t), nil, nil, nil), DB: db},
 		Act: &policy.Activator{DB: db, Objects: testenv.S3(t)}, Live: &policy.Holder{}, LiveName: "x"}
 	mux := http.NewServeMux()
-	pa.Register(mux, func(h http.Handler) http.Handler { return h })
+	pa.Register(mux, asCaller)
 	do := func(body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/admin/policy/no-such-agent/activate", strings.NewReader(body))
 		req.Header.Set(PrincipalHeader, "sec")
@@ -153,7 +170,7 @@ func TestPolicyActivateLabelsOffOnlyForEvalAgents(t *testing.T) {
 	pa := &PolicyAdmin{Admin: &ToolsAdmin{Reg: registry.New(db, testenv.Redis(t), nil, nil, nil), DB: db},
 		Act: &policy.Activator{DB: db, Objects: testenv.S3(t)}, Live: &policy.Holder{}, LiveName: "x"}
 	mux := http.NewServeMux()
-	pa.Register(mux, func(h http.Handler) http.Handler { return h })
+	pa.Register(mux, asCaller)
 	post := func(name string) *httptest.ResponseRecorder {
 		y := strings.Replace(string(yamlB), "agent: ops-assistant", "agent: "+name, 1) + "labels:\n  enabled: false\n"
 		body, _ := json.Marshal(map[string]any{"yaml": y, "rego": map[string]string{"toolcall.rego": string(rego)}})

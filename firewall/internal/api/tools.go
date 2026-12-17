@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/senaa07/warden/firewall/internal/auth"
 	"github.com/senaa07/warden/firewall/internal/httpx"
 	"github.com/senaa07/warden/firewall/internal/registry"
 	"github.com/senaa07/warden/firewall/internal/store"
@@ -41,6 +42,11 @@ func (a *ToolsAdmin) hasRole(ctx context.Context, principal, role string) (bool,
 
 // requireAdmin writes the error response and returns "" unless the caller is an admin.
 func (a *ToolsAdmin) requireAdmin(w http.ResponseWriter, r *http.Request) string {
+	// Only the cli and the api set X-Warden-Principal from an authenticated person.
+	if caller := auth.Caller(r.Context()); caller != "cli" && caller != "api" {
+		httpx.WriteError(w, http.StatusForbidden, "FORBIDDEN", "only the cli or api service may use the admin routes")
+		return ""
+	}
 	p := r.Header.Get(PrincipalHeader)
 	if p == "" {
 		httpx.WriteError(w, http.StatusForbidden, "ADMIN_REQUIRED", "missing "+PrincipalHeader)
@@ -88,10 +94,23 @@ func (a *ToolsAdmin) approve(w http.ResponseWriter, r *http.Request) {
 	if p == "" {
 		return
 	}
-	err := a.Reg.Approve(r.Context(), r.PathValue("id"), p)
+	// The approver pins what they reviewed (the hashes the diff returned): fail closed without them.
+	var req struct {
+		DefinitionSHA256 string `json:"definition_sha256"`
+		AnnotationSHA256 string `json:"annotation_sha256"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || req.DefinitionSHA256 == "" {
+		httpx.WriteError(w, http.StatusBadRequest, "PIN_REQUIRED", "body must carry the definition_sha256 (and annotation_sha256) from the diff")
+		return
+	}
+	err := a.Reg.ApprovePinned(r.Context(), r.PathValue("id"), p, req.DefinitionSHA256, req.AnnotationSHA256)
 	switch {
 	case err == nil:
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "approved"})
+	case errors.Is(err, registry.ErrPinMismatch):
+		httpx.WriteError(w, http.StatusConflict, "TOOL_CHANGED", "the definition or its annotation changed since you reviewed it; review the diff again")
 	case errors.Is(err, registry.ErrNotPending):
 		httpx.WriteError(w, http.StatusConflict, "NOT_PENDING_REVIEW", err.Error())
 	default:
@@ -174,6 +193,7 @@ func (a *ToolsAdmin) diff(w http.ResponseWriter, r *http.Request) {
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"id": cur.ID, "tool_name": cur.ToolName, "version": cur.Version, "status": cur.Status,
+		"definition_sha256": cur.HashHex, "annotation_sha256": cur.AnnotationHashHex,
 		"previous": previous, "changes": changes,
 	})
 }

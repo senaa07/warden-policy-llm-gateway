@@ -5,6 +5,7 @@ package registry
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,6 +39,7 @@ const (
 var (
 	ErrDefinitionChanged = errors.New("TOOL_DEFINITION_CHANGED: live tool definition differs from the approved pin")
 	ErrNotApproved       = errors.New("TOOL_NOT_APPROVED: tool has no approved definition")
+	ErrPinMismatch       = errors.New("tool definition changed since it was reviewed")
 	ErrNotPending        = errors.New("tool definition is not pending_review")
 )
 
@@ -64,8 +66,9 @@ type Definition struct {
 	Sinks        []SinkAnnotation `json:"sinks"` // filled by List only
 	// Annotation is the canonical annotation block the definition was reviewed with; AnnotationHash is
 	// its sha256 (nil on rows from before the column existed).
-	Annotation     json.RawMessage `json:"annotation,omitempty"`
-	AnnotationHash []byte          `json:"-"`
+	Annotation        json.RawMessage `json:"annotation,omitempty"`
+	AnnotationHash    []byte          `json:"-"`
+	AnnotationHashHex string          `json:"annotation_sha256,omitempty"`
 }
 
 // SyncReport lists what a sync did, as registry tool names.
@@ -213,6 +216,9 @@ func scanDef(row pgx.Row) (*Definition, error) {
 		return nil, fmt.Errorf("registry: scan definition: %w", err)
 	}
 	d.HashHex = fmt.Sprintf("%x", d.Hash)
+	if d.AnnotationHash != nil {
+		d.AnnotationHashHex = fmt.Sprintf("%x", d.AnnotationHash)
+	}
 	return &d, nil
 }
 
@@ -371,6 +377,44 @@ func (r *Registry) Approve(ctx context.Context, defID, principal string) error {
 			return fmt.Errorf("%w: %s", ErrNotPending, defID)
 		}
 		return nil
+	})
+	if err != nil {
+		return err
+	}
+	r.publish(ctx, "approved:"+defID)
+	return nil
+}
+
+// ApprovePinned approves defID only if its definition and annotation hashes are the ones the
+// reviewer saw (the diff): a definition or annotation that changed since is ErrPinMismatch and
+// stays pending. An empty annotationHex pins a row that has no annotation hash (older rows).
+func (r *Registry) ApprovePinned(ctx context.Context, defID, principal, defHex, annHex string) error {
+	defHash, err := hex.DecodeString(defHex)
+	if err != nil || len(defHash) == 0 {
+		return fmt.Errorf("%w: unreadable definition hash", ErrPinMismatch)
+	}
+	var annHash []byte
+	if annHex != "" {
+		if annHash, err = hex.DecodeString(annHex); err != nil {
+			return fmt.Errorf("%w: unreadable annotation hash", ErrPinMismatch)
+		}
+	}
+	err = r.db.Tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE tool_definitions SET status='approved', approved_by=$2, approved_at=now()
+			WHERE id=$1 AND status='pending_review' AND definition_sha256=$3
+			  AND annotation_sha256 IS NOT DISTINCT FROM $4`, defID, principal, defHash, annHash)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 1 {
+			return nil
+		}
+		var status string
+		if err := tx.QueryRow(ctx, `SELECT status::text FROM tool_definitions WHERE id=$1`, defID).Scan(&status); err != nil || status != "pending_review" {
+			return fmt.Errorf("%w: %s", ErrNotPending, defID)
+		}
+		return fmt.Errorf("%w: %s", ErrPinMismatch, defID)
 	})
 	if err != nil {
 		return err

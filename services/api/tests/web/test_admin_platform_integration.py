@@ -12,6 +12,7 @@ from warden_gateway.usage_cap import UsageCap
 
 pytestmark = pytest.mark.integration
 A = "/api/v1/admin"
+PIN = {"definition_sha256": "a" * 64, "annotation_sha256": "b" * 64}
 
 
 class FakeFirewall:
@@ -24,9 +25,13 @@ class FakeFirewall:
         self.calls.append((method, path, principal, body))
         if path.endswith("/activate") and body == {"version": "9.9.9"}:
             raise WardenError("POLICY_VERSION_NOT_FOUND", "no stored bundle", 404)
+        if path.endswith("/approve") and body["definition_sha256"] == "0" * 64:
+            raise WardenError("TOOL_CHANGED", "changed since you reviewed it", 409)
         if path.endswith("/diff"):
             return {
                 "id": "t1",
+                "definition_sha256": "a" * 64,
+                "annotation_sha256": "b" * 64,
                 "previous": {"id": "t0", "version": 1, "status": "approved"},
                 "changes": [{"field": "description", "old": "a", "new": "b"}],
             }
@@ -53,7 +58,7 @@ async def test_admin_platform(pool: asyncpg.Pool, redis: Any, world: dict[str, A
             ("GET", f"{A}/tools", None),
             ("POST", f"{A}/tools/sync", {}),
             ("GET", f"{A}/tools/t1/diff", None),
-            ("POST", f"{A}/tools/t1/approve", {}),
+            ("POST", f"{A}/tools/t1/approve", PIN),
             ("GET", f"{A}/policies", None),
             ("POST", f"{A}/policies/ops-assistant/activate", {"version": "1.0.0"}),
             ("GET", f"{A}/audit/verify", None),
@@ -76,14 +81,19 @@ async def test_admin_platform(pool: asyncpg.Pool, redis: Any, world: dict[str, A
         ).status_code == 200
         r = await ca.get(f"{A}/tools/t1/diff")
         assert r.json()["changes"][0]["field"] == "description"
-        assert (await ca.post(f"{A}/tools/t1/approve", json={}, headers=ah)).status_code == 200
-        assert (
-            await ca.post(f"{A}/tools/t1/approve", json={"approved_by": "sec"}, headers=ah)
-        ).status_code == 422  # no body field can name the approver
+        # the approve call carries the hashes the diff returned and nothing else
+        shown = {k: r.json()[k] for k in PIN}
+        assert (await ca.post(f"{A}/tools/t1/approve", json=shown, headers=ah)).status_code == 200
+        for bad in ({}, {**PIN, "approved_by": "sec"}, {"definition_sha256": "xyz"}):
+            r = await ca.post(f"{A}/tools/t1/approve", json=bad, headers=ah)
+            assert r.status_code == 422  # no pin, a bad pin, or a body field naming the approver
+        r = await ca.post(f"{A}/tools/t1/approve", json={"definition_sha256": "0" * 64}, headers=ah)
+        assert (r.status_code, r.json()["code"]) == (409, "TOOL_CHANGED")
         assert [(m, p, who) for m, p, who, _ in fw.calls] == [
             ("GET", "/admin/tools?server=mail", admin),
             ("POST", "/admin/tools/sync?server=mail", admin),
             ("GET", "/admin/tools/t1/diff", admin),
+            ("POST", "/admin/tools/t1/approve", admin),
             ("POST", "/admin/tools/t1/approve", admin),
         ]
 

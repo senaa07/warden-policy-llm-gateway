@@ -36,8 +36,12 @@ CLAUDE_WINDOW_S = 5 * 3600
 CHAT_PLANNER = "chat_planner"
 
 
-class Empty(BaseModel):
+class ApproveBody(BaseModel):
+    """The hashes the diff returned: the firewall approves only that exact definition."""
+
     model_config = ConfigDict(extra="forbid")
+    definition_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    annotation_sha256: Annotated[str, Field(pattern=r"^([0-9a-f]{64})?$")] = ""
 
 
 class SyncBody(BaseModel):
@@ -94,9 +98,16 @@ async def tool_diff(request: Request, tool_id: ToolId, admin: Admin) -> Any:
 
 
 @router.post("/tools/{tool_id}/approve")
-async def approve_tool(request: Request, tool_id: ToolId, _body: Empty, admin: Admin) -> Any:
-    """The session admin is the approver: the firewall records them as `approved_by`."""
-    out = await _fw(request, "POST", f"/admin/tools/{quote(tool_id, safe='')}/approve", admin)
+async def approve_tool(request: Request, tool_id: ToolId, body: ApproveBody, admin: Admin) -> Any:
+    """The session admin is the approver: the firewall records them as `approved_by`. It approves
+    only the definition and annotation hashes the admin saw in the diff (409 TOOL_CHANGED otherwise)."""
+    out = await _fw(
+        request,
+        "POST",
+        f"/admin/tools/{quote(tool_id, safe='')}/approve",
+        admin,
+        body.model_dump(),
+    )
     await _event(request, ev.TOOL_APPROVED, admin, {"tool_id": tool_id})
     return out
 
