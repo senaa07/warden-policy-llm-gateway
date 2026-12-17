@@ -141,32 +141,79 @@ func (p *Pipeline) checkReader(ctx context.Context, valueID, purpose, runID stri
 	if slices.Contains(eff.Readers, values.Public) {
 		return "", nil
 	}
-	var sha []byte
 	var user string
-	if err := p.DB.Pool.QueryRow(ctx, `SELECT policy_bundle_sha, user_id FROM runs WHERE id = $1`, m.RunID).Scan(&sha, &user); err != nil {
+	if err := p.DB.Pool.QueryRow(ctx, `SELECT user_id FROM runs WHERE id = $1`, m.RunID).Scan(&user); err != nil {
 		return "", fmt.Errorf("run user: %w", err)
 	}
-	rows, err := p.DB.Pool.Query(ctx, `
+	ok, err := p.coveredBy(ctx, user, eff.Readers, false)
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		return "", nil
+	}
+	return p.auditReaderDenied(ctx, m.RunID, valueID, purpose)
+}
+
+// PurposeView is a reveal to a logged-in viewer (the browser api): the viewer, not the run's user,
+// must be a reader. Unlike answer/control it names no run.
+const PurposeView = "view"
+
+// CheckViewerRead allows a view read only when viewer is an enabled user principal that is a
+// reader of the value's effective label: named in it, in a group (recursively) named in it, or
+// the readers include public (any enabled user). Anything else is READER_DENIED, audited on the
+// value's run chain like checkReader; a failed audit write is an error and releases nothing.
+func (p *Pipeline) CheckViewerRead(ctx context.Context, valueID, viewer string) (string, error) {
+	m, err := p.Values.Meta(ctx, valueID)
+	if err != nil {
+		return "", err
+	}
+	eff, err := p.Values.Effective(ctx, valueID)
+	if err != nil {
+		return "", err
+	}
+	ok, err := p.coveredBy(ctx, viewer, eff.Readers, true)
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		return "", nil
+	}
+	return p.auditReaderDenied(ctx, m.RunID, valueID, PurposeView)
+}
+
+// coveredBy reports whether the enabled principal id (a user, when userOnly) is named in readers,
+// belongs (recursively) to a group named there, or readers include public.
+func (p *Pipeline) coveredBy(ctx context.Context, id string, readers []string, userOnly bool) (bool, error) {
+	var enabled bool
+	if err := p.DB.Pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM principals WHERE id = $1 AND disabled_at IS NULL AND (kind = 'user' OR NOT $2))`,
+		id, userOnly).Scan(&enabled); err != nil {
+		return false, fmt.Errorf("reader principal: %w", err)
+	}
+	if !enabled {
+		return false, nil
+	}
+	if slices.Contains(readers, values.Public) {
+		return true, nil
+	}
+	var ok bool
+	err := p.DB.Pool.QueryRow(ctx, `
 		WITH RECURSIVE g(id) AS (
-			SELECT id FROM principals WHERE id = $1 AND disabled_at IS NULL
+			SELECT $1::text
 			UNION
 			SELECT gm.group_id FROM group_members gm JOIN g ON gm.member_id = g.id
-		) SELECT id FROM g`, user)
+		) SELECT EXISTS (SELECT 1 FROM g WHERE id = ANY($2::text[]))`, id, readers).Scan(&ok)
 	if err != nil {
-		return "", fmt.Errorf("run user groups: %w", err)
+		return false, fmt.Errorf("reader groups: %w", err)
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return "", fmt.Errorf("run user groups: %w", err)
-		}
-		if slices.Contains(eff.Readers, id) {
-			return "", nil
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return "", fmt.Errorf("run user groups: %w", err)
+	return ok, nil
+}
+
+func (p *Pipeline) auditReaderDenied(ctx context.Context, runID, valueID, purpose string) (string, error) {
+	var sha []byte
+	if err := p.DB.Pool.QueryRow(ctx, `SELECT policy_bundle_sha FROM runs WHERE id = $1`, runID).Scan(&sha); err != nil {
+		return "", fmt.Errorf("run bundle: %w", err)
 	}
 	red, err := json.Marshal(map[string]any{"value_id": valueID, "purpose": purpose})
 	if err != nil {
@@ -175,7 +222,7 @@ func (p *Pipeline) checkReader(ctx context.Context, valueID, purpose, runID stri
 	sum := sha256.Sum256(red)
 	err = p.DB.Tx(ctx, func(tx pgx.Tx) error {
 		_, err := audit.Append(ctx, tx, audit.Decision{
-			RunID: m.RunID, Stage: "content_read", Effect: "deny",
+			RunID: runID, Stage: "content_read", Effect: "deny",
 			Reasons:   []string{CodeReaderDenied + ":" + valueID + ":" + purpose},
 			BundleSHA: sha, InputSHA256: sum[:], InputRedacted: red,
 		})

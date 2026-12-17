@@ -127,7 +127,9 @@ class FakeContent(ContentClient):
         self.run_ids: list[str | None] = []
         self.denied: set[str] = set()  # value ids the run's user may not read
 
-    async def read(self, value_id: str, purpose: str, run_id: str | None = None) -> str:
+    async def read(
+        self, value_id: str, purpose: str, run_id: str | None = None, viewer: str | None = None
+    ) -> str:
         self.purposes.append(purpose)
         self.run_ids.append(run_id)
         if value_id in self.denied and purpose != "extract":

@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx
 from warden_common.errors import WardenError
@@ -278,6 +279,23 @@ class FirewallClient:
         source: str | None = None,
     ) -> ValueMeta:
         return ValueMeta.from_firewall(await self._values.meta(value_id), ref, source)
+
+    async def audit_ok(self, run_id: str, principal: str) -> bool:
+        """GET /admin/audit/verify?run_id=: whether that run's audit chain verifies. `principal`
+        is the logged-in admin (the firewall checks the role); any refusal raises WardenError."""
+        r = await self._send(
+            "GET",
+            f"/admin/audit/verify?run_id={quote(run_id, safe='')}",
+            None,
+            {**self._auth(), "X-Warden-Principal": principal},
+        )
+        if r.status_code != 200:
+            code, message = _error_code(r)
+            raise WardenError(code, message, r.status_code)
+        try:
+            return bool(r.json()["ok"])
+        except (ValueError, KeyError, TypeError) as e:
+            raise WardenError("FIREWALL_ERROR", "malformed audit verify response", 502) from e
 
     async def ready(self) -> bool:
         try:

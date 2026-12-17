@@ -63,6 +63,7 @@ def build_browser_app(main_app: FastAPI) -> FastAPI:
         ui_origin=os.environ.get("WARDEN_UI_ORIGIN", ""),
         run_limit=_int_env("WARDEN_UI_RUN_LIMIT", 10),
         run_window_s=_int_env("WARDEN_UI_RUN_WINDOW_S", 600),
+        langfuse_public_url=os.environ.get("WARDEN_LANGFUSE_PUBLIC_URL", "").rstrip("/"),
     )
     common = main_app.state.settings
     return create_browser_app(
@@ -72,6 +73,7 @@ def build_browser_app(main_app: FastAPI) -> FastAPI:
         settings,
         main_app.state.run_service,
         main_app.state.started,
+        main_app.state.content,
     )
 
 

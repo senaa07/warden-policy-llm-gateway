@@ -18,6 +18,7 @@ from warden_common.tracing import get_langfuse
 from warden_api.approval_watch import ApprovalWatcher, fail_orphans, poll_seconds
 from warden_api.baseline import build_agent
 from warden_api.catalog import load_catalog
+from warden_api.content import ContentClient
 from warden_api.firewall_client import FirewallClient
 from warden_api.gateway_chat import embed as gateway_embed
 from warden_api.graph import PlanFn, build_graph, postgres_checkpointer
@@ -242,6 +243,7 @@ def create_app(
     app.state.watcher = watcher
     app.state.get_pool = get_pool  # shared with the browser app (warden_api.serve)
     app.state.firewall = firewall
+    app.state.content = ContentClient(fw_url, svc_secret)  # the browser app's purpose=view reads
     app.state.settings = settings
     app.state.skill_index = SkillIndex(skills)
     install_error_handlers(app)

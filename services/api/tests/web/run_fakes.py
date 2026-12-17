@@ -83,7 +83,13 @@ class FakeContent(ContentClient):
         super().__init__("http://fw", "s")
         self.data = data
 
-    async def read(self, value_id: str, purpose: str, run_id: str | None = None) -> str:
+    async def read(
+        self,
+        value_id: str,
+        purpose: str,
+        run_id: str | None = None,
+        viewer: str | None = None,
+    ) -> str:
         return self.data[value_id]
 
 

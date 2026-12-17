@@ -647,4 +647,39 @@ func TestAnswerAndControlReadsCheckReadersAndAreAudited(t *testing.T) {
 	if n := x.q(`SELECT denials_count::text FROM runs WHERE id=$1`, x.run); n != "0" {
 		t.Fatalf("denials counted: %s", n)
 	}
+
+	// purpose=view: the viewer (not the run's user) must be an enabled user who is a reader.
+	view := func(id, viewer string) string {
+		code, err := x.pipe.CheckViewerRead(ctx, id, viewer)
+		if err != nil {
+			t.Fatalf("view %s: %v", viewer, err)
+		}
+		return code
+	}
+	if c := view(mk(values.Public), "sec"); c != "" {
+		t.Fatalf("view public: %q", c)
+	}
+	if c := view(mk("sec"), "sec"); c != "" {
+		t.Fatalf("view named user: %q", c)
+	}
+	if c := view(mk("group:hr"), "sec"); c != "" { // seed: sec is in group:hr
+		t.Fatalf("view group member: %q", c)
+	}
+	if c := view(mk(x.user), "sec"); c != CodeReaderDenied {
+		t.Fatalf("view other user: %q", c)
+	}
+	if c := view(mk(values.Public), "group:hr"); c != CodeReaderDenied {
+		t.Fatalf("a group is not a viewer: %q", c)
+	}
+	if c := view(mk(values.Public), "nobody-here"); c != CodeReaderDenied {
+		t.Fatalf("unknown viewer: %q", c)
+	}
+	gone := "zz-view-disabled-" + x.run
+	x.q(`INSERT INTO principals (id, kind, name, disabled_at) VALUES ($1, 'user', 'gone', now()) RETURNING id`, gone)
+	if c := view(mk(values.Public), gone); c != CodeReaderDenied {
+		t.Fatalf("disabled viewer: %q", c)
+	}
+	if n := x.q(`SELECT count(*)::text FROM policy_decisions WHERE run_id=$1 AND reasons[1] LIKE 'READER_DENIED:%:view'`, x.run); n != "4" {
+		t.Fatalf("audited view refusals = %s", n)
+	}
 }

@@ -10,12 +10,14 @@ from urllib.parse import urlsplit
 import asyncpg
 from fastapi import FastAPI
 
+from warden_api.content import ContentClient
 from warden_api.runs import WardenRuns
 from warden_api.web.auth_routes import router as auth_router
 from warden_api.web.hardening import install_hardening
 from warden_api.web.runs_routes import router as runs_router
 from warden_api.web.sse import StreamCounter
 from warden_api.web.sse import router as sse_router
+from warden_api.web.views import router as views_router
 from warden_api.web.worker import RunWorker, WebRuns
 
 GetPool = Callable[[], Awaitable[asyncpg.Pool]]
@@ -30,6 +32,7 @@ class WebSettings:
     run_limit: int = 10  # WARDEN_UI_RUN_LIMIT: runs per user per window
     run_window_s: int = 600  # WARDEN_UI_RUN_WINDOW_S
     run_concurrency: int = 4  # runs executing at once in this process
+    langfuse_public_url: str = ""  # WARDEN_LANGFUSE_PUBLIC_URL: browser-reachable Langfuse base
 
     def __post_init__(self) -> None:
         if min(self.run_limit, self.run_window_s, self.run_concurrency) < 1:
@@ -60,10 +63,11 @@ def create_browser_app(
     settings: WebSettings,
     run_service: WardenRuns | None = None,
     ready: asyncio.Event | None = None,
+    content: ContentClient | None = None,
 ) -> FastAPI:
     """`redis` is a redis.asyncio client (closed with the app), `firewall` the service-token
     FirewallClient the api already uses. With a `run_service` (the main app's WardenRuns) the app
-    also starts and traces background runs."""
+    also starts and traces background runs. `content` reveals a value to its viewer (purpose view)."""
     web_runs = WebRuns(run_service, RunWorker(settings.run_concurrency)) if run_service else None
 
     @asynccontextmanager
@@ -82,10 +86,12 @@ def create_browser_app(
     app.state.settings = settings
     app.state.web_runs = web_runs
     app.state.streams = StreamCounter()
+    app.state.content = content
     app.state.ready = ready  # runs are refused (503 STARTING) until the main app's sweep is done
     install_hardening(app)
     app.include_router(auth_router)
     app.include_router(sse_router)
+    app.include_router(views_router)
     if web_runs is not None:
         app.include_router(runs_router)
     return app

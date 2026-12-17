@@ -173,6 +173,29 @@ func TestValuesEndpoints(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "sha256") || strings.Contains(do("GET", "/v1/values/"+m.ID, nil).Body.String(), "sha256") {
 		t.Fatal("content digest exposed")
 	}
+	// purpose=view: the viewer header is required, the run is not, the gate decides.
+	doAs := func(path, viewer string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", path, nil)
+		if viewer != "" {
+			req.Header.Set(ViewerHeader, viewer)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+	viewPath := "/v1/values/" + m.ID + "/content?purpose=view"
+	if rec := doAs(viewPath, ""); rec.Code != 400 || code(rec) != "BAD_REQUEST" {
+		t.Fatalf("view without viewer: %d %s", rec.Code, rec.Body)
+	}
+	if rec := doAs(viewPath, "stranger"); rec.Code != 403 || code(rec) != "READER_DENIED" || strings.Contains(rec.Body.String(), "2026-12-20") {
+		t.Fatalf("view denied: %d %s", rec.Code, rec.Body)
+	}
+	if rec := doAs(viewPath, "alice"); rec.Code != 200 || rec.Body.String() != "2026-12-20" {
+		t.Fatalf("view: %d %s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(logs.String(), `"viewer":"alice"`) {
+		t.Fatalf("view read not logged with the viewer: %s", logs.String())
+	}
 	many := make([]string, maxParents+1)
 	for i := range many {
 		many[i] = untrustedConf + string(rune('a'+i%26)) + strings.Repeat("x", i/26)
@@ -187,6 +210,9 @@ func TestValuesEndpoints(t *testing.T) {
 	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=answer&run_id="+run, nil); rec.Code != 403 {
 		t.Fatalf("non-api content: %d", rec.Code)
 	}
+	if rec := doAs(viewPath, "alice"); rec.Code != 403 {
+		t.Fatalf("non-api view: %d", rec.Code)
+	}
 	// Retention removed the content: 410 VALUE_EXPIRED, while the metadata stays readable.
 	caller = "api"
 	if _, err := db.Pool.Exec(context.Background(),
@@ -195,6 +221,9 @@ func TestValuesEndpoints(t *testing.T) {
 	}
 	if rec := do("GET", "/v1/values/"+trustedPub+"/content?purpose=answer&run_id="+run, nil); rec.Code != http.StatusGone || code(rec) != "VALUE_EXPIRED" {
 		t.Fatalf("expired content: %d %s", rec.Code, rec.Body)
+	}
+	if rec := doAs("/v1/values/"+trustedPub+"/content?purpose=view", "alice"); rec.Code != http.StatusGone || code(rec) != "VALUE_EXPIRED" {
+		t.Fatalf("expired view: %d %s", rec.Code, rec.Body)
 	}
 	if rec := do("GET", "/v1/values/"+trustedPub, nil); rec.Code != http.StatusOK {
 		t.Fatalf("metadata after expiry: %d %s", rec.Code, rec.Body)
@@ -205,6 +234,14 @@ func newTestLogger(w io.Writer) *slog.Logger { return slog.New(slog.NewJSONHandl
 
 // stubGate refuses every extract read, like a bundle whose local cap is below the value.
 type stubGate struct{ readerDenied *string }
+
+// CheckViewerRead refuses the viewer "stranger" and allows anyone else.
+func (g stubGate) CheckViewerRead(_ context.Context, _, viewer string) (string, error) {
+	if viewer == "stranger" {
+		return "READER_DENIED", nil
+	}
+	return "", nil
+}
 
 func (g stubGate) CheckContentUse(_ context.Context, id, purpose, _ string) (string, error) {
 	if purpose == "extract" {
