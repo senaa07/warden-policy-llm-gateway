@@ -3,6 +3,8 @@ import { ApiError, api } from "@/api/client";
 import { EVENT_KINDS, mergeEvents, parseEvent } from "@/runs/events";
 import type { RunEvent } from "@/runs/events";
 
+const MAX_ERRORS = 5;
+
 // Live events of one run. Named SSE events need one listener per kind (onmessage sees none).
 // The browser reconnects on its own with Last-Event-ID; replayed seqs are dropped by mergeEvents.
 // Callers remount (key=runId) for another run.
@@ -20,6 +22,7 @@ export function useRunEvents(runId: string): {
       withCredentials: true,
     });
     let done = false;
+    let errors = 0;
     const onFrame = (m: MessageEvent) => {
       const e = typeof m.data === "string" ? parseEvent(m.data) : null;
       if (!e) return; // an unparseable frame is ignored
@@ -34,6 +37,7 @@ export function useRunEvents(runId: string): {
     es.addEventListener("open", () => setError(null));
     es.addEventListener("error", () => {
       if (done) return;
+      errors += 1;
       // The browser retries a dropped stream itself, but a run that ended without a run_ended
       // event is closed cleanly by the server and would be retried forever: ask the run.
       // A 401 goes through onUnauthorized in the client.
@@ -44,7 +48,11 @@ export function useRunEvents(runId: string): {
             done = true;
             setEnded(true);
             es.close();
-          } else if (es.readyState === EventSource.CLOSED) {
+          } else if (es.readyState === EventSource.CLOSED || errors >= MAX_ERRORS) {
+            // refused for good, or retried too often for a run that never ends (a non-web run
+            // is closed by the server with no run_ended)
+            done = true;
+            es.close();
             setError("The live stream was closed.");
           }
         },

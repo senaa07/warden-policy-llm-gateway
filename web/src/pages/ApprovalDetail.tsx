@@ -69,8 +69,8 @@ export function ApprovalDetail() {
           <div>
             <p className="font-medium">Reasons</p>
             <ul className="list-disc pl-5">
-              {a.reasons.map((r) => (
-                <li key={r}>{r}</li>
+              {a.reasons.map((r, i) => (
+                <li key={`${i}-${r}`}>{r}</li>
               ))}
             </ul>
           </div>
@@ -90,6 +90,14 @@ export function ApprovalDetail() {
           <ProvenanceTree provenance={a.shown_provenance} />
         </CardContent>
       </Card>
+      {decide.isError &&
+        (fixed ? (
+          <Alert variant="destructive">
+            <AlertDescription>{fixed}</AlertDescription>
+          </Alert>
+        ) : (
+          <ErrorState error={decide.error} />
+        ))}
       {a.status === "pending" && (
         <Card>
           <CardHeader>
@@ -121,14 +129,6 @@ export function ApprovalDetail() {
                 Reject
               </Button>
             </div>
-            {decide.isError &&
-              (fixed ? (
-                <Alert variant="destructive">
-                  <AlertDescription>{fixed}</AlertDescription>
-                </Alert>
-              ) : (
-                <ErrorState error={decide.error} />
-              ))}
           </CardContent>
         </Card>
       )}

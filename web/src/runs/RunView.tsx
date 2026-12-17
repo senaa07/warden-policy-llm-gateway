@@ -14,14 +14,14 @@ const REFETCH_ON = new Set(["plan", "approval_decided", "answer", "run_ended"]);
 
 export function RunView({ runId }: { runId: string }) {
   const qc = useQueryClient();
-  const { events, error } = useRunEvents(runId);
+  const { events, ended, error } = useRunEvents(runId);
   const run = useQuery({
     queryKey: ["run", runId],
     queryFn: ({ signal }) =>
       api<RunViewData>(`/api/v1/runs/${encodeURIComponent(runId)}`, { signal }),
   });
 
-  const triggers = events.filter((e) => REFETCH_ON.has(e.kind)).length;
+  const triggers = events.filter((e) => REFETCH_ON.has(e.kind)).length + (ended ? 1 : 0);
   useEffect(() => {
     if (triggers > 0) void qc.invalidateQueries({ queryKey: ["run", runId], exact: true });
   }, [triggers, qc, runId]);
