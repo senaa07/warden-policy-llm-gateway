@@ -149,7 +149,7 @@ func TestShippedAnnotationsLoad(t *testing.T) {
 		t.Error("send_email.subject must be a data sink")
 	}
 
-	for _, f := range []string{"phone", "home_address", "salary", "national_id"} {
+	for _, f := range []string{"phone", "home_address", "salary", "national_id", "emergency_contact", "start_date"} {
 		if !anns["directory"].Tools["find_colleague"].Output.Fields[f].Forbidden {
 			t.Errorf("directory %s must be forbidden", f)
 		}
