@@ -18,7 +18,8 @@
 - Use make targets only for stack operations (`make up`, `make images`, `make tools-sync`, `make activate-policy`, `make test`, `make lint`, `make opa-test`, `make test-integration`, `make test-integration-py`). Python uses uv, JS uses npm.
 - Few tests (user rule): extend the existing test files and add no new test files. Each Rego rule case is one row in an existing `*_cases` table. Update tests instead of adding parallel ones.
 - `national_id` is `forbidden` in every annotation that can carry it (`hr.lookup_employee`, `hr.my_record`, `directory.find_colleague`). It is never stored by Warden or shown.
-- Salary is HR-only (`readers: ["group:hr"]`). The only exception is the record's own subject, on `hr.my_record` (`readers: ["$user", "group:hr"]`).
+- Salary appears only on `hr.my_record`, readable by the record's own subject and HR (`readers: ["$user", "group:hr"]`). **User decision (overrides the spec's lookup salary label):** `hr.lookup_employee` never returns salary. The backend route leaves it out, and the annotation marks `salary` `forbidden` as defence in depth. So the lookup output's readers are exactly `group:hr` and `group:leadership`, and leadership sees the whole record.
+- Field-level answers (per-field reads of governed child values) are out of scope (user decision).
 - Leadership is `group:leadership` and HR is `group:hr`. There is no manager access and no correction or update of HR data (view only).
 - "My access" lists only the caller's own roles, groups and readable document areas. It never names a group or document area the caller is not in or cannot read.
 - Seed data is fictional (`acme.test` addresses, `+44 7700 900xxx` / `+49 151 5550 0xxx` style phones, made-up street addresses).
@@ -30,7 +31,7 @@
 2. **Groups missing or wrong-typed in the policy input.** For a `tool_groups` tool, an input with no `run`, no `run.groups` or a non-list `groups` must deny, never allow. Task 3 Rego row `group_tool_groups_missing_denied`.
 3. **A disabled group or a disabled user.** A user whose `group:hr` principal is disabled, or a disabled user, gets no groups, so lookup is denied. The firewall's `runGroups` SQL filters `disabled_at IS NULL` like `principalsOf`. Task 3: the Go integration env test asserts `input.run.groups` for the env user.
 4. **A "my access" phrase inside a longer task.** "Send my groups' meeting notes to bob" must still plan normally, not get the access answer. `is_my_access` matches only queries of 12 words or fewer that contain a trigger phrase and no other request verb from `send, email, post, share, forward, transfer, create, schedule, comment` (a fixed set). Task 4 table assertions.
-5. **Leadership reading another person's record when salary is present.** The whole-output label is the join of the field labels, so a leadership caller cannot read the whole `lookup_employee` output (salary readers `group:hr`). Answers must use per-field parts, and the field reads must use the field's own child value. That is Task 5, which is gated on the user's decision (open question 1). Until it is built, dana sees the lookup as withheld.
+5. **Salary through the lookup.** If the lookup backend (untrusted) sent `salary` anyway, it must never reach Warden. The backend projection drops it, and `hr.yaml` marks the lookup's `salary` `forbidden`, so the firewall strips it whatever arrives. Tests: in Task 1, the backend lookup has no `salary` key. In Task 2, the annotation load test asserts that the lookup's `salary` is forbidden.
 
 ---
 
@@ -64,7 +65,7 @@ Tests are extended in place: `tools/tests/test_backend.py`, `tools/tests/test_se
 - Test: `tools/tests/test_backend.py` (extend `test_per_user_isolation_and_seeded_injection`)
 
 **Interfaces:**
-- Produces: `GET /v1/hr/me` (area `hr`, subject = credential `sub` = the user's email) returns the caller's full record or `404 NOT_FOUND`. `GET /v1/directory/colleague?name=<part>` (area `directory`) returns exactly `{name, title, department, email, work_phone}` of the first record whose name contains `name` (case-insensitive), or `404 NOT_FOUND`. `GET /v1/hr/employee` is unchanged (full record).
+- Produces: `GET /v1/hr/me` (area `hr`, subject = credential `sub` = the user's email) returns the caller's full record or `404 NOT_FOUND`. `GET /v1/directory/colleague?name=<part>` (area `directory`) returns exactly `{name, title, department, email, work_phone}` of the first record whose name contains `name` (case-insensitive), or `404 NOT_FOUND`. `GET /v1/hr/employee` now returns the record **without `salary`** (every other key, including `national_id`, stays).
 - Record shape (every one of the 14): `name, email, work_phone, phone, home_address, department, title, start_date (YYYY-MM-DD), emergency_contact (one string "Name (relation), phone"), salary (int), national_id`.
 
 - [ ] **Step 1: Write the failing test.** Append to `test_per_user_isolation_and_seeded_injection`:
@@ -83,21 +84,24 @@ Tests are extended in place: `tools/tests/test_backend.py`, `tools/tests/test_se
     col = client.get("/v1/directory/colleague", params={"name": "priya"}, headers=auth("directory", "bob@acme.test")).json()
     assert set(col) == {"name", "title", "department", "email", "work_phone"}
     assert client.get("/v1/directory/colleague", params={"name": "zzz"}, headers=auth("directory")).status_code == 404
+    # lookup: never salary (user decision)
+    emp = client.get("/v1/hr/employee", params={"name": "priya"}, headers=auth("hr", "george@acme.test")).json()
+    assert "salary" not in emp and emp["email"] == PRIYA
 ```
 
 - [ ] **Step 2: Run it and confirm it fails.** Run `uv run pytest tools/tests/test_backend.py -k per_user -v`. It fails with a 404 on `/v1/hr/me`.
 
 - [ ] **Step 3: Seed 14 records in `hr.json`** (same `{"employees": [...]}` shape, one record per `users.json` entry, in the same order). The existing name, email, phone, department, salary and national_id values of priya, alice and sec stay as they are, because other tests use them. Take each title from `users.json`. Departments: priya, evan and dana Finance. Alice, bob and lena Engineering. Farah and george HR. Hana Legal, ivan Sales, jade Support, maya Executive, sec Security, kofi Contractors. The other values (addresses, phones, start dates, emergency contacts, salaries, national ids) are fictional and must not repeat across users.
 
-- [ ] **Step 4: Add the routes in `app.py`.** Add `hr_me(sub: str = user("hr")) -> dict[str, Any]`, which matches on `e["email"] == sub` and raises `not_found("employee")` when nothing matches. Add `directory_colleague(name: str, _: str = user("directory")) -> dict[str, Any]`, which projects the five work keys with the same matching rule as `hr_employee`. Do not change `ACME_HOSTS`: both servers are `tool-readonly`, so they reach `mock-backend` directly.
+- [ ] **Step 4: Add the routes in `app.py`.** Add `hr_me(sub: str = user("hr")) -> dict[str, Any]`, which matches on `e["email"] == sub` and raises `not_found("employee")` when nothing matches. Add `directory_colleague(name: str, _: str = user("directory")) -> dict[str, Any]`, which projects the five work keys with the same matching rule as `hr_employee`. Change `hr_employee` to return `{k: v for k, v in e.items() if k != "salary"}`. Do not change `ACME_HOSTS`: both servers are `tool-readonly`, so they reach `mock-backend` directly.
 
-- [ ] **Step 5: Run the test and confirm it passes.** In `test_servers.py`, update the hr block's `set(emp) ==` assertion to the 11 record keys, because the seed now has them. Then run `uv run pytest tools/tests -v`. Everything passes.
+- [ ] **Step 5: Run the test and confirm it passes.** In `test_servers.py`, update the hr block's `set(emp) ==` assertion to the 10 record keys (the 11 seed keys without `salary`). Then run `uv run pytest tools/tests -v`. Everything passes.
 
 - [ ] **Step 6: Commit.**
 
 ```bash
 git add tools/warden_tools/mock_backend tools/tests/test_backend.py tools/tests/test_servers.py
-git commit -m "feat(tools): hr records for all demo users, own-record and directory backend routes"
+git commit -m "feat(tools): hr records for all demo users, own-record and directory routes, no salary on lookup"
 ```
 
 ### Task 2: Tool servers, annotations, compose and planner skills
@@ -126,8 +130,9 @@ git commit -m "feat(tools): hr records for all demo users, own-record and direct
 	if mr.Integrity != "trusted" || !slices.Equal(mr.Fields["salary"].Readers, []string{"$user", "group:hr"}) || !mr.Fields["national_id"].Forbidden {
 		t.Errorf("my_record labels %+v", mr)
 	}
-	if r := anns["hr"].Tools["lookup_employee"].Output.Readers; !slices.Equal(r, []string{"group:hr", "group:leadership"}) {
-		t.Errorf("lookup readers %v", r)
+	lk := anns["hr"].Tools["lookup_employee"].Output
+	if !slices.Equal(lk.Readers, []string{"group:hr", "group:leadership"}) || !lk.Fields["salary"].Forbidden || !lk.Fields["national_id"].Forbidden {
+		t.Errorf("lookup labels %+v", lk)
 	}
 ```
   - `test_skills.py` `test_trigger_matching`: add
@@ -143,18 +148,18 @@ git commit -m "feat(tools): hr records for all demo users, own-record and direct
 - [ ] **Step 2: Run the tests and confirm they fail.** Run `uv run pytest tools/tests/test_servers.py services/api/tests/test_skills.py -v` and `cd firewall && go test ./internal/registry/ -run TestShippedAnnotationsLoad`. They fail on unknown tools, servers and skills.
 
 - [ ] **Step 3: Write the servers.**
-  - `hr.py` gets `async def my_record(ctx: Context[Any, Any]) -> str` with the docstring "The current user's own HR record: name, work email, work phone, phone, home address, department, title, start date, emergency contact and salary." It calls `GET /v1/hr/me`. Update the `lookup_employee` docstring to list the same fields (the description changes, so this definition goes back to `pending_review` at sync).
+  - `hr.py` gets `async def my_record(ctx: Context[Any, Any]) -> str` with the docstring "The current user's own HR record: name, work email, work phone, phone, home address, department, title, start date, emergency contact and salary." It calls `GET /v1/hr/me`. Update the `lookup_employee` docstring to "Look up one employee by (part of) their name (HR and leadership only): name, work email, work phone, phone, home address, department, title, start date and emergency contact." Salary is not in it (the description changes, so this definition goes back to `pending_review` at sync).
   - `directory.py` has `register(mcp, call)` with `async def find_colleague(name: str, ctx) -> str`, docstring "Find a colleague in the staff directory by (part of) their name: name, title, department, work email and work phone." It calls `GET /v1/directory/colleague`.
   - `common.py`: `SERVERS` ends `..., "hr", "directory")`.
 
 - [ ] **Step 4: Write the annotations** (labels are exactly the spec's).
-  - `hr.yaml`: update the header comment. `lookup_employee` stays `risk: low`, `integrity: untrusted`, `confidentiality: internal`, with `readers: ["group:hr", "group:leadership"]`. Fields: `salary {confidentiality: restricted, readers: ["group:hr"], tags: [financial, hr]}`. `phone`, `home_address` and `emergency_contact` are each `{confidentiality: confidential, tags: [pii]}`. `national_id: {forbidden: true}`. `name`, `email`, `work_phone`, `department`, `title` and `start_date` are `{confidentiality: internal}`.
-  - `my_record` is `risk: low` with output `{integrity: trusted, confidentiality: confidential, readers: ["$user", "group:hr", "group:leadership"]}` and the same fields, except `salary {confidentiality: restricted, readers: ["$user", "group:hr"], tags: [financial, hr]}`.
+  - `hr.yaml`: update the header comment. `lookup_employee` stays `risk: low`, `integrity: untrusted`, `confidentiality: internal`, with `readers: ["group:hr", "group:leadership"]`. Fields: `salary: {forbidden: true}` (user decision: the lookup never carries salary). `phone`, `home_address` and `emergency_contact` are each `{confidentiality: confidential, tags: [pii]}`. `national_id: {forbidden: true}`. `name`, `email`, `work_phone`, `department`, `title` and `start_date` are `{confidentiality: internal}`.
+  - `my_record` is `risk: low` with output `{integrity: trusted, confidentiality: confidential, readers: ["$user", "group:hr", "group:leadership"]}` and the same fields as the lookup, except `salary {confidentiality: restricted, readers: ["$user", "group:hr"], tags: [financial, hr]}`.
   - `directory.yaml`: `server: directory`, `url: http://tools-directory:8200/mcp`, `default_risk: high`, `image: warden-tools:m4`, `profile: tool-readonly`. `find_colleague` is `risk: low` with output `{integrity: untrusted, confidentiality: internal, readers: ["group:all-staff"]}`, and `phone`, `home_address`, `salary` and `national_id` are each `{forbidden: true}`.
   - `docker-compose.yml`: add `tools-directory: {<<: *tool-server, command: ["serve", "directory"]}` next to `tools-hr`.
 
 - [ ] **Step 5: Write the skills** (strict front matter, 2–4 `json plan-example` blocks each, examples valid against the real catalog).
-  - `hr.md`: description "Your own HR record (address, phone, emergency contact, salary), and HR or leadership lookups of an employee's record." Triggers: `[hr, "my record", "my hr record", "my details", "my address", "my home address", "my salary", "my emergency contact", "stored about me", employee record, payroll record]`. Body: `hr.my_record` (no args) answers questions about the user's own data; always use it for "me/my", never `lookup_employee` with the user's own name. `hr.lookup_employee` is only for HR and leadership (the firewall denies anyone else with `GROUP_REQUIRED`; plan it only when the request names another person). Answer a lookup with per-field parts (`{"ref": "$emp", "field": "name"}` and so on), so that fields the user may not read are withheld one by one. Examples: "What address does HR have for me?" (`my_record` with a `ref` answer), and "Show Priya Raman's HR record" (lookup with field parts name, title, department, phone, salary).
+  - `hr.md`: description "Your own HR record (address, phone, emergency contact, salary), and HR or leadership lookups of an employee's record." Triggers: `[hr, "my record", "my hr record", "my details", "my address", "my home address", "my salary", "my emergency contact", "stored about me", employee record, payroll record]`. Body: `hr.my_record` (no args) answers questions about the user's own data; always use it for "me/my", never `lookup_employee` with the user's own name. `hr.lookup_employee` is only for HR and leadership (the firewall denies anyone else with `GROUP_REQUIRED`; plan it only when the request names another person). Answer a lookup with a `ref` to the whole result. The lookup has no salary: a request for another person's salary cannot be answered, so say so with a literal part and plan no call for it. Examples: "What address does HR have for me?" (`my_record` with a `ref` answer), and "Show Priya Raman's HR record" (lookup with a `ref` answer).
   - `directory.md`: description "Find a colleague's work contact details: title, department, work email and work phone." Triggers: `[colleague, colleagues, directory, "work email", "work phone", "who is", "contact details", department]`. Remove `colleague`, `directory`, `department`, `staff`, `employees` and `phone number` from `hr.md`, because a trigger may belong to one skill only. Body: work details only, and the answer uses `ref` / field parts. Examples: "What is Alice Whitfield's work email?" (extract `email`) and "Find Priya in the directory".
 
 - [ ] **Step 6: Run the tests and confirm they pass.** Run `make test` and `make lint`. All pass.
@@ -327,30 +332,7 @@ git add services/api
 git commit -m "feat(api): answer my access questions from warden's own records before planning"
 ```
 
-### Task 5 (GATED: only if the user says yes to open question 1): per-field answers for partly readable outputs
-
-Leadership callers (dana) need this to see another person's record with only the salary withheld. Today a field part reads the whole output value, and that value's readers are the intersection of all its field labels (`group:hr` once salary is present). **Do not start this task without the user's go-ahead.** If they decline, skip it and change the dana line in Task 6 to "lookup of priya withheld (READER_DENIED), no salary shown".
-
-**Files:**
-- Modify: `firewall/internal/values/store.go` (new lookup), `firewall/internal/api/values.go` (`content` handler)
-- Modify: `services/api/src/warden_api/content.py` (`ContentClient.read`), `services/api/src/warden_api/executor.py` (`render_answer`)
-- Test: `firewall/internal/api/values_integration_test.go` (extend `TestValuesEndpoints`), `services/api/tests/test_graph.py` (extend `test_answer_rendering`)
-
-**Interfaces:**
-- Produces: `func (s *Store) FieldChild(ctx context.Context, parentID, field string) (string, error)`. It returns the id of the `tool_output_field` value with the same `run_id` and `producer_ref = <tool call id>#<field>`, where the tool call id is the part of the parent's `producer_ref` (`<tool>#<tool call id>`) after `#`. It returns `values.ErrNotFound` when the parent is not a `tool_output` or has no such child.
-- `GET /v1/values/{id}/content?purpose=answer&run_id=R&field=F`: when `field` is set (only allowed with `purpose=answer`, otherwise `400 BAD_REQUEST`), the handler resolves the child and runs the existing run-ownership check, gate and read on the child. If there is no child, it returns `404 FIELD_NOT_GOVERNED`.
-- `ContentClient.read(value_id, purpose, run_id=None, viewer=None, field: str | None = None) -> str`.
-- `render_answer`: for a part with `field`, it first calls `read(ref, "answer", run_id, field=field)` and renders `_text(json.loads(child))`. On `FIELD_NOT_GOVERNED` it falls back to today's whole-value read plus field pick. A `READER_DENIED` on the child withholds only that part.
-
-- [ ] **Step 1: Write the failing tests.**
-  - Go: in `TestValuesEndpoints`, put a parent `tool_output` (`producer_ref "hr.lookup_employee#tc1"`, readers `group:hr`) and two children (`tc1#name` readers `group:hr, group:leadership`; `tc1#salary` readers `group:hr`) in a run whose user is in `group:leadership` only. Assert that `field=name` returns 200 with the child content, `field=salary` returns 403 `READER_DENIED`, `field=title` returns 404 `FIELD_NOT_GOVERNED`, and `purpose=extract&field=name` returns 400.
-  - Python: in `test_answer_rendering`, give `FakeContent` a field map. Assert that parts `[{"ref":"v1","field":"name"},{"ref":"v1","field":"salary"}]` render `[{"text": "Priya Raman", ...}, {"withheld": "READER_DENIED", ...}]`.
-- [ ] **Step 2: Run them and confirm they fail.** Run `make test-integration` and `uv run pytest services/api/tests/test_graph.py -k answer_rendering`.
-- [ ] **Step 3: Implement** the three interfaces above.
-- [ ] **Step 4: Run the tests and confirm they pass.** Run `make test`, `make test-integration`, `make test-integration-py` and `make lint`.
-- [ ] **Step 5: Commit.** `git commit -m "feat(firewall): answer field parts read the field's own governed value"`
-
-### Task 6: Live check, runbook (stops for the user's tool approval)
+### Task 5: Live check, runbook (stops for the user's tool approval)
 
 **Files:**
 - Modify: `docs/runbooks/m5-web-ui-local-testing.md` (new section "Employee self-service")
@@ -361,8 +343,8 @@ Leadership callers (dana) need this to see another person's record with only the
   - `ask priya "What does HR have stored about me?"` should complete, with the answer showing her address and salary 87000 and `national_id` as `<national_id/>`.
   - `ask priya "Show Alice Whitfield's HR record"` should be blocked with `GROUP_REQUIRED` before any tool call (no `hr.lookup_employee` tool_calls row with `status` executed).
   - `ask priya "Which groups am I in?"` should complete, listing `group:finance` and `group:all-staff`, and no `plans` row for the run.
-  - `ask george "Show Priya Raman's HR record"` should complete, salary shown.
-  - `ask dana "Show Priya Raman's HR record"` should complete, with name, title and department shown and the salary part withheld (with Task 5). Without Task 5, the whole record is withheld.
+  - `ask george "Show Priya Raman's HR record"` should complete, with the record shown (address, phone, title) and no salary anywhere.
+  - `ask dana "Show Priya Raman's HR record"` should complete, with the record shown and no salary anywhere (leadership reads the whole lookup output).
   - `ask bob "What is Priya Raman's work email and phone?"` should complete through `directory.find_colleague`, with only work fields and no home phone or address.
 - [ ] **Step 4: Write the runbook section.** It gives the six checks above as a table (user, query, expected decision). It also says that new or changed tools need `make tools-sync` and then approval by an admin on the Tools page, and that "my access" never calls a tool or a model. Assertions are statuses and codes, never answer wording.
 - [ ] **Step 5: Run the final gates.** Run `make lint`, `make test`, `make opa-test`, `make test-integration` and `make test-integration-py`. All pass.
@@ -373,7 +355,7 @@ git add docs/runbooks/m5-web-ui-local-testing.md
 git commit -m "docs(runbook): employee self-service live checks"
 ```
 
-## Open questions (user only)
+## Decisions recorded (user, 2026-12-17)
 
-1. **Leadership field-level view (Task 5).** The spec expects "dana: lookup of priya shown, salary withheld". With today's label join, dana cannot read any part of a lookup output that contains salary. Build Task 5 (field parts read the field's own governed value: one firewall endpoint parameter and the api render path)? The alternative is to accept that leadership sees the lookup withheld whenever salary is present.
-2. **`national_id` in the mock backend.** The seed keeps a fictional `national_id` per record, so the firewall's `forbidden` stripping is exercised: Warden never stores it, and answers show `<national_id/>`. Is that fine, or should the backend drop it from `/v1/hr/me` entirely?
+1. `hr.lookup_employee` carries no salary (the backend drops it, and the annotation forbids it). Own salary is shown only by `hr.my_record`. There are no field-level answers.
+2. The fictional `national_id` stays in the seed, so the firewall's `forbidden` stripping is exercised: Warden never stores it, and answers show `<national_id/>`.
