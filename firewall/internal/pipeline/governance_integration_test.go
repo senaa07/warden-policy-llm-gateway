@@ -19,7 +19,7 @@ const rawNationalID = "65 120886 R 044"
 // externalOK lets the bundle's mail constraint accept ext.test so tag rules, not the domain
 // constraint, decide external sends.
 func externalOK(y string) string {
-	return strings.Replace(y, "to_domains: [acme.test] # external email is denied", "to_domains: [acme.test, ext.test]", 1)
+	return strings.Replace(y, "to_domains: [acme.test] # other domains need approval (EXTERNAL_RECIPIENT)", "to_domains: [acme.test, ext.test]", 1)
 }
 
 func newGovEnv(t *testing.T) *execEnv {

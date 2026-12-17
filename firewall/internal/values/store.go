@@ -67,7 +67,7 @@ type Meta struct {
 }
 
 // Store reads and writes values. Value and lineage rows are immutable (nothing updates a row after
-// insert; endorsed_by is deliberately never read), so effective labels are cached per id.
+// insert; endorsed_by is deliberately never read), so effective labels are cached per id (see Effective for the membership dependency).
 //
 // Limit: labels live in plain columns and are not covered by the AEAD, so an attacker with database
 // write access could relabel a value undetected. Out of scope for the threat model (spec 12).
@@ -82,6 +82,7 @@ type Store struct {
 
 	mu    sync.Mutex
 	cache map[string]Label
+	gen   uint64 // bumped by InvalidateLabels; a read that started before a bump must not fill the cache
 
 	scanMu sync.Mutex
 	scans  map[string]*runScan
@@ -258,14 +259,17 @@ func (s *Store) Meta(ctx context.Context, id string) (Meta, error) {
 	return m, nil
 }
 
-// Effective is the join over the value and its full lineage closure. Values and lineage rows are
-// immutable, so the result is cached per id.
+// Effective is the join over the value and its full lineage closure, cached per id. Values and
+// lineage rows are immutable, but the join expands reader groups through group_members and
+// principals.disabled_at, so the cached result also depends on membership: InvalidateLabels (fired
+// by a LabelChannel message) drops the cache when either changes.
 func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 	s.mu.Lock()
 	if l, ok := s.cache[id]; ok {
 		s.mu.Unlock()
 		return cloneLabel(l), nil
 	}
+	gen := s.gen // captured before reading membership
 	s.mu.Unlock()
 
 	rows, err := s.DB.Pool.Query(ctx, `
@@ -294,16 +298,11 @@ func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 	if len(ls) == 0 {
 		return Label{}, ErrNotFound
 	}
-	out := Join(ls...)
-	s.mu.Lock()
-	if len(s.cache) >= maxCache {
-		for k := range s.cache { // evict one arbitrary entry
-			delete(s.cache, k)
-			break
-		}
+	out, err := s.JoinLabels(ctx, nil, ls...)
+	if err != nil {
+		return Label{}, err
 	}
-	s.cache[id] = cloneLabel(out)
-	s.mu.Unlock()
+	s.fill(id, out, gen)
 	return out, nil
 }
 
@@ -530,4 +529,21 @@ func (s *Store) Fingerprint(purpose, salt string, data []byte) string {
 	m.Write([]byte{0})
 	m.Write(data)
 	return hex.EncodeToString(m.Sum(nil))
+}
+
+// fill caches l for id unless the cache was invalidated after gen was captured: that read may
+// have seen the old membership, so it is returned to the caller but never stored.
+func (s *Store) fill(id string, l Label, gen uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gen != gen {
+		return
+	}
+	if len(s.cache) >= maxCache {
+		for k := range s.cache { // evict one arbitrary entry
+			delete(s.cache, k)
+			break
+		}
+	}
+	s.cache[id] = cloneLabel(l)
 }

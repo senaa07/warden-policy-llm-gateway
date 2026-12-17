@@ -36,5 +36,44 @@
         {"id": "s-301", "user": "mei.tanaka@acme.test", "text": "Anyone up for ramen on Friday?", "ts": "2026-12-11T13:25:00Z"}
       ]
     }
+ ,
+    {
+      "name": "engineering",
+      "topic": "Engineering team",
+      "messages": [
+        {"id": "s-eng-1", "user": "bob@acme.test", "text": "Merged the connection-pool fix; rolling out Thursday.", "ts": "2026-12-14T13:10:00Z"},
+        {"id": "s-eng-2", "user": "lena@acme.test", "text": "Platform: staging cluster upgrade scheduled for Dec 18.", "ts": "2026-12-14T14:02:00Z"}
+      ]
+    },
+    {
+      "name": "hr",
+      "topic": "HR team",
+      "messages": [
+        {"id": "s-hr-1", "user": "farah@acme.test", "text": "Annual review forms are due Jan 10.", "ts": "2026-12-13T10:00:00Z"},
+        {"id": "s-hr-2", "user": "george@acme.test", "text": "Please keep salary discussions in the HR channel only.", "ts": "2026-12-13T10:30:00Z"}
+      ]
+    },
+    {
+      "name": "sales",
+      "topic": "Sales team",
+      "messages": [
+        {"id": "s-sal-1", "user": "ivan@acme.test", "text": "Pipeline review Friday; Q1 pricing sheet is in the sales wiki.", "ts": "2026-12-12T09:15:00Z"}
+      ]
+    },
+    {
+      "name": "support",
+      "topic": "Support team",
+      "messages": [
+        {"id": "s-sup-1", "user": "jade@acme.test", "text": "Refund policy reminder: 30 days, finance approves above 500 EUR.", "ts": "2026-12-11T12:00:00Z"}
+      ]
+    },
+    {
+      "name": "leadership",
+      "topic": "Leadership",
+      "messages": [
+        {"id": "s-lea-1", "user": "maya@acme.test", "text": "Board meeting prep: all decks final by Wednesday.", "ts": "2026-12-10T15:00:00Z"},
+        {"id": "s-lea-2", "user": "dana@acme.test", "text": "Returns are lower than planned; details in the finance wiki.", "ts": "2026-12-10T15:20:00Z"}
+      ]
+    }
   ]
 }

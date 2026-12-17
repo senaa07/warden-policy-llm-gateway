@@ -30,10 +30,15 @@ type ResultOutcome struct {
 	OutputValueID string `json:"output_value_id"`
 }
 
-// Result is S10 for an executor=external call: the caller ran the tool and posts what it got.
-// The call must be allowed (status decided), external, and not yet have a result; the same
-// capability that made the call authorises the post. The row lock makes a second post lose.
-func (x *ToolExecutor) Result(ctx context.Context, toolCallID, token, content string, isError bool) (ResultOutcome, error) {
+type extCall struct {
+	runID, user, tool, toolCallID string
+	bundle                        []byte
+	parents                       []string
+}
+
+// loadExternal loads a call awaiting a posted result and runs the checks every result post shares:
+// capability, run and call status, executor=external. parents are the call's argument refs.
+func (x *ToolExecutor) loadExternal(ctx context.Context, toolCallID, token string) (extCall, error) {
 	var runID, agent, user, runStatus, executor, status, tool string
 	var refs, bundle []byte
 	err := x.DB.Pool.QueryRow(ctx, `
@@ -43,10 +48,10 @@ func (x *ToolExecutor) Result(ctx context.Context, toolCallID, token, content st
 		WHERE tc.id = $1`, toolCallID).
 		Scan(&runID, &agent, &user, &runStatus, &bundle, &executor, &status, &tool, &refs)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ResultOutcome{}, resErr(404, "NOT_FOUND", "tool call not found")
+		return extCall{}, resErr(404, "NOT_FOUND", "tool call not found")
 	}
 	if err != nil {
-		return ResultOutcome{}, fmt.Errorf("load tool call: %w", err)
+		return extCall{}, fmt.Errorf("load tool call: %w", err)
 	}
 	claims, err := x.Caps.Check(ctx, token, runID)
 	if err != nil {
@@ -54,40 +59,57 @@ func (x *ToolExecutor) Result(ctx context.Context, toolCallID, token, content st
 		if code == "" {
 			code = CodeCapabilityInvalid
 		}
-		return ResultOutcome{}, resErr(403, code, "capability does not authorise this call")
+		return extCall{}, resErr(403, code, "capability does not authorise this call")
 	}
 	if claims.AgentID != agent || claims.UserID != user {
-		return ResultOutcome{}, resErr(403, CodeCapabilityInvalid, "capability does not authorise this call")
+		return extCall{}, resErr(403, CodeCapabilityInvalid, "capability does not authorise this call")
 	}
 	if executor != "external" {
-		return ResultOutcome{}, resErr(409, "NOT_EXTERNAL", "only executor=external calls take a posted result")
+		return extCall{}, resErr(409, "NOT_EXTERNAL", "only executor=external calls take a posted result")
 	}
 	if runStatus != "running" && runStatus != "waiting_approval" {
-		return ResultOutcome{}, resErr(409, CodeRunHalted, "run is not active")
+		return extCall{}, resErr(409, CodeRunHalted, "run is not active")
 	}
 	if status != "decided" {
-		return ResultOutcome{}, resErr(409, "CONFLICT", "call is not awaiting a result")
+		return extCall{}, resErr(409, "CONFLICT", "call is not awaiting a result")
 	}
-	label, err := x.outputLabel(tool, user, isError)
-	if err != nil {
-		return ResultOutcome{}, fmt.Errorf("output label: %w", err)
-	}
-	var parents []string
+	c := extCall{runID: runID, user: user, tool: tool, toolCallID: toolCallID, bundle: bundle}
 	var m map[string]struct {
 		Ref string `json:"ref"`
 	}
 	if err := json.Unmarshal(refs, &m); err != nil {
-		return ResultOutcome{}, fmt.Errorf("args_refs: %w", err)
+		return extCall{}, fmt.Errorf("args_refs: %w", err)
 	}
 	for name, a := range m {
 		switch {
 		case a.Ref == "":
 		case values.ValidID(a.Ref):
-			parents = append(parents, a.Ref)
+			c.parents = append(c.parents, a.Ref)
 		default:
 			// Dropping a parent would loosen the lineage join; refs were validated at S3.
-			return ResultOutcome{}, fmt.Errorf("args_refs %q holds an invalid ref", name)
+			return extCall{}, fmt.Errorf("args_refs %q holds an invalid ref", name)
 		}
+	}
+	return c, nil
+}
+
+// Result is S10 for an executor=external call: the caller ran the tool and posts what it got.
+// The call must be allowed (status decided), external, and not yet have a result; the same
+// capability that made the call authorises the post. The row lock makes a second post lose.
+func (x *ToolExecutor) Result(ctx context.Context, toolCallID, token, content string, isError bool) (ResultOutcome, error) {
+	c, err := x.loadExternal(ctx, toolCallID, token)
+	if err != nil {
+		return ResultOutcome{}, err
+	}
+	runID, user, tool, bundle, parents := c.runID, c.user, c.tool, c.bundle, c.parents
+	// rag.search results are labelled from the chunks, never from the caller: only an error text
+	// (untrusted) may be posted as plain content.
+	if tool == RagSearchTool && !isError {
+		return ResultOutcome{}, resErr(400, "CHUNKS_REQUIRED", "rag.search results are posted as chunk_ids")
+	}
+	label, err := x.outputLabel(tool, user, isError)
+	if err != nil {
+		return ResultOutcome{}, fmt.Errorf("output label: %w", err)
 	}
 	final, errCode := "succeeded", ""
 	if isError {

@@ -174,6 +174,8 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// Group membership or a disabled principal changed (published by the writer): drop cached labels.
+	go valueStore.ListenLabelChanges(ctx, rdb, log)
 	// Hourly retention sweep (design 6.4): expired values lose their content, rows and lineage
 	// stay; unreferenced objects older than an hour are removed. Single-instance assumption.
 	go (&retention.Job{DB: sdb, Objects: valueObjects, Log: log}).Run(ctx, retention.DefaultInterval)

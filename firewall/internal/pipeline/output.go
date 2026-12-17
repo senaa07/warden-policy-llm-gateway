@@ -121,7 +121,10 @@ func (x *ToolExecutor) putOutput(ctx context.Context, tx pgx.Tx, oc outCtx, l va
 			labels = append(labels, lab)
 		}
 	}
-	whl := values.Join(labels...)
+	whl, err := x.Values.JoinLabels(ctx, tx, labels...)
+	if err != nil {
+		return "", fmt.Errorf("join labels: %w", err)
+	}
 	whl.Endorsed = false
 	vt := "json"
 	if res.NotJSON {

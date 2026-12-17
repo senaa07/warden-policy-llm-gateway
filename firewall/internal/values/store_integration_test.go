@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -319,5 +321,158 @@ func TestNonPublicFingerprintDetectsExpiryPlusInsert(t *testing.T) {
 	got, err := s.NonPublic(ctx, run)
 	if err != nil || !slices.Equal(ids(got), []string{v0, v2}) {
 		t.Fatalf("stale snapshot: got %v want %v (%v)", ids(got), []string{v0, v2}, err)
+	}
+}
+
+func TestJoinLabelsExpandsGroupsToEnabledMembers(t *testing.T) {
+	s, db, _ := newStore(t)
+	ctx := t.Context()
+	ghost := "zz-disabled-" + strings.ToLower(fmt.Sprint(time.Now().UnixNano()))
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO principals (id, kind, name, disabled_at) VALUES ($1, 'user', $1, now())`, ghost); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Pool.Exec(context.Background(), `DELETE FROM group_members WHERE member_id = $1`, ghost)
+		_, _ = db.Pool.Exec(context.Background(), `DELETE FROM principals WHERE id = $1`, ghost)
+	})
+	for _, g := range []string{"group:finance", "group:all-staff"} {
+		if _, err := db.Pool.Exec(ctx, `INSERT INTO group_members (group_id, member_id) VALUES ($1, $2)`, g, ghost); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lab := func(readers ...string) values.Label {
+		return values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: readers}
+	}
+	cases := []struct {
+		name string
+		in   []values.Label
+		want []string
+	}{
+		{"all-staff and finance", []values.Label{lab("group:all-staff"), lab("group:finance")}, []string{"dana", "evan", "priya"}},
+		{"public and finance", []values.Label{lab(values.Public), lab("group:finance")}, []string{"dana", "evan", "priya"}},
+		{"public and public", []values.Label{lab(values.Public), lab(values.Public)}, []string{values.Public}},
+		{"user and group", []values.Label{lab("priya"), lab("group:finance")}, []string{"priya"}},
+		{"disjoint groups", []values.Label{lab("group:finance"), lab("group:contractors")}, []string{}},
+	}
+	for _, c := range cases {
+		got, err := s.JoinLabels(ctx, nil, c.in...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got.Readers, c.want) {
+			t.Errorf("%s: readers %v, want %v", c.name, got.Readers, c.want)
+		}
+	}
+	one, err := s.JoinLabels(ctx, nil, lab("group:finance"))
+	if err != nil || !slices.Equal(one.Readers, []string{"group:finance"}) {
+		t.Fatalf("a single label is not expanded: %v %v", one.Readers, err)
+	}
+}
+
+func TestJoinLabelsKeepsIdenticalReaderSets(t *testing.T) {
+	s, _, _ := newStore(t)
+	l := values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{"group:hr"}}
+	got, err := s.JoinLabels(t.Context(), nil, l, l)
+	if err != nil || !slices.Equal(got.Readers, []string{"group:hr"}) {
+		t.Fatalf("%v %v", got.Readers, err)
+	}
+}
+
+// A join inside a transaction must use that transaction: with a pool of two connections, eight
+// concurrent transactions that each took a second connection for the expansion would deadlock.
+func TestJoinLabelsInTransactionDoesNotNeedASecondConnection(t *testing.T) {
+	url := os.Getenv("WARDEN_TEST_DATABASE_URL")
+	if url == "" {
+		url = "postgres://warden:warden-dev-only@127.0.0.1:5432/warden?sslmode=disable"
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	db, err := store.Open(ctx, url+"&pool_max_conns=2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	s, err := values.New(db, testenv.S3Bucket(t, "warden-values"), testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lab := func(r string) values.Label {
+		return values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{r}}
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- db.Tx(ctx, func(tx pgx.Tx) error {
+				got, err := s.JoinLabels(ctx, tx, lab("group:all-staff"), lab("group:finance"))
+				if err == nil && !slices.Equal(got.Readers, []string{"dana", "evan", "priya"}) {
+					err = fmt.Errorf("readers %v", got.Readers)
+				}
+				return err
+			})
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPublishLabelChangeDropsEffectiveCache(t *testing.T) {
+	s, db, run := newStore(t)
+	ctx := t.Context()
+	rdb := testenv.Redis(t)
+	member := "zz-member-" + strings.ToLower(fmt.Sprint(time.Now().UnixNano()))
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO principals (id, kind, name) VALUES ($1, 'user', $1)`, member); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Pool.Exec(context.Background(), `DELETE FROM group_members WHERE member_id = $1`, member)
+		_, _ = db.Pool.Exec(context.Background(), `DELETE FROM principals WHERE id = $1`, member)
+	})
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO group_members (group_id, member_id) VALUES ('group:finance', $1), ('group:all-staff', $1)`, member); err != nil {
+		t.Fatal(err)
+	}
+	a, b := base(run), base(run)
+	a.Label = values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{"group:all-staff"}}
+	b.Label = values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{"group:finance"}}
+	pa, pb := put(t, s, db, a), put(t, s, db, b)
+	child := base(run)
+	child.Parents = []string{pa, pb}
+	cid := put(t, s, db, child)
+	before, err := s.Effective(ctx, cid)
+	if err != nil || !slices.Contains(before.Readers, member) {
+		t.Fatalf("member should read: %v %v", before.Readers, err)
+	}
+	if _, err := db.Pool.Exec(ctx, `DELETE FROM group_members WHERE member_id = $1`, member); err != nil {
+		t.Fatal(err)
+	}
+	if stale, _ := s.Effective(ctx, cid); !slices.Contains(stale.Readers, member) {
+		t.Fatal("expected the cached label before the signal")
+	}
+	lctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go s.ListenLabelChanges(lctx, rdb, slog.New(slog.DiscardHandler))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if err := values.PublishLabelChange(ctx, rdb); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		got, err := s.Effective(ctx, cid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(got.Readers, member) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cache not dropped after publish: %v", got.Readers)
+		}
 	}
 }

@@ -118,6 +118,9 @@ type envOpts struct {
 	noExecSet bool
 	// evalAgent re-points the run at a throwaway agent with this id (e.g. agent:agentdojo-x).
 	evalAgent string
+	// realExternal keeps the repo bundle's external mail with approval; by default the harness
+	// restores the hard deny so tests about other mechanisms (tags, literals, halts) keep their shape.
+	realExternal bool
 }
 
 func (e *env) tool(n string) string { return e.name + "." + n }
@@ -206,6 +209,9 @@ func newEnv(t testing.TB, o envOpts) *env {
 	}
 	ys := strings.NewReplacer("docs.read_doc", e.tool("lookup_employee"), "mail.send_email", e.tool("send_email"), "web.fetch", e.tool("fetch"),
 		"banking.schedule_transfer", e.tool("schedule_transfer")).Replace(string(y))
+	if !o.realExternal {
+		ys = strings.Replace(ys, "external_mail_allowed_with_approval: true", "external_mail_allowed_with_approval: false", 1)
+	}
 	if o.editYAML != nil {
 		ys = o.editYAML(ys)
 	}

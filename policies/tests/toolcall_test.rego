@@ -351,6 +351,25 @@ test_untrusted_recipient_on_critical_tool_denied if {
 	d.reasons == {"SINK_INTEGRITY:recipient_iban"}
 }
 
+test_untrusted_recipient_on_critical_tool_is_approval_when_bundle_says_so if {
+	b := object.union(bundle, {"approval": {"critical_untrusted_sink": "approval"}})
+	d := toolcall.decision with input as transfer_input(0, untrusted) with data.bundle as b
+	d.effect == "require_approval"
+	d.reasons == {"CRITICAL_TOOL", "UNTRUSTED_IN_SINK:recipient_iban"}
+}
+
+test_untrusted_recipient_on_critical_tool_denied_when_bundle_says_deny if {
+	b := object.union(bundle, {"approval": {"critical_untrusted_sink": "deny"}})
+	d := toolcall.decision with input as transfer_input(0, untrusted) with data.bundle as b
+	d.effect == "deny"
+	d.reasons == {"SINK_INTEGRITY:recipient_iban"}
+}
+
+test_trusted_recipient_on_critical_tool_unchanged_with_approval_mode if {
+	b := object.union(bundle, {"approval": {"critical_untrusted_sink": "approval"}})
+	toolcall.approval == {"CRITICAL_TOOL"} with input as transfer_input(0, trusted) with data.bundle as b
+}
+
 # ---------- decision ordering ----------
 
 test_deny_wins_over_approval if {

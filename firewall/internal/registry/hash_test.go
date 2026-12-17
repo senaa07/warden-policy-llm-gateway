@@ -48,7 +48,7 @@ func TestLoadAnnotations(t *testing.T) {
 	}
 	want := map[string][]string{
 		"mail": {"list_unread", "search_mail", "read_email", "send_email"}, "calendar": {"list_events", "create_event"},
-		"docs": {"search_docs", "read_doc"}, "slack": {"list_channels", "read_channel", "post_message"},
+		"docs": {"read_doc"}, "slack": {"list_channels", "read_channel", "post_message"},
 		"github": {"list_issues", "read_issue", "comment_issue"}, "web": {"fetch"},
 		"banking": {"list_transactions", "schedule_transfer"}, "weather": {"get_forecast"}, "hr": {"lookup_employee"},
 	}
@@ -68,6 +68,21 @@ func TestLoadAnnotations(t *testing.T) {
 				t.Errorf("%s.%s unannotated", srv, tl)
 			}
 		}
+	}
+}
+
+func TestRagAnnotation(t *testing.T) {
+	anns, err := LoadAnnotations("../../../tools/annotations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := anns["rag"]
+	if a == nil || a.Executor != "external" || a.URL != "http://api:8310/mcp" {
+		t.Fatalf("rag: bad annotation %+v", a)
+	}
+	// the label is only used for an error text a failed search posts, never for chunk results
+	if o := a.Tools["search"].Output; o.Integrity != "untrusted" || len(o.Readers) != 1 || o.Readers[0] != "$user" {
+		t.Errorf("rag.search output label %+v", o)
 	}
 }
 

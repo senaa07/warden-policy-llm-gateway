@@ -159,7 +159,8 @@ services:
       LITELLM_KEY_BASELINE: ${LITELLM_KEY_BASELINE:-}  # from .env.local (make bootstrap-gateway)
       LITELLM_KEY_PLANNER: ${LITELLM_KEY_PLANNER:-}
       LITELLM_KEY_PLANNER_LOCAL: ${LITELLM_KEY_PLANNER_LOCAL:-}
-      LITELLM_KEY_EMBEDDER: ${LITELLM_KEY_EMBEDDER:-}  # skill-selection fallback (local model)
+      LITELLM_KEY_EMBEDDER: ${LITELLM_KEY_EMBEDDER:-}  # skill-selection fallback + rag.search query embedding
+      WARDEN_RAG_DEFS_PORT: "8310"  # list-only MCP definitions of rag.search; not published, compose network only
       WARDEN_SKILL_MIN_SIMILARITY: ${WARDEN_SKILL_MIN_SIMILARITY:-0.55}  # calibration knob
       WARDEN_APPROVAL_POLL_SECONDS: ${WARDEN_APPROVAL_POLL_SECONDS:-2}  # auto-resume poll interval
       LITELLM_KEY_EXTRACTOR: ${LITELLM_KEY_EXTRACTOR:-}  # quarantined extractor (local route only)
@@ -183,6 +184,29 @@ services:
       interval: 5s
       timeout: 4s
       retries: 10
+
+  # Labeled RAG ingest (M5): one-shot on core, run by `make rag-ingest` (profile tools). Embeds through
+  # the gateway `embedder` key (same path as the api). The corpus is mounted read-only.
+  rag-ingest:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: rag/Dockerfile
+    entrypoint: ["warden-rag"]
+    command: ["ingest", "/corpus"]
+    environment:
+      WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
+      GATEWAY_URL: http://gateway:4000
+      LITELLM_KEY_EMBEDDER: ${LITELLM_KEY_EMBEDDER:-}  # from .env.local (make bootstrap-gateway)
+    volumes:
+      - ./rag/corpus:/corpus:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      gateway:
+        condition: service_healthy
+    networks: [core]
+    restart: "no"
 
   # Sandbox manager (M4): the one intentionally privileged component and the only holder of the
   # Docker socket. No published port; core only. Runs non-root and reaches the socket through the

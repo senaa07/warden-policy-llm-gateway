@@ -7,11 +7,17 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: labels-invalidate rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
 	uv run pytest -m "not integration and not live and not sandbox"
 	cd firewall && go test ./...
+
+# Labeled RAG ingest (one-shot on the core network; needs the stack and the gateway embedder key).
+rag-ingest:
+	$(COMPOSE) --profile tools run --rm rag-ingest
+rag-ingest-check:
+	$(COMPOSE) --profile tools run --rm rag-ingest ingest /corpus --check
 
 # Migration up/down/up round trip with egress rows, on a throwaway Postgres container.
 test-migrations:
@@ -30,6 +36,13 @@ test-integration:
 # approval with auto-resume, happy path. Needs `make up`; uses DOCKER_CONTEXT (exported above).
 test-live: warden
 	uv run pytest -m live services/api -q
+
+# The four live RAG scenario checks of the M5 design (local planner, real stack): needs `make up`,
+# `make images`, `make tools-sync`, `make rag-ingest` and rag.search approved by you
+# (docs/runbooks/m5-rag-local-testing.md). Each check resets the mock outbox; it fails with the
+# approve command when rag.search is not approved.
+test-scenarios: warden
+	uv run pytest -m live tests/scenarios -q
 
 # Live sandbox suite (M4): needs `make up`. It recreates firewall and sandboxmgr with the dev-only
 # debug routes on (WARDEN_DEV_SANDBOX_PROBES=1) and a 30s idle reaper, runs tests/sandbox, then puts
@@ -55,6 +68,7 @@ lint:
 	# one run per package: each tests/conftest.py would otherwise be a duplicate module "conftest"
 	uv run mypy libs
 	uv run mypy tools
+	uv run mypy rag
 	uv run mypy eval/agentdojo
 	for d in services/*/; do uv run mypy $$d || exit 1; done
 	cd firewall && go vet ./... && $(GOLANGCI_LINT) run
@@ -100,6 +114,15 @@ up:
 	$(MAKE) bootstrap-gateway
 	$(MAKE) apply-keys
 	$(MAKE) activate-policy
+	@# Ingest needs exactly one approved embedder (the rule of warden_common.embedder.current_embed_model).
+	@e=$$($(COMPOSE) exec -T postgres psql -U warden -d warden -Atq -c "SELECT count(*) FROM served_models WHERE status = 'approved' AND 'embedder' = ANY(roles)") || exit 1; \
+	if [ "$$e" = "1" ]; then $(MAKE) rag-ingest; \
+	elif [ "$$e" -gt 1 ]; then echo "More than one approved embedder ($$e): leave exactly one (make models ARGS=\"list\"), then run make rag-ingest"; \
+	else echo "No approved embedder: approve it (see docs/runbooks/m5-rag-local-testing.md), then run make rag-ingest"; fi
+
+# Tell every firewall that group membership or a principal's disabled state changed (drops its cached labels).
+labels-invalidate:
+	$(COMPOSE) exec -T redis redis-cli PUBLISH warden:labels changed
 
 # The operator CLI (bin/warden). Run it from the repo root: it reads env.example/.env there.
 warden:

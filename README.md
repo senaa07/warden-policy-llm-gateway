@@ -274,7 +274,7 @@ Design documents live on the [`dev` branch](https://github.com/senaa07/warden-po
 
 - [Product spec](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/spec.md) — threat model, data model, policies, evaluation plan
 - [Build design](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/specs/2026-12-14-warden-design.md)
-- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0028)
+- [Architecture decision records](https://github.com/senaa07/warden-policy-llm-gateway/tree/dev/docs/adr) (0001–0029)
 - [Roadmap](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/superpowers/plans/2026-12-14-warden-roadmap.md)
 
 ## M4: sandboxes and egress
@@ -291,10 +291,23 @@ scripts/check_topology.sh   # live: only the gateway (and the edge relay) reache
 - **Sandboxes.** Per (run, server): `runsc`, read-only root, non-root, no capabilities, no Docker socket or host mounts, image pinned by local ID; destroyed at run end or after 15 minutes idle. A sandbox that cannot start denies the call `SANDBOX_UNAVAILABLE` (infrastructure, no halt).
 - **Egress.** The proxy reports every attempt to the firewall, which records `egress_events`; a policy denial halts the run (`egress_blocked`).
 - **pyexec.** `pyexec.run` is in the high risk tier; inputs are value references so OPA sees their labels; output sizes are capped.
-- **Fresh clone order.** `make up`, then `make images`, then `make tools-sync`, then approve (`make tools-approve`). Tool servers are registered at firewall start so images can be pinned before the first sync.
+- **Fresh clone order.** `make up`, then `make images`, then `make tools-sync`, then approve (`make tools-approve`), approve the local models, then `make rag-ingest` (`make up` skips ingest with a notice while no embedder is approved). Tool servers are registered at firewall start so images can be pinned before the first sync.
 - **Tool changes.** Sync hashes the whole annotation; a changed setting sends an approved tool back to `pending_review`.
 - **Network.** Only the gateway reaches the internet (`llm-egress`). The `edge` HAProxy relay publishes the dev host ports and forwards model-serving to host Ollama (`OLLAMA_BASE_URL=http://edge:11434`; a local env file that overrides it must be updated). LangSmith tracing is off.
 - **Evals.** `warden-eval` refuses C3/C4/C5 live runs unless the firewall reports `sandbox_runtime: runsc` (`WARDEN_DEV_ALLOW_RUNC=1` allows runc for dev, marked `dev_runtime`, never published).
+
+## M5 (in progress): labeled RAG
+
+The `rag.search` tool retrieves company documents whose readers include the run's user; every chunk keeps the labels the document was ingested with, and the planner never sees chunk text. Design and decisions: [ADR-0029](docs/adr/0029-labeled-rag.md). Your checklist: [docs/runbooks/m5-rag-local-testing.md](docs/runbooks/m5-rag-local-testing.md).
+
+```bash
+make rag-ingest        # embed rag/corpus (62 synthetic Acme documents, 14 users) into chunks; `make up` runs it too once an embedder is approved
+make labels-invalidate # after a group membership or disabled-user change: drop the firewall's cached labels
+make test-scenarios    # four live checks of the design (local planner); needs rag.search approved by you
+```
+
+- **Labels.** `confidentiality`, `readers`, `integrity` come from front matter; a file with a missing or invalid label is rejected, never defaulted to public. Poisoned pages are in the corpus on purpose (`integrity: untrusted`).
+- **Readers filter in SQL.** A user never receives a chunk they may not read; the firewall re-checks the ids and reads each chunk's labels from the `chunks` table itself.
 
 ## Roadmap
 
@@ -306,7 +319,7 @@ scripts/check_topology.sh   # live: only the gateway (and the edge relay) reache
 | M2 | Firewall core | ✅ |
 | M3 | Plan-then-execute + quarantined extractor | ✅ |
 | M4 | Sandboxes + egress | ✅ |
-| M5 | Approvals, RAG, web UI | |
+| M5 | Approvals, RAG, web UI | in progress (labeled RAG on `feature/m5-rag`) |
 | M6 | Evaluation and results | |
 | M7 | P1 features | |
 

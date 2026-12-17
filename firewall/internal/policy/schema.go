@@ -68,6 +68,10 @@ func validateData(d map[string]any) error {
 				if _, ok := stringList(val); !ok {
 					add("approval.four_eyes must be a list of tool names")
 				}
+			case "critical_untrusted_sink":
+				if val != "approval" && val != "deny" {
+					add("approval.critical_untrusted_sink must be \"approval\" or \"deny\"")
+				}
 			case "external_mail_allowed_with_approval":
 				if _, ok := val.(bool); !ok {
 					add("approval.external_mail_allowed_with_approval must be a boolean")

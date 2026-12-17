@@ -2,10 +2,10 @@
 name = "warden"
 version = "0.0.0"
 requires-python = ">=3.12"
-dependencies = ["warden-common", "warden-api", "warden-model-serving", "warden-gateway", "warden-tools", "warden-eval"]
+dependencies = ["warden-common", "warden-api", "warden-model-serving", "warden-gateway", "warden-tools", "warden-eval", "warden-rag"]
 
 [tool.uv.workspace]
-members = ["libs/warden_common", "services/api", "services/model_serving", "services/gateway", "tools", "eval/agentdojo"]
+members = ["libs/warden_common", "services/api", "services/model_serving", "services/gateway", "tools", "eval/agentdojo", "rag"]
 
 [tool.uv.sources]
 warden-common = { workspace = true }
@@ -14,6 +14,7 @@ warden-model-serving = { workspace = true }
 warden-gateway = { workspace = true }
 warden-tools = { workspace = true }
 warden-eval = { workspace = true }
+warden-rag = { workspace = true }
 
 [tool.pytest.ini_options]
 markers = [
@@ -51,6 +52,7 @@ extend-select = ["TID251"]
 "services/gateway/**" = ["TID251"]
 "services/api/tests/**" = ["TID251"]
 "tests/sandbox/**" = ["TID251"]
+"tests/scenarios/**" = ["TID251"]
 "services/api/src/warden_api/content.py" = ["TID251"]
 "services/api/src/warden_api/extractor.py" = ["TID251"]
 "services/api/src/warden_api/executor.py" = ["TID251"]
@@ -59,6 +61,7 @@ extend-select = ["TID251"]
 "services/api/src/warden_api/second_round.py" = ["TID251"]  # eval-only C5 round: reads raw content
 "services/api/src/warden_api/firewall_client.py" = ["TID251"]
 "services/api/src/warden_api/gateway_chat.py" = ["TID251"]
+"rag/**" = ["TID251"]
 
 [tool.mypy]
 strict = true

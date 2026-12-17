@@ -59,7 +59,12 @@ class ExtFW(FakeFW):
         )
 
     async def post_result(
-        self, tool_call_id: str, content: str, is_error: bool, capability: str
+        self,
+        tool_call_id: str,
+        content: str,
+        is_error: bool,
+        capability: str,
+        chunk_ids: list[str] | None = None,
     ) -> ResultPosted:
         self.posted.append((tool_call_id, content, is_error, capability))
         return self.posts.pop(0)
