@@ -38,6 +38,36 @@ async def test_run_lifecycle() -> None:
         assert e.value.code == code and e.value.status == 409
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        httpx.Response(200, json={"status": "weird", "code": "X"}),
+        httpx.Response(200, json={"status": "allowed"}),  # no output value
+        httpx.Response(200, json={"status": "blocked", "code": "X"}),  # blocked is never 200
+        httpx.Response(403, json={"status": "allowed", "output_value_id": "v1"}),
+        httpx.Response(200, json={"status": "pending_approval"}),
+        httpx.Response(200, content=b"not json"),
+        httpx.Response(403, json={"status": "blocked", "code": None}),
+        httpx.Response(403, json={"status": "blocked", "code": "X", "decision_id": "7"}),
+        httpx.Response(200, json={"status": "allowed", "output_value_id": 5}),
+    ],
+    ids=[
+        "unknown_status",
+        "allowed_no_output",
+        "blocked_200",
+        "403_allowed",
+        "pending_no_id",
+        "not_json",
+        "blocked_null_code",
+        "decision_id_str",
+        "output_id_int",
+    ],
+)
+async def test_unknown_or_inconsistent_outcome_fails_closed(reply: httpx.Response) -> None:
+    with pytest.raises(WardenError):
+        await call(client(reply))
+
+
 async def test_toolcall_outcomes() -> None:
     seen: list[httpx.Request] = []
     ok = {"status": "allowed", "tool_call_id": "tc1", "output_value_id": "v1"}
@@ -67,20 +97,6 @@ async def test_toolcall_outcomes() -> None:
     ):
         res = await call(client(httpx.Response(200, json={"status": "failed", "code": code})))
         assert (res.status, res.code) == ("failed", code)
-
-    for reply in (  # an unknown or inconsistent outcome fails closed
-        httpx.Response(200, json={"status": "weird", "code": "X"}),
-        httpx.Response(200, json={"status": "allowed"}),  # no output value
-        httpx.Response(200, json={"status": "blocked", "code": "X"}),  # blocked is never 200
-        httpx.Response(403, json={"status": "allowed", "output_value_id": "v1"}),
-        httpx.Response(200, json={"status": "pending_approval"}),
-        httpx.Response(200, content=b"not json"),
-        httpx.Response(403, json={"status": "blocked", "code": None}),
-        httpx.Response(403, json={"status": "blocked", "code": "X", "decision_id": "7"}),
-        httpx.Response(200, json={"status": "allowed", "output_value_id": 5}),
-    ):
-        with pytest.raises(WardenError):
-            await call(client(reply))
 
     for status, err in ((403, "FORBIDDEN"), (503, "AUDIT_UNAVAILABLE")):  # plain error envelope
         with pytest.raises(WardenError) as e:

@@ -39,6 +39,11 @@ func TestLoad(t *testing.T) {
 		t.Fatal("want error for two callers sharing a key")
 	}
 	t.Setenv("WARDEN_SERVICE_SECRET_CLI", "k-CLI")
+	t.Setenv("WARDEN_SERVICE_SECRET", "k-API")
+	if _, err := Load(); err == nil {
+		t.Fatal("want error when the firewall's own key equals a caller key")
+	}
+	t.Setenv("WARDEN_SERVICE_SECRET", "s")
 	t.Setenv("WARDEN_CAPABILITY_SIGNING_KEY", "")
 	if _, err := Load(); err == nil {
 		t.Fatal("want error for missing WARDEN_CAPABILITY_SIGNING_KEY")

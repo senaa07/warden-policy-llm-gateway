@@ -144,7 +144,7 @@ def test_schema_and_name_errors() -> None:
     ]
     for bad in bad_plans:
         errs = check(bad)
-        assert errs and {e.code for e in errs} == {"SCHEMA"}
+        assert errs and {e.code for e in errs} == {"SCHEMA"}, bad
 
     # test_non_dict_plan_is_schema_error
     assert [e.code for e in validate([], CATALOG, CAP)] == ["SCHEMA"]  # type: ignore[arg-type]
@@ -157,8 +157,8 @@ def test_schema_and_name_errors() -> None:
 
     # test_names_reject_whitespace_and_trailing_newline
     for name in ["a\n", "a b", "a\t", "", "a\x00"]:
-        assert {e.code for e in check(plan(search(out=name)))} == {"SCHEMA"}
-        assert {e.code for e in check(plan(search(sid=name)))} == {"SCHEMA"}
+        assert {e.code for e in check(plan(search(out=name)))} == {"SCHEMA"}, repr(name)
+        assert {e.code for e in check(plan(search(sid=name)))} == {"SCHEMA"}, repr(name)
 
     # test_ref_and_loop_var_reject_trailing_newline
     assert codes(plan(search(), answer({"ref": "$inbox\n"}))) == ["SCHEMA"]
@@ -272,7 +272,7 @@ def test_if_enum_rules() -> None:
         {"open": []},  # enum value without a case
     ]
     for cases in bad_cases:
-        assert at(sw_plan(cases)) == [("IF_ENUM_CASES", "/steps/2/cases")]
+        assert at(sw_plan(cases)) == [("IF_ENUM_CASES", "/steps/2/cases")], cases
 
     # test_if_enum_non_string_enum_is_unsatisfiable
     assert codes(sw_plan({"1": []}, enum=[1])) == ["IF_ENUM_CASES"]

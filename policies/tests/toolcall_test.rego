@@ -79,6 +79,9 @@ c(i, want) := object.union(want, {"input": i, "bundle": bundle})
 cb(i, b, want) := object.union(want, {"input": i, "bundle": b})
 
 check(k) if {
+	every key in object.keys(k) {
+		key in {"input", "bundle", "effect", "reasons", "deny", "approval", "redactions", "has", "lacks_prefix"}
+	}
 	d := toolcall.decision with input as k.input with data.bundle as k.bundle
 	dn := toolcall.deny with input as k.input with data.bundle as k.bundle
 	ap := toolcall.approval with input as k.input with data.bundle as k.bundle

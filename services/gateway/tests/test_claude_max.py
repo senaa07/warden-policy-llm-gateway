@@ -120,27 +120,22 @@ async def test_envelope_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(fake.options) == 2
 
 
-async def test_forbidden_content_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
-    # was test_tool_use_forbidden
-    fake = Fake([assistant(TextBlock(text="x"), ToolUseBlock(id="1", name="Bash", input={}))])
-    monkeypatch.setattr(claude_max, "query", fake)
-    with pytest.raises(GatewayError) as e:
-        await call()
-    assert (e.value.status, e.value.code) == (502, "CLAUDE_TOOL_USE_FORBIDDEN")
-
-    # was test_server_tool_use_block_forbidden
-    blk = ServerToolUseBlock(id="1", name="web_search", input={})
-    monkeypatch.setattr(claude_max, "query", Fake([assistant(TextBlock(text="x"), blk)]))
-    with pytest.raises(GatewayError) as e:
-        await call()
-    assert e.value.code == "CLAUDE_TOOL_USE_FORBIDDEN"
-
-    # was test_user_message_forbidden
-    msgs = [assistant(TextBlock(text="x")), UserMessage(content="tool result"), result()]
+@pytest.mark.parametrize(
+    "msgs",
+    [
+        [assistant(TextBlock(text="x"), ToolUseBlock(id="1", name="Bash", input={}))],
+        [assistant(TextBlock(text="x"), ServerToolUseBlock(id="1", name="web_search", input={}))],
+        [assistant(TextBlock(text="x")), UserMessage(content="tool result"), result()],
+    ],
+    ids=["tool_use", "server_tool_use", "user_message"],
+)
+async def test_forbidden_content_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, msgs: list[Any]
+) -> None:
     monkeypatch.setattr(claude_max, "query", Fake(msgs))
     with pytest.raises(GatewayError) as e:
         await call()
-    assert e.value.code == "CLAUDE_TOOL_USE_FORBIDDEN"
+    assert (e.value.status, e.value.code) == (502, "CLAUDE_TOOL_USE_FORBIDDEN")
 
 
 async def test_error_mapping_and_dispatch_flags(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -156,8 +156,8 @@ async def test_fails_closed() -> None:
         wire = Wire([httpx.Response(status, json=body)])
         with pytest.raises(ExtractionFailed) as e:
             await make(wire).extract("run-1", ["v1"], SCHEMA, "x")
-        assert e.value.cause_code == "MODEL_NOT_APPROVED"
-        assert len(wire.to("gateway")) == 1  # no retry, no fallback
+        assert e.value.cause_code == "MODEL_NOT_APPROVED", status
+        assert len(wire.to("gateway")) == 1, status  # no retry, no fallback
         assert {json.loads(r.content)["model"] for r in wire.to("gateway")} == {"extractor"}
         assert all(r.url.path != "/v1/values/derive" for r in wire.requests)
 
@@ -196,7 +196,7 @@ async def test_fails_closed() -> None:
         wire = Wire([chat("{}")])
         with pytest.raises(ExtractionFailed):
             await make(wire).extract("run-1", ["v1"], schema, "x")
-        assert wire.requests == []
+        assert wire.requests == [], schema
 
 
 async def test_confidentiality_cap_surfaces_the_code_and_never_calls_the_model() -> None:

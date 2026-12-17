@@ -197,6 +197,12 @@ async def test_logout_and_password_change_revoke(pool: asyncpg.Pool, redis: Any,
             "/api/v1/password", headers=h, json={"current_password": PW, "new_password": "short"}
         )
         assert r.status_code == 422 and "short" not in r.text
+        r = await a.post(  # MIN_PASSWORD_LEN is 12: eleven characters is still refused
+            "/api/v1/password",
+            headers=h,
+            json={"current_password": PW, "new_password": "elevenchars"},
+        )
+        assert r.status_code == 422
         r = await a.post(
             "/api/v1/password",
             headers=h,
