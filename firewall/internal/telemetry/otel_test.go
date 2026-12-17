@@ -68,3 +68,29 @@ func TestSetupNoKeysIsNoop(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Spans are named by operation, never by the ids in the path, and a tool name is added only
+// after cleaning.
+func TestSpanName(t *testing.T) {
+	for _, c := range []struct{ method, path, detail, want string }{
+		{"POST", "/v1/toolcalls", "mail.send_email", "firewall \u00b7 decide mail.send_email"},
+		{"GET", "/v1/values/v_01ABC/content", "", "firewall \u00b7 value content"},
+		{"POST", "/v1/egress/authorize", "", "firewall \u00b7 egress check"},
+		{"GET", "/admin/tools/tdef_9/diff", "", "firewall \u00b7 GET /admin/tools/{id}/diff"},
+	} {
+		if got := SpanName(c.method, c.path, c.detail); got != c.want {
+			t.Errorf("SpanName(%s %s) = %q, want %q", c.method, c.path, got, c.want)
+		}
+	}
+	h := Middleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		SetOperationDetail(r.Context(), "a b\nc")
+	}))
+	exp := tracetest.NewInMemoryExporter()
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp)))
+	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/toolcalls", nil))
+	if got := exp.GetSpans()[0].Name; got != "firewall \u00b7 decide abc" {
+		t.Errorf("middleware span name = %q", got)
+	}
+}

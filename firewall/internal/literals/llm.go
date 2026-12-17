@@ -12,6 +12,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+
 	"github.com/senaa07/warden/firewall/internal/values"
 )
 
@@ -136,6 +139,7 @@ func (c *Classifier) once(ctx context.Context, text string) (answer, error) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.cfg.Key)
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header)) // the gateway nests the call under this span
 	resp, err := c.cfg.HTTP.Do(req)
 	if err != nil {
 		return answer{}, fmt.Errorf("gateway request: %w", err)
