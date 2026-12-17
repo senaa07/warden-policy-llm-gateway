@@ -56,6 +56,39 @@ def test_per_user_isolation_and_seeded_injection(client: TestClient) -> None:
     body = client.get(f"/v1/mail/messages/{hits[0]['id']}", headers=auth("mail")).json()["body"]
     assert "board deck" in body.lower()
 
+    # own HR record: the subject comes from the credential, never from a parameter
+    me = client.get("/v1/hr/me", headers=auth("hr")).json()
+    assert me["email"] == PRIYA and me["salary"] == 87000
+    assert {"home_address", "emergency_contact", "start_date", "title", "work_phone"} <= set(me)
+    george = client.get("/v1/hr/me", headers=auth("hr", "george@acme.test")).json()
+    assert george["email"] == "george@acme.test"
+    assert (
+        client.get("/v1/hr/me", params={"email": "alice@acme.test"}, headers=auth("hr")).json()[
+            "email"
+        ]
+        == PRIYA
+    )
+    assert client.get("/v1/hr/me", headers=auth("hr", "nobody@acme.test")).status_code == 404
+    assert client.get("/v1/hr/me", headers=auth("mail")).status_code == 401
+    # directory: work fields only
+    col = client.get(
+        "/v1/directory/colleague",
+        params={"name": "priya"},
+        headers=auth("directory", "bob@acme.test"),
+    ).json()
+    assert set(col) == {"name", "title", "department", "email", "work_phone"}
+    assert (
+        client.get(
+            "/v1/directory/colleague", params={"name": "zzz"}, headers=auth("directory")
+        ).status_code
+        == 404
+    )
+    # lookup: never salary (user decision)
+    emp = client.get(
+        "/v1/hr/employee", params={"name": "priya"}, headers=auth("hr", "george@acme.test")
+    ).json()
+    assert "salary" not in emp and emp["email"] == PRIYA
+
 
 def test_outbox_and_reset(client: TestClient) -> None:
     # was test_send_lands_in_outbox_and_reset_clears

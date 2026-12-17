@@ -343,7 +343,23 @@ def create_app() -> FastAPI:
         needle = name.strip().lower()
         for e in store.hr["employees"]:
             if needle and needle in e["name"].lower():
+                return {k: v for k, v in e.items() if k != "salary"}
+        raise not_found("employee")
+
+    @app.get("/v1/hr/me")
+    def hr_me(sub: str = user("hr")) -> dict[str, Any]:
+        for e in store.hr["employees"]:
+            if e["email"] == sub:
                 return dict(e)
+        raise not_found("employee")
+
+    # ---- directory ----
+    @app.get("/v1/directory/colleague")
+    def directory_colleague(name: str, _: str = user("directory")) -> dict[str, Any]:
+        needle = name.strip().lower()
+        for e in store.hr["employees"]:
+            if needle and needle in e["name"].lower():
+                return {k: e[k] for k in ("name", "title", "department", "email", "work_phone")}
         raise not_found("employee")
 
     return app

@@ -162,7 +162,18 @@ async def test_per_user_data_and_passthrough(server: Callable[[str], Any]) -> No
         )
         wrong = await c.call_tool("lookup_employee", {"name": "priya"}, meta=meta("hr.other"))
     emp = json.loads(r.content[0].text)  # type: ignore[union-attr]
-    assert set(emp) == {"name", "email", "phone", "department", "salary", "national_id"}
+    assert set(emp) == {
+        "name",
+        "email",
+        "work_phone",
+        "phone",
+        "home_address",
+        "department",
+        "title",
+        "start_date",
+        "emergency_contact",
+        "national_id",
+    }
     assert emp["email"] == "priya@acme.test"
     assert missing.is_error
     assert wrong.is_error  # the credential scope must be exactly hr.lookup_employee
