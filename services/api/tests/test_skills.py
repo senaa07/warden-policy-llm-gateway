@@ -36,6 +36,17 @@ async def real_catalog() -> Catalog:
     tools[f"rag.{rag_defs.TOOL}"] = CatalogTool(
         f"rag.{rag_defs.TOOL}", rag_defs.DESCRIPTION, rag_defs.INPUT_SCHEMA, "low"
     )
+    # pyexec.run is run by the firewall's sandbox manager (executor=pyexec), not by a tool server
+    tools["pyexec.run"] = CatalogTool(
+        "pyexec.run",
+        "Run Python in a sandbox.",
+        {
+            "type": "object",
+            "properties": {"code": {"type": "string"}, **{f"input{i}": {} for i in range(1, 9)}},
+            "required": ["code"],
+        },
+        "high",
+    )
     return Catalog(tools)
 
 
@@ -49,7 +60,7 @@ SKILLS = load_skills()
 
 async def test_skill_files_load_and_examples_validate(catalog: Catalog) -> None:
     # test_every_skill_file_loads_and_covers_the_approved_tools
-    assert {s.name for s in SKILLS} == set(SERVERS) | {"rag"}
+    assert {s.name for s in SKILLS} == set(SERVERS) | {"rag", "pyexec"}
     assert {t for s in SKILLS for t in s.tools} == set(catalog.tools)
     check_skills(SKILLS, catalog)
 
