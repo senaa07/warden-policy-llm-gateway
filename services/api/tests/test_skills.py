@@ -224,6 +224,12 @@ async def test_trigger_matching() -> None:
     sel = await select_skills("open the web page now", idx, ALL, ALL, None)
     assert [s.name for s in sel.skills] == ["web"]  # multi-word trigger
 
+    # test_self_service_triggers
+    sel = await select_skills("what does HR have stored about me?", idx, ALL, ALL, None)
+    assert [s.name for s in sel.skills] == ["hr"]
+    sel = await select_skills("find Priya's work phone in the directory", idx, ALL, ALL, None)
+    assert [s.name for s in sel.skills] == ["directory"]
+
 
 async def test_embedding_fallback(caplog: pytest.LogCaptureFixture) -> None:
     # test_embedding_fallback_with_scripted_vectors

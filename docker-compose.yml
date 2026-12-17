@@ -510,6 +510,9 @@ services:
   tools-hr:
     <<: *tool-server
     command: ["serve", "hr"]
+  tools-directory:
+    <<: *tool-server
+    command: ["serve", "directory"]
   tools-weather:
     <<: *tool-server
     command: ["serve", "weather"]

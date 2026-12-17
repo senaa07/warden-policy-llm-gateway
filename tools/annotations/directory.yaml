@@ -1,0 +1,20 @@
+# Registry annotations for the staff directory tool server. The backend is untrusted by design, so
+# every personal field it could return beyond the work contact details is forbidden: the firewall
+# strips it whatever arrives.
+server: directory
+url: http://tools-directory:8200/mcp
+default_risk: high
+image: warden-tools:m4
+profile: tool-readonly
+tools:
+  find_colleague:
+    risk: low
+    output:
+      integrity: untrusted
+      confidentiality: internal
+      readers: ["group:all-staff"]
+      fields:
+        phone: {forbidden: true}
+        home_address: {forbidden: true}
+        salary: {forbidden: true}
+        national_id: {forbidden: true}
