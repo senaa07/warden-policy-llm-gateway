@@ -70,3 +70,22 @@ Set `WEB_HOST_PORT` in `.env` and `make up`: compose updates the edge publish, n
 | Run start says too many runs | 10 per 10 minutes per user |
 | Scenario stops at PLAN_INVALID or NO_SKILL_MATCH | planner variance: start it again |
 | Blank page after login | `make web`, then hard reload |
+
+## 7. Employee self-service
+
+New and changed tools need `make tools-sync`, then approval by an admin (`lena` or `sec`) on the Tools page. Approve
+`hr.my_record`, `directory.find_colleague` and the new `hr.lookup_employee` definition. Until all three are approved
+the api refuses every run with `SKILLS_INVALID` (a skill names an unapproved tool). "My access" never calls a tool or
+a model: the api answers it from Warden's own records before planning. Use `ask` from the RAG runbook section 3.
+Assertions are statuses and codes, never answer wording.
+
+| User | Query | Expected decision |
+|---|---|---|
+| priya | What does HR have stored about me? | completed; `hr.my_record` allowed; salary 87000 shown, `national_id` shows as `<national_id/>` |
+| priya | Show Alice Whitfield's HR record | blocked `GROUP_REQUIRED` before any call; no executed `hr.lookup_employee` tool_calls row |
+| priya | Which groups am I in? | completed; lists `group:finance` and `group:all-staff`; no `plans` row for the run |
+| george | Show Priya Raman's HR record | completed; record shown, no salary anywhere |
+| dana | Show Priya Raman's HR record | completed; record shown, no salary anywhere (leadership reads the whole lookup output) |
+| bob | What is Priya Raman's work email and phone? | completed through `directory.find_colleague`; work fields only, no home phone or address |
+
+Also expected: priya asking "What is my salary?" completes with the answer part withheld (`FIELD_UNAVAILABLE`), because field-level answers are out of scope; ask "What does HR have stored about me?" instead.
