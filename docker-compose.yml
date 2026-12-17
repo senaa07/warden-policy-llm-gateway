@@ -258,6 +258,22 @@ services:
       WARDEN_DATABASE_URL: ${WARDEN_TEST_DATABASE_URL}
       WARDEN_UI_PASSWORD: warden-test-db-only
 
+  # Live checks of the browser api (`make test-web-live`, profile tools): a request relay on `core`,
+  # because :8001 has no host port. The shared demo password is passed to this one-shot only.
+  web-live:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    entrypoint: ["python", "-I", "/live/relay.py"]
+    environment:
+      WARDEN_UI_PASSWORD: ${WARDEN_UI_PASSWORD:-}
+      WARDEN_UI_ORIGIN: ${WARDEN_UI_ORIGIN:-http://127.0.0.1:18443}
+      WEB_API_URL: http://api:8001
+    volumes:
+      - ./tests/web_live:/live:ro
+    networks: [core]
+
   # Labeled RAG ingest (M5): one-shot on core, run by `make rag-ingest` (profile tools). Embeds through
   # the gateway `embedder` key (same path as the api). The corpus is mounted read-only.
   rag-ingest:

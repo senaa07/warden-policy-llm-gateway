@@ -7,7 +7,7 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: test-db test-db-reset test-integration-py db-restore check-migrations test-web-isolation ui-users labels-invalidate rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: recreate test-web-live test-db test-db-reset test-integration-py db-restore check-migrations test-web-isolation ui-users labels-invalidate rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
 	uv run pytest -m "not integration and not live and not sandbox"
@@ -57,6 +57,20 @@ test-integration-py: test-db
 # approval with auto-resume, happy path. Needs `make up`; uses DOCKER_CONTEXT (exported above).
 test-live: warden
 	uv run pytest -m live services/api -q
+
+# Recreate every container with the Makefile's env files (after changing the core subnet, or any
+# network or env change that `up` alone does not apply).
+recreate:
+	$(COMPOSE) up -d --force-recreate --wait
+
+# Live checks of the browser api (M5 branch 2) on the running stack: login and lockout, role refusal,
+# an external mail that waits for approval, dana approves, the fake Slack notice. The requests go
+# through a relay container on core (:8001 has no host port). Needs `make up`, WARDEN_UI_PASSWORD in
+# .env + `make ui-users`, rag.search approved by you. WEB_LIVE_CLAUDE=1 adds one run with the claude
+# planner (docs/runbooks/m5-approvals-local-testing.md).
+test-web-live:
+	$(COMPOSE) --profile tools build web-live
+	uv run pytest -m live tests/web_live -q
 
 # The four live RAG scenario checks of the M5 design (local planner, real stack): needs `make up`,
 # `make images`, `make tools-sync`, `make rag-ingest` and rag.search approved by you
