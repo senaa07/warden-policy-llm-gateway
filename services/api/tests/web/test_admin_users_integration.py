@@ -139,6 +139,13 @@ async def test_admin_api(pool: asyncpg.Pool, redis: Any, world: dict[str, Any]) 
         ).status_code == 422
         r = await ca.post(f"{A}/users", json={**body, "groups": ["group:nope"]}, headers=ah)
         assert (r.status_code, r.json()["code"]) == (422, "UNKNOWN_GROUP")
+        for bad in ("public", "cli", "role:approver"):
+            r = await ca.post(f"{A}/users", json={**body, "id": bad}, headers=ah)
+            assert r.status_code == 422, bad  # RESERVED_ID, or no match for the id pattern
+        r = await ca.post(f"{A}/users", json={**body, "id": "public"}, headers=ah)
+        assert r.json()["code"] == "RESERVED_ID"
+        r = await ca.post(f"{A}/users", json={**body, "groups": ["group:approvers"]}, headers=ah)
+        assert r.json()["code"] == "UNKNOWN_GROUP"  # no such group any more
         r = await ca.post(f"{A}/users", json=body, headers=ah)
         assert r.status_code == 201 and r.json()["groups"] == ["group:all-staff"]
         assert await labels_published()

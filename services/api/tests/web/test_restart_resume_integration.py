@@ -159,7 +159,7 @@ async def seed_approval(pool: asyncpg.Pool, run_id: str, approval_id: str, statu
     await pool.execute(
         "INSERT INTO approvals (id, tool_call_id, decision_id, requested_from, status,"
         " shown_provenance, expires_at, decided_by, decided_at)"
-        " VALUES ($1, $2, $3, 'group:approvers', $4::approval_status, '{}',"
+        " VALUES ($1, $2, $3, 'role:approver', $4::approval_status, '{}',"
         " now() + interval '10 minutes', CASE WHEN $4 = 'pending' THEN NULL ELSE 'sec' END,"
         " CASE WHEN $4 = 'pending' THEN NULL ELSE now() END)",
         approval_id,

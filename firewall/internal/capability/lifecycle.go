@@ -456,11 +456,21 @@ func (r *Runs) RevokeAgent(ctx context.Context, agentID, principal, reason strin
 	return res, nil
 }
 
-// RestoreAgent undoes the kill switch for the agent: clears suspended_at and writes an
-// agent_restored security event (who, which agent, why) in one transaction, then removes the agent
-// from the Redis revoked set. Capability tokens revoked by the kill switch stay revoked. If Redis
-// fails the agent stays blocked at S1 (fail closed) and a retry finishes the job.
+// RestoreAgent undoes the kill switch for the agent: in one transaction it clears suspended_at,
+// writes an agent_restored security event (who, which agent, why) and removes the agent from the
+// Redis revoked set. Capability tokens revoked by the kill switch stay revoked (their jti keys and
+// rows are untouched).
+//
+// Ordering is what keeps the database and Redis in step with RevokeAgent. Both take the agent's row
+// lock with their UPDATE first and do their Redis write while still holding it, before commit, so a
+// concurrent revoke and restore run one after the other: either revoke wins last (suspended in the
+// DB and in the set) or restore wins last (neither). A restore that SREMs after its commit could
+// erase a revoke's SADD that landed in between, leaving the agent suspended in the DB but not
+// blocked at S1 (which reads only Redis). Failure modes stay closed: if the SREM fails the
+// transaction rolls back (agent stays suspended and in the set; a retry finishes the job); if the
+// commit fails after the SREM, the key is put back.
 func (r *Runs) RestoreAgent(ctx context.Context, agentID, principal, reason string) error {
+	removed := false
 	err := r.DB.Tx(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE agents SET suspended_at = NULL WHERE id = $1`, agentID)
 		if err != nil {
@@ -477,12 +487,19 @@ func (r *Runs) RestoreAgent(ctx context.Context, agentID, principal, reason stri
 			INSERT INTO security_events (kind, severity, details) VALUES ('agent_restored', 'high', $1)`, details); err != nil {
 			return fmt.Errorf("capability: security event: %w", err)
 		}
+		if err := r.RestoreAgentKey(ctx, agentID); err != nil {
+			return err
+		}
+		removed = true
 		return nil
 	})
 	if err != nil {
+		if removed { // the commit failed after the SREM: the DB still says suspended, so block again
+			err = errors.Join(err, r.RevokeAgentKey(ctx, agentID))
+		}
 		return err
 	}
-	return r.RestoreAgentKey(ctx, agentID)
+	return nil
 }
 
 func jtiList(tokens []Revoked) []string {

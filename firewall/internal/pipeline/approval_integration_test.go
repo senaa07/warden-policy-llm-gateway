@@ -44,7 +44,7 @@ func TestApprovalEndorsesExactlyOneCall(t *testing.T) {
 	if got := e.q(`SELECT status FROM runs WHERE id=$1`, e.run); got != "waiting_approval" {
 		t.Fatalf("run status %s", got)
 	}
-	if got := e.q(`SELECT requested_from FROM approvals WHERE id=$1`, out.ApprovalID); got != "group:approvers" {
+	if got := e.q(`SELECT requested_from FROM approvals WHERE id=$1`, out.ApprovalID); got != "role:approver" {
 		t.Fatalf("requested_from %s", got)
 	}
 	// shown_provenance names the source tool call; the internal recipient is not stored in it.

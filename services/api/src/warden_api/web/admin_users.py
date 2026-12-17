@@ -27,6 +27,27 @@ router = APIRouter(prefix="/api/v1/admin/users")
 LABELS_CHANNEL = "warden:labels"  # same message as `make labels-invalidate`
 LABELS_MESSAGE = "changed"
 Admin = Annotated[SessionUser, Depends(require_role("admin"))]
+# Ids no user may have: `public` is the universal reader token and "$user" becomes the run user's id,
+# so a user called public would widen their outputs to everyone; the others are the firewall's caller
+# names. (group:/role:/agent:/service: prefixes cannot match UserId, which has no colon.) The same list is
+# a CHECK on principals (migration 20261221000003_drop_group_approvers.sql): keep them in step.
+RESERVED_IDS = frozenset(
+    [
+        "public",
+        "system",
+        "anonymous",
+        "everyone",
+        "api",
+        "cli",
+        "egress",
+        "adapter",
+        "sandboxmgr",
+        "gateway",
+        "notifier",
+        "firewall",
+        "warden",
+    ]
+)
 Role = Literal["employee", "approver", "admin"]
 UserId = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{1,31}$")]
 GroupId = Annotated[str, Field(pattern=r"^group:[a-z0-9_-]{1,64}$")]
@@ -119,6 +140,8 @@ async def list_users(request: Request, _: Admin) -> dict[str, Any]:
 
 @router.post("", status_code=201)
 async def create_user(request: Request, body: CreateBody, admin: Admin) -> dict[str, Any]:
+    if body.id in RESERVED_IDS:
+        raise WardenError("RESERVED_ID", "that id is reserved", 422)
     pw_hash = await asyncio.to_thread(hash_password, body.password)
     roles, groups = sorted(set(body.roles)), sorted(set(body.groups))
     pool = await pool_of(request)

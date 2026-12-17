@@ -1006,7 +1006,7 @@ CREATE TABLE approvals (
     id                 TEXT PRIMARY KEY,
     tool_call_id       TEXT NOT NULL REFERENCES tool_calls(id),
     decision_id        BIGINT NOT NULL REFERENCES policy_decisions(id),
-    requested_from     TEXT NOT NULL REFERENCES principals(id),
+    requested_from     TEXT NOT NULL,                -- the addressee marker "role:approver" (not a principal)
     status             approval_status NOT NULL DEFAULT 'pending',
     shown_provenance   JSONB NOT NULL,             -- exactly what the approver saw
     decided_by         TEXT REFERENCES principals(id),

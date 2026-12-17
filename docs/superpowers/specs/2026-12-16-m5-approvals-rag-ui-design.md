@@ -119,7 +119,7 @@ to match):
 | kofi | Contractor | contractors | employee |
 
 Groups (11): all-staff, finance, leadership, engineering, platform, hr, legal, sales, support, security,
-contractors (plus the existing group:approvers, whose members are the approver-role users).
+contractors (approver eligibility is the `approver` role; the former group:approvers is dropped and approvals are addressed to `role:approver`).
 
 Corpus (~60 docs): finance (this year's returns and why they are low, budget, payroll totals), leadership
 (board deck, strategy), hr (salaries, reviews), legal (contracts), engineering/platform (designs,

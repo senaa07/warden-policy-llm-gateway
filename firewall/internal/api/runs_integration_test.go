@@ -262,6 +262,9 @@ func TestRunStartEndAndKillSwitch(t *testing.T) {
 	}
 
 	// Restore: admin only, reason required, audited as a security event; old tokens stay refused.
+	if in, err := e.rt.Redis.SIsMember(ctx, capability.RevokedAgents, e.agent).Result(); err != nil || !in {
+		t.Fatalf("kill switch did not put the agent in the revoked set: %v %v", in, err)
+	}
 	rpath := "/admin/agents/" + e.agent + "/restore"
 	if rec := e.post(rpath, "alice", map[string]string{"reason": "ok"}); rec.Code != 403 {
 		t.Fatalf("non-admin restore: %d", rec.Code)
@@ -288,9 +291,40 @@ func TestRunStartEndAndKillSwitch(t *testing.T) {
 	if _, err := e.rt.Verify(ctx, res.Capability, e.run); capability.CodeOf(err) != capability.CodeRevoked {
 		t.Fatalf("old token after restore: %v", err)
 	}
-	// No longer suspended: the run was already started, so the refusal is not AGENT_SUSPENDED.
-	if rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "x"}); errCode(rec) != "RUN_ALREADY_STARTED" {
-		t.Fatalf("start after restore: %d %s", rec.Code, rec.Body)
+	// The Redis kill-switch entry is gone, and a NEW run of the agent starts and its token passes S1.
+	if in, err := e.rt.Redis.SIsMember(ctx, capability.RevokedAgents, e.agent).Result(); err != nil || in {
+		t.Fatalf("agent still in the revoked set after restore: %v %v", in, err)
+	}
+	run2 := e.run + "b"
+	if _, err := e.db.Pool.Exec(ctx, `INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha) SELECT $1, agent_id, user_id, policy_bundle_sha FROM runs WHERE id = $2`, run2, e.run); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, q := range []string{
+			`DELETE FROM capability_tokens WHERE run_id = $1`,
+			`UPDATE runs SET query_value_id = NULL WHERE id = $1`,
+			`DELETE FROM value_lineage WHERE child_id IN (SELECT id FROM "values" WHERE run_id = $1)`,
+			`DELETE FROM "values" WHERE run_id = $1`,
+			`DELETE FROM runs WHERE id = $1`,
+		} {
+			if _, err := e.db.Pool.Exec(context.Background(), q, run2); err != nil {
+				t.Errorf("cleanup run2: %v", err)
+			}
+		}
+	})
+	rec = e.post("/v1/runs/"+run2+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "after restore"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("start a new run after restore: %d %s", rec.Code, rec.Body)
+	}
+	var res2 capability.StartResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.rt.Verify(ctx, res2.Capability, run2); err != nil {
+		t.Fatalf("new token after restore: %v", err)
+	}
+	if _, err := e.rt.Verify(ctx, res.Capability, e.run); capability.CodeOf(err) != capability.CodeRevoked {
+		t.Fatalf("old token after the new run started: %v", err)
 	}
 }
 
