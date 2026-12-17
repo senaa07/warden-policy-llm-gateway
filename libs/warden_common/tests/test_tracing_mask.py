@@ -1,4 +1,5 @@
-from warden_common.tracing import mask_value
+import pytest
+from warden_common.tracing import LangfuseSettings, get_langfuse, mask_value
 
 
 def test_confidential_content_masked() -> None:
@@ -30,3 +31,20 @@ def test_secret_strings() -> None:
 def test_embedded_secrets() -> None:
     assert mask_value("Authorization: Bearer abc.def.ghi") == "Authorization: [secret]"
     assert mask_value("key is sk-ant-abc123 ok") == "key is [secret] ok"
+
+
+def test_langfuse_needs_keys_and_a_local_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR-0028: no host means no tracing (the SDK would default to the public cloud), and a
+    Langfuse Cloud host never counts."""
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-tracing-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk")
+    for host, on in (
+        ("", False),
+        ("https://cloud.langfuse.com", False),
+        ("http://langfuse-web:3000", True),
+    ):
+        monkeypatch.setenv("LANGFUSE_HOST", host)
+        get_langfuse.cache_clear()
+        assert LangfuseSettings().configured is on
+        assert get_langfuse()._tracing_enabled is on
+    get_langfuse.cache_clear()

@@ -21,9 +21,9 @@ URL = _ENV.get("API_URL", f"http://127.0.0.1:{_ENV.get('API_HOST_PORT', '8000')}
 
 
 def main() -> int:
-    secret = _ENV.get("WARDEN_SERVICE_SECRET", "")
+    secret = _ENV.get("WARDEN_SERVICE_SECRET_CLI", "")
     if not secret:
-        print("WARDEN_SERVICE_SECRET is not set", file=sys.stderr)
+        print("WARDEN_SERVICE_SECRET_CLI is not set", file=sys.stderr)
         return 1
     body = {
         "user": "priya",

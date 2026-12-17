@@ -119,7 +119,7 @@ to match):
 | kofi | Contractor | contractors | employee |
 
 Groups (11): all-staff, finance, leadership, engineering, platform, hr, legal, sales, support, security,
-contractors (plus the existing group:approvers, whose members are the approver-role users).
+contractors (approver eligibility is the `approver` role; the former group:approvers is dropped and approvals are addressed to `role:approver`).
 
 Corpus (~60 docs): finance (this year's returns and why they are low, budget, payroll totals), leadership
 (board deck, strategy), hr (salaries, reviews), legal (contracts), engineering/platform (designs,
@@ -140,6 +140,10 @@ Everything else the user checks in the UI.
   RRF ordering, soft delete, executor=external path through the firewall, values carry chunk labels.
 
 ## 5. Branch 2: `feature/m5-approvals` (secured user API in the api service)
+
+> Superseded in part by ADR-0030 (`docs/adr/0030-browser-api-sessions.md`): one shared demo password (`WARDEN_UI_PASSWORD`) instead of per-user ones, no real Slack webhook (a fake Slack only), the `approver` role instead of `group:approvers`, and per-caller service secrets. Where they differ, the ADR wins.
+
+User decisions (2026-12-16, plan review): one shared demo password for all 14 seeded users (`WARDEN_UI_PASSWORD`, ≥ 12 chars) instead of one per user, with login/auth otherwise built fully as below; the run worker lives inside the api process; runs paused at an approval survive an api restart (the firewall reissues the run's capability, revoking the old one; runs mid-step fail RUN_INTERRUPTED) (2026-12-17); this branch adds the admin routes only (the pages are branch 3).
 
 All under `/api/v1/*` in the api service; browser-facing; never exposed directly (only via the gateway).
 

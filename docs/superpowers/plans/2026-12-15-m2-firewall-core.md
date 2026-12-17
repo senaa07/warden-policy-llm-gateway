@@ -62,7 +62,7 @@ These are my proposals where the spec leaves a choice. The user confirms or chan
 | `firewall/cmd/warden/` | CLI: `tools`, `policy`, `agents`, `approvals`, `audit` |
 | `tools/annotations/<server>.yaml` | per-tool risk, sinks, output label + readers, server URL |
 | `policies/bundles/ops-assistant.yaml`, `policies/rego/toolcall.rego`, `policies/tests/*.rego` | policy as code |
-| `db/migrations/20261217000001_m2.sql` | seed rows the firewall needs (sandbox profile `tool-default`, principal roles, `group:approvers` if missing), `tool_calls.status` value `pending_approval` documented |
+| `db/migrations/20261217000001_m2.sql` | seed rows the firewall needs (sandbox profile `tool-default`, principal roles; the approvers group it seeded was dropped by 20261221000003), `tool_calls.status` value `pending_approval` documented |
 | `docs/adr/0025-*.md` … | ADRs for this milestone |
 
 ---
@@ -171,7 +171,7 @@ These are my proposals where the spec leaves a choice. The user confirms or chan
 - Modify: `firewall/internal/api/`, `firewall/internal/pipeline/` (resubmission)
 
 **Interfaces:**
-- `require_approval` → `approvals` row: `requested_from` = `group:approvers`, `expires_at` = now + 10 min, `shown_provenance` = per argument: value id, effective label, producer chain (`<tool>#<call_id>` / `user_query` / `planner_literal`) and a content preview (the approver must see the IBAN/recipient). Run status `waiting_approval`.
+- `require_approval` → `approvals` row: `requested_from` = `role:approver` (was `group:approvers` until migration 20261221000003), `expires_at` = now + 10 min, `shown_provenance` = per argument: value id, effective label, producer chain (`<tool>#<call_id>` / `user_query` / `planner_literal`) and a content preview (the approver must see the IBAN/recipient). Run status `waiting_approval`.
 - `GET /v1/approvals?status=pending`, `POST /v1/approvals/{id}/decide` `{decision: approve|reject, comment}` + `X-Warden-Principal` (proposal 3). Refusals: no `approver` role → 403; tool in `four_eyes` and principal == run user → 403 `FOUR_EYES_REQUIRED`; already decided → 409; expired → 409 `APPROVAL_TIMEOUT`. Each decision appends an audit row (stage `S8`).
 - A sweep every 30 s expires overdue rows and appends `DENY / APPROVAL_TIMEOUT`.
 - Resubmission with `approval_id`: approved, unused, same run, same tool, same args digest (JCS of the arg refs) → those untrusted args are `endorsed: true` in the S5 input (proposal 4) and the approval is consumed; else `APPROVAL_REJECTED` / `APPROVAL_TIMEOUT` / `APPROVAL_MISMATCH`.

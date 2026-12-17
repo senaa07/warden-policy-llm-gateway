@@ -3,6 +3,7 @@ package values
 import (
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -46,5 +47,17 @@ func TestResubscribeAndMessageClearCache(t *testing.T) {
 	s.onLabelEvent(&redis.Subscription{Kind: "unsubscribe"}, log)
 	if len(s.cache) != 1 {
 		t.Fatal("unsubscribe must not clear")
+	}
+	// a lost signal heals itself: past the max age the cache is dropped without any message
+	s.since = time.Now().Add(-labelCacheMaxAge - time.Second)
+	s.expireCache()
+	if len(s.cache) != 0 {
+		t.Fatal("cache older than the max age must be dropped")
+	}
+	s.cache["w"] = Label{}
+	s.since = time.Now()
+	s.expireCache()
+	if len(s.cache) != 1 {
+		t.Fatal("a young cache must stay")
 	}
 }

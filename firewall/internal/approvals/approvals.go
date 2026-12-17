@@ -25,8 +25,9 @@ const (
 	// ages out: it is not moved to expired and writes no audit row, and the original
 	// pending_approval tool_calls row stays as the record of the request.
 	UseWindow = 10 * time.Minute
-	// RequestedFrom is the group a pending approval is addressed to.
-	RequestedFrom = "group:approvers"
+	// RequestedFrom is who a pending approval is addressed to: the approver role (there is no
+	// approvers group; eligibility is the role, checked when someone decides).
+	RequestedFrom = "role:approver"
 )
 
 // Refusals of a resubmission with an approval_id (response codes).

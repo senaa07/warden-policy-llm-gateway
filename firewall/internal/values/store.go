@@ -28,6 +28,9 @@ const (
 	Retention = 30 * 24 * time.Hour
 
 	maxCache = 50_000
+	// labelCacheMaxAge bounds how long a cached effective label can outlive a membership change whose
+	// warden:labels signal was lost: the whole cache is dropped when its first entry is this old.
+	labelCacheMaxAge = 30 * time.Second
 )
 
 // Errors callers can match with errors.Is.
@@ -82,7 +85,8 @@ type Store struct {
 
 	mu    sync.Mutex
 	cache map[string]Label
-	gen   uint64 // bumped by InvalidateLabels; a read that started before a bump must not fill the cache
+	since time.Time // when the cache was last emptied or first filled; see expireCache
+	gen   uint64    // bumped by InvalidateLabels; a read that started before a bump must not fill the cache
 
 	scanMu sync.Mutex
 	scans  map[string]*runScan
@@ -265,6 +269,7 @@ func (s *Store) Meta(ctx context.Context, id string) (Meta, error) {
 // by a LabelChannel message) drops the cache when either changes.
 func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 	s.mu.Lock()
+	s.expireCache()
 	if l, ok := s.cache[id]; ok {
 		s.mu.Unlock()
 		return cloneLabel(l), nil
@@ -529,6 +534,21 @@ func (s *Store) Fingerprint(purpose, salt string, data []byte) string {
 	m.Write([]byte{0})
 	m.Write(data)
 	return hex.EncodeToString(m.Sum(nil))
+}
+
+// expireCache empties the cache once it is older than labelCacheMaxAge, so a lost invalidation
+// (a failed publish after a committed membership change) heals itself. Caller holds s.mu.
+func (s *Store) expireCache() {
+	now := s.now()
+	if s.since.IsZero() || len(s.cache) == 0 {
+		s.since = now
+		return
+	}
+	if now.Sub(s.since) > labelCacheMaxAge {
+		s.cache = map[string]Label{}
+		s.gen++
+		s.since = now
+	}
 }
 
 // fill caches l for id unless the cache was invalidated after gen was captured: that read may

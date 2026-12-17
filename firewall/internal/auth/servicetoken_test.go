@@ -85,6 +85,28 @@ func TestVerify(t *testing.T) {
 	}
 }
 
+// Per-caller keys: a token signed with the egress key that claims to be api is refused.
+func TestVerifyPerCallerKeys(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	egressKey := []byte("egress-secret")
+	v := auth.Verifier{
+		Secrets:  map[string][]byte{"api": secret, "egress": egressKey},
+		Audience: "firewall", Now: func() time.Time { return now },
+	}
+	asAPI, _ := auth.Mint(egressKey, "api", "firewall", now)
+	if _, err := v.Verify(asAPI); err == nil {
+		t.Fatal("a token signed with the egress key was accepted as api")
+	}
+	unknown, _ := auth.Mint(egressKey, "sandboxmgr", "firewall", now)
+	if _, err := v.Verify(unknown); err == nil {
+		t.Fatal("a caller with no key was accepted")
+	}
+	own, _ := auth.Mint(egressKey, "egress", "firewall", now)
+	if caller, err := v.Verify(own); err != nil || caller != "egress" {
+		t.Fatalf("caller = %q, err = %v", caller, err)
+	}
+}
+
 func TestMiddleware(t *testing.T) {
 	now := time.Now()
 	v := auth.Verifier{Secret: secret, Audience: "firewall", Now: func() time.Time { return now }}

@@ -29,6 +29,7 @@ type toolDef struct {
 	Sinks       json.RawMessage `json:"sinks"`
 	Annotation  json.RawMessage `json:"annotation"`
 	Hash        string          `json:"definition_sha256"`
+	AnnHash     string          `json:"annotation_sha256"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"input_schema"`
 	ApprovedBy  *string         `json:"approved_by"`
@@ -151,6 +152,10 @@ func (a *app) toolsApprove(args []string) error {
 		return err
 	}
 	var ids []string
+	pins := map[string]toolDef{}
+	for _, d := range defs {
+		pins[d.ID] = d
+	}
 	if *all {
 		for _, d := range defs {
 			if d.Status != "pending_review" || (*server != "" && d.Server != *server) {
@@ -176,7 +181,10 @@ func (a *app) toolsApprove(args []string) error {
 		ids = []string{pos[0]}
 	}
 	for _, id := range ids {
-		if _, err := a.call("POST", "/admin/tools/"+url.PathEscape(id)+"/approve", nil, nil, true); err != nil {
+		// An id the list does not know is sent with no pin: the firewall refuses it.
+		pin := pins[id]
+		body := map[string]string{"definition_sha256": pin.Hash, "annotation_sha256": pin.AnnHash}
+		if _, err := a.call("POST", "/admin/tools/"+url.PathEscape(id)+"/approve", nil, body, true); err != nil {
 			return err
 		}
 		a.outf("approved %s\n", id)

@@ -10,6 +10,9 @@ __pycache__/
 coverage.out
 .pytest_cache/
 .env.local
+
+# make migrate dumps (last 5 kept)
+/backups/
 gateway-keys.local
 .vscode/
 

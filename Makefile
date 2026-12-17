@@ -7,7 +7,7 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: labels-invalidate rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: purge-test-principals recreate test-web-live test-db test-db-reset test-integration-py db-restore check-migrations test-web-isolation ui-users labels-invalidate rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
 	uv run pytest -m "not integration and not live and not sandbox"
@@ -28,14 +28,49 @@ opa-test:
 	$(OPA) test policies/rego policies/tests
 	$(OPA) test policies/rego policies/tests --coverage | python3 scripts/check_rego_coverage.py
 
-# Needs the compose Postgres (migrated) and Redis; override with WARDEN_TEST_DATABASE_URL / WARDEN_TEST_REDIS_URL.
-test-integration:
+# The test database warden_test: built only from db/migrations (never a copy of the dev data), plus the
+# demo users' credentials from the seed path. Idempotent: applies only what is pending.
+test-db:
+	@# never build or migrate a database whose name does not end in _test (a stray WARDEN_TEST_DATABASE_URL)
+	@u="$$($(COMPOSE) --profile tools config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["migrate-test"]["environment"]["DATABASE_URL"])')"; \
+	n="$${u##*/}"; n="$${n%%\?*}"; case "$$n" in *_test) ;; *) echo "make test-db: refusing database '$$n': the name must end in _test" >&2; exit 1;; esac
+	$(COMPOSE) up -d --wait postgres
+	@$(COMPOSE) exec -T postgres psql -U warden -d warden -Atq -c "SELECT 1 FROM pg_database WHERE datname = 'warden_test'" | grep -q 1 \
+		|| $(COMPOSE) exec -T postgres psql -U warden -d warden -q -v ON_ERROR_STOP=1 -c "CREATE DATABASE warden_test OWNER warden"
+	$(COMPOSE) --profile tools run --rm migrate-test
+	$(COMPOSE) --profile tools run --rm --no-deps ui-users-test
+
+# Drop and rebuild warden_test from the migrations.
+test-db-reset:
+	$(COMPOSE) up -d --wait postgres
+	$(COMPOSE) exec -T postgres psql -U warden -d warden -q -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS warden_test WITH (FORCE)"
+	$(MAKE) test-db
+
+# Needs the compose Postgres and Redis; the tests run on warden_test (override with WARDEN_TEST_DATABASE_URL / WARDEN_TEST_REDIS_URL).
+test-integration: test-db
 	cd firewall && go test -tags integration -race -count=1 ./...
+
+test-integration-py: test-db
+	uv run pytest -m integration
 
 # Warden mode against the running compose stack (firewall, tool servers, mock-backend): A1 blocked,
 # approval with auto-resume, happy path. Needs `make up`; uses DOCKER_CONTEXT (exported above).
 test-live: warden
 	uv run pytest -m live services/api -q
+
+# Recreate every container with the Makefile's env files (after changing the core subnet, or any
+# network or env change that `up` alone does not apply).
+recreate:
+	$(COMPOSE) up -d --force-recreate --wait
+
+# Live checks of the browser api (M5 branch 2) on the running stack: login and lockout, role refusal,
+# an external mail that waits for approval, dana approves, the fake Slack notice. The requests go
+# through a relay container on core (:8001 has no host port). Needs `make up`, WARDEN_UI_PASSWORD in
+# .env + `make ui-users`, rag.search approved by you. WEB_LIVE_CLAUDE=1 adds one run with the claude
+# planner (docs/runbooks/m5-approvals-local-testing.md).
+test-web-live:
+	$(COMPOSE) --profile tools build web-live
+	uv run pytest -m live tests/web_live -q
 
 # The four live RAG scenario checks of the M5 design (local planner, real stack): needs `make up`,
 # `make images`, `make tools-sync`, `make rag-ingest` and rag.search approved by you
@@ -74,6 +109,7 @@ lint:
 	cd firewall && go vet ./... && $(GOLANGCI_LINT) run
 	$(OPA) fmt --fail policies >/dev/null
 	$(OPA) check --strict policies
+	./scripts/check_migrations_immutable.sh
 
 fmt:
 	uv run ruff check --fix .
@@ -89,12 +125,17 @@ check-runtime:
 up-infra:
 	$(COMPOSE) up -d --wait postgres redis objectstore objectstore-init
 
+# Dev database: one runner at a time, a pg_dump in backups/ first (docs/runbooks/migrations.md).
 migrate:
-	$(COMPOSE) run --rm migrate --wait up
+	COMPOSE="$(COMPOSE)" ./scripts/migrate.sh
+
+# Roll the dev database back to a dump from `make migrate`: stops the services, takes a safety dump of
+# the current database, recreates `warden` empty and restores into it (docs/runbooks/migrations.md).
+db-restore:
+	COMPOSE="$(COMPOSE)" ./scripts/db_restore.sh "$(FILE)"
 
 migrate-new:
-	@test -n "$(NAME)" || (echo "usage: make migrate-new NAME=<name>" >&2; exit 1)
-	$(COMPOSE) run --rm -v $(CURDIR)/db:/db migrate new $(NAME)
+	@./scripts/migrate_new.sh "$(NAME)"
 
 bootstrap-gateway:
 	uv run scripts/bootstrap_gateway.py
@@ -103,6 +144,8 @@ models:
 	uv run warden-models $(ARGS)
 
 up:
+	@# Migrations go through the safe path (lock + dump); the compose migrate service only checks.
+	COMPOSE="$(COMPOSE)" ./scripts/migrate.sh
 	$(COMPOSE) up -d --build --wait
 	@# The firewall registers the tool_servers rows at start (a moment after it is healthy).
 	@n=0; for i in $$(seq 1 30); do \
@@ -119,8 +162,24 @@ up:
 	if [ "$$e" = "1" ]; then $(MAKE) rag-ingest; \
 	elif [ "$$e" -gt 1 ]; then echo "More than one approved embedder ($$e): leave exactly one (make models ARGS=\"list\"), then run make rag-ingest"; \
 	else echo "No approved embedder: approve it (see docs/runbooks/m5-rag-local-testing.md), then run make rag-ingest"; fi
+	@# An unset password is a hint (make up still finishes); a too-short one fails.
+	$(MAKE) ui-users UI_USERS_ARGS=--hint-if-unset
+
+# Live check: api:8001 is reachable from core, not from toolnet. Needs `make up`.
+test-web-isolation:
+	./scripts/check_web_isolation.sh
+
+# Seeds a credential for each of the 14 org users that has none (never overwrites): one shared demo
+# password from WARDEN_UI_PASSWORD in .env (12+ chars), passed only to the ui-users one-shot
+# (the api image on core), never to the running api.
+ui-users:
+	$(COMPOSE) --profile tools run --rm --no-deps ui-users $(UI_USERS_ARGS)
 
 # Tell every firewall that group membership or a principal's disabled state changed (drops its cached labels).
+# Data fix: dump, then remove or disable the test principals left in the dev database (runbook: Data fixes).
+purge-test-principals:
+	COMPOSE="$(COMPOSE)" ./scripts/purge_test_principals.sh
+
 labels-invalidate:
 	$(COMPOSE) exec -T redis redis-cli PUBLISH warden:labels changed
 

@@ -12,7 +12,7 @@ M3 adds the Warden agent graph (`mode=warden`, now the default for `POST /v1/run
 - **Step-count rule** (user decision): `call`, `extract` and `answer` cost 1; `for_each` and `if_enum` cost 0 themselves; `for_each` costs `max` x its body and `if_enum` costs its most expensive case. Total <= `max_steps` (20), else `TOO_MANY_STEPS`. The executor re-enforces the `for_each` max against the actual list length.
 - **`if_enum` cases must exactly match the enum values and cover every value** (user decision), else the plan is rejected. A branch value that matches no case fails closed at run time.
 - **Extract schemas are a safe allowlisted subset** (user decision): no `$ref`, `pattern` or combinators, at most 4 KB and depth 4, checked in both the plan validator and the extractor. Reason: the schema is planner-authored and drives a model and a validator on untrusted content; a restricted subset bounds validator cost and removes remote-ref and regex-DoS surface.
-- **Resume after an api restart fails closed `RUN_NOT_RESUMABLE`** (user decision); single api worker, documented. Checkpoints hold no answer text.
+- **A run paused at an approval survives an api restart** (user decision, M5; supersedes the earlier fail-closed `RUN_NOT_RESUMABLE`): the checkpoint is in Postgres, the startup sweep leaves runs waiting at an approval open and re-arms the watcher, and the resume path asks the firewall to reissue the capability (`POST /v1/runs/{id}/reissue`: revokes the old tokens, audit record `capability_reissued`, expiry bounded by the approval window, refused with the firewall's own code if the run, agent or bundle changed). Runs that were mid-step end `RUN_INTERRUPTED`. Single api worker, documented. Checkpoints hold no answer text.
 
 **Planner skills (user decision)**
 - One skill file per tool family under `services/api/src/warden_api/skills/` (mail, calendar, docs, banking, github, slack, weather, web, hr): front matter (`name`, `description`, `tools`, `triggers`) plus when-to-use, argument conventions, safe patterns and example plans that the test suite validates.
@@ -44,7 +44,7 @@ M3 adds the Warden agent graph (`mode=warden`, now the default for `POST /v1/run
 ## Consequences
 - The extractor role, skills and bundle 1.5.0 must be live before warden runs work (`make up`, `add-role`, bundle activation). `make test-live` covers happy path, A1 blocked and approval with auto-resume against the running stack.
 - Answer parts derived from untrusted values are marked in the run response.
-- A restart loses paused runs (`RUN_NOT_RESUMABLE`); the api must run a single worker.
+- A restart fails runs that were mid-step (`RUN_INTERRUPTED`); paused runs survive it. The api must run a single worker.
 
 ## Known limitations and M6 follow-ups
 - Annotations mount: the eval annotations are not mounted into the stack yet.

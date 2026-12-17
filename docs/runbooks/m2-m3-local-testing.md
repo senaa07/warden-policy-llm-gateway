@@ -75,7 +75,9 @@ To do one by hand: start a run whose plan sends mail to an internal address take
 
 The api notices within ~2 s and resumes the run by itself (no resume call). Rejected → the run
 ends `APPROVAL_REJECTED`. Approvals expire after 10 minutes → `APPROVAL_TIMEOUT`. Restarting the
-api while a run is paused ends it `RUN_NOT_RESUMABLE`.
+api while a run is paused at an approval does not end it: the api re-arms its watcher at startup, and
+once the approval is decided the firewall issues the run a new capability and it continues. A run
+that was executing a step when the api stopped ends `RUN_INTERRUPTED`.
 
 ## 6. Rug-pull protection
 

@@ -61,11 +61,29 @@ services:
     networks: [core]
     restart: "no"
 
+  # Only CHECKS that nothing is pending (exit 1 otherwise): every service waits on it, but the dev database
+  # is migrated by `make migrate` alone (advisory lock + dump first; `make up` runs it before compose).
+  # Never apply migrations here: that would skip the single-runner lock and the backup.
   migrate:
     image: ghcr.io/amacneil/dbmate:2.39.0
-    command: ["--wait", "up"]
+    command: ["--wait", "status", "--exit-code"]
     environment:
       DATABASE_URL: ${WARDEN_DATABASE_URL}
+    volumes:
+      - ./db:/db:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [core]
+    restart: "no"
+
+  # Same migrations on the warden_test database (`make test-db`, profile tools); never part of `make up`.
+  migrate-test:
+    profiles: [tools]
+    image: ghcr.io/amacneil/dbmate:2.39.0
+    command: ["--no-dump-schema", "--wait", "up"]
+    environment:
+      DATABASE_URL: ${WARDEN_TEST_DATABASE_URL}
     volumes:
       - ./db:/db:ro
     depends_on:
@@ -101,7 +119,10 @@ services:
     environment:
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
-      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET}
+      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET_FIREWALL}  # its own key (signs to sandboxmgr)
+      WARDEN_SERVICE_SECRET_API: ${WARDEN_SERVICE_SECRET_API}
+      WARDEN_SERVICE_SECRET_CLI: ${WARDEN_SERVICE_SECRET_CLI}
+      WARDEN_SERVICE_SECRET_EGRESS: ${WARDEN_SERVICE_SECRET_EGRESS}
       LANGFUSE_HOST: ${LANGFUSE_HOST:-}
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
@@ -149,11 +170,24 @@ services:
     environment:
       WARDEN_SERVICE_NAME: api
       OTEL_SERVICE_NAME: warden-api  # Langfuse resource attribute service.name
-      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET}
+      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET_API}
+      WARDEN_SERVICE_SECRET_CLI: ${WARDEN_SERVICE_SECRET_CLI}  # verifies the cli's calls to :8000
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       FIREWALL_URL: http://firewall:8080
       LANGSMITH_TRACING: "false"  # nothing in the stack sends traces out (ADR-0028)
+      # Browser app (:8001, core only, never published): the one site origin it serves (CSRF Origin
+      # check). No default in the app: it refuses to start without it. The nginx of branch 3 sets the
+      # real value; 18443 is a placeholder until then.
+      WARDEN_UI_ORIGIN: ${WARDEN_UI_ORIGIN:-http://127.0.0.1:18443}
+      WARDEN_UI_RUN_LIMIT: ${WARDEN_UI_RUN_LIMIT:-10}
+      WARDEN_UI_RUN_WINDOW_S: ${WARDEN_UI_RUN_WINDOW_S:-600}
+      WARDEN_LANGFUSE_PUBLIC_URL: ${WARDEN_LANGFUSE_PUBLIC_URL:-}
+      # shown by the admin usage page (the gateway enforces the same caps from the same settings)
+      WARDEN_CLAUDE_MAX_CALLS_PER_5H: ${WARDEN_CLAUDE_MAX_CALLS_PER_5H:-50}
+      WARDEN_CLAUDE_MAX_TOKENS_PER_DAY: ${WARDEN_CLAUDE_MAX_TOKENS_PER_DAY:-500000}
+      # :8001 binds to this core address only (core has a fixed subnet below); toolnet cannot reach it.
+      WARDEN_WEB_BIND_HOST: 10.231.78.200
       # C0 baseline agent (M1): LLM via the gateway, tools called directly on toolnet.
       GATEWAY_URL: http://gateway:4000
       LITELLM_KEY_BASELINE: ${LITELLM_KEY_BASELINE:-}  # from .env.local (make bootstrap-gateway)
@@ -178,12 +212,71 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    networks: [core, toolnet]  # temporary: the firewall fronts tools from M2
+    networks:  # toolnet is temporary: the firewall fronts tools from M2
+      core:
+        ipv4_address: 10.231.78.200  # fixed, outside core's dynamic ip_range
+      toolnet:
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
       interval: 5s
       timeout: 4s
       retries: 10
+
+  # Slack approval notice (M5): BLPOPs warden:notify (core) and posts to the fake Slack through the
+  # mock backend's slack.acme.test alias (fakenet): no other route. Real Slack is not wired in M5:
+  # WARDEN_SLACK_WEBHOOK_URL is logged once and ignored.
+  notifier:
+    build:
+      context: .
+      dockerfile: services/notifier/Dockerfile
+    environment:
+      REDIS_URL: ${REDIS_URL}
+      NOTIFIER_SIGNING_KEY: ${NOTIFIER_SIGNING_KEY}
+      WARDEN_SLACK_WEBHOOK_URL: ${WARDEN_SLACK_WEBHOOK_URL:-}  # not wired yet: logged once, ignored
+    depends_on:
+      redis:
+        condition: service_healthy
+      mock-backend:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [core, fakenet]
+
+  # Seeds the 14 org users' credentials (M5), run by `make ui-users` (profile tools). The shared demo
+  # password is passed to this one-shot only, never to the running api.
+  ui-users:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    entrypoint: ["python", "-m", "warden_api.web.seed"]
+    environment:
+      WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
+      WARDEN_UI_PASSWORD: ${WARDEN_UI_PASSWORD:-}
+    networks: [core]
+
+  # The same seed on warden_test (`make test-db`), with a fixed throwaway password: it is a test database.
+  ui-users-test:
+    extends:
+      service: ui-users
+    environment:
+      WARDEN_DATABASE_URL: ${WARDEN_TEST_DATABASE_URL}
+      WARDEN_UI_PASSWORD: warden-test-db-only
+
+  # Live checks of the browser api (`make test-web-live`, profile tools): a request relay on `core`,
+  # because :8001 has no host port. The shared demo password is passed to this one-shot only.
+  web-live:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    entrypoint: ["python", "-I", "/live/relay.py"]
+    environment:
+      WARDEN_UI_PASSWORD: ${WARDEN_UI_PASSWORD:-}
+      WARDEN_UI_ORIGIN: ${WARDEN_UI_ORIGIN:-http://127.0.0.1:18443}
+      WEB_API_URL: http://api:8001
+    volumes:
+      - ./tests/web_live:/live:ro
+    networks: [core]
 
   # Labeled RAG ingest (M5): one-shot on core, run by `make rag-ingest` (profile tools). Embeds through
   # the gateway `embedder` key (same path as the api). The corpus is mounted read-only.
@@ -219,7 +312,7 @@ services:
     entrypoint: ["/sandboxmgr"]
     environment:
       WARDEN_SANDBOXMGR_DATABASE_URL: ${WARDEN_SANDBOXMGR_DATABASE_URL}
-      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET}
+      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET_FIREWALL}  # verifies the firewall's calls; it signs nothing
       WARDEN_DEV_ALLOW_RUNC: ${WARDEN_DEV_ALLOW_RUNC:-}
       # Dev only, off by default: mounts POST /v1/debug/exec. `make test-sandbox` sets it.
       WARDEN_DEV_SANDBOX_PROBES: ${WARDEN_DEV_SANDBOX_PROBES:-}
@@ -255,7 +348,7 @@ services:
         GIT_SHA: ${GIT_SHA:-dev}
     entrypoint: ["/egress"]
     environment:
-      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET}
+      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET_EGRESS}
       WARDEN_FIREWALL_URL: http://firewall:8080
       # fakenet's fixed subnet: addresses here are the fake internet, not private infrastructure.
       EGRESS_FAKE_WORLD_CIDR: 10.231.77.0/24
@@ -326,6 +419,7 @@ services:
       dockerfile: tools/Dockerfile
     environment:
       TOOLS_VERIFY_KEY: ${TOOLS_VERIFY_KEY}
+      NOTIFIER_VERIFY_KEY: ${NOTIFIER_VERIFY_KEY}  # accepted only for POST #approvals messages
     networks:
       toolnet: {}
       fakenet:
@@ -547,8 +641,14 @@ services:
 
 networks:
   # No route out: only the gateway (llm-egress) reaches the internet. Host ports still publish.
+  # Fixed subnet so the api can bind the browser app (:8001) to its core address only. Dynamic
+  # addresses come from the lower half; the api has the fixed 10.231.78.200.
   core:
     internal: true
+    ipam:
+      config:
+        - subnet: 10.231.78.0/24
+          ip_range: 10.231.78.0/25
   toolnet:
     internal: true
   # The fake internet: egress, mock-backend (acme.test aliases) and evil-io. Fixed subnet so the

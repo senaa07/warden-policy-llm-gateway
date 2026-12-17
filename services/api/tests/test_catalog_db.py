@@ -10,12 +10,14 @@ from warden_api.catalog import load_catalog
 
 pytestmark = pytest.mark.integration
 
-DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden?sslmode=disable"
+DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden_test?sslmode=disable"
 
 
 @pytest.fixture
 async def tx() -> AsyncIterator[asyncpg.Connection]:
-    url = os.environ.get("WARDEN_DATABASE_URL", DEFAULT_URL).replace("@postgres:", "@localhost:")
+    url = os.environ.get("WARDEN_TEST_DATABASE_URL", DEFAULT_URL).replace(
+        "@postgres:", "@localhost:"
+    )
     conn = await asyncpg.connect(url)
     t = conn.transaction()
     await t.start()

@@ -13,7 +13,7 @@ GROUPS = {
     f"group:{g}"
     for g in (
         "all-staff", "finance", "leadership", "engineering", "platform", "hr", "legal", "sales",
-        "support", "security", "contractors", "approvers",
+        "support", "security", "contractors",
     )
 }  # fmt: skip
 PRINCIPALS = USERS | GROUPS
@@ -35,7 +35,7 @@ def test_corpus_coverage() -> None:
     docs = _load()
     assert len(docs) >= 55
     readers = {r for m in docs.values() for r in m.readers}  # type: ignore[attr-defined]
-    assert {g for g in GROUPS - {"group:approvers"}} <= readers
+    assert GROUPS <= readers
     assert {m.confidentiality for m in docs.values()} == {  # type: ignore[attr-defined]
         "public", "internal", "confidential", "restricted",
     }  # fmt: skip

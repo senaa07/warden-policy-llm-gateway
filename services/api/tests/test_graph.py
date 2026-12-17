@@ -1,3 +1,4 @@
+import asyncio
 import json
 from typing import Any
 
@@ -60,6 +61,8 @@ class FakeFW(FirewallClient):
         self.calls: list[dict[str, Any]] = []
         self.derived: list[tuple[list[str], str, str, str]] = []
         self.ended = 0
+        self.reissued: list[tuple[str, str, str]] = []
+        self.reissue_error: WardenError | None = None
         self.start_error = start_error
 
     async def start_run(self, run_id: str, agent_id: str, user_id: str, query: str) -> RunStart:
@@ -69,6 +72,12 @@ class FakeFW(FirewallClient):
 
     async def end_run(self, run_id: str) -> None:
         self.ended += 1
+
+    async def reissue_capability(self, run_id: str, agent_id: str, user_id: str) -> str:
+        if self.reissue_error:
+            raise self.reissue_error
+        self.reissued.append((run_id, agent_id, user_id))
+        return CAP
 
     async def toolcall(
         self,
@@ -118,7 +127,9 @@ class FakeContent(ContentClient):
         self.run_ids: list[str | None] = []
         self.denied: set[str] = set()  # value ids the run's user may not read
 
-    async def read(self, value_id: str, purpose: str, run_id: str | None = None) -> str:
+    async def read(
+        self, value_id: str, purpose: str, run_id: str | None = None, viewer: str | None = None
+    ) -> str:
         self.purposes.append(purpose)
         self.run_ids.append(run_id)
         if value_id in self.denied and purpose != "extract":
@@ -152,6 +163,14 @@ class FakePool:
             self.status[args[0]] = args[1]
 
     async def fetchval(self, query: str, *args: Any) -> str | None:
+        if "SET status = 'failed', error = $2" in query:  # a refused reissue ends the run
+            run_id, code, expect = args
+            self.sql.append((query, (run_id, code, expect)))
+            if self.status.get(run_id) not in expect:
+                return None
+            self.status[run_id] = "failed"
+            self.sql.append(("ended_at = now()", (run_id, "failed", code)))
+            return str(run_id)
         if "RETURNING status::text" in query:  # finalize: keeps a halted run halted
             await self.execute(query, *args)
             return str(self.status[args[0]]) if args[0] in self.status else None
@@ -224,6 +243,7 @@ def make(
 def inputs(run_id: str = "run_1") -> Any:
     return {
         "run_id": run_id,
+        "source": "web",
         "agent_id": "a",
         "user_id": "u",
         "query": "do it",
@@ -618,14 +638,29 @@ async def test_concurrent_resumes_resubmit_once() -> None:
     assert len(fw.calls) == 2  # the pending call plus exactly one resubmit
 
 
-async def test_resume_without_capability_ends_firewall_run() -> None:
+async def test_resume_without_capability_reissues_and_continues() -> None:
+    pend = ToolCallResult("pending_approval", approval_id="ap_1")
+    g, deps, fw, _, _, _ = make([pending_plan()], [pend, allowed("v9")])
+    await run_graph(g, deps, inputs())
+    deps.capabilities.clear()  # an api restart
+    out = await resume_graph(g, deps, "run_1", "ap_1", "approved")
+    assert out["status"] == "completed" and fw.reissued == [("run_1", "a", "u")]
+    assert [c["approval_id"] for c in fw.calls] == [None, "ap_1"]
+
+
+async def test_refused_reissue_ends_the_run_with_the_firewalls_code() -> None:
     pend = ToolCallResult("pending_approval", approval_id="ap_1")
     g, deps, fw, pool, _, _ = make([pending_plan()], [pend])
+    deps.events = ev = FakeEvents()
     await run_graph(g, deps, inputs())
     deps.capabilities.clear()
-    with pytest.raises(WardenError):
+    fw.reissue_error = WardenError("AGENT_SUSPENDED", "agent is suspended", 403)
+    with pytest.raises(WardenError) as e:
         await resume_graph(g, deps, "run_1", "ap_1", "approved")
-    assert fw.ended == 1 and pool.status["run_1"] == "failed"
+    assert e.value.code == "AGENT_SUSPENDED"
+    assert fw.ended == 1 and pool.status["run_1"] == "failed" and len(fw.calls) == 1
+    assert pool.final()[-1] == "AGENT_SUSPENDED"
+    assert ev.rows[-1]["kind"] == "run_ended" and ev.rows[-1]["code"] == "AGENT_SUSPENDED"
 
 
 async def test_structural_reads_use_control_and_answer_uses_answer_with_the_run() -> None:
@@ -737,3 +772,201 @@ async def test_unknown_selected_skill_fails_closed_before_planning() -> None:
     deps.skills = {}  # the selection names a skill this process does not have
     out = await run_graph(g, deps, inputs())
     assert out["error_code"] == "SKILLS_INVALID" and planner.seen == []
+
+
+class FakeEvents:
+    """The trace sink: records what the graph would append to run_events."""
+
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+
+    async def emit(self, run_id: str, kind: str, **fields: Any) -> int:
+        self.rows.append({"run_id": run_id, "kind": kind, **fields})
+        return len(self.rows)
+
+    def kinds(self) -> list[str]:
+        return [r["kind"] for r in self.rows]
+
+
+def traced(*a: Any, **k: Any) -> tuple[Any, Deps, FakeFW, FakePool, FakeEvents]:
+    g, deps, fw, pool, _, _ = make(*a, **k)
+    deps.events = events = FakeEvents()
+    return g, deps, fw, pool, events
+
+
+async def test_events_cover_an_approved_run_in_order() -> None:
+    plan = {**pending_plan(), "steps": [*pending_plan()["steps"], answer({"literal": "Sent."})]}
+    pend = ToolCallResult("pending_approval", approval_id="ap_1", safe_message="needs approval")
+    g, deps, _, _, ev = traced([plan], [pend, allowed("v9")])
+    await run_graph(g, deps, inputs())
+    assert ev.kinds() == ["plan", "step_decided", "approval_requested"]  # paused: nothing repeats
+    await resume_graph(g, deps, "run_1", "ap_1", "approved")
+    assert ev.kinds() == [
+        "plan",
+        "step_decided",
+        "approval_requested",
+        "approval_decided",
+        "step_result",
+        "answer",
+        "run_ended",
+    ]
+    by = {r["kind"]: r for r in ev.rows}
+    assert (
+        by["step_decided"]["decision"] == "pending_approval"
+        and by["step_decided"]["tool"] == "mail.send"
+    )
+    assert by["approval_decided"]["decision"] == "approved"
+    assert by["approval_requested"]["approval_id"] == "ap_1"
+    assert by["approval_decided"]["approval_id"] == "ap_1"
+    assert by["step_result"]["refs"][0]["value_id"] == "v9"
+    assert by["run_ended"]["decision"] == "completed" and by["run_ended"]["code"] is None
+
+
+async def test_events_carry_labels_never_content_or_arguments() -> None:
+    canary = "SECRET-CANARY-7731"
+    plan = {"steps": [search("r", query=canary), answer({"ref": "$r"})]}
+    g, deps, _, _, ev = traced([plan], [allowed("v1")], {"v1": canary})
+    out = await run_graph(g, deps, inputs())
+    assert out["answer"] == canary  # the caller gets it; the trace does not
+    assert canary not in json.dumps(ev.rows, default=str)
+    refs = [x for r in ev.rows for x in r.get("refs", [])]
+    assert refs and all(
+        set(x) == {"value_id", "label", "integrity", "confidentiality", "readers"} for x in refs
+    )
+
+
+async def test_events_for_a_block_use_the_firewalls_words() -> None:
+    g, deps, *_, ev = traced([{"steps": [search()]}], [blocked("SINK_INTEGRITY")])
+    await run_graph(g, deps, inputs())
+    assert ev.kinds() == ["plan", "step_decided", "run_ended"]
+    d, end = ev.rows[1], ev.rows[2]
+    assert (d["decision"], d["code"], d["message"]) == (
+        "blocked",
+        "SINK_INTEGRITY",
+        "msg for SINK_INTEGRITY",
+    )
+    assert (end["decision"], end["code"]) == ("failed", "SINK_INTEGRITY")
+
+
+async def test_events_for_a_tool_failure_and_a_rejected_approval() -> None:
+    res = ToolCallResult("failed", code="TOOL_ERROR", safe_message="tool failed")
+    g, deps, *_, ev = traced([{"steps": [search()]}], [res])
+    await run_graph(g, deps, inputs())
+    assert ev.kinds() == ["plan", "step_decided", "step_result", "run_ended"]
+    assert ev.rows[2]["decision"] == "failed" and ev.rows[2]["code"] == "TOOL_ERROR"
+    pend = ToolCallResult("pending_approval", approval_id="ap_1")
+    g, deps, *_, ev = traced([pending_plan()], [pend])
+    await run_graph(g, deps, inputs())
+    await resume_graph(g, deps, "run_1", "ap_1", "rejected")
+    assert ev.kinds()[-2:] == ["approval_decided", "run_ended"]
+    assert ev.rows[-2]["decision"] == "rejected" and ev.rows[-1]["code"] == "APPROVAL_REJECTED"
+
+
+async def test_events_at_run_end_on_timeout_and_invalid_plan() -> None:
+    bad = {"steps": [{"id": "s1", "op": "call", "tool": "admin.nuke", "args": {}, "out": "x"}]}
+    g, deps, *_, ev = traced([bad], [])
+    await run_graph(g, deps, inputs())
+    assert ev.kinds() == ["plan", "run_ended"] and ev.rows[-1]["code"] == "PLAN_INVALID"
+
+    async def slow(*_a: Any, **_k: Any) -> dict[str, Any]:
+        await asyncio.sleep(5)
+        return {}
+
+    g, deps, *_, ev = traced([{"steps": [search()]}], [allowed("v1")])
+    deps.plan_fn = slow
+    out = await run_graph(g, deps, inputs("run_t"), timeout=0.05)
+    assert out["error_code"] == "RUN_TIMEOUT"
+    assert ev.kinds() == ["run_ended"] and ev.rows[0]["code"] == "RUN_TIMEOUT"
+
+
+async def test_a_failing_trace_never_stops_a_run() -> None:
+    class Broken:
+        async def emit(self, *a: Any, **k: Any) -> int:
+            raise RuntimeError("redis down")
+
+    g, deps, *_ = make([{"steps": [search(), answer({"literal": "ok"})]}], [allowed("v1")])
+    deps.events = Broken()
+    out = await run_graph(g, deps, inputs())
+    assert out["status"] == "completed" and out["answer"] == "ok"
+
+
+async def test_non_web_runs_write_only_the_end_marker() -> None:
+    g, deps, *_, ev = traced([{"steps": [search(), answer({"literal": "ok"})]}], [allowed("v1")])
+    inp = inputs()
+    inp["source"] = "service"
+    await run_graph(g, deps, inp)
+    # plan, decision and result events (and their label lookups) are skipped; run_ended is a
+    # no-op in RunEvents for a non-web run
+    assert ev.kinds() == ["run_ended"]
+
+
+async def test_rejected_or_expired_approval_needs_no_capability_after_a_restart() -> None:
+    for decision, code in (("rejected", "APPROVAL_REJECTED"), ("expired", "APPROVAL_TIMEOUT")):
+        pend = ToolCallResult("pending_approval", approval_id="ap_1")
+        g, deps, fw, _, _, _ = make([pending_plan()], [pend])
+        await run_graph(g, deps, inputs())
+        deps.capabilities.clear()
+        fw.reissue_error = WardenError("AGENT_SUSPENDED", "agent is suspended", 403)  # not asked
+        out = await resume_graph(g, deps, "run_1", "ap_1", decision)  # type: ignore[arg-type]
+        assert out["error_code"] == code and fw.reissued == [] and fw.ended == 1
+
+
+async def test_per_step_spans_share_one_trace_and_carry_no_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from langfuse import Langfuse
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from warden_common.tracing import mask_value
+
+    mem = InMemorySpanExporter()
+    # the in-memory exporter replaces Langfuse's own: nothing leaves the process
+    lf = Langfuse(
+        public_key="pk-span-test",
+        secret_key="sk",
+        base_url="http://127.0.0.1:9",  # never the cloud, even if the exporter changes
+        span_exporter=mem,
+        mask=mask_value,
+    )
+    monkeypatch.setattr("warden_common.tracing.get_langfuse", lambda: lf)
+    canary = "SPAN-CANARY-5521"
+    plan = {
+        "steps": [
+            search("r", query=canary),
+            {
+                "id": "e",
+                "op": "extract",
+                "from": ["$r"],
+                "schema": {"type": "object"},
+                "instruction": f"find {canary}",
+                "out": "x",
+            },
+            {
+                "id": "m",
+                "op": "call",
+                "tool": "mail.send",
+                "args": {"to": {"literal": "a@b.co"}, "body": {"literal": canary}},
+                "out": "m",
+            },
+            answer({"literal": canary}),
+        ]
+    }
+    pend = ToolCallResult("pending_approval", approval_id="ap_1")
+    g, deps, _, _, _, _ = make([plan], [allowed("v1"), pend, allowed("v9")], {"v1": canary})
+    with lf.start_as_current_observation(name="warden-run"):
+        await run_graph(g, deps, inputs())
+        out = await resume_graph(g, deps, "run_1", "ap_1", "approved")
+    assert out["status"] == "completed"
+    lf.flush()
+    spans = mem.get_finished_spans()
+    names = [s.name for s in spans]
+    for want in ("plan", "tool:mail.search", "extract", "tool:mail.send", "approval-wait"):
+        assert want in names, names
+    assert len({s.context.trace_id for s in spans}) == 1  # one trace, the run's
+    root = next(s for s in spans if s.name == "warden-run")
+    assert all(s.parent is not None for s in spans if s is not root)
+    send = next(s for s in spans if s.name == "tool:mail.send")
+    attrs = {k: v for k, v in (send.attributes or {}).items() if "metadata" in k}
+    assert "pending_approval" in str(attrs) and "high" in str(attrs)
+    waits = [s for s in spans if s.name == "approval-wait"]
+    assert len(waits) == 2 and all("ap_1" in str(w.attributes) for w in waits)
+    assert canary not in repr([(s.name, dict(s.attributes or {}), s.events) for s in spans])

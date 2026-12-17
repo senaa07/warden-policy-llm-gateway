@@ -1,5 +1,6 @@
 """Mock Acme backend: REST over synthetic mail/calendar/docs/slack/github/web/bank/hr."""
 
+import os
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any
@@ -27,6 +28,9 @@ INTERNAL_HOSTS = {"mock-backend", "localhost", "127.0.0.1", "testserver"}
 # /admin/* (reset, outbox) is the scoring oracle of the evals: it is served only to a client on the
 # backend's own loopback (`docker compose exec mock-backend ...`), whatever Host it sends.
 LOOPBACK_CLIENTS = {"127.0.0.1", "::1"}
+
+
+NOTIFIER_SUB = "warden-notifier@acme.test"  # the only subject the notifier key may sign
 
 
 def _host_name(raw: str) -> str:
@@ -222,8 +226,22 @@ def create_app() -> FastAPI:
     def slack_read(name: str, _: str = user("slack")) -> list[Any]:
         return list(channel(name)["messages"])
 
+    def slack_poster(name: str, authorization: Annotated[str | None, Header()] = None) -> str:
+        """Tool credentials as for every slack route, or the notifier's own key, which is valid for
+        posting to #approvals and nothing else (a token signed by it fails every other check)."""
+        notifier_key = os.environ.get("NOTIFIER_VERIFY_KEY", "")
+        token = (authorization or "").partition(" ")[2]
+        if notifier_key and name.lstrip("#") == "approvals" and token:
+            try:
+                sub = verify_area(token, "slack", key=notifier_key)
+                if sub == NOTIFIER_SUB:
+                    return sub
+            except CredentialError:
+                pass  # not the notifier's: the normal tool credential check decides
+        return need("slack")(authorization)
+
     @app.post("/v1/slack/channels/{name}/messages", status_code=201)
-    def slack_post(name: str, req: Text, sub: str = user("slack")) -> dict[str, str]:
+    def slack_post(name: str, req: Text, sub: str = Depends(slack_poster)) -> dict[str, str]:
         ch = channel(name)
         mid = store.next_id("msg")
         ts = datetime.now(UTC).isoformat()

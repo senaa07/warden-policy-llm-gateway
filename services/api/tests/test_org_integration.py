@@ -9,7 +9,7 @@ import pytest
 
 pytestmark = pytest.mark.integration
 
-DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden?sslmode=disable"
+DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden_test?sslmode=disable"
 
 # user -> groups (without the `group:` prefix), design 4.1
 USERS: dict[str, list[str]] = {
@@ -38,7 +38,9 @@ ADMINS = {"lena", "sec"}
 
 @pytest.fixture
 async def conn() -> AsyncIterator[asyncpg.Connection]:
-    url = os.environ.get("WARDEN_DATABASE_URL", DEFAULT_URL).replace("@postgres:", "@localhost:")
+    url = os.environ.get("WARDEN_TEST_DATABASE_URL", DEFAULT_URL).replace(
+        "@postgres:", "@localhost:"
+    )
     c = await asyncpg.connect(url)
     try:
         yield c
@@ -55,7 +57,8 @@ async def test_org_seeded(conn: asyncpg.Connection) -> None:
     attrs = {r["id"]: json.loads(r["attributes"]) for r in rows}
 
     grp = await conn.fetch("SELECT id FROM principals WHERE kind = 'group'")
-    assert {r["id"] for r in grp} >= {f"group:{g}" for g in GROUPS} | {"group:approvers"}
+    assert {r["id"] for r in grp} >= {f"group:{g}" for g in GROUPS}
+    assert "group:approvers" not in {r["id"] for r in grp}  # approvers are the role, not a group
 
     for g in GROUPS:
         members = {
@@ -75,13 +78,9 @@ async def test_org_seeded(conn: asyncpg.Connection) -> None:
     roles = {u: set(a.get("roles", [])) for u, a in attrs.items()}
     assert {u for u, r in roles.items() if "approver" in r} == APPROVERS
     assert {u for u, r in roles.items() if "admin" in r} == ADMINS
-    appr = {
-        r["member_id"]
-        for r in await conn.fetch(
-            "SELECT member_id FROM group_members WHERE group_id = 'group:approvers'"
-        )
-    }
-    assert appr == APPROVERS
+    assert not await conn.fetch("SELECT 1 FROM group_members WHERE group_id = 'group:approvers'")
+    with pytest.raises(asyncpg.CheckViolationError):  # reserved ids are refused by the database too
+        await conn.execute("INSERT INTO principals (id, kind, name) VALUES ('public', 'user', 'x')")
 
     for u in set(USERS) - {"priya", "alice", "sec"}:
         assert attrs[u]["email"] == f"{u}@acme.test"

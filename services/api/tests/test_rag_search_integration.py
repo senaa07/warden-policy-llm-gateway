@@ -12,7 +12,7 @@ from warden_rag.ingest import ingest
 
 pytestmark = pytest.mark.integration
 
-DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden?sslmode=disable"
+DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden_test?sslmode=disable"
 
 
 class FakeEmbedder:
@@ -31,7 +31,9 @@ def md(title: str, body: str, readers: str) -> str:
 
 @pytest.fixture
 async def conn(tmp_path: Path) -> AsyncIterator[asyncpg.Connection]:
-    url = os.environ.get("WARDEN_DATABASE_URL", DEFAULT_URL).replace("@postgres:", "@localhost:")
+    url = os.environ.get("WARDEN_TEST_DATABASE_URL", DEFAULT_URL).replace(
+        "@postgres:", "@localhost:"
+    )
     c = await asyncpg.connect(url)
     tx = c.transaction()
     await tx.start()

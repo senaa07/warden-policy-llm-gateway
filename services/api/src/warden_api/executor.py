@@ -13,7 +13,7 @@ stable code, never exception text.
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
@@ -26,6 +26,7 @@ from warden_api.extractor import ExtractionFailed, Extractor
 from warden_api.firewall_client import FirewallClient, ToolCallResult
 from warden_api.plan.validate import Catalog
 from warden_api.rag_manifest import chunk_values_of, parse_manifest
+from warden_api.spans import span
 
 MAX_EXECUTED = 20  # calls + extracts + answers actually run (same bound as the validator)
 # A denial with one of these codes ends the run: the firewall refuses everything after it.
@@ -109,7 +110,9 @@ class Executor:
         run_id: str,
         external: ExternalTools | None = None,
         rag: RagSearcher | None = None,
+        emit: Callable[..., Awaitable[None]] | None = None,
     ) -> None:
+        self._emit = emit  # (kind, [(name, value id)], **fields): the web run trace, or None
         self._external = external
         self._rag = rag
         self._run_id = run_id
@@ -157,12 +160,13 @@ class Executor:
         if op == "call":
             return await self._call(step, rest, env, state, approval_id)
         if op == "extract":
-            vid = await self._extractor.extract(
-                state["run_id"],
-                [env[r[1:]] for r in step["from"]],
-                step["schema"],
-                step["instruction"],
-            )
+            with span("extract", parents=len(step["from"])):
+                vid = await self._extractor.extract(
+                    state["run_id"],
+                    [env[r[1:]] for r in step["from"]],
+                    step["schema"],
+                    step["instruction"],
+                )
             env[step["out"]] = vid
             return StepOutcome(
                 "continue",
@@ -288,15 +292,18 @@ class Executor:
         if is_rag and self._rag is None:
             raise RunStop("failed", "RAG_UNAVAILABLE")
         ext = is_rag or (self._external is not None and self._external.handles(step["tool"]))
-        res: ToolCallResult = await self._fw.toolcall(
-            state["run_id"],
-            n,
-            step["tool"],
-            fw_args,
-            self._capability_for(state["run_id"]),
-            executor="external" if ext else "sandbox",
-            approval_id=approval_id or None,
-        )
+        with span(f"tool:{step['tool']}", risk_tier=tool.risk) as sp:
+            res: ToolCallResult = await self._fw.toolcall(
+                state["run_id"],
+                n,
+                step["tool"],
+                fw_args,
+                self._capability_for(state["run_id"]),
+                executor="external" if ext else "sandbox",
+                approval_id=approval_id or None,
+            )
+            sp.set(decision=res.status, code=res.code or None, risk_tier=tool.risk)
+        await self._trace_decided(step["tool"], res, fw_args, resubmit)
         if res.status == "allowed":
             if is_rag:
                 out_id = await self._run_rag(res.tool_call_id, fw_args, n, state)
@@ -306,6 +313,10 @@ class Executor:
             else:
                 out_id = res.output_value_id
             env[step["out"]] = out_id
+            if self._emit:
+                await self._emit(
+                    "step_result", [("output", out_id)], tool=step["tool"], decision="succeeded"
+                )
             return StepOutcome(
                 "continue",
                 {
@@ -327,6 +338,37 @@ class Executor:
         # blocked (a firewall denial) or failed (a tool/sandbox failure): one plan, so the run ends
         # with the firewall's code. If the firewall halted the run, finalize keeps `halted`.
         raise RunStop("failed", res.code, n, res.safe_message)
+
+    async def _trace_decided(
+        self, tool: str, res: ToolCallResult, fw_args: dict[str, dict[str, Any]], resubmit: bool
+    ) -> None:
+        """The firewall's decision for the trace: its code and safe message, value ids with labels.
+        The resubmission of an approved call is not a new decision (approval_decided covers it)."""
+        if self._emit is None:
+            return
+        args = [(n, a["ref"]) for n, a in fw_args.items() if "ref" in a]
+        if res.status in ("allowed", "failed"):  # a tool failure follows an allow decision
+            if not resubmit:
+                await self._emit("step_decided", args, tool=tool, decision="allowed")
+            if res.status == "failed":
+                out = [("output", res.output_value_id)] if res.output_value_id else []
+                await self._emit(
+                    "step_result",
+                    out,
+                    tool=tool,
+                    decision="failed",
+                    code=res.code,
+                    message=res.safe_message,
+                )
+            return
+        await self._emit(
+            "step_decided",
+            args,
+            tool=tool,
+            decision="pending_approval" if res.status == "pending_approval" else "blocked",
+            code=res.code or None,
+            message=res.safe_message or None,
+        )
 
     async def _run_external(
         self,

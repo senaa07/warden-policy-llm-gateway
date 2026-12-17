@@ -18,12 +18,13 @@ from warden_common.tracing import get_langfuse
 from warden_api.approval_watch import ApprovalWatcher, fail_orphans, poll_seconds
 from warden_api.baseline import build_agent
 from warden_api.catalog import load_catalog
+from warden_api.content import ContentClient, ContentViewer
 from warden_api.firewall_client import FirewallClient
 from warden_api.gateway_chat import embed as gateway_embed
 from warden_api.graph import PlanFn, build_graph, postgres_checkpointer
 from warden_api.rag_defs import serve_defs, stop_defs
 from warden_api.rag_search import PoolRagSearch
-from warden_api.runs import BASELINE_AGENT, AgentFactory, build_router
+from warden_api.runs import BASELINE_AGENT, AgentFactory, WardenRuns, build_router
 from warden_api.runtime import Extractor, Runtime, make_deps
 from warden_api.skills import (
     Embed,
@@ -35,6 +36,8 @@ from warden_api.skills import (
     load_skills,
     select_skills,
 )
+from warden_api.web.notices import ApprovalNotices
+from warden_api.web.run_events import RunEvents
 
 log = logging.getLogger(__name__)
 Check = Callable[[], Awaitable[None]]
@@ -73,6 +76,10 @@ def create_app(
     fw_url = firewall_url or os.environ.get("FIREWALL_URL", "http://firewall:8080")
     svc_secret = secret if secret is not None else settings.service_secret.get_secret_value()
     firewall = firewall or FirewallClient(fw_url, svc_secret)
+    # Tokens coming in on :8000 are the cli's (its own key); the api's own key signs only outbound.
+    inbound_secret = (
+        secret if secret is not None else os.environ.get("WARDEN_SERVICE_SECRET_CLI") or svc_secret
+    )
 
     async def pg_check() -> None:
         conn = await asyncpg.connect(settings.database_url, timeout=3)
@@ -148,6 +155,14 @@ def create_app(
     ) -> Selection:
         return await select_skills(query, app.state.skill_index, capability, approved, embed_fn())
 
+    events_box: list[RunEvents] = []
+
+    async def get_events() -> RunEvents:
+        """The web run trace writer: the app's pool plus a Redis client of its own."""
+        if not events_box:
+            events_box.append(RunEvents(await get_pool(), aioredis.from_url(settings.redis_url)))
+        return events_box[0]
+
     async def get_runtime() -> Runtime:
         async with runtime_lock:
             if not runtime_box:
@@ -169,19 +184,52 @@ def create_app(
                     extractor=extractor,
                     rag=PoolRagSearch(await get_pool(), embed_fn),
                 )
+                deps.events = await get_events()
+                deps.notify = ApprovalNotices(deps.events.redis).approval_requested
                 runtime_box.append(Runtime(build_graph(deps, saver), deps))
             return runtime_box[0]
+
+    started = asyncio.Event()  # set once the startup orphan sweep is done
 
     @asynccontextmanager
     async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
         # descriptions are embedded once; an embedder that is down leaves keyword-only selection
         app_.state.skill_index = await build_index(skills, embed_fn())
-        try:  # runs of a previous process can never continue (their capability is gone)
-            n = await fail_orphans(await get_pool(), firewall.end_run)
+        try:  # runs of a previous process: paused ones survive, mid-step ones are failed
+            kept: dict[str, str] = {}
+
+            async def paused(run_id: str) -> str | None:
+                """The approval the run's checkpoint waits on; any doubt means not paused."""
+                try:
+                    rt = await get_runtime()
+                    snap = await rt.graph.aget_state({"configurable": {"thread_id": run_id}})
+                    waiting = [i.value for t in snap.tasks for i in t.interrupts]
+                    if tuple(snap.next) != ("approve",) or len(waiting) != 1:
+                        return None
+                    approval = str(waiting[0].get("approval_id") or "")
+                except Exception as e:  # noqa: BLE001 - fail closed: the run is ended
+                    log.warning("checkpoint of %s unreadable: %s", run_id, type(e).__name__)
+                    return None
+                if approval:
+                    kept[run_id] = approval
+                return approval or None
+
+            try:
+                trace: RunEvents | None = await get_events()
+            except Exception as e:  # noqa: BLE001 - no trace writer: the sweep still runs
+                log.error("run trace unavailable at startup: %s", type(e).__name__)
+                trace = None
+            n = await fail_orphans(await get_pool(), firewall.end_run, trace, paused)
             if n:
                 log.warning("ended %d warden runs left open by a previous process", n)
-        except Exception as e:  # noqa: BLE001 - never block startup; they stay unresumable
+            for run_id, approval_id in kept.items():  # the watcher resumes them once decided
+                watcher.start(run_id, approval_id, run_service.resume_run)
+            if kept:
+                log.info("re-armed the approval watcher for %d paused runs", len(kept))
+        except Exception as e:  # noqa: BLE001 - never block startup; they stay as they are
             log.error("orphan sweep failed: %s", type(e).__name__)
+        finally:
+            started.set()  # the browser app may start runs now: the sweep can no longer hit them
         defs = None
         port = os.environ.get("WARDEN_RAG_DEFS_PORT", "")
         if port:  # list-only MCP definitions of rag.search for the firewall registry (core only)
@@ -191,23 +239,33 @@ def create_app(
             await stop_defs(*defs)
         await watcher.close()
         await stack.aclose()
+        if events_box:
+            await events_box[0].close()
         if pools and pools[0] is not pool:  # only close a pool we created
             await pools[0].close()
 
     app = FastAPI(title="warden-api", lifespan=lifespan)
     app.state.skills = skills
     app.state.watcher = watcher
+    app.state.get_pool = get_pool  # shared with the browser app (warden_api.serve)
+    app.state.firewall = firewall
+    app.state.viewer = ContentViewer(ContentClient(fw_url, svc_secret))  # browser app: view only
+    app.state.settings = settings
     app.state.skill_index = SkillIndex(skills)
     install_error_handlers(app)
+    run_service = WardenRuns(get_pool, get_runtime, ensure_skills, baseline_agent_id, watcher)
+    app.state.started = started
+    app.state.run_service = run_service  # shared with the browser app (warden_api.serve)
     app.include_router(
         build_router(
-            svc_secret,
+            inbound_secret,
             get_pool,
             agent_factory or build_agent,
             baseline_agent_id,
             get_runtime,
             ensure_skills,
             watcher,
+            run_service,
         )
     )
 

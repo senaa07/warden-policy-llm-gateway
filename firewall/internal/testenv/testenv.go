@@ -1,6 +1,7 @@
 // Package testenv connects integration tests to the compose Postgres and Redis.
 //
-// Defaults match env.example with the host ports compose publishes on 127.0.0.1;
+// Defaults match env.example with the host ports compose publishes on 127.0.0.1, and the migration-built
+// warden_test database (`make test-db`), never the dev database;
 // override with WARDEN_TEST_DATABASE_URL / WARDEN_TEST_REDIS_URL (CI does). An
 // unreachable service fails the test: integration tests never skip.
 package testenv
@@ -21,7 +22,7 @@ import (
 )
 
 const (
-	defaultDatabaseURL = "postgres://warden:warden-dev-only@127.0.0.1:5432/warden?sslmode=disable" //nolint:gosec // G101: dev-only env.example default
+	defaultDatabaseURL = "postgres://warden:warden-dev-only@127.0.0.1:5432/warden_test?sslmode=disable" //nolint:gosec // G101: dev-only env.example default
 	defaultRedisURL    = "redis://127.0.0.1:6379/0"
 )
 

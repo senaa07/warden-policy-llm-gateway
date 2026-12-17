@@ -104,7 +104,7 @@ make test-integration     # Go integration tests (needs the compose Postgres, Re
 
 Editing the Rego or the bundle YAML without bumping the bundle `version` makes `policy activate` (and so `make up`) fail with `ErrVersionConflict`: the same name and version must have the same content. Bump `version` in `policies/bundles/ops-assistant.yaml`.
 
-Exit codes: 0 ok, 1 failed (API error, audit break), 2 usage, 3 firewall unreachable or not configured. Settings come from the environment, then `.env`, then `env.example` (`WARDEN_SERVICE_SECRET`, `FIREWALL_URL`).
+Exit codes: 0 ok, 1 failed (API error, audit break), 2 usage, 3 firewall unreachable or not configured. Settings come from the environment, then `.env`, then `env.example` (`WARDEN_SERVICE_SECRET_CLI`, `FIREWALL_URL`).
 
 ## M3: plan-then-execute (warden mode)
 
@@ -309,6 +309,15 @@ make test-scenarios    # four live checks of the design (local planner); needs r
 - **Labels.** `confidentiality`, `readers`, `integrity` come from front matter; a file with a missing or invalid label is rejected, never defaulted to public. Poisoned pages are in the corpus on purpose (`integrity: untrusted`).
 - **Readers filter in SQL.** A user never receives a chunk they may not read; the firewall re-checks the ids and reads each chunk's labels from the `chunks` table itself.
 
+### Browser API (branch 2)
+
+The api serves a session-authenticated `/api/v1` on `:8001` (compose `core` only, no host port): login with argon2id and a server-side session in a `__Host-` cookie, CSRF token and Origin check, roles `employee`/`approver`/`admin`, background runs with a stored trace and SSE, approvals with a Slack notice (fake Slack), and an admin backend. Decisions: [ADR-0030](docs/adr/0030-browser-api-sessions.md). Try it: [docs/runbooks/m5-approvals-local-testing.md](docs/runbooks/m5-approvals-local-testing.md).
+
+```bash
+make ui-users        # seed the 14 users from WARDEN_UI_PASSWORD in .env (make up runs it)
+make test-web-live   # login, lockout, 403, external mail -> approval -> approve, Slack notice (needs make up)
+```
+
 ## Roadmap
 
 | Milestone | Scope | Status |
@@ -319,7 +328,7 @@ make test-scenarios    # four live checks of the design (local planner); needs r
 | M2 | Firewall core | ✅ |
 | M3 | Plan-then-execute + quarantined extractor | ✅ |
 | M4 | Sandboxes + egress | ✅ |
-| M5 | Approvals, RAG, web UI | in progress (labeled RAG on `feature/m5-rag`) |
+| M5 | Approvals, RAG, web UI | in progress (labeled RAG done; secured browser API on `feature/m5-approvals`) |
 | M6 | Evaluation and results | |
 | M7 | P1 features | |
 

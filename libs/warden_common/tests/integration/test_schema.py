@@ -8,7 +8,7 @@ import pytest
 
 pytestmark = pytest.mark.integration
 
-DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden?sslmode=disable"
+DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden_test?sslmode=disable"
 
 SPEC_TABLES = {
     "principals", "group_members", "policy_bundles", "agents", "sandbox_profiles",
@@ -21,7 +21,7 @@ SPEC_TABLES = {
 
 
 def _url() -> str:
-    url = os.environ.get("WARDEN_DATABASE_URL", DEFAULT_URL)
+    url = os.environ.get("WARDEN_TEST_DATABASE_URL", DEFAULT_URL)
     # Compose hostname is not resolvable from the host; the DB is published on localhost.
     return url.replace("@postgres:", "@localhost:")
 

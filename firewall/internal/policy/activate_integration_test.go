@@ -46,7 +46,8 @@ func newFixtureNamed(t *testing.T, name string) *fixture {
 		_, e1 := db.Pool.Exec(c, `DELETE FROM agents WHERE id=$1`, agentID)
 		_, e2 := db.Pool.Exec(c, `DELETE FROM policy_bundles WHERE name=$1`, name)
 		_, e3 := db.Pool.Exec(c, `DELETE FROM principals WHERE id=$1`, agentID)
-		for _, e := range []error{e1, e2, e3} {
+		_, e4 := db.Pool.Exec(c, `DELETE FROM security_events WHERE kind='policy_activated' AND details->>'name'=$1`, name)
+		for _, e := range []error{e1, e2, e3, e4} {
 			if e != nil {
 				t.Errorf("cleanup: %v", e)
 			}
@@ -130,6 +131,25 @@ func TestActivateRetiresPreviousAndPointsAgent(t *testing.T) {
 	}
 	if st := f.statuses(t); st["2.0.0"] != "active" || st["1.0.0"] != "retired" {
 		t.Fatalf("conflict changed state: %v", st)
+	}
+	// Each activation wrote its event in its own transaction (from -> to, in order); the refused
+	// conflict wrote none.
+	rows, err := f.db.Pool.Query(ctx, `SELECT details->>'from', details->>'to', details->>'by' FROM security_events
+		WHERE kind='policy_activated' AND details->>'name'=$1 ORDER BY id`, f.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var trail []string
+	for rows.Next() {
+		var from, to, by string
+		if err := rows.Scan(&from, &to, &by); err != nil {
+			t.Fatal(err)
+		}
+		trail = append(trail, from+">"+to+" by "+by)
+	}
+	rows.Close()
+	if strings.Join(trail, ",") != ">1.0.0 by sec,1.0.0>2.0.0 by sec,2.0.0>2.0.0 by sec" {
+		t.Fatalf("activation events: %v", trail)
 	}
 	// A retired bundle still loads by its hash (pin-per-run), and an unknown hash does not.
 	old, err := f.act.LoadBySHA(ctx, b1.SHA256)

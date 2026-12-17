@@ -287,7 +287,8 @@ async def test_langfuse_span_metadata_only(
     fake = _FakeLangfuse()
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk")
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk")
-    monkeypatch.setattr("warden_model_serving.main.get_langfuse", lambda: fake)
+    monkeypatch.setenv("LANGFUSE_HOST", "http://langfuse-web:3000")  # keys alone no longer count
+    monkeypatch.setattr("warden_common.tracing.get_langfuse", lambda: fake)
     reply = {
         "choices": [{"message": {"role": "assistant", "content": "COMPLETION-TXT"}}],
         "usage": {"prompt_tokens": 3, "completion_tokens": 5},

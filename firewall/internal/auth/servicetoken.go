@@ -24,7 +24,10 @@ type ctxKey struct{}
 
 // Verifier validates service tokens addressed to Audience.
 type Verifier struct {
-	Secret   []byte
+	Secret []byte
+	// Secrets, when set, gives each caller its own key (chosen by the claimed iss; an issuer with no
+	// entry is refused) and Secret is ignored: a holder of one caller's key can sign only as that caller.
+	Secrets  map[string][]byte
 	Audience string
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
@@ -50,7 +53,17 @@ func (v Verifier) Verify(raw string) (string, error) {
 	}
 	var claims jwt.RegisteredClaims
 	_, err := jwt.ParseWithClaims(raw, &claims,
-		func(*jwt.Token) (any, error) { return v.Secret, nil },
+		func(t *jwt.Token) (any, error) {
+			if v.Secrets == nil {
+				return v.Secret, nil
+			}
+			c, _ := t.Claims.(*jwt.RegisteredClaims)
+			key, ok := v.Secrets[c.Issuer]
+			if !ok || len(key) == 0 {
+				return nil, errors.New("no key for this caller")
+			}
+			return key, nil
+		},
 		jwt.WithValidMethods([]string{"HS256"}),
 		jwt.WithAudience(v.Audience),
 		jwt.WithExpirationRequired(),

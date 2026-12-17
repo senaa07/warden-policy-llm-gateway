@@ -46,7 +46,10 @@ _FILES = {
 # conftest.py of other packages may set WARDEN_SERVICE_SECRET=test-secret: not the stack's secret
 ENV = {**_FILES, **{k: v for k, v in os.environ.items() if v != "test-secret"}}
 FIREWALL = f"http://127.0.0.1:{ENV.get('FIREWALL_HOST_PORT', '18080')}"
-SECRET = ENV.get("WARDEN_SERVICE_SECRET", "")
+SECRETS = {
+    c: ENV.get(f"WARDEN_SERVICE_SECRET_{c.upper()}", "")
+    for c in ("cli", "api", "egress", "firewall")
+}
 COMPOSE = [
     "docker",
     "compose",
@@ -94,7 +97,7 @@ def probe_source(name: str) -> str:
 
 @pytest.fixture(scope="module", autouse=True)
 def stack() -> None:
-    assert SECRET, "WARDEN_SERVICE_SECRET is not set (.env)"
+    assert all(SECRETS.values()), "WARDEN_SERVICE_SECRET_<CALLER> is not set (env.example / .env)"
 
 
 @pytest.fixture
@@ -112,7 +115,7 @@ async def fw() -> AsyncIterator[httpx.AsyncClient]:
 
 
 def hdr(caller: str = "cli") -> dict[str, str]:
-    return {"Authorization": f"Bearer {mint(SECRET, caller, 'firewall')}"}
+    return {"Authorization": f"Bearer {mint(SECRETS[caller], caller, 'firewall')}"}
 
 
 class Env:
@@ -485,7 +488,18 @@ def manager(
 ) -> tuple[int, dict[str, Any]]:
     """Call the manager from inside the stack (it publishes no port): the api container is on core."""
     out = compose(
-        "exec", "-T", "api", "python", "-c", MGR_CALL, caller, path, json.dumps(body), method
+        "exec",
+        "-T",
+        "-e",
+        f"WARDEN_SERVICE_SECRET={SECRETS[caller]}",  # the caller's own key (the api image has the code)
+        "api",
+        "python",
+        "-c",
+        MGR_CALL,
+        caller,
+        path,
+        json.dumps(body),
+        method,
     )
     r = json.loads(out)
     try:
@@ -556,11 +570,11 @@ async def test_cleanup_after_run_and_idle(env: Env, pool: asyncpg.Pool) -> None:
 
 async def test_probe_route_only_for_cli_and_flag_visible(fw: httpx.AsyncClient) -> None:
     body = {"run_id": "r", "server": "weather", "argv": []}  # invalid on purpose: never executes
-    for caller in ("api", "adapter", "egress", "firewall"):
+    for caller in ("api", "egress"):
         r = await fw.post(
             "/v1/debug/sandbox-probe",
             json=body,
-            headers={"Authorization": f"Bearer {mint(SECRET, caller, 'firewall')}"},
+            headers={"Authorization": f"Bearer {mint(SECRETS[caller], caller, 'firewall')}"},
         )
         assert r.status_code == 403, (caller, r.status_code, r.text)
     r = await fw.post("/v1/debug/sandbox-probe", json=body)

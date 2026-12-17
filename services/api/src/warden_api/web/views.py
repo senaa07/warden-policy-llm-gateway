@@ -1,0 +1,272 @@
+"""Run views for the browser: the list, one run, a value reveal and the admin trace.
+
+Visibility is `visible_run` everywhere: own runs, or any run for an admin, and a run the user may
+not see is the same 404 as a missing one. Nothing here returns value content except the reveal
+route, which asks the firewall with the session user as viewer (purpose view): a viewer who is
+not a reader of the value gets `{"state": "withheld"}`, with no content, length or hash.
+"""
+
+import json
+import logging
+from datetime import datetime
+from typing import Annotated, Any
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, Query, Request
+from warden_common.errors import WardenError
+
+from warden_api.web.app_state import pool_of, settings_of, viewer_of
+from warden_api.web.deps import current_user, require_role
+from warden_api.web.run_events import REF_KEYS
+from warden_api.web.sessions import SessionUser
+from warden_api.web.visibility import run_not_found, visible_run
+
+log = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/v1")
+
+LIST_MAX = 100
+_EVENT_COLS = "seq, at, kind, tool, decision, code, message, refs, approval_id"
+
+
+def _iso(v: Any) -> str | None:
+    return v.isoformat() if v is not None else None
+
+
+def _refs(raw: Any) -> list[dict[str, Any]]:
+    items = json.loads(raw) if isinstance(raw, str) else raw
+    return [{k: r[k] for k in REF_KEYS if k in r} for r in items or []]
+
+
+def _event(row: Any) -> dict[str, Any]:
+    return {
+        "seq": row["seq"],
+        "at": _iso(row["at"]),
+        "kind": row["kind"],
+        "tool": row["tool"],
+        "decision": row["decision"],
+        "code": row["code"],
+        "message": row["message"],
+        "refs": _refs(row["refs"]),
+        "approval_id": row["approval_id"],
+    }
+
+
+@router.get("/runs")
+async def list_runs(
+    request: Request,
+    user: Annotated[SessionUser, Depends(current_user)],
+    limit: Annotated[int, Query(ge=1, le=LIST_MAX)] = 50,
+    before: datetime | None = None,
+    before_id: Annotated[str | None, Query(max_length=100)] = None,
+) -> dict[str, Any]:
+    """Newest first; the next page is `before` (the last run's `started_at`) with `before_id` (its
+    run id): runs that share that timestamp are ordered by id, so none is skipped. Admins see
+    every run, everyone else their own."""
+    rows = await (await pool_of(request)).fetch(
+        "SELECT id, user_id, status::text AS status, source, started_at, ended_at FROM runs"
+        " WHERE ($1 OR user_id = $2) AND ($3::timestamptz IS NULL OR started_at < $3"
+        " OR ($5::text IS NOT NULL AND started_at = $3 AND id < $5))"
+        " ORDER BY started_at DESC, id DESC LIMIT $4",
+        "admin" in user.roles,
+        user.principal_id,
+        before,
+        limit,
+        before_id,
+    )
+    return {
+        "runs": [
+            {
+                "run_id": r["id"],
+                "user_id": r["user_id"],
+                "status": r["status"],
+                "source": r["source"],
+                "started_at": _iso(r["started_at"]),
+                "ended_at": _iso(r["ended_at"]),
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.get("/runs/{run_id}")
+async def get_run(
+    run_id: str, request: Request, user: Annotated[SessionUser, Depends(current_user)]
+) -> dict[str, Any]:
+    """Status, the answer's parts as references (reveal each with the values route) and the
+    run's approvals with their status. Seeing one's own approval status needs no approver role."""
+    pool = await pool_of(request)
+    run = await visible_run(pool, user, run_id)
+    if run is None:
+        raise run_not_found()
+    answer = await pool.fetchrow(
+        f"SELECT {_EVENT_COLS} FROM run_events WHERE run_id = $1 AND kind = 'answer'"
+        " ORDER BY seq DESC LIMIT 1",
+        run_id,
+    )
+    ended = await pool.fetchrow(
+        "SELECT code FROM run_events WHERE run_id = $1 AND kind = 'run_ended'", run_id
+    )
+    approvals = await pool.fetch(
+        "SELECT a.id, a.status::text AS status, a.expires_at, a.decided_at, td.tool_name"
+        " FROM approvals a JOIN tool_calls tc ON tc.id = a.tool_call_id"
+        " JOIN tool_definitions td ON td.id = tc.tool_definition_id"
+        " WHERE tc.run_id = $1 ORDER BY a.expires_at, a.id",
+        run_id,
+    )
+    return {
+        "run_id": run["id"],
+        "user_id": run["user_id"],
+        "status": run["status"],
+        "source": run["source"],
+        "started_at": _iso(run["started_at"]),
+        "ended_at": _iso(run["ended_at"]),
+        "error_code": ended["code"] if ended else None,
+        "answer_parts": _refs(answer["refs"]) if answer else [],
+        "approvals": [
+            {
+                "approval_id": a["id"],
+                "tool": a["tool_name"],
+                "status": a["status"],
+                "expires_at": _iso(a["expires_at"]),
+                "decided_at": _iso(a["decided_at"]),
+            }
+            for a in approvals
+        ],
+    }
+
+
+@router.get("/runs/{run_id}/values/{value_id}")
+async def reveal_value(
+    run_id: str,
+    value_id: str,
+    request: Request,
+    user: Annotated[SessionUser, Depends(current_user)],
+) -> dict[str, Any]:
+    """Reveal one value the run references (in its events), to the session user as viewer.
+
+    The run in the path makes the visibility check one lookup; a value the run never referenced
+    is the same 404 as a missing one. The firewall decides `shown`/`withheld` from the value's
+    effective readers (an admin who is not a reader is withheld too)."""
+    pool = await pool_of(request)
+    if await visible_run(pool, user, run_id) is None:
+        raise run_not_found()
+    referenced = await pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM run_events WHERE run_id = $1 AND refs @> $2::jsonb)",
+        run_id,
+        json.dumps([{"value_id": value_id}]),
+    )
+    if not referenced:
+        raise WardenError("NOT_FOUND", "value not found", 404)
+    content = viewer_of(request)
+    if content is None:
+        raise WardenError("CONTENT_UNAVAILABLE", "content reveal is not configured", 503)
+    try:
+        text = await content.view(value_id, user.principal_id)
+    except WardenError as e:
+        if e.code == "READER_DENIED":
+            return {"state": "withheld"}  # no content, no length, no hash
+        if e.code == "VALUE_EXPIRED":
+            return {"state": "expired"}
+        raise
+    return {"state": "shown", "content": text}
+
+
+@router.get("/runs/{run_id}/trace")
+async def run_trace(
+    run_id: str,
+    request: Request,
+    admin: Annotated[SessionUser, Depends(require_role("admin"))],
+) -> dict[str, Any]:
+    """Admin only: the run's events, tool calls, policy decisions and approvals, whether its audit
+    chain verifies, and the Langfuse link. References, codes and labels only: no argument values
+    and no `input_redacted`."""
+    pool = await pool_of(request)
+    run = await visible_run(pool, admin, run_id)
+    if run is None:
+        raise run_not_found()
+    full = await pool.fetchrow("SELECT langfuse_trace_id FROM runs WHERE id = $1", run_id)
+    events = await pool.fetch(
+        f"SELECT {_EVENT_COLS} FROM run_events WHERE run_id = $1 ORDER BY seq", run_id
+    )
+    calls = await pool.fetch(
+        "SELECT tc.id, tc.step_index, td.tool_name, tc.status, tc.error_code, tc.executor,"
+        " tc.approval_id, tc.output_value_id, tc.created_at, tc.finished_at,"
+        " CASE WHEN jsonb_typeof(tc.args_refs) = 'object'"
+        "  THEN ARRAY(SELECT jsonb_object_keys(tc.args_refs) ORDER BY 1) ELSE '{}' END AS arg_names"
+        " FROM tool_calls tc JOIN tool_definitions td ON td.id = tc.tool_definition_id"
+        " WHERE tc.run_id = $1 ORDER BY tc.step_index, tc.created_at",
+        run_id,
+    )
+    decisions = await pool.fetch(
+        "SELECT id, tool_call_id, stage, effect::text AS effect, reasons, decided_at, chain_seq,"
+        " encode(row_hash, 'hex') AS row_hash FROM policy_decisions"
+        " WHERE run_id = $1 ORDER BY chain_seq",
+        run_id,
+    )
+    approvals = await pool.fetch(
+        "SELECT a.id, a.tool_call_id, a.status::text AS status, a.requested_from, a.decided_by,"
+        " a.decided_at, a.expires_at FROM approvals a JOIN tool_calls tc ON tc.id = a.tool_call_id"
+        " WHERE tc.run_id = $1 ORDER BY a.expires_at, a.id",
+        run_id,
+    )
+    try:
+        chain_ok: bool | None = await request.app.state.firewall.audit_ok(
+            run_id, admin.principal_id
+        )
+    except WardenError as e:  # unknown is not "ok": the trace says null and why in the log
+        log.warning("audit verify for %s unavailable: %s", run_id, e.code)
+        chain_ok = None
+    out: dict[str, Any] = {
+        "run_id": run_id,
+        "user_id": run["user_id"],
+        "status": run["status"],
+        "run_events": [_event(e) for e in events],
+        "tool_calls": [
+            {
+                "tool_call_id": c["id"],
+                "step": c["step_index"],
+                "tool": c["tool_name"],
+                "status": c["status"],
+                "error_code": c["error_code"],
+                "executor": c["executor"],
+                "approval_id": c["approval_id"],
+                "output_value_id": c["output_value_id"],
+                "arg_names": list(c["arg_names"]),
+                "created_at": _iso(c["created_at"]),
+                "finished_at": _iso(c["finished_at"]),
+            }
+            for c in calls
+        ],
+        "policy_decisions": [
+            {
+                "id": d["id"],
+                "tool_call_id": d["tool_call_id"],
+                "stage": d["stage"],
+                "effect": d["effect"],
+                "reasons": list(d["reasons"]),
+                "decided_at": _iso(d["decided_at"]),
+                "chain_seq": d["chain_seq"],
+                "row_hash": d["row_hash"],
+            }
+            for d in decisions
+        ],
+        "approvals": [
+            {
+                "approval_id": a["id"],
+                "tool_call_id": a["tool_call_id"],
+                "status": a["status"],
+                "requested_from": a["requested_from"],
+                "decided_by": a["decided_by"],
+                "decided_at": _iso(a["decided_at"]),
+                "expires_at": _iso(a["expires_at"]),
+            }
+            for a in approvals
+        ],
+        "audit_chain_ok": chain_ok,
+    }
+    base = settings_of(request).langfuse_public_url
+    if base and full is not None and full["langfuse_trace_id"]:
+        out["langfuse_url"] = (
+            f"{base}/project/warden/traces/{quote(full['langfuse_trace_id'], safe='')}"
+        )
+    return out

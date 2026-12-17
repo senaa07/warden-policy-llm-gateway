@@ -33,6 +33,7 @@ const usage = `usage: warden [--url URL] [--as PRINCIPAL] <command> [args]
   policy activate <bundle.yaml> [--rego-dir DIR]
                                         upload and activate a policy bundle
   agents revoke <agent-id>              kill switch: revoke every live capability of the agent
+  agents restore <agent-id> --reason T  lift the kill switch (old capabilities stay revoked)
   approvals list [--status S]           pending (default), approved, rejected, expired or all
   approvals get <id>                    show one approval
   approvals decide <id> approve|reject [--comment TEXT]
@@ -41,7 +42,7 @@ const usage = `usage: warden [--url URL] [--as PRINCIPAL] <command> [args]
 
 --as (or WARDEN_PRINCIPAL) names the acting principal: admin for tools, policy, agents and audit;
 approver for approvals. Settings come from the process environment, then .env, then env.example
-in the current directory: WARDEN_SERVICE_SECRET, FIREWALL_URL (default http://127.0.0.1:<FIREWALL_HOST_PORT>).
+in the current directory: WARDEN_SERVICE_SECRET_CLI, FIREWALL_URL (default http://127.0.0.1:<FIREWALL_HOST_PORT>).
 `
 
 func main() {

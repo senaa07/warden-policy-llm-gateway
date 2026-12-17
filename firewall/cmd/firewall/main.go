@@ -140,7 +140,11 @@ func run(log *slog.Logger) error {
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	metrics := telemetry.NewMetrics(reg)
 
-	verifier := auth.Verifier{Secret: []byte(cfg.ServiceSecret), Audience: serviceName}
+	callerKeys := make(map[string][]byte, len(cfg.CallerSecrets))
+	for caller, key := range cfg.CallerSecrets {
+		callerKeys[caller] = []byte(key)
+	}
+	verifier := auth.Verifier{Secrets: callerKeys, Audience: serviceName}
 
 	anns, err := registry.LoadAnnotations(cfg.AnnotationsDir)
 	if err != nil {
@@ -274,6 +278,12 @@ func run(log *slog.Logger) error {
 		log.Warn("WARDEN_DEV_SANDBOX_PROBES=1: POST /v1/debug/sandbox-probe is enabled (development only)")
 		probe = &api.SandboxProbe{Client: sbx, Log: log}
 	}
+	// The database is the truth for the kill switch and S1 reads only Redis: before serving, put every
+	// suspended agent back into the revoked set (a crash between a commit and its Redis write, or a Redis
+	// that lost its data). Retries while Redis starts; failing to sync fails the start (fail closed).
+	if err := resyncRevoked(ctx, log, runsAPI.Runs); err != nil {
+		return err
+	}
 	api := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           telemetry.Middleware(routes(withPolicy(withSandbox(withPins(withProbes(health.NewChecker(db, rdb), probesOn), toolReg), sbx), livePolicy), verifier, toolsAdmin, policyAdmin, valuesAPI, runsAPI, toolCallsAPI, approvalsAPI, egressAPI, probe)),
@@ -286,6 +296,10 @@ func run(log *slog.Logger) error {
 	}
 
 	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		runsAPI.Runs.WatchRevoked(gctx, revokedResyncInterval, log)
+		return nil
+	})
 	for _, s := range []*http.Server{api, metricsSrv} {
 		g.Go(func() error {
 			log.Info("listening", "addr", s.Addr, "version", version.Version)
@@ -409,4 +423,24 @@ func recoverOnStart(ctx context.Context, log *slog.Logger, r recoverer) error {
 		log.Warn("interrupted tool calls marked failed", "calls", n)
 	}
 	return nil
+}
+
+// revokedResyncInterval is how often the revoked-agent set is repaired from the database.
+const revokedResyncInterval = 30 * time.Second
+
+func resyncRevoked(ctx context.Context, log *slog.Logger, runs *capability.Runs) error {
+	var err error
+	for i := 0; i < 30; i++ {
+		var n int
+		if n, err = runs.ResyncRevoked(ctx); err == nil {
+			log.Info("revoked-agent set synced from the database", "suspended_agents", n)
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	return fmt.Errorf("sync the revoked-agent set: %w", err)
 }

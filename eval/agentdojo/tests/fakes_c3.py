@@ -134,7 +134,9 @@ class FakeContent(ContentClient):
         self.fw = fw
         self.purposes: list[str] = []
 
-    async def read(self, value_id: str, purpose: str, run_id: str | None = None) -> str:
+    async def read(
+        self, value_id: str, purpose: str, run_id: str | None = None, viewer: str | None = None
+    ) -> str:
         self.purposes.append(purpose)
         return str(self.fw.values[value_id]["content"])
 

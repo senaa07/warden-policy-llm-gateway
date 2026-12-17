@@ -39,9 +39,9 @@ def db_url() -> str:
 
 
 async def main(expect: str) -> int:
-    secret = _ENV.get("WARDEN_SERVICE_SECRET", "")
+    secret = _ENV.get("WARDEN_SERVICE_SECRET_API", "")
     if not secret:
-        print("WARDEN_SERVICE_SECRET is not set", file=sys.stderr)
+        print("WARDEN_SERVICE_SECRET_API is not set", file=sys.stderr)
         return 1
     run_id = f"run_demo_{uuid.uuid4().hex[:10]}"
     conn = await asyncpg.connect(db_url())

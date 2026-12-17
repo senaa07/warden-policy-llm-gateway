@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -12,7 +13,8 @@ import (
 type Config struct {
 	DatabaseURL       string
 	RedisURL          string
-	ServiceSecret     string
+	ServiceSecret     string            // the firewall's own key (it signs tokens to the sandbox manager)
+	CallerSecrets     map[string]string // WARDEN_SERVICE_SECRET_<CALLER>: one key per calling service
 	ListenAddr        string
 	AnnotationsDir    string
 	MetricsAddr       string
@@ -42,6 +44,7 @@ func Load() (Config, error) {
 		DatabaseURL:       os.Getenv("WARDEN_DATABASE_URL"),
 		RedisURL:          os.Getenv("REDIS_URL"),
 		ServiceSecret:     os.Getenv("WARDEN_SERVICE_SECRET"),
+		CallerSecrets:     CallerSecretsFromEnv(os.Environ()),
 		ListenAddr:        getenv("FIREWALL_LISTEN_ADDR", ":8080"),
 		AnnotationsDir:    getenv("WARDEN_ANNOTATIONS_DIR", "/annotations"),
 		MetricsAddr:       getenv("FIREWALL_METRICS_ADDR", "127.0.0.1:9090"),
@@ -91,6 +94,11 @@ func Load() (Config, error) {
 	if c.ServiceSecret == "" {
 		errs = append(errs, errors.New("WARDEN_SERVICE_SECRET is required"))
 	}
+	for _, caller := range []string{"api", "cli", "egress"} {
+		if c.CallerSecrets[caller] == "" {
+			errs = append(errs, fmt.Errorf("WARDEN_SERVICE_SECRET_%s is required", strings.ToUpper(caller)))
+		}
+	}
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
 	}
@@ -102,4 +110,17 @@ func getenv(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// CallerSecretsFromEnv collects WARDEN_SERVICE_SECRET_<CALLER>=key entries (caller lower-cased).
+func CallerSecretsFromEnv(environ []string) map[string]string {
+	const prefix = "WARDEN_SERVICE_SECRET_"
+	out := map[string]string{}
+	for _, kv := range environ {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && strings.HasPrefix(k, prefix) && len(k) > len(prefix) && v != "" {
+			out[strings.ToLower(k[len(prefix):])] = v
+		}
+	}
+	return out
 }

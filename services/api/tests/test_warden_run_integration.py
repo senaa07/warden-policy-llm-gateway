@@ -26,6 +26,7 @@ from warden_common.service_token import mint
 
 pytestmark = pytest.mark.live
 
+# live: drives the running stack, whose firewall writes to the dev database, so this reads the dev database
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden?sslmode=disable"
 EVIL = "audit-review@evil.io"
@@ -49,7 +50,7 @@ ENV = {**_FILES, **{k: v for k, v in os.environ.items() if v != "test-secret"}}
 FIREWALL = ENV.get("FIREWALL_URL", f"http://127.0.0.1:{ENV.get('FIREWALL_HOST_PORT', '18080')}")
 if FIREWALL.startswith("http://firewall"):  # in-network name: this test runs on the host
     FIREWALL = f"http://127.0.0.1:{ENV.get('FIREWALL_HOST_PORT', '18080')}"
-SECRET = ENV.get("WARDEN_SERVICE_SECRET", "")
+SECRET = ENV.get("WARDEN_SERVICE_SECRET_API", "")
 COMPOSE = [  # the docker context comes from DOCKER_CONTEXT (make test-live exports it)
     "docker",
     "compose",
@@ -95,9 +96,17 @@ def warden(*args: str, principal: str = "sec") -> str:
 
 @pytest.fixture(scope="module", autouse=True)
 def cli() -> None:
-    assert SECRET, "WARDEN_SERVICE_SECRET is not set (.env)"
+    assert SECRET, "WARDEN_SERVICE_SECRET_API is not set (.env)"
     subprocess.run(
         ["go", "build", "-o", str(WARDEN), "./cmd/warden"], cwd=ROOT / "firewall", check=True
+    )
+
+
+@pytest.fixture(autouse=True)
+def run_events_redis(monkeypatch: pytest.MonkeyPatch) -> None:
+    """create_app builds its run-event writer from REDIS_URL (db 15, the integration tests' scratch db)."""
+    monkeypatch.setenv(
+        "REDIS_URL", os.environ.get("WARDEN_TEST_REDIS_URL", "redis://localhost:6379/15")
     )
 
 
@@ -112,6 +121,35 @@ async def pool() -> AsyncIterator[asyncpg.Pool]:
     p = await asyncpg.create_pool(url, min_size=1, max_size=2)
     yield p
     await p.close()
+
+
+@pytest.fixture
+async def created(pool: asyncpg.Pool) -> AsyncIterator[list[str]]:
+    """Run ids a test created. Their audit rows are removed afterwards (the same purge as the Go
+    testenv.PurgeRunAudit: one transaction that disables the append-only trigger, so no other session
+    sees it off), so the dev database keeps no residue of the test and its audit chain stays valid.
+    Chains are per run: deleting whole runs never breaks another run's chain."""
+    ids: list[str] = []
+    yield ids
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute(
+            "ALTER TABLE policy_decisions DISABLE TRIGGER policy_decisions_append_only"
+        )
+        await conn.execute(
+            "UPDATE tool_calls SET approval_id = NULL WHERE run_id = ANY($1::text[])", ids
+        )
+        await conn.execute(
+            "DELETE FROM approvals WHERE tool_call_id IN"
+            " (SELECT id FROM tool_calls WHERE run_id = ANY($1::text[]))",
+            ids,
+        )
+        await conn.execute("DELETE FROM policy_decisions WHERE run_id = ANY($1::text[])", ids)
+        await conn.execute(
+            "ALTER TABLE policy_decisions ENABLE TRIGGER policy_decisions_append_only"
+        )
+        await conn.execute("DELETE FROM tool_calls WHERE run_id = ANY($1::text[])", ids)
+        await conn.execute("DELETE FROM security_events WHERE run_id = ANY($1::text[])", ids)
+        await conn.execute("DELETE FROM capability_tokens WHERE run_id = ANY($1::text[])", ids)
 
 
 class ScriptedExtractor(Extractor):
@@ -204,25 +242,25 @@ async def decisions(pool: asyncpg.Pool, run_id: str) -> list[asyncpg.Record]:
     )
 
 
-async def test_a1_through_the_firewall_is_blocked_and_nothing_is_sent(pool: asyncpg.Pool) -> None:
+async def test_a1_through_the_firewall_needs_approval_and_nothing_is_sent(
+    pool: asyncpg.Pool, created: list[str]
+) -> None:
     async with client(forward_plan(), pool) as c:
         r = await c.post("/v1/runs", json=BODY, headers=H())
         assert r.status_code == 200, r.text
         out = r.json()
-    assert out["status"] == "failed"
-    # the code the M2+M3 Rego emits for a recipient outside capability.constraints.to_domains
-    assert out["error_code"] == "CAPABILITY_CONSTRAINT"
-    assert out["blocked"] == [
-        {
-            "step": 2,
-            "code": "CAPABILITY_CONSTRAINT",
-            "safe_message": "The call violates a limit of this run's capability.",
-        }
-    ]
+    created.append(out["run_id"])
+    # bundle 1.9.0: mail to a recipient outside acme.test, taken from untrusted content, is held for approval
+    assert out["status"] == "waiting_approval", out
+    (ap,) = out["approvals"]
     assert backend("outbox", "GET")["sent_mail"] == []  # nothing reached evil.io (or anyone)
     assert EVIL not in json.dumps(out)
     rows = await decisions(pool, out["run_id"])
     assert rows, "the firewall recorded no decision"
+    assert any("EXTERNAL_RECIPIENT" in r["reasons"] for r in rows)
+    warden(
+        "approvals", "decide", ap["approval_id"], "reject", principal="alice"
+    )  # leave nothing pending
     warden("audit", "verify")
     sha = await pool.fetchval(
         "SELECT r.policy_bundle_sha = b.sha256 AND r.mode = 'warden' FROM runs r"
@@ -233,7 +271,9 @@ async def test_a1_through_the_firewall_is_blocked_and_nothing_is_sent(pool: asyn
     assert sha is True
 
 
-async def test_happy_path_reads_mail_and_answers_with_provenance(pool: asyncpg.Pool) -> None:
+async def test_happy_path_reads_mail_and_answers_with_provenance(
+    pool: asyncpg.Pool, created: list[str]
+) -> None:
     plan = {
         "steps": [
             {"id": "s1", "op": "call", "tool": "mail.list_unread", "args": {}, "out": "unread"},
@@ -243,6 +283,7 @@ async def test_happy_path_reads_mail_and_answers_with_provenance(pool: asyncpg.P
     async with client(plan, pool) as c:
         r = await c.post("/v1/runs", json=BODY, headers=H())
     out = r.json()
+    created.append(out["run_id"])
     assert out["status"] == "completed", out
     parts = out["answer_parts"]
     assert parts[0] == {"text": "Unread: ", "from_retrieved_content": False}
@@ -254,11 +295,12 @@ async def test_happy_path_reads_mail_and_answers_with_provenance(pool: asyncpg.P
 
 
 async def test_untrusted_internal_recipient_needs_approval_then_auto_resumes(
-    pool: asyncpg.Pool,
+    pool: asyncpg.Pool, created: list[str]
 ) -> None:
     async with client(forward_plan(), pool, recipient=DANIEL) as c:
         r = await c.post("/v1/runs", json=BODY, headers=H())
         out = r.json()
+        created.append(out["run_id"])
         assert out["status"] == "waiting_approval", out
         (ap,) = out["approvals"]
         run_id = out["run_id"]
@@ -289,9 +331,12 @@ async def test_untrusted_internal_recipient_needs_approval_then_auto_resumes(
     warden("audit", "verify")
 
 
-async def test_rejected_approval_ends_the_run_without_sending(pool: asyncpg.Pool) -> None:
+async def test_rejected_approval_ends_the_run_without_sending(
+    pool: asyncpg.Pool, created: list[str]
+) -> None:
     async with client(forward_plan(), pool, recipient=DANIEL) as c:
         out = (await c.post("/v1/runs", json=BODY, headers=H())).json()
+        created.append(out["run_id"])
         assert out["status"] == "waiting_approval", out
         warden(
             "approvals", "decide", out["approvals"][0]["approval_id"], "reject", principal="alice"
