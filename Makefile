@@ -64,9 +64,10 @@ recreate:
 	$(COMPOSE) up -d --force-recreate --wait
 
 # Playwright e2e against the running stack (local only; `cd web && npx playwright install chromium`
-# once). WARDEN_UI_PASSWORD comes from env.example/.env and is never printed.
+# once). WARDEN_UI_PASSWORD comes from env.example/.env and is never printed; PLAYWRIGHT_NO_COPY_PROMPT
+# stops Playwright writing a page snapshot (which would hold the typed password) on failure.
 test-web:
-	@set -a; . ./env.example; [ ! -f .env ] || . ./.env; set +a; cd web && npx playwright test
+	@set -a; . ./env.example; [ ! -f .env ] || . ./.env; set +a; cd web && PLAYWRIGHT_NO_COPY_PROMPT=1 npx playwright test
 
 # Live checks of the browser api (M5 branch 2) on the running stack: login and lockout, role refusal,
 # an external mail that waits for approval, dana approves, the fake Slack notice. The requests go

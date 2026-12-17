@@ -46,13 +46,13 @@ do not start a scenario as an admin during an evaluation.**
 
 ```bash
 cd web && npx playwright install chromium   # once; installs into your Playwright cache
-make test-web             # 7 Playwright tests against http://localhost:18000 (needs make up; about 1 min)
+make test-web             # 7 Playwright tests against http://localhost:18000 (needs make up; about 30 s with the local planner, each test may take up to 400 s)
 make test-web-isolation   # gateway topology, headers, Host and Origin checks
 make test-web-live        # branch 2 API checks
 ```
 
-`make test-web` reads `WARDEN_UI_PASSWORD` from `env.example`/`.env` and never prints it. It makes about 5 runs as
-priya and one approval decision by dana. It fails on any CSP violation. Afterwards `./bin/warden audit verify` should
+`make test-web` reads `WARDEN_UI_PASSWORD` from `env.example`/`.env` and never prints it. It makes 2 runs as
+priya (tests 4 and 5) and one approval decision by dana. It fails on any CSP violation. Afterwards `./bin/warden audit verify` should
 say the log is intact. CI does not run Playwright (it needs the stack).
 
 ## 5. Changing the port

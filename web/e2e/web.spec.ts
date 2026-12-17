@@ -8,26 +8,27 @@ const PORT = process.env.WEB_HOST_PORT ?? "18000";
 const CSP =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
 
-// Review Focus 5: every page records CSP violations; the test fails if any was seen.
-const watched: Page[] = [];
-const consoleCsp: string[] = [];
+// Review Focus 5: violations are reported to Node through a binding registered on the context
+// before any page loads, so they survive navigations and closed pages; the test fails if any was seen.
+const violations: string[] = [];
 
 async function open(browser: Browser): Promise<{ ctx: BrowserContext; page: Page }> {
   const ctx = await browser.newContext();
+  await ctx.exposeBinding("__reportCsp", (_src, msg: string) => {
+    violations.push(msg);
+  });
   await ctx.addInitScript(() => {
-    const w = window as unknown as { __csp: string[] };
-    w.__csp = [];
+    const report = (window as unknown as { __reportCsp: (m: string) => void }).__reportCsp;
     document.addEventListener("securitypolicyviolation", (e) =>
-      w.__csp.push(`${e.violatedDirective} ${e.blockedURI}`),
+      report(`${e.violatedDirective} ${e.blockedURI}`),
     );
   });
   const page = await ctx.newPage();
   page.on("console", (m) => {
     if (m.type() === "error" && m.text().includes("Content Security Policy")) {
-      consoleCsp.push(m.text());
+      violations.push(m.text());
     }
   });
-  watched.push(page);
   return { ctx, page };
 }
 
@@ -36,7 +37,14 @@ async function login(page: Page, user: string) {
   await page.getByLabel("Username").fill(user);
   await page.getByLabel("Password").fill(PASSWORD);
   await page.getByRole("button", { name: "Log in" }).click();
-  await expect(page.getByRole("button", { name: "Log out" })).toBeVisible();
+  // waitFor is not a matcher: a matcher failure would snapshot the form with the typed password
+  // into the failure artefact. On failure the field is cleared before the error is reported.
+  try {
+    await page.getByRole("button", { name: "Log out" }).waitFor({ timeout: 20_000 });
+  } catch (e) {
+    await page.getByLabel("Password").fill("").catch(() => undefined);
+    throw e;
+  }
 }
 
 async function loggedIn(browser: Browser, user: string) {
@@ -59,15 +67,8 @@ test.beforeAll(() => {
   expect(PASSWORD, "WARDEN_UI_PASSWORD must be set (make test-web sources it)").not.toBe("");
 });
 
-test.afterEach(async () => {
-  const seen: string[] = [...consoleCsp];
-  for (const p of watched) {
-    if (p.isClosed()) continue;
-    const v = await p.evaluate(() => (window as unknown as { __csp?: string[] }).__csp ?? []);
-    seen.push(...v);
-  }
-  watched.length = 0;
-  consoleCsp.length = 0;
+test.afterEach(() => {
+  const seen = violations.splice(0);
   expect(seen, "CSP violations").toEqual([]);
 });
 
@@ -90,7 +91,7 @@ test("security headers and host check", async ({ playwright }) => {
   expect(h["referrer-policy"]).toBe("no-referrer");
   expect(h["cross-origin-opener-policy"]).toBe("same-origin");
   expect(h["permissions-policy"]).toContain("camera=()");
-  expect(h["server"] ?? "nginx").not.toMatch(/\d/);
+  expect(h["server"]).toBe("nginx"); // server_tokens off: no version
   const bad = await req.get("/", { headers: { Host: `evil.test:${PORT}` } });
   expect(bad.status()).toBe(421);
   await req.dispose();
@@ -204,7 +205,6 @@ test("session end fails closed", async ({ browser }) => {
   await expect(a.page.getByRole("link", { name: approvalRunId })).toBeVisible();
   // Tab B shares the session cookie and ends it.
   const b = await a.ctx.newPage();
-  watched.push(b);
   await b.goto("/");
   await b.getByRole("button", { name: "Log out" }).click();
   await expect(b).toHaveURL(/\/login$/);
