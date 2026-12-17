@@ -225,6 +225,7 @@ def make(
 def inputs(run_id: str = "run_1") -> Any:
     return {
         "run_id": run_id,
+        "source": "web",
         "agent_id": "a",
         "user_id": "u",
         "query": "do it",
@@ -782,6 +783,8 @@ async def test_events_cover_an_approved_run_in_order() -> None:
         and by["step_decided"]["tool"] == "mail.send"
     )
     assert by["approval_decided"]["decision"] == "approved"
+    assert by["approval_requested"]["approval_id"] == "ap_1"
+    assert by["approval_decided"]["approval_id"] == "ap_1"
     assert by["step_result"]["refs"][0]["value_id"] == "v9"
     assert by["run_ended"]["decision"] == "completed" and by["run_ended"]["code"] is None
 
@@ -852,3 +855,13 @@ async def test_a_failing_trace_never_stops_a_run() -> None:
     deps.events = Broken()
     out = await run_graph(g, deps, inputs())
     assert out["status"] == "completed" and out["answer"] == "ok"
+
+
+async def test_non_web_runs_write_only_the_end_marker() -> None:
+    g, deps, *_, ev = traced([{"steps": [search(), answer({"literal": "ok"})]}], [allowed("v1")])
+    inp = inputs()
+    inp["source"] = "service"
+    await run_graph(g, deps, inp)
+    # plan, decision and result events (and their label lookups) are skipped; run_ended is a
+    # no-op in RunEvents for a non-web run
+    assert ev.kinds() == ["run_ended"]

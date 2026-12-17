@@ -182,6 +182,8 @@ def create_app(
                 runtime_box.append(Runtime(build_graph(deps, saver), deps))
             return runtime_box[0]
 
+    started = asyncio.Event()  # set once the startup orphan sweep is done
+
     @asynccontextmanager
     async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
         # descriptions are embedded once; an embedder that is down leaves keyword-only selection
@@ -192,6 +194,8 @@ def create_app(
                 log.warning("ended %d warden runs left open by a previous process", n)
         except Exception as e:  # noqa: BLE001 - never block startup; they stay unresumable
             log.error("orphan sweep failed: %s", type(e).__name__)
+        finally:
+            started.set()  # the browser app may start runs now: the sweep can no longer hit them
         defs = None
         port = os.environ.get("WARDEN_RAG_DEFS_PORT", "")
         if port:  # list-only MCP definitions of rag.search for the firewall registry (core only)
@@ -215,6 +219,7 @@ def create_app(
     app.state.skill_index = SkillIndex(skills)
     install_error_handlers(app)
     run_service = WardenRuns(get_pool, get_runtime, ensure_skills, baseline_agent_id, watcher)
+    app.state.started = started
     app.state.run_service = run_service  # shared with the browser app (warden_api.serve)
     app.include_router(
         build_router(

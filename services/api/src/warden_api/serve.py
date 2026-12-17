@@ -71,6 +71,7 @@ def build_browser_app(main_app: FastAPI) -> FastAPI:
         main_app.state.firewall,
         settings,
         main_app.state.run_service,
+        main_app.state.started,
     )
 
 

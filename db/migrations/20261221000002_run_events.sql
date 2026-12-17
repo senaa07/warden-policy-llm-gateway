@@ -15,6 +15,7 @@ CREATE TABLE run_events (
     decision TEXT,
     code    TEXT,
     message TEXT,
+    approval_id TEXT,  -- approval_requested / approval_decided: the firewall's approval id (no content)
     refs    JSONB NOT NULL DEFAULT '[]',
     PRIMARY KEY (run_id, seq)
 );

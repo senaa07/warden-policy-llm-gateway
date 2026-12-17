@@ -1,5 +1,6 @@
 """The browser app (`/api/v1/*`, :8001): factory with the hardening middleware installed."""
 
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -56,6 +57,7 @@ def create_browser_app(
     firewall: Any,
     settings: WebSettings,
     run_service: WardenRuns | None = None,
+    ready: asyncio.Event | None = None,
 ) -> FastAPI:
     """`redis` is a redis.asyncio client (closed with the app), `firewall` the service-token
     FirewallClient the api already uses. With a `run_service` (the main app's WardenRuns) the app
@@ -77,6 +79,7 @@ def create_browser_app(
     app.state.firewall = firewall
     app.state.settings = settings
     app.state.web_runs = web_runs
+    app.state.ready = ready  # runs are refused (503 STARTING) until the main app's sweep is done
     install_hardening(app)
     app.include_router(auth_router)
     if web_runs is not None:

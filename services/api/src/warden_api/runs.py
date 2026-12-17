@@ -78,6 +78,9 @@ class WardenRuns:
         # last results in memory (bounded) for GET /v1/runs/{id}.
         self.finished: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
+    async def pool(self) -> asyncpg.Pool:
+        return await self._get_pool()
+
     def _remember(self, out: dict[str, Any]) -> None:
         self.finished[out["run_id"]] = out
         while len(self.finished) > FINISHED_KEPT:
@@ -134,6 +137,7 @@ class WardenRuns:
             )
         state: RunState = {
             "run_id": run_id,
+            "source": source,
             "agent_id": self._agent_id,
             "user_id": user,
             "query": query,

@@ -75,6 +75,7 @@ class EventSink(Protocol):
         decision: str | None = None,
         code: str | None = None,
         message: str | None = None,
+        approval_id: str | None = None,
         refs: Iterable[Mapping[str, Any]] = (),
     ) -> int: ...
 
@@ -113,6 +114,7 @@ class Deps:
 
 class RunState(TypedDict, total=False):
     run_id: str
+    source: str  # 'web' runs are traced (run_events); anything else is not
     agent_id: str
     user_id: str
     query: str
@@ -141,6 +143,10 @@ class RunState(TypedDict, total=False):
     blocked: list[dict[str, Any]]  # [{step, code, safe_message}]: the firewall's own words only
 
 
+def _traced(deps: Deps, s: RunState) -> bool:
+    return deps.events is not None and s.get("source") == "web"
+
+
 async def _emit(deps: Deps, run_id: str, kind: str, **fields: Any) -> None:
     """Append a trace event; a trace failure never stops or changes a run."""
     if deps.events is None:
@@ -152,10 +158,12 @@ async def _emit(deps: Deps, run_id: str, kind: str, **fields: Any) -> None:
 
 
 async def _emit_refs(
-    deps: Deps, run_id: str, kind: str, named: Sequence[tuple[str, str]], **fields: Any
+    deps: Deps, s: RunState, kind: str, named: Sequence[tuple[str, str]], **fields: Any
 ) -> None:
-    if deps.events is None:
+    """A traced event with the labels of `named` values; non-web runs cost nothing."""
+    if not _traced(deps, s):
         return
+    run_id = s["run_id"]
     await _emit(deps, run_id, kind, refs=await label_refs(deps.firewall, named), **fields)
 
 
@@ -195,10 +203,10 @@ def _arg_refs(args: Mapping[str, Any] | None) -> list[tuple[str, str]]:
 
 
 async def _emit_named(
-    deps: Deps, run_id: str, kind: str, named: Sequence[tuple[str, str]], **fields: Any
+    deps: Deps, s: RunState, kind: str, named: Sequence[tuple[str, str]], **fields: Any
 ) -> None:
     """The executor's trace hook: (kind, [(name, value id)], fields) -> an event with labels."""
-    await _emit_refs(deps, run_id, kind, named, **fields)
+    await _emit_refs(deps, s, kind, named, **fields)
 
 
 def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
@@ -262,7 +270,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             )
         except WardenError as e:
             return _fail(e.code)
-        await _emit_refs(deps, s["run_id"], "plan", [("query", s["query_value_id"])])
+        await _emit_refs(deps, s, "plan", [("query", s["query_value_id"])])
         return {"plan": out, "revision": s["revision"] + 1, "route": "validate_plan"}
 
     async def plan_round2(state: RunState) -> dict[str, Any]:
@@ -354,7 +362,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             s["run_id"],
             deps.external,
             deps.rag,
-            functools.partial(_emit_named, deps, s["run_id"]) if deps.events else None,
+            functools.partial(_emit_named, deps, s) if _traced(deps, s) else None,
         )
         resubmit = s.get("resubmit", False)
         if resubmit:
@@ -381,11 +389,12 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         if out.kind == "pending":
             await _emit_refs(
                 deps,
-                s["run_id"],
+                s,
                 "approval_requested",
                 _arg_refs(out.update.get("pending_args")),
                 tool=out.update.get("pending_tool"),
                 decision="pending",
+                approval_id=out.approval_id,
             )
             await _set_status(deps, s["run_id"], "waiting_approval")
             return {**patch, "approval_id": out.approval_id, "route": "approve"}
@@ -395,13 +404,16 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         s = state
         decision = interrupt({"approval_id": s["approval_id"]})
         # a resume re-enters this node from the top: this line runs once, after the decision
-        await _emit(
-            deps,
-            s["run_id"],
-            "approval_decided",
-            tool=s.get("pending_tool"),
-            decision=str(decision),
-        )
+        valid = decision in ("approved", "rejected", "expired")
+        if _traced(deps, s):
+            await _emit(
+                deps,
+                s["run_id"],
+                "approval_decided",
+                tool=s.get("pending_tool"),
+                decision=decision if valid else "invalid",
+                approval_id=s["approval_id"],
+            )
         if decision not in ("approved", "rejected", "expired"):
             return _fail("RESUME_INVALID")
         if decision == "expired":  # the approval timed out before anyone decided it
@@ -454,7 +466,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             deps.rendered.pop(run_id, None)
         if status == "completed" and s.get("answer"):
             parts = [("answer", p["ref"]) for p in s["answer"] if "ref" in p]
-            await _emit_refs(deps, run_id, "answer", parts)
+            await _emit_refs(deps, s, "answer", parts)
         await _emit(deps, run_id, "run_ended", decision=status, code=code or None)
         return {"status": status, "error_code": code, "route": "end"}
 

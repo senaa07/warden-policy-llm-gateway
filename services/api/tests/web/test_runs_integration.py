@@ -157,8 +157,9 @@ async def h(pool: asyncpg.Pool, redis: Any, agent: str) -> AsyncIterator[Harness
         approval_poll_seconds=3600,
     )
     web = create_browser_app(
-        get_pool, Noclose(redis), fw, WebSettings(ORIGIN), app.state.run_service
+        get_pool, Noclose(redis), fw, WebSettings(ORIGIN), app.state.run_service, app.state.started
     )
+    app.state.started.set()  # the lifespan (and its sweep) does not run under ASGITransport
     yield Harness(pool, redis, app, fw, web, events, plans, gate)
     gate.set()
     await web.state.web_runs.worker.close()
@@ -251,20 +252,22 @@ async def test_events_never_content(h: Harness, pool: asyncpg.Pool, pw_hash: str
     )
     h.fw.results = [allowed("v1")]
     sub = h.redis.pubsub()
+    await sub.psubscribe("warden:run:*")  # before the POST: nothing published is missed
     async with logged_in(h, pool, pw_hash, "zz-run-a") as c:
         r = await h.post(c)
         run_id = r.json()["run_id"]
-        await sub.subscribe(f"warden:run:{run_id}")
         await h.idle()
     rows = await pool.fetch("SELECT * FROM run_events WHERE run_id=$1", run_id)
     assert len(rows) >= 5
     assert CANARY not in json.dumps([dict(r) for r in rows], default=str)
     assert any(json.loads(r["refs"]) for r in rows)
     pushed = []
-    while (m := await sub.get_message(ignore_subscribe_messages=True, timeout=0.2)) is not None:
-        pushed.append(m["data"])
+    for _ in range(40):  # the subscribe confirmation also comes back as a None
+        m = await sub.get_message(ignore_subscribe_messages=True, timeout=0.1)
+        if m is not None:
+            pushed.append(m["data"])
     await sub.aclose()
-    assert CANARY.encode() not in b"".join(pushed)
+    assert pushed and CANARY.encode() not in b"".join(pushed)
     # the answer itself was produced (the canary reached the run's answer, not the trace)
     assert await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", run_id) == "completed"
 
@@ -282,7 +285,8 @@ async def test_run_limit(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:
 
 
 async def test_restart_marks_interrupted(h: Harness, pool: asyncpg.Pool, agent: str) -> None:
-    ids = {"run": "run_zz_web_run", "wait": "run_zz_web_wait"}
+    tag = uuid.uuid4().hex[:10]  # fresh rows: run_events is append-only
+    ids = {"run": f"run_zz_{tag}_run", "wait": f"run_zz_{tag}_wait"}
     for rid, st in ((ids["run"], "running"), (ids["wait"], "waiting_approval")):
         await pool.execute(
             "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode, source, status)"
@@ -307,11 +311,12 @@ async def test_restart_marks_interrupted(h: Harness, pool: asyncpg.Pool, agent: 
     assert rows[ids["run"]] == ("failed", "RUN_INTERRUPTED")
     # a paused run's watcher and capability lived in the old process: it cannot resume either
     assert rows[ids["wait"]] == ("failed", "RUN_NOT_RESUMABLE")
-    ev = await pool.fetchrow(
-        "SELECT kind, code FROM run_events WHERE run_id=$1 ORDER BY seq DESC LIMIT 1", ids["run"]
-    )
-    assert ev is not None
-    assert (ev["kind"], ev["code"]) == ("run_ended", "RUN_INTERRUPTED")
+    for key, code in (("run", "RUN_INTERRUPTED"), ("wait", "RUN_NOT_RESUMABLE")):
+        evs = await pool.fetch(
+            "SELECT kind, code FROM run_events WHERE run_id=$1 ORDER BY seq", ids[key]
+        )
+        assert [(e["kind"], e["code"]) for e in evs] == [("run_ended", code)]
+    assert sorted(ended) >= sorted(ids.values()) or set(ids.values()) <= set(ended)
 
 
 async def test_events_append_only_and_gapless(h: Harness, pool: asyncpg.Pool, agent: str) -> None:
@@ -347,3 +352,57 @@ async def test_service_runs_have_no_events(h: Harness, pool: asyncpg.Pool, agent
     )
     assert await h.events.emit(rid, "plan") == 0
     assert await pool.fetchval("SELECT count(*) FROM run_events WHERE run_id=$1", rid) == 0
+
+
+async def test_runs_refused_until_the_startup_sweep_is_done(
+    h: Harness, pool: asyncpg.Pool, pw_hash: str
+) -> None:
+    """A run posted while the startup sweep has not finished is refused with nothing recorded (so
+    the sweep can never fail a live run of this process); after it, runs start normally."""
+    h.plans.append({"steps": [answer({"literal": "ok"})]})
+    h.app.state.started.clear()
+    before = await pool.fetchval("SELECT count(*) FROM runs WHERE user_id = 'zz-run-a'")
+    async with logged_in(h, pool, pw_hash, "zz-run-a") as c:
+        r = await h.post(c)
+        assert r.status_code == 503 and r.json()["code"] == "STARTING"
+        assert await pool.fetchval("SELECT count(*) FROM runs WHERE user_id = 'zz-run-a'") == before
+        h.app.state.started.set()  # the lifespan's sweep is done
+        run_id = (await h.post(c)).json()["run_id"]
+        await h.idle()
+    assert await pool.fetchval("SELECT status::text FROM runs WHERE id = $1", run_id) == "completed"
+
+
+async def test_worker_ends_failed_and_cancelled_runs() -> None:
+    from warden_api.web.worker import RunWorker
+
+    seen: list[tuple[str, str]] = []
+
+    async def failed(code: str) -> None:
+        seen.append(("failed", code))
+
+    async def boom() -> None:
+        raise RuntimeError("x")
+
+    async def hold() -> None:
+        await asyncio.sleep(30)
+
+    async def never() -> None:
+        return None
+
+    w = RunWorker(1)
+    w.submit("r1", boom, failed)
+    await asyncio.sleep(0.05)
+    assert seen == [("failed", "INTERNAL_ERROR")]
+    w.submit("r2", hold, failed)  # takes the only slot
+    w.submit("r3", never, failed)  # queued
+    await asyncio.sleep(0.05)
+    await w.close()
+    assert ("failed", "RUN_INTERRUPTED") in seen and w.active() == 0
+
+    async def bad_handler(code: str) -> None:
+        raise RuntimeError("handler")
+
+    w2 = RunWorker(1)
+    w2.submit("r4", boom, bad_handler)  # a failing handler is logged, never escapes the task
+    await asyncio.sleep(0.05)
+    assert w2.active() == 0

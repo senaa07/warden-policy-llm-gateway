@@ -52,7 +52,12 @@ async def admit(redis: Any, user: str, limit: int, window_s: int) -> None:
 async def create_run(
     body: RunBody, request: Request, user: Annotated[SessionUser, Depends(csrf_checked)]
 ) -> JSONResponse:
+    ready = request.app.state.ready
+    if ready is not None and not ready.is_set():  # the startup sweep has not finished
+        raise WardenError("STARTING", "the api is starting, try again shortly", 503)
     s = request.app.state.settings
+    # The slot is taken before the run is recorded: a refusal below (SKILLS_INVALID,
+    # RUN_NOT_RECORDED) still counts against the user's window.
     await admit(request.app.state.redis, user.principal_id, s.run_limit, s.run_window_s)
     run_id = await request.app.state.web_runs.start_web_run(user, body.query)
     return JSONResponse({"run_id": run_id}, status_code=202)

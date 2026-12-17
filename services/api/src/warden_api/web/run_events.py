@@ -69,6 +69,7 @@ class RunEvents:
         decision: str | None = None,
         code: str | None = None,
         message: str | None = None,
+        approval_id: str | None = None,
         refs: Iterable[Mapping[str, Any]] = (),
     ) -> int:
         """Append the next event of a web run and publish `{"seq": n}` on `warden:run:<id>` after
@@ -89,8 +90,8 @@ class RunEvents:
                 "SELECT COALESCE(max(seq), 0) + 1 FROM run_events WHERE run_id = $1", run_id
             )
             await conn.execute(
-                "INSERT INTO run_events (run_id, seq, kind, tool, decision, code, message, refs)"
-                " VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)",
+                "INSERT INTO run_events (run_id, seq, kind, tool, decision, code, message, approval_id, refs)"
+                " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)",
                 run_id,
                 seq,
                 kind,
@@ -98,6 +99,7 @@ class RunEvents:
                 decision,
                 code,
                 message[:MESSAGE_MAX] if message is not None else None,
+                approval_id,
                 json.dumps(_clean(refs)),
             )
         try:

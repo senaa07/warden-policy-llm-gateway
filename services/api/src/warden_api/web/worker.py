@@ -32,10 +32,11 @@ class RunWorker:
         self,
         run_id: str,
         coro_factory: Callable[[], Awaitable[Any]],
-        on_failure: Callable[[], Awaitable[Any]] | None = None,
+        on_failure: Callable[[str], Awaitable[Any]] | None = None,
     ) -> None:
-        """Run `coro_factory()` when a slot is free. `on_failure` runs when it raises or when the
-        run is cancelled before it started: the run row must never stay `running`."""
+        """Run `coro_factory()` when a slot is free. `on_failure(code)` runs when it raises
+        (INTERNAL_ERROR) or when the run is cancelled before it started (RUN_INTERRUPTED): the run
+        row must never stay `running`."""
         task = asyncio.create_task(self._run(run_id, coro_factory, on_failure))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -44,7 +45,7 @@ class RunWorker:
         self,
         run_id: str,
         factory: Callable[[], Awaitable[Any]],
-        on_failure: Callable[[], Awaitable[Any]] | None,
+        on_failure: Callable[[str], Awaitable[Any]] | None,
     ) -> None:
         started = False
         try:
@@ -53,12 +54,22 @@ class RunWorker:
                 await factory()
         except asyncio.CancelledError:
             if not started and on_failure is not None:  # never ran: nobody else will end it
-                await asyncio.shield(on_failure())
+                await self._failed(run_id, on_failure, "RUN_INTERRUPTED", shield=True)
             raise
         except Exception as e:  # noqa: BLE001 - only the class is logged
             log.error("web run %s failed outside the graph: %s", run_id, type(e).__name__)
             if on_failure is not None:
-                await on_failure()
+                await self._failed(run_id, on_failure, "INTERNAL_ERROR")
+
+    @staticmethod
+    async def _failed(
+        run_id: str, on_failure: Callable[[str], Awaitable[Any]], code: str, shield: bool = False
+    ) -> None:
+        try:
+            call = on_failure(code)
+            await (asyncio.shield(call) if shield else call)
+        except Exception as e:  # noqa: BLE001 - nothing awaits the task: log the class only
+            log.error("ending web run %s failed: %s", run_id, type(e).__name__)
 
     def active(self) -> int:
         return sum(1 for t in self._tasks if not t.done())
@@ -84,8 +95,11 @@ class WebRuns:
             user.principal_id, query, PLANNER, source="web"
         )
 
-        async def ended() -> None:
-            await abort_run(rt.deps, run_id, "INTERNAL_ERROR")
+        async def ended(code: str) -> None:
+            # a run that already ended (its trace says so too) is never overwritten
+            pool = await self.service.pool()
+            if await pool.fetchval("SELECT ended_at IS NULL FROM runs WHERE id = $1", run_id):
+                await abort_run(rt.deps, run_id, code)
 
         self.worker.submit(run_id, lambda: self.service.execute(run_id, state, rt), ended)
         return run_id
