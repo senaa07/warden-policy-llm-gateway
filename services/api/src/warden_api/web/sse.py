@@ -107,9 +107,12 @@ async def _events(
 ) -> AsyncIterator[str]:
     pool = await pool_of(request)
     ps = request.app.state.redis.pubsub()
+    loop = asyncio.get_running_loop()
     try:
         await ps.subscribe(channel(run_id))  # before the replay: nothing falls in between
         sent = after
+        checked = loop.time()  # last session / run check, whatever the traffic
+        closing = False
         while True:
             rows = await pool.fetch(
                 f"SELECT {_COLS} FROM run_events WHERE run_id = $1 AND seq > $2 ORDER BY seq",
@@ -121,11 +124,22 @@ async def _events(
                 sent = row["seq"]
                 if row["kind"] == "run_ended":
                     return
-            if rows:
-                continue  # more may have landed while these were sent
-            if not await _wait(ps):  # quiet for a heartbeat: keep the proxy open, re-check login
+            if closing and not rows:
+                return  # the run ended without a run_ended event left to send
+            if loop.time() - checked >= HEARTBEAT_S:
+                # every HEARTBEAT_S, even while events keep flowing: the login must still be
+                # valid, and a run that is over (or not a web run) has nothing more to stream
+                checked = loop.time()
                 if not await session_alive(pool, user.session_hash):
                     return
+                if not await pool.fetchval(
+                    "SELECT ended_at IS NULL AND source = 'web' FROM runs WHERE id = $1", run_id
+                ):
+                    closing = True  # one more read first: a last event may just have landed
+                    continue
+            if rows:
+                continue  # more may have landed while these were sent
+            if not await _wait(ps):  # quiet for a heartbeat: keep the proxy open
                 yield ": keepalive\n\n"
     finally:
         try:

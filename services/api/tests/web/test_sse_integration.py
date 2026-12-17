@@ -206,6 +206,17 @@ async def test_reconnect_last_event_id(env: Env) -> None:
     assert ids == ["id: 4", "id: 5", "id: 6"]
     assert q.text == r.text
     assert bad.status_code == 422 and bad.json()["code"] == "BAD_REQUEST"
+    # reconnect to a run that is still live: the missed events once, then the new ones, no gap
+    live = await env.run(uid)
+    for _ in range(3):
+        await env.emit(live)
+    s = await env.raw(c, live, {"last-event-id": "1"}).start()
+    assert seqs(await s.read(2)) == [2, 3]
+    await env.emit(live)
+    assert seqs(await s.read(1)) == [4]
+    await env.emit(live, "run_ended")
+    assert seqs(await s.read(1)) == [5]
+    await s.finish()
 
 
 async def test_live_events_no_gap_no_duplicate(env: Env) -> None:
@@ -258,6 +269,33 @@ async def test_heartbeat_and_session_revoked_ends_stream(
         "UPDATE user_sessions SET revoked_at = now() WHERE principal_id = $1", uid
     )
     await s.read(10)  # body ends after the next heartbeat check
+    await s.finish()
+
+    # the session is re-checked on a clock, not only after silence: events keep flowing here
+    uid, c = await env.user()
+    rid = await env.run(uid)
+    s = await env.raw(c, rid).start()
+    await env.pool.execute(
+        "UPDATE user_sessions SET revoked_at = now() WHERE principal_id = $1", uid
+    )
+
+    async def chatter() -> None:
+        for _ in range(40):
+            await env.emit(rid)
+            await asyncio.sleep(0.05)
+
+    t = asyncio.create_task(chatter())
+    await s.read(100)
+    await s.finish()
+    assert not t.done()  # closed while events were still being written
+    t.cancel()
+
+    # a run that has ended (or is not a web run) closes the stream at the next heartbeat
+    uid, c = await env.user()
+    rid = await env.run(uid)
+    await env.pool.execute("UPDATE runs SET ended_at = now() WHERE id = $1", rid)
+    s = await env.raw(c, rid).start()
+    await s.read(10)
     await s.finish()
 
 
