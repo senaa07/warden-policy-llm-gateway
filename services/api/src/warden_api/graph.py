@@ -256,7 +256,8 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         text = ""
         if mine:
             try:
-                text = await my_access_text(deps.pool, s["user_id"])
+                with span("my access"):
+                    text = await my_access_text(deps.pool, s["user_id"])
             except Exception as e:  # noqa: BLE001 - fail closed, but the started run must be ended
                 log.error("my access failed: %s", type(e).__name__)
                 return {**_fail("INTERNAL_ERROR"), "started": True}
@@ -281,7 +282,8 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         s = state
         try:
             approved = (await deps.load_catalog()).tools
-            sel = await deps.select_fn(s["query"], s["capability_tools"], list(approved))
+            with span("select skills"):
+                sel = await deps.select_fn(s["query"], s["capability_tools"], list(approved))
         except WardenError as e:
             return _fail(e.code)  # NO_SKILL_MATCH ends the run: no planner call, no tools
         return {
@@ -457,10 +459,10 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         try:
             decision = interrupt({"approval_id": s["approval_id"]})
         except GraphInterrupt:  # the run pauses here: a span marks the start of the wait
-            with span("approval-wait", approval_id=s["approval_id"], decision="pending"):
+            with span("approval wait", approval_id=s["approval_id"], decision="pending"):
                 pass
             raise
-        with span("approval-wait", approval_id=s["approval_id"], decision=str(decision)[:20]):
+        with span("approval wait", approval_id=s["approval_id"], decision=str(decision)[:20]):
             pass
         # a resume re-enters this node from the top: this line runs once, after the decision
         valid = decision in ("approved", "rejected", "expired")

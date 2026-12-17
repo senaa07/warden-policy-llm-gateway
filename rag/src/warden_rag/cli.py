@@ -41,7 +41,9 @@ async def _run(directory: Path, check: bool) -> int:
                 print(f"REJECTED {e}", file=sys.stderr)
             return 1 if bad else 0
         embedder = Embedder(
-            os.environ.get("GATEWAY_URL", "http://gateway:4000"), _require("LITELLM_KEY_EMBEDDER")
+            os.environ.get("GATEWAY_URL", "http://gateway:4000"),
+            _require("LITELLM_KEY_EMBEDDER"),
+            metadata={"trace_name": "rag ingest · embed", "generation_name": "embed"},
         )
         rep = await ingest(conn, directory, embedder)
         _print(rep)

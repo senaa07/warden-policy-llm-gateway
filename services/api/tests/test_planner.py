@@ -355,7 +355,14 @@ async def test_embed_through_the_gateway_embedder_key() -> None:
 
     out = await embed("http://gateway:4000", "k", ["a", "b"], httpx.MockTransport(handler))
     assert out == [[1.0, 0.0], [0.0, 1.0]]
-    assert json.loads(seen[0].content) == {"model": "embedder", "input": ["a", "b"]}
+    assert json.loads(seen[0].content) == {
+        "model": "embedder",
+        "input": ["a", "b"],
+        "metadata": {
+            "trace_name": "skills · embed",
+            "generation_name": "embed",
+        },  # no run: own trace
+    }
     with pytest.raises(WardenError) as e:
         await embed("http://gateway:4000", "k", ["a"], httpx.MockTransport(handler))
     assert e.value.code == "EMBEDDER_FAILED"  # wrong vector count

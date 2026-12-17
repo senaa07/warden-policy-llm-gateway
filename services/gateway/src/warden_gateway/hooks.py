@@ -1,8 +1,10 @@
 """LiteLLM policy hooks: no tools for extractor/embedder/classifier, confidential data never to Claude,
 Claude usage cap, and `llm_calls` accounting. Fail closed."""
 
+import contextlib
 import os
 import re
+import secrets
 from datetime import timedelta
 from typing import Any
 
@@ -78,6 +80,75 @@ def reshape(exc: BaseException, claude: bool = False) -> HTTPException | None:
     return HTTPException(status, {"code": "UPSTREAM_ERROR", "message": text})
 
 
+_TRACE_ID = re.compile(r"[0-9a-f]{32}")
+_SPAN_ID = re.compile(r"[0-9a-f]{16}")
+_TRACEPARENT = re.compile(r"00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}")
+SERVED_MODEL_HEADER = "x-warden-served-model"
+_LABELS = {  # what a call is, by the key that made it (the generation's default name)
+    "classifier": "firewall · classify",
+    "extractor": "extract",
+    "embedder": "embed",
+    "planner": "plan",
+    "judge": "judge",
+    "baseline": "baseline",
+}
+
+
+def nest_in_trace(data: dict[str, Any], alias: str | None, claude: bool) -> None:
+    """Make the call's Langfuse generation a child of the step that made it, never a trace of its
+    own. Ids come from request metadata (the api) or a W3C traceparent header (the firewall); both
+    are checked, a bad one is ignored. Labels and ids only: tracing never changes a decision."""
+    meta = data.get("metadata")
+    if not isinstance(meta, dict):
+        meta = data["metadata"] = {}
+    headers = (data.get("proxy_server_request") or {}).get("headers") or {}
+    m = _TRACEPARENT.fullmatch(str(headers.get("traceparent", "")).strip().lower())
+    trace = meta.get("existing_trace_id")
+    parent = meta.get("parent_observation_id")
+    if not (isinstance(trace, str) and _TRACE_ID.fullmatch(trace)) and m:
+        trace, parent = m[1], m[2]
+    if isinstance(trace, str) and _TRACE_ID.fullmatch(trace):
+        if not (isinstance(parent, str) and _SPAN_ID.fullmatch(parent)):
+            meta.pop("parent_observation_id", None)
+            parent = None
+        meta["existing_trace_id"] = trace
+        if parent:
+            meta["parent_observation_id"] = parent
+        meta.setdefault("generation_name", _LABELS.get(alias or "", alias or "llm call"))
+        if not claude:  # local model: its span (model-serving) nests under this generation
+            gen = secrets.token_hex(8)
+            meta["generation_id"] = gen
+            extra = data.get("extra_headers")
+            data["extra_headers"] = {
+                **(extra if isinstance(extra, dict) else {}),
+                "traceparent": f"00-{trace}-{gen}-01",
+            }
+        return
+    for k in ("existing_trace_id", "parent_observation_id"):
+        meta.pop(k, None)  # malformed ids: a trace of its own, as before
+    label = _LABELS.get(alias or "", alias or "llm call")
+    meta.setdefault("trace_name", f"gateway · {label}")
+    meta.setdefault("generation_name", label)
+
+
+def display_model(model: str, role: str, served: str | None, claude: bool = False) -> str:
+    """The model as shown on a generation: the real served model with its role for a local call,
+    "<model> (Claude Max)" for a Claude call. Empty when nothing better than `model` is known."""
+    if claude:
+        return f"{model.removeprefix('claude-max/')} (Claude Max)"
+    return f"{served} ({role})" if served else ""
+
+
+def served_model(result: Any) -> str | None:
+    """The approved model that answered, from model-serving's response header as LiteLLM keeps it."""
+    hidden = getattr(result, "_hidden_params", None)
+    headers = hidden.get("additional_headers") if isinstance(hidden, dict) else None
+    for k, v in (headers or {}).items():
+        if str(k).lower().endswith(SERVED_MODEL_HEADER) and isinstance(v, str) and v:
+            return v[:100]
+    return None
+
+
 class WardenHooks(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -108,7 +179,35 @@ class WardenHooks(CustomLogger):
             await self._enforce(user_api_key_dict, data)
         except GatewayError as e:
             raise HTTPException(e.status, {"code": e.code, "message": e.detail}) from e
+        with contextlib.suppress(Exception):  # tracing is best effort, never a reason to refuse
+            nest_in_trace(
+                data,
+                getattr(user_api_key_dict, "key_alias", None),
+                is_claude_route(data.get("model")),
+            )
         return data
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, Any], result: Any, call_type: str
+    ) -> tuple[dict[str, Any], Any]:
+        """Show the real model on the logged generation. Only the logged `model` changes: routing,
+        the answer and the llm_calls row (which keeps the route model) do not."""
+        with contextlib.suppress(Exception):  # logging only
+            model = str(kwargs.get("model") or "")
+            meta = (kwargs.get("litellm_params") or {}).get("metadata")
+            if isinstance(meta, dict) and "warden_model" not in meta:
+                role = model.rsplit("/", 1)[-1]
+                group = str(meta.get("model_group") or "")
+                claude = (
+                    is_claude_route(model)
+                    or is_claude_route(group)
+                    or (kwargs.get("custom_llm_provider") == "claude-max")
+                )
+                shown = display_model(model, role, served_model(result), claude)
+                if shown:
+                    meta["warden_model"] = model
+                    kwargs["model"] = shown
+        return kwargs, result
 
     async def _enforce(self, key: Any, data: dict[str, Any]) -> None:
         alias = getattr(key, "key_alias", None)
@@ -144,7 +243,7 @@ class WardenHooks(CustomLogger):
             if ge is not None and not ge.dispatched:
                 return
         meta = (kwargs.get("litellm_params") or {}).get("metadata") or {}
-        model = str(kwargs.get("model") or "")
+        model = str(meta.get("warden_model") or kwargs.get("model") or "")
         group = str(meta.get("model_group") or "")
         claude = is_claude_route(model) or is_claude_route(group)
         usage = getattr(resp, "usage", None)

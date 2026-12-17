@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 import jsonschema
 from warden_common.errors import WardenError
+from warden_common.tracing import llm_trace_meta
 
 from warden_api.content import ContentClient
 from warden_api.firewall_client import FirewallValues
@@ -152,7 +153,7 @@ class Extractor:
                 "type": "json_schema",
                 "json_schema": {"name": "extraction", "schema": schema},
             },
-            "metadata": {"run_id": run_id},
+            "metadata": {"run_id": run_id, **llm_trace_meta("extract")},
         }
         try:
             async with httpx.AsyncClient(timeout=120, transport=self._transport) as c:

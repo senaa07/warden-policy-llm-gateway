@@ -1,5 +1,6 @@
 """Langfuse client (v3+, OTel based) with masking of confidential data and secrets."""
 
+import contextlib
 import logging
 import re
 from collections.abc import Iterator
@@ -8,11 +9,13 @@ from functools import lru_cache
 from typing import Any
 from urllib.parse import urlsplit
 
-from langfuse import Langfuse
+from langfuse import Langfuse, propagate_attributes
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 log = logging.getLogger(__name__)
+_TAGS_ATTR = "langfuse.trace.tags"
+_TRACEPARENT_RE = re.compile(r"00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}")
 _MASKED_LEVELS = {"confidential", "restricted"}
 _SECRET_RE = re.compile(
     r"Bearer\s+\S+|\bsk-[\w-]+|\beyJ[\w-]+\.[\w-]+\.[\w-]+",
@@ -77,12 +80,17 @@ def get_langfuse() -> Langfuse:
 
 
 @contextmanager
-def observation(name: str, trace_id: str | None = None, **kw: Any) -> Iterator[Any]:
+def observation(
+    name: str, trace_id: str | None = None, parent_span_id: str | None = None, **kw: Any
+) -> Iterator[Any]:
     """`start_as_current_observation` that exports only the exception's class, never its message
     or stack (those can carry content): the exception is caught outside the OTel span and
-    re-raised after it closed. `trace_id` continues an existing trace."""
+    re-raised after it closed. `trace_id` continues an existing trace; `parent_span_id` hangs the
+    span under a span of another process (a W3C traceparent)."""
     if trace_id:
         kw["trace_context"] = {"trace_id": trace_id}
+        if parent_span_id:
+            kw["trace_context"]["parent_span_id"] = parent_span_id
     err: BaseException | None = None
     with get_langfuse().start_as_current_observation(name=name, **kw) as inner:
         try:
@@ -92,3 +100,67 @@ def observation(name: str, trace_id: str | None = None, **kw: Any) -> Iterator[A
             inner.update(level="ERROR", status_message=type(e).__name__)
     if err is not None:
         raise err
+
+
+def parse_traceparent(header: str | None) -> tuple[str, str] | None:
+    """(trace_id, span_id) of a W3C traceparent, or None when absent or malformed."""
+    m = _TRACEPARENT_RE.fullmatch((header or "").strip().lower())
+    if not m or set(m[1]) == {"0"} or set(m[2]) == {"0"}:
+        return None
+    return m[1], m[2]
+
+
+def current_ids() -> tuple[str, str] | None:
+    """(trace_id, observation_id) of the active span; None when tracing is off or none is active.
+    Never raises: tracing is best effort."""
+    try:
+        lf = get_langfuse()
+        trace, obs = lf.get_current_trace_id(), lf.get_current_observation_id()
+    except Exception:  # noqa: BLE001
+        return None
+    return (trace, obs) if trace and obs and set(trace) != {"0"} else None
+
+
+def llm_trace_meta(generation: str, standalone: str | None = None) -> dict[str, str]:
+    """LiteLLM request metadata that nests a gateway call under the active span (the step that
+    made it) as a generation called `generation`. Outside any span: {} (the gateway then keeps its
+    own trace), or, when `standalone` is given, a trace of that name. Ids and labels only."""
+    ids = current_ids()
+    if ids is not None:
+        return {
+            "existing_trace_id": ids[0],
+            "parent_observation_id": ids[1],
+            "generation_name": generation,
+        }
+    return {"trace_name": standalone, "generation_name": generation} if standalone else {}
+
+
+def traceparent_headers() -> dict[str, str]:
+    """`traceparent` of the active span (W3C), so another service's spans join this trace."""
+    ids = current_ids()
+    return {"traceparent": f"00-{ids[0]}-{ids[1]}-01"} if ids else {}
+
+
+@contextmanager
+def run_trace(
+    name: str, user_id: str, session_id: str, tags: list[str], trace_id: str | None = None
+) -> Iterator[Any]:
+    """Root observation of a run: names the trace and sets its user, session and tags for every
+    span below. Tags are labels only (agent, planner alias, final status)."""
+    with (
+        propagate_attributes(
+            trace_name=name[:200],
+            user_id=user_id[:200],
+            session_id=session_id[:200],
+            tags=[t[:200] for t in tags],
+        ),
+        observation(name, trace_id=trace_id) as span,
+    ):
+        yield span
+
+
+def add_trace_tag(span: Any, tag: str) -> None:
+    """Add a tag (e.g. the final status) to the span's trace after the fact; best effort."""
+    with contextlib.suppress(Exception):
+        old = list(getattr(span._otel_span, "attributes", {}).get(_TAGS_ATTR, ()))
+        span._otel_span.set_attribute(_TAGS_ATTR, [*old, tag[:200]])

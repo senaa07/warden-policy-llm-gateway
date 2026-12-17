@@ -1,6 +1,7 @@
 import asyncio
 import json
-from typing import Any
+from collections.abc import Sequence
+from typing import Any, cast
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
@@ -933,22 +934,50 @@ async def test_trace_failure_never_stops_a_run(monkeypatch: pytest.MonkeyPatch) 
     }
     pend = ToolCallResult("pending_approval", approval_id="ap_1")
     g, deps, _, _, _, _ = make([plan], [allowed("v1"), pend, allowed("v9")], {"v1": canary})
-    with lf.start_as_current_observation(name="warden-run"):
+    from warden_common.tracing import (
+        add_trace_tag,
+        llm_trace_meta,
+        parse_traceparent,
+        run_trace,
+        traceparent_headers,
+    )
+
+    with run_trace("warden run · ops-assistant", "priya", "run_1", ["ops-assistant"]) as root_obs:
+        ids = llm_trace_meta("plan")  # what the api sends the gateway from inside a step
+        tp = parse_traceparent(traceparent_headers()["traceparent"])  # and the firewall
         await run_graph(g, deps, inputs())
         out = await resume_graph(g, deps, "run_1", "ap_1", "approved")
+        add_trace_tag(root_obs, "status:completed")
     assert out["status"] == "completed"
     lf.flush()
     spans = mem.get_finished_spans()
     names = [s.name for s in spans]
-    for want in ("plan", "tool:mail.search", "extract", "tool:mail.send", "approval-wait"):
+    for want in (
+        "plan",
+        "tool · mail.search → allowed",
+        "extract · r",
+        "tool · mail.send → waiting approval",
+        "approval wait",
+        "answer",
+    ):
         assert want in names, names
     assert len({s.context.trace_id for s in spans}) == 1  # one trace, the run's
-    root = next(s for s in spans if s.name == "warden-run")
+    root = next(s for s in spans if s.name == "warden run · ops-assistant")
     assert all(s.parent is not None for s in spans if s is not root)
-    send = next(s for s in spans if s.name == "tool:mail.send")
+    ra = dict(root.attributes or {})  # trace name, session, user and tags (agent, final status)
+    assert ra["langfuse.trace.name"] == "warden run · ops-assistant"
+    assert ra["session.id"] == "run_1" and ra["user.id"] == "priya"
+    assert set(cast(Sequence[str], ra["langfuse.trace.tags"])) == {
+        "ops-assistant",
+        "status:completed",
+    }
+    trace_hex = format(root.context.trace_id, "032x")
+    assert ids["existing_trace_id"] == trace_hex and ids["generation_name"] == "plan"
+    assert tp is not None and tp[0] == trace_hex and len(ids["parent_observation_id"]) == 16
+    send = next(s for s in spans if s.name == "tool · mail.send → waiting approval")
     attrs = {k: v for k, v in (send.attributes or {}).items() if "metadata" in k}
     assert "pending_approval" in str(attrs) and "high" in str(attrs)
-    waits = [s for s in spans if s.name == "approval-wait"]
+    waits = [s for s in spans if s.name == "approval wait"]
     assert len(waits) == 2 and all("ap_1" in str(w.attributes) for w in waits)
     assert canary not in repr([(s.name, dict(s.attributes or {}), s.events) for s in spans])
 

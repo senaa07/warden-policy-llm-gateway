@@ -14,6 +14,7 @@ from importlib import resources
 from typing import Any, Literal
 
 from warden_common.errors import WardenError
+from warden_common.tracing import llm_trace_meta
 
 from warden_api.firewall_client import ValueMeta
 from warden_api.gateway_chat import Transport, complete
@@ -192,6 +193,7 @@ async def plan(
     metadata: dict[str, Any] = {"max_conf": MAX_CONF}
     if run_id:
         metadata["run_id"] = run_id
+    metadata.update(llm_trace_meta("plan"))  # nests the call under the run's plan step
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {

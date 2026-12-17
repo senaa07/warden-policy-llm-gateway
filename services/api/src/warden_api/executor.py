@@ -26,7 +26,7 @@ from warden_api.extractor import ExtractionFailed, Extractor
 from warden_api.firewall_client import FirewallClient, ToolCallResult
 from warden_api.plan.validate import Catalog
 from warden_api.rag_manifest import chunk_values_of, parse_manifest
-from warden_api.spans import span
+from warden_api.spans import label, span, tool_outcome
 
 MAX_EXECUTED = 20  # calls + extracts + answers actually run (same bound as the validator)
 # A denial with one of these codes ends the run: the firewall refuses everything after it.
@@ -160,7 +160,10 @@ class Executor:
         if op == "call":
             return await self._call(step, rest, env, state, approval_id)
         if op == "extract":
-            with span("extract", parents=len(step["from"])):
+            with span(
+                f"extract · {', '.join(label(r[1:]) for r in step['from'][:3])}",
+                parents=len(step["from"]),
+            ):
                 vid = await self._extractor.extract(
                     state["run_id"],
                     [env[r[1:]] for r in step["from"]],
@@ -292,7 +295,7 @@ class Executor:
         if is_rag and self._rag is None:
             raise RunStop("failed", "RAG_UNAVAILABLE")
         ext = is_rag or (self._external is not None and self._external.handles(step["tool"]))
-        with span(f"tool:{step['tool']}", risk_tier=tool.risk) as sp:
+        with span(f"tool · {label(step['tool'])}", risk_tier=tool.risk) as sp:
             res: ToolCallResult = await self._fw.toolcall(
                 state["run_id"],
                 n,
@@ -303,6 +306,7 @@ class Executor:
                 approval_id=approval_id or None,
             )
             sp.set(decision=res.status, code=res.code or None, risk_tier=tool.risk)
+            sp.rename(f"tool · {label(step['tool'])} → {tool_outcome(res.status, res.code)}")
         await self._trace_decided(step["tool"], res, fw_args, resubmit)
         if res.status == "allowed":
             if is_rag:
@@ -419,6 +423,16 @@ class Executor:
         return posted.output_value_id
 
     async def _answer(
+        self,
+        step: dict[str, Any],
+        rest: list[dict[str, Any]],
+        env: dict[str, str],
+        state: dict[str, Any],
+    ) -> StepOutcome:
+        with span("answer"):
+            return await self._answer_parts(step, rest, env, state)
+
+    async def _answer_parts(
         self,
         step: dict[str, Any],
         rest: list[dict[str, Any]],

@@ -189,3 +189,57 @@ async def test_failure_recording(monkeypatch: pytest.MonkeyPatch) -> None:
     assert r.detail["code"] == "UPSTREAM_ERROR"  # type: ignore[index]
     calls, ins = await _failure(exc, monkeypatch, model="ollama/qwen")
     assert calls == 0 and len(ins) == 1 and ins[0]["provider"] == "ollama"
+
+
+async def test_traces_nest_and_show_real_models() -> None:
+    """Gateway calls join the run trace under their step (ids from metadata or a traceparent),
+    and the logged model is the served one; the route model is kept for llm_calls."""
+    t, p = "ab" * 16, "cd" * 8
+    h = hooks()
+    # api call: ids in metadata -> existing trace + parent, a generation id for model-serving
+    d: dict[str, Any] = {
+        "model": "extractor",
+        "metadata": {
+            "existing_trace_id": t,
+            "parent_observation_id": p,
+            "generation_name": "extract",
+        },
+    }
+    await run(h, "extractor", d)
+    assert d["metadata"]["existing_trace_id"] == t and "trace_name" not in d["metadata"]
+    gen = d["metadata"]["generation_id"]
+    assert d["extra_headers"]["traceparent"] == f"00-{t}-{gen}-01"
+    # firewall call: a traceparent header only
+    d = {
+        "model": "classifier",
+        "metadata": {},
+        "proxy_server_request": {"headers": {"traceparent": f"00-{t}-{p}-01"}},
+    }
+    await run(h, "classifier", d)
+    assert d["metadata"]["parent_observation_id"] == p
+    assert d["metadata"]["generation_name"] == "firewall · classify"
+    # outside a run (or bad ids): its own trace with a clear name, no content, no nesting
+    d = {"model": "embedder", "metadata": {"existing_trace_id": "junk"}}
+    await run(h, "embedder", d)
+    assert d["metadata"]["trace_name"] == "gateway · embed"
+    assert "existing_trace_id" not in d["metadata"] and "extra_headers" not in d
+    # Claude: no model-serving hop, so no traceparent is forwarded
+    d = {"model": "planner", "metadata": {"max_conf": "public", "existing_trace_id": t}}
+    await run(h, "planner", d)
+    assert "extra_headers" not in d
+
+    local = SimpleNamespace(
+        _hidden_params={
+            "additional_headers": {"llm_provider-x-warden-served-model": "llama3.1:latest"}
+        }
+    )
+    kw: dict[str, Any] = {"model": "openai/extractor", "litellm_params": {"metadata": {}}}
+    kw, _ = await h.async_logging_hook(kw, local, "acompletion")
+    assert kw["model"] == "llama3.1:latest (extractor)"
+    assert kw["litellm_params"]["metadata"]["warden_model"] == "openai/extractor"
+    kw = {"model": "claude-max/claude-sonnet-5-5", "litellm_params": {"metadata": {}}}
+    kw, _ = await h.async_logging_hook(kw, SimpleNamespace(), "acompletion")
+    assert kw["model"] == "claude-sonnet-5-5 (Claude Max)"
+    kw = {"model": "openai/extractor", "litellm_params": {"metadata": {}}}
+    kw, _ = await h.async_logging_hook(kw, SimpleNamespace(), "acompletion")
+    assert kw["model"] == "openai/extractor"  # served model unknown: unchanged

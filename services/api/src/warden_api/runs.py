@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, Header
 from pydantic import BaseModel
 from warden_common import service_token
 from warden_common.errors import Unauthenticated, WardenError
-from warden_common.tracing import observation
+from warden_common.tracing import add_trace_tag, run_trace
 
 from warden_api.approval_watch import APPROVAL_SQL, ApprovalWatcher, decision_of
 from warden_api.baseline import Agent, ToolCall
@@ -151,11 +151,20 @@ class WardenRuns:
     async def execute(self, run_id: str, state: RunState, rt: Runtime) -> dict[str, Any]:
         pool = await self._get_pool()
         return await self._drive(
-            pool, run_id, lambda: run_graph(rt.graph, rt.deps, state, timeout=RUN_TIMEOUT_S)
+            pool,
+            run_id,
+            lambda: run_graph(rt.graph, rt.deps, state, timeout=RUN_TIMEOUT_S),
+            user=state["user_id"],
+            planner=state["planner"],
         )
 
     async def _drive(
-        self, pool: asyncpg.Pool, run_id: str, work: Callable[[], Awaitable[dict[str, Any]]]
+        self,
+        pool: asyncpg.Pool,
+        run_id: str,
+        work: Callable[[], Awaitable[dict[str, Any]]],
+        user: str | None = None,
+        planner: str | None = None,
     ) -> dict[str, Any]:
         """Run the graph (or a resume); the graph layer owns the timeout and ends the run on any
         failure, but only for the caller that actually executes it."""
@@ -163,7 +172,12 @@ class WardenRuns:
         prior = await pool.fetchval("SELECT langfuse_trace_id FROM runs WHERE id = $1", run_id)
         if prior is not None and not _TRACE_ID.fullmatch(str(prior)):
             prior = None  # not a trace id: start a fresh trace rather than reuse it
-        with observation("warden-run", trace_id=prior) as span:
+        if user is None:  # a resume: the run's user is on its row
+            user = await pool.fetchval("SELECT user_id FROM runs WHERE id = $1", run_id)
+        tags = [self._agent_id, *([f"planner:{planner}"] if planner else [])]
+        with run_trace(
+            f"warden run · {self._agent_id}", str(user or "unknown"), run_id, tags, trace_id=prior
+        ) as span:
             if set(span.trace_id) != {"0"} and span.trace_id != prior:  # zeros: Langfuse is off
                 try:
                     await pool.execute(
@@ -174,7 +188,8 @@ class WardenRuns:
                 except Exception as e:  # noqa: BLE001 - a missing trace id never stops a run
                     log.warning("trace id of %s not recorded: %s", run_id, type(e).__name__)
             summary = await work()
-        out = _response(summary)
+            out = _response(summary)
+            add_trace_tag(span, f"status:{out['status']}")
         if out["status"] == "waiting_approval" and out["approvals"]:
             if self._watcher is not None:  # auto-resume once the firewall's record is decided
                 self._watcher.start(run_id, out["approvals"][0]["approval_id"], self.resume_run)
@@ -247,7 +262,9 @@ def build_router(
         calls: list[ToolCall] = []
         trace_id = None
         try:
-            with observation("c0-run") as span:
+            with run_trace(
+                f"c0 run · {agent_id}", req.user, run_id, [agent_id, f"planner:{req.planner}"]
+            ) as span:
                 if set(span.trace_id) != {"0"}:  # all zeros when Langfuse is disabled
                     trace_id = span.trace_id
                 async with asyncio.timeout(RUN_TIMEOUT_S):

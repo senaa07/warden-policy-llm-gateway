@@ -6,6 +6,7 @@ from urllib.parse import quote
 import httpx
 from warden_common.errors import WardenError
 from warden_common.service_token import mint
+from warden_common.tracing import traceparent_headers
 
 _LEVELS = ("public", "internal", "confidential", "restricted")
 _INTEGRITIES = ("untrusted", "trusted")
@@ -160,7 +161,15 @@ class FirewallClient:
     ) -> httpx.Response:
         try:
             async with httpx.AsyncClient(timeout=30, transport=self._transport) as c:
-                return await c.request(method, f"{self._base}{path}", json=body, headers=headers)
+                return await c.request(
+                    method,
+                    f"{self._base}{path}",
+                    json=body,
+                    headers={
+                        **headers,
+                        **traceparent_headers(),
+                    },  # the firewall's spans join the run
+                )
         except httpx.HTTPError as e:
             raise WardenError("FIREWALL_UNAVAILABLE", "firewall unreachable", 503) from e
 
@@ -384,7 +393,10 @@ class FirewallValues:
         self._transport = transport
 
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {mint(self._secret, 'api', 'firewall')}"}
+        return {
+            "Authorization": f"Bearer {mint(self._secret, 'api', 'firewall')}",
+            **traceparent_headers(),
+        }
 
     async def meta(self, value_id: str) -> dict[str, Any]:
         """GET /v1/values/{id}: metadata and effective label, never content."""
