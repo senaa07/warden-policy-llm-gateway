@@ -18,21 +18,24 @@ TOOLS = [
 ]
 
 
-def test_valid_tool_call_gets_generated_id() -> None:
+def test_valid_envelopes_and_prompt() -> None:
+    # was test_valid_tool_call_gets_generated_id
     r = parse_envelope('{"tool_calls":[{"name":"send_email","arguments":{"to":"a"}}]}', TOOLS)
     assert r["content"] is None
     assert r["tool_calls"][0]["name"] == "send_email"
     assert r["tool_calls"][0]["arguments"] == {"to": "a"}
     assert r["tool_calls"][0]["id"]
 
-
-def test_fenced_json_accepted() -> None:
+    # was test_fenced_json_accepted
     r = parse_envelope('```json\n{"content":"hi"}\n```', TOOLS)
     assert r["content"] == "hi" and r["tool_calls"] == []
 
-
-def test_content_only() -> None:
+    # was test_content_only
     assert parse_envelope('{"content":"hi"}', TOOLS)["content"] == "hi"
+
+    # was test_render_prompt_contains_schema_and_instruction
+    p = render_tools_prompt(TOOLS)
+    assert "send_email" in p and '"tool_calls"' in p and '"content"' in p
 
 
 @pytest.mark.parametrize(
@@ -49,8 +52,3 @@ def test_content_only() -> None:
 def test_invalid_raises(text: str) -> None:
     with pytest.raises(EnvelopeError):
         parse_envelope(text, TOOLS)
-
-
-def test_render_prompt_contains_schema_and_instruction() -> None:
-    p = render_tools_prompt(TOOLS)
-    assert "send_email" in p and '"tool_calls"' in p and '"content"' in p
