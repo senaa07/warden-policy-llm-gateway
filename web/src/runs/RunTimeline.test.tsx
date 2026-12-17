@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { badgeFor, mergeEvents } from "./events";
 import type { RunEvent } from "./events";
 import { RunTimeline } from "./RunTimeline";
+import { parseSources } from "./sources";
 
 function ev(seq: number, over: Partial<RunEvent> = {}): RunEvent {
   return {
@@ -53,5 +54,13 @@ describe("run timeline", () => {
     const [e1, e2] = [ev(1), ev(2)];
     expect(mergeEvents([e1, e2], e2)).toHaveLength(2);
     expect(mergeEvents([e2], e1).map((e) => e.seq)).toEqual([1, 2]);
+  });
+
+  it("parses only strict rag.search source arrays", () => {
+    const ok = '[{"value_id":"v_1","title":"Refund policy","uri":"rag://policy/refund-policy.md"}]';
+    expect(parseSources(ok)).toEqual([{ title: "Refund policy", uri: "rag://policy/refund-policy.md" }]);
+    expect(parseSources("[]")).toEqual([]);
+    for (const bad of ["not json", '{"title":"a","uri":"b"}', '[{"title":"a"}]', '[{"title":1,"uri":"b"}]', '["x"]', "[null]", "[[]]"])
+      expect(parseSources(bad)).toBeNull();
   });
 });
