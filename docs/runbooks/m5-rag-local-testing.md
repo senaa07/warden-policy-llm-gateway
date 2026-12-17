@@ -64,3 +64,8 @@ from a soft-deleted file.
 text also matches. A nonsense query ("zebra helicopter soup") should return an empty result, not the nearest
 noise. If you change the embedder or the corpus, re-measure: query a few relevant and a few unrelated
 questions, compare their best distances, and set the variable between them in the `api` service `environment:` of `docker-compose.yml` (it is not passed through today), then recreate `api`.
+
+## 5. What to know about readers and external mail
+
+- A value derived from several chunks stores, at creation, the list of users who may read all of them (groups expanded). Later group changes do not alter existing derived values, and the effective-label cache has no expiry: a removed member keeps reading cached derived values until the firewall restarts; a new member stays excluded from them.
+- External mail is now an approval (`EXTERNAL_RECIPIENT`). That includes confidential or restricted data: one approver decides, there is no four-eyes on `mail.send_email` (only on `banking.schedule_transfer`). Read the provenance before you approve.

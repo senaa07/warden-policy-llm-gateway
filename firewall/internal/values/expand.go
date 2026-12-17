@@ -4,13 +4,24 @@ import (
 	"context"
 	"fmt"
 	"slices"
+
+	"github.com/jackc/pgx/v5"
 )
+
+// Querier is a pgx pool or an open transaction. A caller that already holds a transaction passes
+// it so the expansion does not take a second pool connection (a deadlock when the pool is small).
+type Querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
 
 // ExpandReaders turns a reader list (users and groups) into the enabled user principals it covers:
 // groups are expanded recursively through group_members, disabled users are dropped. Public is
 // not expanded: the caller keeps it as the universal set.
-func (s *Store) ExpandReaders(ctx context.Context, readers []string) ([]string, error) {
-	rows, err := s.DB.Pool.Query(ctx, `
+func (s *Store) ExpandReaders(ctx context.Context, q Querier, readers []string) ([]string, error) {
+	if q == nil {
+		q = s.DB.Pool
+	}
+	rows, err := q.Query(ctx, `
 		WITH RECURSIVE g(id) AS (
 			SELECT unnest($1::text[])
 			UNION
@@ -46,8 +57,8 @@ func sameReaders(ls []Label) bool {
 // JoinLabels is Join over labels whose readers are first expanded to enabled user principals, so
 // that two groups intersect by their members (all-staff and finance join to the finance members who
 // are in all-staff). A single label, or labels with identical readers, are not expanded and join exactly as Join does; a label that is
-// public stays the universal set.
-func (s *Store) JoinLabels(ctx context.Context, ls ...Label) (Label, error) {
+// public stays the universal set. q is the caller's transaction, or nil for the pool.
+func (s *Store) JoinLabels(ctx context.Context, q Querier, ls ...Label) (Label, error) {
 	if len(ls) < 2 {
 		return Join(ls...), nil
 	}
@@ -60,7 +71,7 @@ func (s *Store) JoinLabels(ctx context.Context, ls ...Label) (Label, error) {
 		if slices.Contains(l.Readers, Public) {
 			continue
 		}
-		r, err := s.ExpandReaders(ctx, l.Readers)
+		r, err := s.ExpandReaders(ctx, q, l.Readers)
 		if err != nil {
 			return Label{}, err
 		}

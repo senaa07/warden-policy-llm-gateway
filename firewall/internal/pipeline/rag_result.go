@@ -115,7 +115,7 @@ func (x *ToolExecutor) ResultChunks(ctx context.Context, toolCallID, token strin
 		if len(mparents) == 0 {
 			mparents = c.parents // an empty result still carries the query's lineage
 		}
-		ml, err := x.Values.JoinLabels(ctx, labels...)
+		ml, err := x.Values.JoinLabels(ctx, tx, labels...)
 		if err != nil {
 			return err
 		}

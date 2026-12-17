@@ -294,7 +294,7 @@ func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 	if len(ls) == 0 {
 		return Label{}, ErrNotFound
 	}
-	out, err := s.JoinLabels(ctx, ls...)
+	out, err := s.JoinLabels(ctx, nil, ls...)
 	if err != nil {
 		return Label{}, err
 	}

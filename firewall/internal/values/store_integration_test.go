@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -353,7 +354,7 @@ func TestJoinLabelsExpandsGroupsToEnabledMembers(t *testing.T) {
 		{"disjoint groups", []values.Label{lab("group:finance"), lab("group:contractors")}, []string{}},
 	}
 	for _, c := range cases {
-		got, err := s.JoinLabels(ctx, c.in...)
+		got, err := s.JoinLabels(ctx, nil, c.in...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -361,7 +362,7 @@ func TestJoinLabelsExpandsGroupsToEnabledMembers(t *testing.T) {
 			t.Errorf("%s: readers %v, want %v", c.name, got.Readers, c.want)
 		}
 	}
-	one, err := s.JoinLabels(ctx, lab("group:finance"))
+	one, err := s.JoinLabels(ctx, nil, lab("group:finance"))
 	if err != nil || !slices.Equal(one.Readers, []string{"group:finance"}) {
 		t.Fatalf("a single label is not expanded: %v %v", one.Readers, err)
 	}
@@ -370,8 +371,53 @@ func TestJoinLabelsExpandsGroupsToEnabledMembers(t *testing.T) {
 func TestJoinLabelsKeepsIdenticalReaderSets(t *testing.T) {
 	s, _, _ := newStore(t)
 	l := values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{"group:hr"}}
-	got, err := s.JoinLabels(t.Context(), l, l)
+	got, err := s.JoinLabels(t.Context(), nil, l, l)
 	if err != nil || !slices.Equal(got.Readers, []string{"group:hr"}) {
 		t.Fatalf("%v %v", got.Readers, err)
+	}
+}
+
+// A join inside a transaction must use that transaction: with a pool of two connections, eight
+// concurrent transactions that each took a second connection for the expansion would deadlock.
+func TestJoinLabelsInTransactionDoesNotNeedASecondConnection(t *testing.T) {
+	url := os.Getenv("WARDEN_TEST_DATABASE_URL")
+	if url == "" {
+		url = "postgres://warden:warden-dev-only@127.0.0.1:5432/warden?sslmode=disable"
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	db, err := store.Open(ctx, url+"&pool_max_conns=2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	s, err := values.New(db, testenv.S3Bucket(t, "warden-values"), testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lab := func(r string) values.Label {
+		return values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{r}}
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- db.Tx(ctx, func(tx pgx.Tx) error {
+				got, err := s.JoinLabels(ctx, tx, lab("group:all-staff"), lab("group:finance"))
+				if err == nil && !slices.Equal(got.Readers, []string{"dana", "evan", "priya"}) {
+					err = fmt.Errorf("readers %v", got.Readers)
+				}
+				return err
+			})
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 }

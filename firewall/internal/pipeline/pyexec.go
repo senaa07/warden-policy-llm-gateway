@@ -119,7 +119,7 @@ func (x *ToolExecutor) executePyexec(ctx context.Context, c *Call) Outcome {
 		labels = append(labels, in.Label)
 		req = append(req, sandboxclient.ExecInput{Name: in.Name, B64: base64.StdEncoding.EncodeToString(in.Content)})
 	}
-	label, err := x.Values.JoinLabels(ctx, labels...)
+	label, err := x.Values.JoinLabels(ctx, nil, labels...)
 	if err != nil {
 		return x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("join labels: %w", err))
 	}

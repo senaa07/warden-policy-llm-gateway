@@ -149,7 +149,7 @@ func (v *Values) derive(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "VALUE_NOT_FOUND", "parents must all belong to the same run")
 		return
 	}
-	joined, err := v.Store.JoinLabels(ctx, labels...)
+	joined, err := v.Store.JoinLabels(ctx, nil, labels...)
 	if err != nil {
 		v.unavailable(w, "derive join", err)
 		return
