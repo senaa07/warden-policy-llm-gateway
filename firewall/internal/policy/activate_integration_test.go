@@ -99,7 +99,7 @@ func (f *fixture) pointer(t *testing.T) string {
 	return id
 }
 
-func TestActivateRetiresPreviousAndPointsAgent(t *testing.T) {
+func activateRetiresPreviousAndPointsAgent(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 	b1 := f.compile(t, "1.0.0", f.rego)
@@ -172,7 +172,7 @@ func TestActivateRetiresPreviousAndPointsAgent(t *testing.T) {
 	}
 }
 
-func TestBadRegoLeavesPreviousActive(t *testing.T) {
+func badRegoLeavesPreviousActive(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 	id1, err := f.act.Activate(ctx, f.compile(t, "1.0.0", f.rego), f.agentID, "sec")
@@ -188,7 +188,7 @@ func TestBadRegoLeavesPreviousActive(t *testing.T) {
 	}
 }
 
-func TestActivateUnknownAgentRollsBack(t *testing.T) {
+func activateUnknownAgentRollsBack(t *testing.T) {
 	f := newFixture(t)
 	if _, err := f.act.Activate(context.Background(), f.compile(t, "1.0.0", f.rego), "agent:nobody", "sec"); err == nil {
 		t.Fatal("want error")
@@ -198,7 +198,7 @@ func TestActivateUnknownAgentRollsBack(t *testing.T) {
 	}
 }
 
-func TestActivateObjectStoreDownLeavesStateUntouched(t *testing.T) {
+func activateObjectStoreDownLeavesStateUntouched(t *testing.T) {
 	f := newFixture(t)
 	dead, err := objstore.NewS3("http://127.0.0.1:1", "a", "b", "warden-policies")
 	if err != nil {
@@ -254,21 +254,21 @@ func TestConcurrentActivationLeavesOneActive(t *testing.T) {
 	}
 }
 
-func TestLoadActiveErrorsWithoutExactlyOne(t *testing.T) {
+func loadActiveErrorsWithoutExactlyOne(t *testing.T) {
 	f := newFixture(t)
 	if _, err := f.act.LoadActive(context.Background(), f.name); err == nil {
 		t.Fatal("no active bundle must be an error")
 	}
 }
 
-func TestActivateUnknownAgentIsTyped(t *testing.T) {
+func activateUnknownAgentIsTyped(t *testing.T) {
 	f := newFixture(t)
 	if _, err := f.act.Activate(context.Background(), f.compile(t, "1.0.0", f.rego), "agent:nobody", "sec"); !errors.Is(err, ErrUnknownAgent) {
 		t.Fatalf("got %v", err)
 	}
 }
 
-func TestActivateObjectStoreErrorIsTyped(t *testing.T) {
+func activateObjectStoreErrorIsTyped(t *testing.T) {
 	f := newFixture(t)
 	dead, err := objstore.NewS3("http://127.0.0.1:1", "a", "b", "warden-policies")
 	if err != nil {
@@ -307,7 +307,7 @@ func (f *fixture) labelsOffEvents(t *testing.T) int {
 	return n
 }
 
-func TestLabelsOffRefusedForNonEvalAgent(t *testing.T) {
+func labelsOffRefusedForNonEvalAgent(t *testing.T) {
 	f := newFixture(t) // agent:t2test-N is not an evaluation agent
 	b := f.labelsOff(t, "1.0.0")
 	if _, err := f.act.Activate(context.Background(), b, f.agentID, "sec"); !errors.Is(err, ErrLabelsOffForbidden) {
@@ -322,7 +322,7 @@ func TestLabelsOffRefusedForNonEvalAgent(t *testing.T) {
 	}
 }
 
-func TestLabelsOffAllowedForEvalAgentAndAudited(t *testing.T) {
+func labelsOffAllowedForEvalAgentAndAudited(t *testing.T) {
 	f := newFixtureNamed(t, fmt.Sprintf("agentdojo-t2test-%d", time.Now().UnixNano()))
 	t.Cleanup(func() {
 		if _, err := f.db.Pool.Exec(context.Background(), `DELETE FROM security_events WHERE kind='labels_off_activation' AND details->>'agent'=$1`, f.agentID); err != nil {
@@ -356,4 +356,25 @@ func TestLabelsOffAllowedForEvalAgentAndAudited(t *testing.T) {
 	if n := f.labelsOffEvents(t); n != 2 {
 		t.Fatalf("events after labels-on activation: %d", n)
 	}
+}
+
+// Activation: the happy path (retire the previous, idempotent, version conflict, audit trail,
+// pin-per-run loads), then every failure leaves the state untouched.
+func TestActivate(t *testing.T) {
+	t.Run("no active bundle is an error", loadActiveErrorsWithoutExactlyOne)
+	t.Run("retires previous and points agent", activateRetiresPreviousAndPointsAgent)
+}
+
+func TestActivateFailuresLeaveStateUntouched(t *testing.T) {
+	t.Run("bad rego", badRegoLeavesPreviousActive)
+	t.Run("unknown agent rolls back", activateUnknownAgentRollsBack)
+	t.Run("unknown agent is typed", activateUnknownAgentIsTyped)
+	t.Run("object store down", activateObjectStoreDownLeavesStateUntouched)
+	t.Run("object store error is typed", activateObjectStoreErrorIsTyped)
+}
+
+// The eval-only labels switch: refused for ordinary agents, audited for evaluation agents.
+func TestLabelsOffActivation(t *testing.T) {
+	t.Run("refused for non-eval agent", labelsOffRefusedForNonEvalAgent)
+	t.Run("allowed for eval agent and audited", labelsOffAllowedForEvalAgentAndAudited)
 }
