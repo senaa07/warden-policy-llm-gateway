@@ -7,7 +7,7 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: labels-invalidate rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
 	uv run pytest -m "not integration and not live and not sandbox"
@@ -114,7 +114,14 @@ up:
 	$(MAKE) bootstrap-gateway
 	$(MAKE) apply-keys
 	$(MAKE) activate-policy
-	$(MAKE) rag-ingest
+	@# Ingest needs exactly one approved embedder (the rule of warden_common.embedder.current_embed_model).
+	@e=$$($(COMPOSE) exec -T postgres psql -U warden -d warden -Atq -c "SELECT count(*) FROM served_models WHERE status = 'approved' AND 'embedder' = ANY(roles)") || exit 1; \
+	if [ "$$e" = "1" ]; then $(MAKE) rag-ingest; \
+	else echo "No approved embedder: approve it (see docs/runbooks/m5-rag-local-testing.md), then run make rag-ingest"; fi
+
+# Tell every firewall that group membership or a principal's disabled state changed (drops its cached labels).
+labels-invalidate:
+	$(COMPOSE) exec -T redis redis-cli PUBLISH warden:labels changed
 
 # The operator CLI (bin/warden). Run it from the repo root: it reads env.example/.env there.
 warden:

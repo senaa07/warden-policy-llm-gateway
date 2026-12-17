@@ -7,9 +7,9 @@ nothing here calls Claude. Design and decisions: `docs/adr/0029-labeled-rag.md`.
 ## 1. Stack, ingest, approve
 
 ```bash
-make up                 # fresh clone order: make up -> make images -> make tools-sync -> approve
+make up                 # fresh clone order: make up -> make images -> make tools-sync -> approve models -> make rag-ingest -> approve rag.search
 make images && make tools-sync
-make rag-ingest         # embeds rag/corpus (62 documents) through the gateway embedder; `make up` runs it last
+make rag-ingest         # embeds rag/corpus (62 documents) through the gateway embedder; `make up` runs it last only if an embedder is approved (else it prints "No approved embedder" and exits 0: approve it per the README, then run this)
 make rag-ingest-check   # labels only: validates every file's front matter and principals, embeds and writes nothing
 ./bin/warden --as sec tools list | grep -E 'rag.search|pending'
 ./bin/warden --as sec tools approve <definition-id of rag.search>   # your decision: read the definition first
