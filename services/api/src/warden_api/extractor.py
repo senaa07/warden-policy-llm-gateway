@@ -115,7 +115,9 @@ class Extractor:
                     continue
                 for item in items:
                     chunk = await self._content.read(item["value_id"], "extract")
-                    docs.append(f"Source: {item['title']} ({item['uri']})\n{chunk}")
+                    docs.append(
+                        f"Document title: {item['title']} ({item['uri']})\nPassage:\n{chunk}"
+                    )
             except WardenError as e:
                 raise ExtractionFailed(f"{e.code}: {e.message}", e.code) from e
         nonce = secrets.token_hex(8)  # unguessable delimiter: a document cannot close its block
