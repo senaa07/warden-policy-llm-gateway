@@ -103,10 +103,13 @@ func Load() (Config, error) {
 	}
 	// One key per caller: two callers sharing a key could impersonate each other.
 	seen := map[string]string{}
+	if c.ServiceSecret != "" {
+		seen[c.ServiceSecret] = "firewall"
+	}
 	for _, caller := range slices.Sorted(maps.Keys(c.CallerSecrets)) {
 		key := c.CallerSecrets[caller]
 		if other, dup := seen[key]; dup {
-			errs = append(errs, fmt.Errorf("WARDEN_SERVICE_SECRET_%s and WARDEN_SERVICE_SECRET_%s must differ", strings.ToUpper(other), strings.ToUpper(caller)))
+			errs = append(errs, fmt.Errorf("%s and %s must differ", envName(other), envName(caller)))
 		}
 		seen[key] = caller
 	}
@@ -114,6 +117,13 @@ func Load() (Config, error) {
 		return Config{}, errors.Join(errs...)
 	}
 	return c, nil
+}
+
+func envName(caller string) string {
+	if caller == "firewall" {
+		return "WARDEN_SERVICE_SECRET"
+	}
+	return "WARDEN_SERVICE_SECRET_" + strings.ToUpper(caller)
 }
 
 func getenv(key, def string) string {
