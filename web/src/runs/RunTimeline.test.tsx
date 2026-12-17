@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { badgeFor, mergeEvents } from "./events";
 import type { RunEvent } from "./events";
 import { RunTimeline } from "./RunTimeline";
-import { parseSources } from "./sources";
+import { classifyRevealed, parseSources, sourceLabel } from "./format";
 
 function ev(seq: number, over: Partial<RunEvent> = {}): RunEvent {
   return {
@@ -62,5 +62,27 @@ describe("run timeline", () => {
     expect(parseSources("[]")).toEqual([]);
     for (const bad of ["not json", '{"title":"a","uri":"b"}', '[{"title":"a"}]', '[{"title":1,"uri":"b"}]', '["x"]', "[null]", "[[]]"])
       expect(parseSources(bad)).toBeNull();
+  });
+
+  it("classifies revealed content", () => {
+    const t = (text: string) => ({ kind: "text", text });
+    expect(classifyRevealed('{"answer":"20 weeks"}')).toEqual(t("20 weeks"));
+    expect(classifyRevealed('{"n":3}')).toEqual(t("3"));
+    expect(classifyRevealed('{"ok":false}')).toEqual(t("false"));
+    expect(classifyRevealed('"hi"')).toEqual(t("hi"));
+    expect(classifyRevealed("42")).toEqual(t("42"));
+    expect(classifyRevealed("plain words")).toEqual(t("plain words"));
+    expect(classifyRevealed("[1,2]")).toEqual(t("[1,2]"));
+    expect(classifyRevealed('{"a":"x","b":{"c":1}}')).toEqual({
+      kind: "fields",
+      fields: [
+        { key: "a", value: "x" },
+        { key: "b", value: '{"c":1}' },
+      ],
+    });
+    expect(classifyRevealed('{"a":{"c":1}}')).toEqual({ kind: "fields", fields: [{ key: "a", value: '{"c":1}' }] });
+    expect(classifyRevealed('[{"title":"T","uri":"rag://policy/r.md"}]').kind).toBe("sources");
+    expect(sourceLabel("rag://policy/refund-policy.md")).toBe("policy · refund-policy.md");
+    expect(sourceLabel("https://x.test/a")).toBe("https://x.test/a");
   });
 });
