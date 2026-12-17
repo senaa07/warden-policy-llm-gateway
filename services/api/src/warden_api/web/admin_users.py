@@ -8,9 +8,11 @@ an admin cannot disable themself.
 
 import asyncio
 import json
+import logging
 from typing import Annotated, Any, Literal
 
 import asyncpg
+import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 from warden_common.errors import WardenError
@@ -26,6 +28,8 @@ router = APIRouter(prefix="/api/v1/admin/users")
 
 LABELS_CHANNEL = "warden:labels"  # same message as `make labels-invalidate`
 LABELS_MESSAGE = "changed"
+LABELS_PUBLISH_TRIES = 3
+log = logging.getLogger(__name__)
 Admin = Annotated[SessionUser, Depends(require_role("admin"))]
 # Ids no user may have: `public` is the universal reader token and "$user" becomes the run user's id,
 # so a user called public would widen their outputs to everyone; the others are the firewall's caller
@@ -112,7 +116,24 @@ async def _one(conn: Db, uid: str) -> dict[str, Any] | None:
 
 
 async def _publish_labels(request: Request) -> None:
-    await request.app.state.redis.publish(LABELS_CHANNEL, LABELS_MESSAGE)
+    """Tell every firewall to drop its label cache. The change is already committed, so a publish
+    that still fails after 3 tries is answered 503 (not a bare 500): the caller must know the
+    change is saved but not announced. Each firewall also drops its label cache after at most 30 s
+    (values.labelCacheMaxAge), which bounds the staleness; `make labels-invalidate` forces it."""
+    for attempt in range(LABELS_PUBLISH_TRIES):
+        try:
+            await request.app.state.redis.publish(LABELS_CHANNEL, LABELS_MESSAGE)
+            return
+        except (aioredis.RedisError, OSError) as e:
+            log.error(
+                "warden:labels publish failed (attempt %d): %s", attempt + 1, type(e).__name__
+            )
+            await asyncio.sleep(0.1 * (attempt + 1))
+    raise WardenError(
+        "LABELS_NOT_REFRESHED",
+        "saved, but the firewalls were not told: they refresh within 30 s, or run make labels-invalidate",
+        503,
+    )
 
 
 async def _check_groups(conn: Db, groups: list[str]) -> None:

@@ -183,6 +183,20 @@ async def test_admin_api(pool: asyncpg.Pool, redis: Any, world: dict[str, Any]) 
         assert r.status_code == 200 and r.json()["groups"] == ["group:finance"]
         assert (await ce.get("/api/v1/session")).status_code == 401  # groups change ends sessions
         assert (await ca.patch(f"{A}/users/{emp}", json={}, headers=ah)).status_code == 422
+
+        # a publish that keeps failing after the commit is a 503 with a clear code, not a bare 500
+        real_publish = redis.publish
+
+        async def down(*_a: Any, **_k: Any) -> int:
+            raise ConnectionError("redis down")
+
+        redis.publish = down
+        try:
+            r = await ca.patch(f"{A}/users/{emp}", json={"groups": ["group:all-staff"]}, headers=ah)
+        finally:
+            redis.publish = real_publish
+        assert (r.status_code, r.json()["code"]) == (503, "LABELS_NOT_REFRESHED")
+        assert (await ca.get(f"{A}/users")).status_code == 200  # and the change is saved
         assert (
             await ca.patch(f"{A}/users/{emp}", json={"password": "x"}, headers=ah)
         ).status_code == 422
