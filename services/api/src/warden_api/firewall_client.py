@@ -37,6 +37,7 @@ class ValueMeta:
     ref: str = ""
     source: str | None = None
     length: int | None = None
+    readers: tuple[str, ...] = ()  # the effective label's readers (principal ids, or `public`)
 
     @classmethod
     def from_firewall(
@@ -63,6 +64,7 @@ class ValueMeta:
                 ref=ref or f"${vid}",
                 source=source,
                 length=n,
+                readers=tuple(str(r) for r in label.get("readers") or ()),
             )
         except (KeyError, TypeError) as e:
             raise WardenError("FIREWALL_ERROR", "malformed value metadata", 502) from e

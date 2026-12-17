@@ -9,8 +9,11 @@ from urllib.parse import urlsplit
 import asyncpg
 from fastapi import FastAPI
 
+from warden_api.runs import WardenRuns
 from warden_api.web.auth_routes import router as auth_router
 from warden_api.web.hardening import install_hardening
+from warden_api.web.runs_routes import router as runs_router
+from warden_api.web.worker import RunWorker, WebRuns
 
 GetPool = Callable[[], Awaitable[asyncpg.Pool]]
 
@@ -21,8 +24,13 @@ class WebSettings:
     default: an app without it refuses to start."""
 
     ui_origin: str
+    run_limit: int = 10  # WARDEN_UI_RUN_LIMIT: runs per user per window
+    run_window_s: int = 600  # WARDEN_UI_RUN_WINDOW_S
+    run_concurrency: int = 4  # runs executing at once in this process
 
     def __post_init__(self) -> None:
+        if min(self.run_limit, self.run_window_s, self.run_concurrency) < 1:
+            raise ValueError("run limit, window and concurrency must be positive")
         if not self.ui_origin.strip():
             raise ValueError("WARDEN_UI_ORIGIN is empty: set the site origin of the browser app")
         u = urlsplit(self.ui_origin)
@@ -47,13 +55,18 @@ def create_browser_app(
     redis: Any,
     firewall: Any,
     settings: WebSettings,
+    run_service: WardenRuns | None = None,
 ) -> FastAPI:
     """`redis` is a redis.asyncio client (closed with the app), `firewall` the service-token
-    FirewallClient the api already uses."""
+    FirewallClient the api already uses. With a `run_service` (the main app's WardenRuns) the app
+    also starts and traces background runs."""
+    web_runs = WebRuns(run_service, RunWorker(settings.run_concurrency)) if run_service else None
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         yield
+        if web_runs is not None:
+            await web_runs.worker.close()
         await redis.aclose()
 
     app = FastAPI(
@@ -63,6 +76,9 @@ def create_browser_app(
     app.state.redis = redis
     app.state.firewall = firewall
     app.state.settings = settings
+    app.state.web_runs = web_runs
     install_hardening(app)
     app.include_router(auth_router)
+    if web_runs is not None:
+        app.include_router(runs_router)
     return app

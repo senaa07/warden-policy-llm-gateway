@@ -43,15 +43,34 @@ def web_bind_host() -> str:
     return host
 
 
+def _int_env(name: str, default: int) -> int:
+    """A positive integer from the environment; ValueError names the variable."""
+    raw = os.environ.get(name, "")
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    return value
+
+
 def build_browser_app(main_app: FastAPI) -> FastAPI:
     """Raises ValueError when WARDEN_UI_ORIGIN is empty."""
-    settings = WebSettings(ui_origin=os.environ.get("WARDEN_UI_ORIGIN", ""))
+    settings = WebSettings(
+        ui_origin=os.environ.get("WARDEN_UI_ORIGIN", ""),
+        run_limit=_int_env("WARDEN_UI_RUN_LIMIT", 10),
+        run_window_s=_int_env("WARDEN_UI_RUN_WINDOW_S", 600),
+    )
     common = main_app.state.settings
     return create_browser_app(
         main_app.state.get_pool,
         aioredis.from_url(common.redis_url),
         main_app.state.firewall,
         settings,
+        main_app.state.run_service,
     )
 
 

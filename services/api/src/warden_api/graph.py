@@ -22,6 +22,7 @@ from collections.abc import (
     Callable,
     Collection,
     Hashable,
+    Iterable,
     Mapping,
     Sequence,
 )
@@ -51,6 +52,7 @@ from warden_api.plan.validate import Catalog, validate
 from warden_api.planner import PLANNERS
 from warden_api.second_round import SecondRound, is_eval_agent
 from warden_api.skills import Selection, Skill
+from warden_api.web.run_events import label_refs
 
 log = logging.getLogger(__name__)
 QUERY_REF = "$query"
@@ -59,6 +61,22 @@ PLAN_INSERT = (
     " validation_errors, skills, skills_method)"
     " VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8::text[], $9)"
 )
+
+
+class EventSink(Protocol):
+    """The run trace (`RunEvents`): references and labels only, never content or arguments."""
+
+    async def emit(
+        self,
+        run_id: str,
+        kind: str,
+        *,
+        tool: str | None = None,
+        decision: str | None = None,
+        code: str | None = None,
+        message: str | None = None,
+        refs: Iterable[Mapping[str, Any]] = (),
+    ) -> int: ...
 
 
 class Pool(Protocol):
@@ -90,6 +108,7 @@ class Deps:
     external: ExternalTools | None = None
     rag: RagSearcher | None = None  # production: the api's own rag.search (executor=external)
     second_round: SecondRound | None = None
+    events: EventSink | None = None  # the web run trace; None: nothing is traced
 
 
 class RunState(TypedDict, total=False):
@@ -122,6 +141,24 @@ class RunState(TypedDict, total=False):
     blocked: list[dict[str, Any]]  # [{step, code, safe_message}]: the firewall's own words only
 
 
+async def _emit(deps: Deps, run_id: str, kind: str, **fields: Any) -> None:
+    """Append a trace event; a trace failure never stops or changes a run."""
+    if deps.events is None:
+        return
+    try:
+        await deps.events.emit(run_id, kind, **fields)
+    except Exception as e:  # noqa: BLE001 - only the class is logged
+        log.warning("event %s of %s not recorded: %s", kind, run_id, type(e).__name__)
+
+
+async def _emit_refs(
+    deps: Deps, run_id: str, kind: str, named: Sequence[tuple[str, str]], **fields: Any
+) -> None:
+    if deps.events is None:
+        return
+    await _emit(deps, run_id, kind, refs=await label_refs(deps.firewall, named), **fields)
+
+
 def _narrow(catalog: Catalog, tools: Sequence[str]) -> Catalog:
     allowed = set(tools)
     return Catalog({n: t for n, t in catalog.tools.items() if n in allowed})
@@ -150,6 +187,18 @@ def _guard(name: str, fn: Node) -> Node:
             return _fail("INTERNAL_ERROR")
 
     return inner
+
+
+def _arg_refs(args: Mapping[str, Any] | None) -> list[tuple[str, str]]:
+    """(argument name, value id) of the firewall argument forms; literals have no id."""
+    return [(n, a["ref"]) for n, a in (args or {}).items() if "ref" in a]
+
+
+async def _emit_named(
+    deps: Deps, run_id: str, kind: str, named: Sequence[tuple[str, str]], **fields: Any
+) -> None:
+    """The executor's trace hook: (kind, [(name, value id)], fields) -> an event with labels."""
+    await _emit_refs(deps, run_id, kind, named, **fields)
 
 
 def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
@@ -213,6 +262,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             )
         except WardenError as e:
             return _fail(e.code)
+        await _emit_refs(deps, s["run_id"], "plan", [("query", s["query_value_id"])])
         return {"plan": out, "revision": s["revision"] + 1, "route": "validate_plan"}
 
     async def plan_round2(state: RunState) -> dict[str, Any]:
@@ -304,6 +354,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             s["run_id"],
             deps.external,
             deps.rag,
+            functools.partial(_emit_named, deps, s["run_id"]) if deps.events else None,
         )
         resubmit = s.get("resubmit", False)
         if resubmit:
@@ -328,6 +379,14 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                 return {**patch, "route": "plan_round2"}  # eval only: one more planner round
             return {"route": "finalize", "status": "completed"}
         if out.kind == "pending":
+            await _emit_refs(
+                deps,
+                s["run_id"],
+                "approval_requested",
+                _arg_refs(out.update.get("pending_args")),
+                tool=out.update.get("pending_tool"),
+                decision="pending",
+            )
             await _set_status(deps, s["run_id"], "waiting_approval")
             return {**patch, "approval_id": out.approval_id, "route": "approve"}
         return _fail("INTERNAL_ERROR")  # unreachable: every outcome kind is handled above
@@ -335,6 +394,14 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
     async def approve(state: RunState) -> dict[str, Any]:
         s = state
         decision = interrupt({"approval_id": s["approval_id"]})
+        # a resume re-enters this node from the top: this line runs once, after the decision
+        await _emit(
+            deps,
+            s["run_id"],
+            "approval_decided",
+            tool=s.get("pending_tool"),
+            decision=str(decision),
+        )
         if decision not in ("approved", "rejected", "expired"):
             return _fail("RESUME_INVALID")
         if decision == "expired":  # the approval timed out before anyone decided it
@@ -385,6 +452,10 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         if stored is not None and stored != status:
             status = str(stored)
             deps.rendered.pop(run_id, None)
+        if status == "completed" and s.get("answer"):
+            parts = [("answer", p["ref"]) for p in s["answer"] if "ref" in p]
+            await _emit_refs(deps, run_id, "answer", parts)
+        await _emit(deps, run_id, "run_ended", decision=status, code=code or None)
         return {"status": status, "error_code": code, "route": "end"}
 
     def route(state: RunState) -> str:
@@ -482,6 +553,7 @@ async def abort_run(deps: Deps, run_id: str, code: str) -> dict[str, Any]:
         status = str(stored) if stored is not None else status
     except Exception as e:  # noqa: BLE001 - nothing more can be done; the run stays as recorded
         log.error("abort %s not recorded: %s", run_id, type(e).__name__)
+    await _emit(deps, run_id, "run_ended", decision=status, code=code)
     return {
         "run_id": run_id,
         "status": status,
@@ -566,6 +638,7 @@ async def resume_graph(
                     "UPDATE runs SET error = 'RUN_NOT_RESUMABLE', ended_at = now() WHERE id = $1",
                     run_id,
                 )
+                await _emit(deps, run_id, "run_ended", decision="failed", code="RUN_NOT_RESUMABLE")
             raise WardenError("RUN_NOT_RESUMABLE", "the run's capability is lost; run failed", 409)
         if not await _cas_status(deps, run_id, _PAUSED, "running"):
             raise WardenError("RUN_NOT_AWAITING_APPROVAL", "the run is not awaiting approval", 409)

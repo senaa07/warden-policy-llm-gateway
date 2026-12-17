@@ -140,17 +140,30 @@ class ApprovalWatcher:
                 return
 
 
-async def fail_orphans(pool: Any, end_run: Callable[[str], Awaitable[None]]) -> int:
+async def fail_orphans(
+    pool: Any, end_run: Callable[[str], Awaitable[None]], events: Any = None
+) -> int:
     """At startup: warden runs this api drives (driver 'api'; the eval harness owns its own) that are
     still open belong to a previous process whose capability is gone;
-    they can never continue. End them RUN_NOT_RESUMABLE (firewall run ended too)."""
+    they can never continue. End them (firewall run ended too).
+
+    A web run that was `running` (a worker was driving it) ends RUN_INTERRUPTED; every other open
+    run, a paused one included (its watcher and capability lived in the old process), ends
+    RUN_NOT_RESUMABLE. Web runs get their `run_ended` event so a trace never stays open."""
     rows = await pool.fetch(
-        "UPDATE runs SET status = 'failed', error = 'RUN_NOT_RESUMABLE', ended_at = now()"
-        " WHERE mode = 'warden' AND driver = 'api' AND status IN ('running', 'waiting_approval') RETURNING id"
+        "UPDATE runs SET status = 'failed', error = CASE WHEN source = 'web' AND status = 'running'"
+        " THEN 'RUN_INTERRUPTED' ELSE 'RUN_NOT_RESUMABLE' END, ended_at = now()"
+        " WHERE mode = 'warden' AND driver = 'api' AND status IN ('running', 'waiting_approval')"
+        " RETURNING id, error"
     )
     for r in rows:
         try:
             await end_run(r["id"])
         except Exception as e:  # noqa: BLE001 - the run is already marked; go on to the next
             log.warning("end_run %s failed: %s", r["id"], getattr(e, "code", type(e).__name__))
+        if events is not None:  # only web runs write events (the emitter checks the source)
+            try:
+                await events.emit(r["id"], "run_ended", decision="failed", code=r["error"])
+            except Exception as e:  # noqa: BLE001 - the trace never blocks startup
+                log.warning("run_ended %s not recorded: %s", r["id"], type(e).__name__)
     return len(rows)

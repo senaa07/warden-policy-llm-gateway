@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Migration round trip on a throwaway Postgres container (never the compose database): apply every
 # migration, add rows the M4 down migration must delete (sandbox rows with proxy egress events),
-# roll the M5 auth, M5 rag, M5 org and M4 migrations back, check what is left, and apply them again.
+# roll the M5 run_events, M5 auth, M5 rag, M5 org and M4 migrations back, check what is left, and apply them again.
 # warden_sandboxmgr is a cluster-wide role, which is why this does not use a scratch database in
 # the compose cluster. Needs docker; run with `make test-migrations`.
 set -euo pipefail
@@ -30,7 +30,7 @@ INSERT INTO egress_events (sandbox_execution_id, dest_host, dest_port, allowed, 
 VALUES ('sbx-mig', 'evil.io', 80, false, 'not_allowlisted'), ('sbx-mig', 'mail.acme.test', 8100, true, 'allowed');
 SQL
 
-for m in m5_auth rag m5_org annotation_hash egress_event_reason m4_sandboxes; do dbmate down; done
+for m in run_events m5_auth rag m5_org annotation_hash egress_event_reason m4_sandboxes; do dbmate down; done
 left=$(psql -c "SELECT (SELECT count(*) FROM egress_events) || ',' || (SELECT count(*) FROM sandbox_executions) || ',' || (SELECT count(*) FROM pg_roles WHERE rolname = 'warden_sandboxmgr')")
 [ "$left" = "0,0,0" ] || { echo "after the down migrations: egress_events,sandbox_executions,role = $left, want 0,0,0" >&2; exit 1; }
 echo "rolled back M4 with egress rows present: ok"

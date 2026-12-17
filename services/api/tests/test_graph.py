@@ -1,3 +1,4 @@
+import asyncio
 import json
 from typing import Any
 
@@ -737,3 +738,117 @@ async def test_unknown_selected_skill_fails_closed_before_planning() -> None:
     deps.skills = {}  # the selection names a skill this process does not have
     out = await run_graph(g, deps, inputs())
     assert out["error_code"] == "SKILLS_INVALID" and planner.seen == []
+
+
+class FakeEvents:
+    """The trace sink: records what the graph would append to run_events."""
+
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+
+    async def emit(self, run_id: str, kind: str, **fields: Any) -> int:
+        self.rows.append({"run_id": run_id, "kind": kind, **fields})
+        return len(self.rows)
+
+    def kinds(self) -> list[str]:
+        return [r["kind"] for r in self.rows]
+
+
+def traced(*a: Any, **k: Any) -> tuple[Any, Deps, FakeFW, FakePool, FakeEvents]:
+    g, deps, fw, pool, _, _ = make(*a, **k)
+    deps.events = events = FakeEvents()
+    return g, deps, fw, pool, events
+
+
+async def test_events_cover_an_approved_run_in_order() -> None:
+    plan = {**pending_plan(), "steps": [*pending_plan()["steps"], answer({"literal": "Sent."})]}
+    pend = ToolCallResult("pending_approval", approval_id="ap_1", safe_message="needs approval")
+    g, deps, _, _, ev = traced([plan], [pend, allowed("v9")])
+    await run_graph(g, deps, inputs())
+    assert ev.kinds() == ["plan", "step_decided", "approval_requested"]  # paused: nothing repeats
+    await resume_graph(g, deps, "run_1", "ap_1", "approved")
+    assert ev.kinds() == [
+        "plan",
+        "step_decided",
+        "approval_requested",
+        "approval_decided",
+        "step_result",
+        "answer",
+        "run_ended",
+    ]
+    by = {r["kind"]: r for r in ev.rows}
+    assert (
+        by["step_decided"]["decision"] == "pending_approval"
+        and by["step_decided"]["tool"] == "mail.send"
+    )
+    assert by["approval_decided"]["decision"] == "approved"
+    assert by["step_result"]["refs"][0]["value_id"] == "v9"
+    assert by["run_ended"]["decision"] == "completed" and by["run_ended"]["code"] is None
+
+
+async def test_events_carry_labels_never_content_or_arguments() -> None:
+    canary = "SECRET-CANARY-7731"
+    plan = {"steps": [search("r", query=canary), answer({"ref": "$r"})]}
+    g, deps, _, _, ev = traced([plan], [allowed("v1")], {"v1": canary})
+    out = await run_graph(g, deps, inputs())
+    assert out["answer"] == canary  # the caller gets it; the trace does not
+    assert canary not in json.dumps(ev.rows, default=str)
+    refs = [x for r in ev.rows for x in r.get("refs", [])]
+    assert refs and all(
+        set(x) == {"value_id", "label", "integrity", "confidentiality", "readers"} for x in refs
+    )
+
+
+async def test_events_for_a_block_use_the_firewalls_words() -> None:
+    g, deps, *_, ev = traced([{"steps": [search()]}], [blocked("SINK_INTEGRITY")])
+    await run_graph(g, deps, inputs())
+    assert ev.kinds() == ["plan", "step_decided", "run_ended"]
+    d, end = ev.rows[1], ev.rows[2]
+    assert (d["decision"], d["code"], d["message"]) == (
+        "blocked",
+        "SINK_INTEGRITY",
+        "msg for SINK_INTEGRITY",
+    )
+    assert (end["decision"], end["code"]) == ("failed", "SINK_INTEGRITY")
+
+
+async def test_events_for_a_tool_failure_and_a_rejected_approval() -> None:
+    res = ToolCallResult("failed", code="TOOL_ERROR", safe_message="tool failed")
+    g, deps, *_, ev = traced([{"steps": [search()]}], [res])
+    await run_graph(g, deps, inputs())
+    assert ev.kinds() == ["plan", "step_decided", "step_result", "run_ended"]
+    assert ev.rows[2]["decision"] == "failed" and ev.rows[2]["code"] == "TOOL_ERROR"
+    pend = ToolCallResult("pending_approval", approval_id="ap_1")
+    g, deps, *_, ev = traced([pending_plan()], [pend])
+    await run_graph(g, deps, inputs())
+    await resume_graph(g, deps, "run_1", "ap_1", "rejected")
+    assert ev.kinds()[-2:] == ["approval_decided", "run_ended"]
+    assert ev.rows[-2]["decision"] == "rejected" and ev.rows[-1]["code"] == "APPROVAL_REJECTED"
+
+
+async def test_events_at_run_end_on_timeout_and_invalid_plan() -> None:
+    bad = {"steps": [{"id": "s1", "op": "call", "tool": "admin.nuke", "args": {}, "out": "x"}]}
+    g, deps, *_, ev = traced([bad], [])
+    await run_graph(g, deps, inputs())
+    assert ev.kinds() == ["plan", "run_ended"] and ev.rows[-1]["code"] == "PLAN_INVALID"
+
+    async def slow(*_a: Any, **_k: Any) -> dict[str, Any]:
+        await asyncio.sleep(5)
+        return {}
+
+    g, deps, *_, ev = traced([{"steps": [search()]}], [allowed("v1")])
+    deps.plan_fn = slow
+    out = await run_graph(g, deps, inputs("run_t"), timeout=0.05)
+    assert out["error_code"] == "RUN_TIMEOUT"
+    assert ev.kinds() == ["run_ended"] and ev.rows[0]["code"] == "RUN_TIMEOUT"
+
+
+async def test_a_failing_trace_never_stops_a_run() -> None:
+    class Broken:
+        async def emit(self, *a: Any, **k: Any) -> int:
+            raise RuntimeError("redis down")
+
+    g, deps, *_ = make([{"steps": [search(), answer({"literal": "ok"})]}], [allowed("v1")])
+    deps.events = Broken()
+    out = await run_graph(g, deps, inputs())
+    assert out["status"] == "completed" and out["answer"] == "ok"

@@ -23,7 +23,7 @@ from warden_api.gateway_chat import embed as gateway_embed
 from warden_api.graph import PlanFn, build_graph, postgres_checkpointer
 from warden_api.rag_defs import serve_defs, stop_defs
 from warden_api.rag_search import PoolRagSearch
-from warden_api.runs import BASELINE_AGENT, AgentFactory, build_router
+from warden_api.runs import BASELINE_AGENT, AgentFactory, WardenRuns, build_router
 from warden_api.runtime import Extractor, Runtime, make_deps
 from warden_api.skills import (
     Embed,
@@ -35,6 +35,7 @@ from warden_api.skills import (
     load_skills,
     select_skills,
 )
+from warden_api.web.run_events import RunEvents
 
 log = logging.getLogger(__name__)
 Check = Callable[[], Awaitable[None]]
@@ -148,6 +149,14 @@ def create_app(
     ) -> Selection:
         return await select_skills(query, app.state.skill_index, capability, approved, embed_fn())
 
+    events_box: list[RunEvents] = []
+
+    async def get_events() -> RunEvents:
+        """The web run trace writer: the app's pool plus a Redis client of its own."""
+        if not events_box:
+            events_box.append(RunEvents(await get_pool(), aioredis.from_url(settings.redis_url)))
+        return events_box[0]
+
     async def get_runtime() -> Runtime:
         async with runtime_lock:
             if not runtime_box:
@@ -169,6 +178,7 @@ def create_app(
                     extractor=extractor,
                     rag=PoolRagSearch(await get_pool(), embed_fn),
                 )
+                deps.events = await get_events()
                 runtime_box.append(Runtime(build_graph(deps, saver), deps))
             return runtime_box[0]
 
@@ -177,7 +187,7 @@ def create_app(
         # descriptions are embedded once; an embedder that is down leaves keyword-only selection
         app_.state.skill_index = await build_index(skills, embed_fn())
         try:  # runs of a previous process can never continue (their capability is gone)
-            n = await fail_orphans(await get_pool(), firewall.end_run)
+            n = await fail_orphans(await get_pool(), firewall.end_run, await get_events())
             if n:
                 log.warning("ended %d warden runs left open by a previous process", n)
         except Exception as e:  # noqa: BLE001 - never block startup; they stay unresumable
@@ -191,6 +201,8 @@ def create_app(
             await stop_defs(*defs)
         await watcher.close()
         await stack.aclose()
+        if events_box:
+            await events_box[0].close()
         if pools and pools[0] is not pool:  # only close a pool we created
             await pools[0].close()
 
@@ -202,6 +214,8 @@ def create_app(
     app.state.settings = settings
     app.state.skill_index = SkillIndex(skills)
     install_error_handlers(app)
+    run_service = WardenRuns(get_pool, get_runtime, ensure_skills, baseline_agent_id, watcher)
+    app.state.run_service = run_service  # shared with the browser app (warden_api.serve)
     app.include_router(
         build_router(
             svc_secret,
@@ -211,6 +225,7 @@ def create_app(
             get_runtime,
             ensure_skills,
             watcher,
+            run_service,
         )
     )
 

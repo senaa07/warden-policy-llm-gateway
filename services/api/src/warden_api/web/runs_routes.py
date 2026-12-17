@@ -1,0 +1,58 @@
+"""POST /api/v1/runs: start a background run for the logged-in user."""
+
+import uuid
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+from warden_common.errors import WardenError
+
+from warden_api.web.deps import csrf_checked
+from warden_api.web.sessions import SessionUser
+
+router = APIRouter(prefix="/api/v1")
+
+QUERY_MAX = 2000
+
+# Sliding window per user in a sorted set. KEYS: the set. ARGV: window ms, limit, member suffix.
+# The Redis clock is the only clock (the api may run on several hosts later). Returns 1 when a
+# slot was taken, 0 when the user is at the limit (nothing added then).
+_ADMIT = """
+local t = redis.call('TIME')
+local now = t[1] * 1000 + math.floor(t[2] / 1000)
+redis.call('ZREMRANGEBYSCORE', KEYS[1], 0, now - tonumber(ARGV[1]))
+if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[2]) then return 0 end
+redis.call('ZADD', KEYS[1], now, now .. ':' .. ARGV[3])
+redis.call('PEXPIRE', KEYS[1], ARGV[1])
+return 1
+"""
+
+
+class RunBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # a `user` field is a 422, never a principal
+    query: str = Field(min_length=1, max_length=QUERY_MAX)
+
+
+def runs_key(user: str) -> str:
+    return f"warden:runs:{user}"
+
+
+async def admit(redis: Any, user: str, limit: int, window_s: int) -> None:
+    """Take one slot of the user's run window or raise 429 RUN_LIMIT."""
+    try:
+        ok = await redis.eval(_ADMIT, 1, runs_key(user), window_s * 1000, limit, uuid.uuid4().hex)
+    except Exception as e:
+        raise WardenError("RUN_LIMIT_UNAVAILABLE", "run limiter not available", 503) from e
+    if int(ok) != 1:
+        raise WardenError("RUN_LIMIT", "too many runs started recently, try again later", 429)
+
+
+@router.post("/runs", status_code=202)
+async def create_run(
+    body: RunBody, request: Request, user: Annotated[SessionUser, Depends(csrf_checked)]
+) -> JSONResponse:
+    s = request.app.state.settings
+    await admit(request.app.state.redis, user.principal_id, s.run_limit, s.run_window_s)
+    run_id = await request.app.state.web_runs.start_web_run(user, body.query)
+    return JSONResponse({"run_id": run_id}, status_code=202)
