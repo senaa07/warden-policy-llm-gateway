@@ -121,6 +121,24 @@
 - [ ] **Step 2:** Run → FAIL. **Step 3:** Implement. **Step 4:** `make lint && make test && make test-integration` PASS.
 - [ ] **Step 5:** Commit `feat(api): background web runs with a stored run_events trace`.
 
+### Task 4b: Paused runs survive an api restart (user decision 2026-12-17)
+
+The graph state is already checkpointed in Postgres; only the run's capability (api memory) and the approval watcher (api memory) are lost on restart. This task restores both.
+
+**Files:**
+- Modify (firewall): `firewall/internal/capability/lifecycle.go` — `Runs.Reissue(ctx, runID, agentID, userID string) (string, error)`; `firewall/internal/api/runs.go` — `POST /v1/runs/{run_id}/reissue {agent_id, user_id}` (caller `api` only) → `{capability}`. Tests in `capability` integration tests and `api` tests.
+- Modify (api): `firewall_client.py` (`reissue_capability(run_id, agent_id, user_id) -> str`), `graph.py` (on a capability miss at resume, call `deps.reissue` instead of failing `RUN_NOT_RESUMABLE`), `main.py` startup sweep, `approval_watch.py` (re-arm from DB).
+- Test: `tests/web/test_restart_resume_integration.py`, firewall integration tests.
+
+**Interfaces / rules:**
+- `Reissue` runs under the same locks as `Start` (run row `FOR UPDATE`, agent row `FOR SHARE`) and refuses unless: the run exists and matches agent and user (`RUN_MISMATCH`), it has started (`query_value_id` set, else `RUN_NOT_RUNNING`), `ended_at` is null (`RUN_ENDED`), status is `running` or `waiting_approval`, the agent isn't suspended (`AGENT_SUSPENDED`), and the agent's active bundle still has the run's pinned sha (`BUNDLE_CHANGED`). It revokes every earlier unrevoked token of the run (DB `revoked_at` + the Redis revoked-jti key, exactly like `End`/revoke), mints a new token with the same claims derivation as `Start`, stores it, and writes an audit record `capability_reissued` (run id, old jtis count, new jti) in the hash-chained audit log.
+- api startup sweep, for warden-mode runs (web and service-token): `running` → failed `RUN_INTERRUPTED` (+ `run_ended` event for web runs), as today; `waiting_approval` → left open, and the watcher is re-armed for the run's pending approval (read from `approvals`). When the decision arrives, the resume path reissues the capability and continues the checkpointed graph, emitting into the same `run_events`. If reissue is refused, the run ends failed with the firewall's code (fail closed). An approval that expires is handled exactly as today.
+- The sweep must finish before `:8001` accepts run starts (Task 4 fix).
+
+- [ ] **Step 1: Failing tests:** firewall — reissue on a paused run returns a new token and the old token is refused at `POST /v1/toolcalls`; reissue on an ended run → 409 `RUN_ENDED`; suspended agent → 403; changed bundle → 409 `BUNDLE_CHANGED`; caller `cli` → 403; an audit record is written. api — a web run paused at an approval, api "restarted" (new app instance, empty `capabilities`, sweep runs), dana approves → the run completes with `answer` and `run_ended` in the same `run_events` sequence; a `running` run at restart → `RUN_INTERRUPTED`; reissue refused (agent revoked meanwhile) → run ends failed `AGENT_SUSPENDED`.
+- [ ] **Step 2–4:** FAIL → implement → PASS (`make lint`, `make test`, `make test-integration`).
+- [ ] **Step 5:** Commit `feat: paused runs survive an api restart (capability reissue)`.
+
 ### Task 5: Live events over SSE
 
 **Files:**
