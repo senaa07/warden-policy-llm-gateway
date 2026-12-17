@@ -223,6 +223,21 @@ async def test_traces_nest_and_show_real_models() -> None:
     await run(h, "embedder", d)
     assert d["metadata"]["trace_name"] == "gateway · embed"
     assert "existing_trace_id" not in d["metadata"] and "extra_headers" not in d
+    # trust boundary: caller-set warden_model and Langfuse control keys never survive
+    d = {
+        "model": "extractor",
+        "metadata": {
+            "warden_model": "evil",
+            "tags": ["x"],
+            "trace_id": "t",
+            "session_id": "s",
+            "generation_name": "x\nbad" * 20,
+            "run_id": "r1",
+        },
+    }
+    await run(h, "extractor", d)
+    assert not {"warden_model", "tags", "trace_id", "session_id"} & set(d["metadata"])
+    assert d["metadata"]["generation_name"] == "extract" and d["metadata"]["run_id"] == "r1"
     # Claude: no model-serving hop, so no traceparent is forwarded
     d = {"model": "planner", "metadata": {"max_conf": "public", "existing_trace_id": t}}
     await run(h, "planner", d)
@@ -240,7 +255,11 @@ async def test_traces_nest_and_show_real_models() -> None:
     kw, _ = await h.async_logging_hook(kw, local, "acompletion")
     assert kw["model"] == "llama3.1:latest (extractor)"
     assert kw["litellm_params"]["metadata"]["deployment"] == "llama3.1:latest (extractor)"
-    assert kw["litellm_params"]["metadata"]["warden_model"] == "openai/extractor"
+    assert kw["warden_route_model"] == "openai/extractor"
+    bad = SimpleNamespace(_hidden_params={"additional_headers": {"x-warden-served-model": "a\nb"}})
+    kw = {"model": "openai/extractor", "litellm_params": {"metadata": {}}}
+    kw, _ = await h.async_logging_hook(kw, bad, "acompletion")
+    assert kw["model"] == "openai/extractor"  # bad served-model header: the route alias stays
     kw = {"model": "claude-max/claude-sonnet-5-5", "litellm_params": {"metadata": {}}}
     kw, _ = await h.async_logging_hook(kw, SimpleNamespace(), "acompletion")
     assert kw["model"] == "claude-sonnet-5-5 (Claude Max)"

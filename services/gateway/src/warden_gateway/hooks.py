@@ -94,6 +94,33 @@ _LABELS = {  # what a call is, by the key that made it (the generation's default
 }
 
 
+# LiteLLM's Langfuse metadata keys a caller could use to rename, move or tag traces. The api sends
+# only the trace-linking ones (existing_trace_id, parent_observation_id, generation_name,
+# trace_name); everything else here is dropped before the call is logged.
+_LANGFUSE_KEYS = (
+    "trace_id", "trace_user_id", "session_id", "tags", "update_trace_keys", "generation_id",
+    "trace_release", "trace_version", "trace_metadata", "version", "release", "debug_langfuse",
+    "langfuse_prompt", "prompt", "trace_input", "trace_output", "mask_input", "mask_output",
+    "langfuse_public_key", "langfuse_secret", "langfuse_secret_key", "langfuse_host",
+)  # fmt: skip
+_NAME = re.compile(r"[A-Za-z0-9 _.·→$:-]{1,60}")
+SERVED_MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,100}")
+
+
+def scrub_metadata(data: dict[str, Any]) -> None:
+    """Trust boundary: `warden_model` is the logging hook's alone (it becomes llm_calls.model), and
+    caller-set Langfuse control keys are dropped. Names the api sends must be short plain labels."""
+    meta = data.get("metadata")
+    if not isinstance(meta, dict):
+        return
+    meta.pop("warden_model", None)
+    for k in _LANGFUSE_KEYS:
+        meta.pop(k, None)
+    for k in ("generation_name", "trace_name"):
+        if k in meta and not (isinstance(meta[k], str) and _NAME.fullmatch(meta[k])):
+            meta.pop(k)
+
+
 def nest_in_trace(data: dict[str, Any], alias: str | None, claude: bool) -> None:
     """Make the call's Langfuse generation a child of the step that made it, never a trace of its
     own. Ids come from request metadata (the api) or a W3C traceparent header (the firewall); both
@@ -145,7 +172,7 @@ def served_model(result: Any) -> str | None:
     headers = hidden.get("additional_headers") if isinstance(hidden, dict) else None
     for k, v in (headers or {}).items():
         if str(k).lower().endswith(SERVED_MODEL_HEADER) and isinstance(v, str) and v:
-            return v[:100]
+            return v if SERVED_MODEL.fullmatch(v) else None
     return None
 
 
@@ -179,6 +206,7 @@ class WardenHooks(CustomLogger):
             await self._enforce(user_api_key_dict, data)
         except GatewayError as e:
             raise HTTPException(e.status, {"code": e.code, "message": e.detail}) from e
+        scrub_metadata(data)
         with contextlib.suppress(Exception):  # tracing is best effort, never a reason to refuse
             nest_in_trace(
                 data,
@@ -195,7 +223,7 @@ class WardenHooks(CustomLogger):
         with contextlib.suppress(Exception):  # logging only
             model = str(kwargs.get("model") or "")
             meta = (kwargs.get("litellm_params") or {}).get("metadata")
-            if isinstance(meta, dict) and "warden_model" not in meta:
+            if isinstance(meta, dict) and "warden_route_model" not in kwargs:
                 role = model.rsplit("/", 1)[-1]
                 group = str(meta.get("model_group") or "")
                 claude = (
@@ -205,7 +233,7 @@ class WardenHooks(CustomLogger):
                 )
                 shown = display_model(model, role, served_model(result), claude)
                 if shown:
-                    meta["warden_model"] = model
+                    kwargs["warden_route_model"] = model  # top level: a caller cannot write it
                     kwargs["model"] = shown
                     if "deployment" in meta:  # the Langfuse logger prefers a "provider/name" here
                         meta["deployment"] = shown
@@ -245,7 +273,7 @@ class WardenHooks(CustomLogger):
             if ge is not None and not ge.dispatched:
                 return
         meta = (kwargs.get("litellm_params") or {}).get("metadata") or {}
-        model = str(meta.get("warden_model") or kwargs.get("model") or "")
+        model = str(kwargs.get("warden_route_model") or kwargs.get("model") or "")
         group = str(meta.get("model_group") or "")
         claude = is_claude_route(model) or is_claude_route(group)
         usage = getattr(resp, "usage", None)

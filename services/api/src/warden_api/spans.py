@@ -8,7 +8,7 @@ each as a short string. Masking of the client still applies on top (warden_commo
 
 import re
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Any
 
 from warden_common.tracing import observation
@@ -43,11 +43,13 @@ class Span:
 
     def set(self, **attrs: Any) -> None:
         """Add attributes known only after the step ran."""
-        self._inner.update(metadata=_clean(attrs))
+        with suppress(Exception):  # tracing never fails a run
+            self._inner.update(metadata=_clean(attrs))
 
     def rename(self, name: str) -> None:
         """Name known only after the step ran (a tool call's outcome)."""
-        self._inner.update(name=name[:120])
+        with suppress(Exception):
+            self._inner.update(name=name[:120])
 
 
 @contextmanager

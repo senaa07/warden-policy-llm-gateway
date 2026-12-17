@@ -981,6 +981,16 @@ async def test_trace_failure_never_stops_a_run(monkeypatch: pytest.MonkeyPatch) 
     assert len(waits) == 2 and all("ap_1" in str(w.attributes) for w in waits)
     assert canary not in repr([(s.name, dict(s.attributes or {}), s.events) for s in spans])
 
+    # test_span_updates_are_best_effort
+    from warden_api.spans import Span
+
+    class BrokenSpan:
+        def update(self, **_: Any) -> None:
+            raise RuntimeError("sdk changed")
+
+    Span(BrokenSpan()).set(code="X")
+    Span(BrokenSpan()).rename("n")
+
 
 async def test_my_access_answers_without_planner(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fake(db: Any, user: str) -> str:
