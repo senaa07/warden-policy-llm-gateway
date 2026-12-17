@@ -11,40 +11,35 @@ T0 = datetime(2026, 12, 14, tzinfo=UTC)
 GO_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJhcGkiLCJzdWIiOiJhcGkiLCJhdWQiOlsiZmlyZXdhbGwiXSwiZXhwIjoxNzk3MjA2NDYwLCJpYXQiOjE3OTcyMDY0MDB9.WgX4O3O5yzWONypQU3EmJnVjMb81o0hJBXdJ8BkyCjI"
 
 
-def test_round_trip() -> None:
+def test_token_round_trip_and_rejections() -> None:
+    # was test_round_trip
     assert verify(mint(SECRET, "api", "firewall", T0), SECRET, "firewall", T0) == "api"
 
-
-def test_wrong_audience() -> None:
+    # was test_wrong_audience
     with pytest.raises(Unauthenticated):
         verify(mint(SECRET, "api", "firewall", T0), SECRET, "gateway", T0)
 
-
-def test_expiry_boundary() -> None:
+    # was test_expiry_boundary
     tok = mint(SECRET, "api", "firewall", T0)
     assert verify(tok, SECRET, "firewall", T0 + timedelta(seconds=64)) == "api"
     with pytest.raises(Unauthenticated):
         verify(tok, SECRET, "firewall", T0 + timedelta(seconds=66))
 
-
-def test_tampered_signature() -> None:
+    # was test_tampered_signature
     tok = mint(SECRET, "api", "firewall", T0)
     bad = tok[:-2] + ("AA" if not tok.endswith("AA") else "BB")
     with pytest.raises(Unauthenticated):
         verify(bad, SECRET, "firewall", T0)
 
-
-def test_wrong_secret() -> None:
+    # was test_wrong_secret
     with pytest.raises(Unauthenticated):
         verify(mint(SECRET, "api", "firewall", T0), "other", "firewall", T0)
 
-
-def test_garbage() -> None:
+    # was test_garbage
     with pytest.raises(Unauthenticated):
         verify("not-a-jwt", SECRET, "firewall", T0)
 
-
-def test_rejects_non_hs256_and_missing_exp() -> None:
+    # was test_rejects_non_hs256_and_missing_exp
     import jwt
 
     none_tok = jwt.encode({"iss": "api", "sub": "api", "aud": "firewall"}, SECRET, "HS256")
@@ -58,8 +53,7 @@ def test_rejects_non_hs256_and_missing_exp() -> None:
     with pytest.raises(Unauthenticated):
         verify(hs512, SECRET, "firewall", T0)
 
-
-def test_iss_sub_mismatch() -> None:
+    # was test_iss_sub_mismatch
     import jwt
 
     tok = jwt.encode(

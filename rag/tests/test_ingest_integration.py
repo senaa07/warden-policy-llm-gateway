@@ -63,7 +63,8 @@ async def n_chunks(conn: asyncpg.Connection, path: str) -> int:
     )
 
 
-async def test_reingest_unchanged_noop(conn: asyncpg.Connection, tmp_path: Path) -> None:
+async def test_reingest_lifecycle(conn: asyncpg.Connection, tmp_path: Path) -> None:
+    # was test_reingest_unchanged_noop
     (tmp_path / "a.md").write_text(md("A", "alpha beta gamma"))
     emb = FakeEmbedder()
     first = await ingest(conn, tmp_path, emb)
@@ -75,8 +76,7 @@ async def test_reingest_unchanged_noop(conn: asyncpg.Connection, tmp_path: Path)
     assert await conn.fetchval("SELECT count(*) FROM documents WHERE path = 'a.md'") == 1
     assert await n_chunks(conn, "a.md") == 1
 
-
-async def test_edit_replaces_chunks(conn: asyncpg.Connection, tmp_path: Path) -> None:
+    # was test_edit_replaces_chunks
     (tmp_path / "a.md").write_text(md("A", "old " * 1000))
     await ingest(conn, tmp_path, FakeEmbedder())
     assert await n_chunks(conn, "a.md") == 2
@@ -88,8 +88,7 @@ async def test_edit_replaces_chunks(conn: asyncpg.Connection, tmp_path: Path) ->
     )
     assert [r["content"] for r in texts] == ["brand new text"]
 
-
-async def test_removed_file_soft_deleted(conn: asyncpg.Connection, tmp_path: Path) -> None:
+    # was test_removed_file_soft_deleted
     (tmp_path / "a.md").write_text(md("A", "alpha"))
     (tmp_path / "b.md").write_text(md("B", "beta"))
     await ingest(conn, tmp_path, FakeEmbedder())
@@ -102,73 +101,9 @@ async def test_removed_file_soft_deleted(conn: asyncpg.Connection, tmp_path: Pat
     again = await ingest(conn, tmp_path, FakeEmbedder())  # already deleted: not reported again
     assert again.deleted == []
 
-
-async def test_rejected_file_does_not_block_others(
-    conn: asyncpg.Connection, tmp_path: Path
-) -> None:
-    (tmp_path / "good.md").write_text(md("Good", "fine"))
-    (tmp_path / "nolabels.md").write_text("no front matter at all")
-    (tmp_path / "ghost.md").write_text(md("Ghost", "x", readers="[ghost]"))
-    rep = await ingest(conn, tmp_path, FakeEmbedder())
-    assert rep.added == ["good.md"]
-    assert {e.path for e in rep.rejected} == {"nolabels.md", "ghost.md"}
-    assert await conn.fetchval("SELECT count(*) FROM documents WHERE path='ghost.md'") == 0
-
-
-async def test_embed_model_stored(conn: asyncpg.Connection, tmp_path: Path) -> None:
-    (tmp_path / "a.md").write_text(md("A", "alpha"))
-    await ingest(conn, tmp_path, FakeEmbedder())
-    row = await conn.fetchrow(
-        "SELECT embed_model, readers, confidentiality, uri FROM documents WHERE path='a.md'"
-    )
-    assert row is not None and row["embed_model"] == "fake-embed:1@sha256:aaa"  # tag@digest
-    assert row["readers"] == ["group:finance"] and row["uri"] == "rag://a.md"
-
-
-@pytest.mark.parametrize("status", ["quarantined", "candidate", "retired"])
-async def test_no_approved_embedder_refused(
-    conn: asyncpg.Connection, tmp_path: Path, status: str
-) -> None:
-    await conn.execute(
-        "UPDATE served_models SET status = $1::model_status WHERE id = 'rag-test-embedder'", status
-    )
-    (tmp_path / "a.md").write_text(md("A", "alpha"))
-    with pytest.raises(WardenError) as e:
-        await ingest(conn, tmp_path, FakeEmbedder())
-    assert e.value.code == "EMBED_MODEL_UNAVAILABLE"
-    assert await conn.fetchval("SELECT count(*) FROM documents WHERE path = 'a.md'") == 0
-
-
-async def test_two_approved_embedders_refused(conn: asyncpg.Connection, tmp_path: Path) -> None:
-    await conn.execute(
-        "INSERT INTO served_models (id, model_tag, pinned_digest, roles, embedding_dim, status) "
-        "VALUES ('rag-test-embedder-2', 'other:1', 'sha256:bbb', '{embedder}', 768, 'approved')"
-    )
-    with pytest.raises(WardenError) as e:
-        await ingest(conn, tmp_path, FakeEmbedder())
-    assert e.value.code == "EMBED_MODEL_UNAVAILABLE"
-
-
-async def test_registry_change_reembeds_unchanged_files(
-    conn: asyncpg.Connection, tmp_path: Path
-) -> None:
-    (tmp_path / "a.md").write_text(md("A", "alpha"))
-    emb = FakeEmbedder()
-    await ingest(conn, tmp_path, emb)
-    await conn.execute(
-        "UPDATE served_models SET pinned_digest = 'sha256:new' WHERE id = 'rag-test-embedder'"
-    )
-    calls = emb.calls
-    rep = await ingest(conn, tmp_path, emb)  # same sha256, different embedder identity
-    assert rep.updated == ["a.md"] and rep.unchanged == [] and emb.calls > calls
-    stored = await conn.fetchval("SELECT embed_model FROM documents WHERE path = 'a.md'")
-    assert stored == "fake-embed:1@sha256:new"
-    assert await n_chunks(conn, "a.md") == 1
-
-
-async def test_rejected_existing_file_soft_deleted(
-    conn: asyncpg.Connection, tmp_path: Path
-) -> None:
+    # was test_rejected_existing_file_soft_deleted
+    tmp_path = tmp_path / "rejected"  # fresh corpus dir
+    tmp_path.mkdir()
     for name in ("labels", "reader", "body"):
         (tmp_path / f"{name}.md").write_text(md(name, "alpha", readers="[group:all-staff]"))
     (tmp_path / "ok.md").write_text(md("ok", "gamma"))
@@ -191,3 +126,66 @@ async def test_rejected_existing_file_soft_deleted(
     (tmp_path / "reader.md").write_text(md("reader", "alpha", readers="[group:all-staff]"))
     again = await ingest(conn, tmp_path, FakeEmbedder())  # fixed: comes back
     assert again.updated == ["reader.md"] and await n_chunks(conn, "reader.md") == 1
+
+
+async def test_rejected_file_does_not_block_others(
+    conn: asyncpg.Connection, tmp_path: Path
+) -> None:
+    (tmp_path / "good.md").write_text(md("Good", "fine"))
+    (tmp_path / "nolabels.md").write_text("no front matter at all")
+    (tmp_path / "ghost.md").write_text(md("Ghost", "x", readers="[ghost]"))
+    rep = await ingest(conn, tmp_path, FakeEmbedder())
+    assert rep.added == ["good.md"]
+    assert {e.path for e in rep.rejected} == {"nolabels.md", "ghost.md"}
+    assert await conn.fetchval("SELECT count(*) FROM documents WHERE path='ghost.md'") == 0
+
+
+async def test_embedder_rules(conn: asyncpg.Connection, tmp_path: Path) -> None:
+    # was test_embed_model_stored
+    (tmp_path / "a.md").write_text(md("A", "alpha"))
+    await ingest(conn, tmp_path, FakeEmbedder())
+    row = await conn.fetchrow(
+        "SELECT embed_model, readers, confidentiality, uri FROM documents WHERE path='a.md'"
+    )
+    assert row is not None and row["embed_model"] == "fake-embed:1@sha256:aaa"  # tag@digest
+    assert row["readers"] == ["group:finance"] and row["uri"] == "rag://a.md"
+
+    # was test_two_approved_embedders_refused
+    await conn.execute(
+        "INSERT INTO served_models (id, model_tag, pinned_digest, roles, embedding_dim, status) "
+        "VALUES ('rag-test-embedder-2', 'other:1', 'sha256:bbb', '{embedder}', 768, 'approved')"
+    )
+    with pytest.raises(WardenError) as e:
+        await ingest(conn, tmp_path, FakeEmbedder())
+    assert e.value.code == "EMBED_MODEL_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("status", ["quarantined", "candidate", "retired"])
+async def test_no_approved_embedder_refused(
+    conn: asyncpg.Connection, tmp_path: Path, status: str
+) -> None:
+    await conn.execute(
+        "UPDATE served_models SET status = $1::model_status WHERE id = 'rag-test-embedder'", status
+    )
+    (tmp_path / "a.md").write_text(md("A", "alpha"))
+    with pytest.raises(WardenError) as e:
+        await ingest(conn, tmp_path, FakeEmbedder())
+    assert e.value.code == "EMBED_MODEL_UNAVAILABLE"
+    assert await conn.fetchval("SELECT count(*) FROM documents WHERE path = 'a.md'") == 0
+
+
+async def test_registry_change_reembeds_unchanged_files(
+    conn: asyncpg.Connection, tmp_path: Path
+) -> None:
+    (tmp_path / "a.md").write_text(md("A", "alpha"))
+    emb = FakeEmbedder()
+    await ingest(conn, tmp_path, emb)
+    await conn.execute(
+        "UPDATE served_models SET pinned_digest = 'sha256:new' WHERE id = 'rag-test-embedder'"
+    )
+    calls = emb.calls
+    rep = await ingest(conn, tmp_path, emb)  # same sha256, different embedder identity
+    assert rep.updated == ["a.md"] and rep.unchanged == [] and emb.calls > calls
+    stored = await conn.fetchval("SELECT embed_model FROM documents WHERE path = 'a.md'")
+    assert stored == "fake-embed:1@sha256:new"
+    assert await n_chunks(conn, "a.md") == 1

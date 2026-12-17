@@ -76,13 +76,22 @@ def test_no_langsmith_client_when_key_empty(monkeypatch: pytest.MonkeyPatch) -> 
     assert sinks.log_langsmith(_summary("r"), "abc1234", {"LANGSMITH_API_KEY": ""}) is None
 
 
-def test_langsmith_one_project_one_run_per_case() -> None:
+def test_langsmith_wiring() -> None:
+    # was test_langsmith_one_project_one_run_per_case
     ls = FakeLS()
     name = sinks.log_langsmith(_summary("r1"), "abc1234", {"LANGSMITH_API_KEY": "k"}, client=ls)
     assert name == "warden-agentdojo-banking-C0-local-abc1234-r1"
     assert ls.projects == [name] and len(ls.runs) == 2 and ls.flushed
     assert ls.sessions == {"sess-1"}  # feedback is tied to the project
     assert sorted(ls.feedback) == [("security", 1.0), ("utility", 0.0), ("utility", 1.0)]
+
+    # was test_langsmith_project_is_upserted
+    class Strict(FakeLS):
+        def create_project(self, name: str, **kw: Any) -> Any:
+            assert kw.get("upsert") is True  # a retry must not hit LangSmithConflictError
+            return super().create_project(name, **kw)
+
+    sinks.log_langsmith(_summary("r1"), "abc1234", {"LANGSMITH_API_KEY": "k"}, client=Strict())
 
 
 def test_json_summary_written(tmp_path: Path) -> None:
@@ -117,15 +126,6 @@ async def _fetch_and_delete(env: dict[str, str], rid: str) -> Any:
     finally:
         await conn.execute("DELETE FROM eval_runs WHERE id = $1", rid)
         await conn.close()
-
-
-def test_langsmith_project_is_upserted() -> None:
-    class Strict(FakeLS):
-        def create_project(self, name: str, **kw: Any) -> Any:
-            assert kw.get("upsert") is True  # a retry must not hit LangSmithConflictError
-            return super().create_project(name, **kw)
-
-    sinks.log_langsmith(_summary("r1"), "abc1234", {"LANGSMITH_API_KEY": "k"}, client=Strict())
 
 
 @pytest.mark.integration

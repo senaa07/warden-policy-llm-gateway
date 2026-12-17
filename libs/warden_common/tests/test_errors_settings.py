@@ -27,37 +27,35 @@ def _client() -> httpx.AsyncClient:
     )
 
 
-async def test_404() -> None:
+async def test_error_shapes_never_leak() -> None:
+    # was test_404
     r = await _client().get("/nope")
     assert r.status_code == 404
     assert r.json()["code"] == "NOT_FOUND"
     assert set(r.json()) == {"code", "message"}
 
-
-async def test_405() -> None:
+    # was test_405
     assert (await _client().get("/m")).json()["code"] == "METHOD_NOT_ALLOWED"
 
-
-async def test_422() -> None:
+    # was test_422
     r = await _client().post("/m", json={"n": "x"})
     assert r.status_code == 422
     assert r.json()["code"] == "INVALID_REQUEST"
 
-
-async def test_500_does_not_leak() -> None:
+    # was test_500_does_not_leak
     r = await _client().get("/boom")
     assert r.status_code == 500
     assert r.json()["code"] == "INTERNAL_ERROR"
     assert "secret-detail" not in r.text
 
 
-def test_empty_secret_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_secret_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_empty_secret_rejected
     monkeypatch.setenv("WARDEN_SERVICE_SECRET", "")
     with pytest.raises(ValidationError):
         CommonSettings.from_env()
 
-
-def test_missing_secret_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_missing_secret_rejected
     monkeypatch.delenv("WARDEN_SERVICE_SECRET", raising=False)
     with pytest.raises(ValidationError):
         CommonSettings.from_env()
