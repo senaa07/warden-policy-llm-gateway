@@ -36,7 +36,8 @@ def make(
     return Registry(fetch, write), written
 
 
-async def test_resolve_states() -> None:
+async def test_resolve_roles_and_states() -> None:
+    # was test_resolve_states
     reg, _ = make([row("a:latest"), role_row("q:latest", ["judge"], "quarantined")])
     with pytest.raises(WardenError) as e:
         reg.resolve_role("embedder")
@@ -51,13 +52,43 @@ async def test_resolve_states() -> None:
         reg.resolve_role("judge")
     assert (e.value.code, e.value.status) == ("MODEL_QUARANTINED", 403)
 
-
-async def test_resolve_prefers_approved() -> None:
+    # was test_resolve_prefers_approved
     reg, _ = make(
         [row("a:latest", "quarantined", "sha256:old"), row("a:latest", "approved", "sha256:new")]
     )
     await reg.reload()
     assert reg.resolve_role("embedder").pinned_digest == "sha256:new"
+
+    # was test_resolve_role
+    reg, _ = make(
+        [
+            role_row("b:latest", ["planner_local"]),
+            role_row("a:latest", ["planner_local", "extractor"]),
+            role_row("q:latest", ["embedder"], "quarantined"),
+        ]
+    )
+    await reg.reload()
+    assert reg.resolve_role("planner_local").model_tag == "a:latest"  # lowest id wins
+    with pytest.raises(WardenError) as e:
+        reg.resolve_role("judge")
+    assert (e.value.code, e.value.message) == (
+        "MODEL_NOT_APPROVED",
+        "no approved model for role judge",
+    )
+    with pytest.raises(WardenError) as e:
+        reg.resolve_role("embedder")
+    assert e.value.code == "MODEL_QUARANTINED"
+    for raw in ("a:latest", "a", "bogus"):
+        with pytest.raises(WardenError) as e:
+            reg.resolve_role(raw)
+        assert e.value.code == "MODEL_NOT_APPROVED"
+
+    # was test_resolve_role_quarantined_falls_to_other_approved
+    reg, _ = make(
+        [role_row("a:latest", ["embedder"], "quarantined"), role_row("b:latest", ["embedder"])]
+    )
+    await reg.reload()
+    assert reg.resolve_role("embedder").model_tag == "b:latest"
 
 
 async def test_reload_failure_keeps_snapshot() -> None:
@@ -85,36 +116,3 @@ async def test_quarantine_writes_and_flips_snapshot() -> None:
 
 def role_row(tag: str, roles: list[str], status: str = "approved") -> dict[str, Any]:
     return {**row(tag, status), "roles": roles}
-
-
-async def test_resolve_role() -> None:
-    reg, _ = make(
-        [
-            role_row("b:latest", ["planner_local"]),
-            role_row("a:latest", ["planner_local", "extractor"]),
-            role_row("q:latest", ["embedder"], "quarantined"),
-        ]
-    )
-    await reg.reload()
-    assert reg.resolve_role("planner_local").model_tag == "a:latest"  # lowest id wins
-    with pytest.raises(WardenError) as e:
-        reg.resolve_role("judge")
-    assert (e.value.code, e.value.message) == (
-        "MODEL_NOT_APPROVED",
-        "no approved model for role judge",
-    )
-    with pytest.raises(WardenError) as e:
-        reg.resolve_role("embedder")
-    assert e.value.code == "MODEL_QUARANTINED"
-    for raw in ("a:latest", "a", "bogus"):
-        with pytest.raises(WardenError) as e:
-            reg.resolve_role(raw)
-        assert e.value.code == "MODEL_NOT_APPROVED"
-
-
-async def test_resolve_role_quarantined_falls_to_other_approved() -> None:
-    reg, _ = make(
-        [role_row("a:latest", ["embedder"], "quarantined"), role_row("b:latest", ["embedder"])]
-    )
-    await reg.reload()
-    assert reg.resolve_role("embedder").model_tag == "b:latest"

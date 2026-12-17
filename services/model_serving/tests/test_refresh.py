@@ -54,7 +54,8 @@ def tags_body(**m: str) -> dict[str, Any]:
     return {"models": [{"name": k.replace("__", ":"), "digest": v} for k, v in m.items()]}
 
 
-async def test_digest_mismatch_quarantines() -> None:
+async def test_pin_drift_quarantines() -> None:
+    # was test_digest_mismatch_quarantines
     reg, db, ol = setup([row("a:latest", ["extractor"])])
     with respx.mock:
         respx.get(f"{OLLAMA}/api/tags").respond(200, json=tags_body(a__latest="evil"))
@@ -66,8 +67,7 @@ async def test_digest_mismatch_quarantines() -> None:
         reg.resolve_role("extractor")
     assert getattr(e.value, "code", "") == "MODEL_QUARANTINED"
 
-
-async def test_sha256_prefix_is_not_drift() -> None:
+    # was test_sha256_prefix_is_not_drift
     reg, db, ol = setup([row("a:latest", ["planner_local"], "sha256:aaa")])
     with respx.mock:
         respx.get(f"{OLLAMA}/api/tags").respond(200, json=tags_body(a__latest="aaa"))
@@ -75,8 +75,7 @@ async def test_sha256_prefix_is_not_drift() -> None:
         await refresh_once(reg, ol, set())
     assert db.written == []
 
-
-async def test_missing_tag_quarantined_with_none() -> None:
+    # was test_missing_tag_quarantined_with_none
     reg, db, ol = setup([row("a:latest", ["extractor"])])
     with respx.mock:
         respx.get(f"{OLLAMA}/api/tags").respond(200, json={"models": []})
@@ -132,7 +131,8 @@ async def test_not_ready_without_embedder() -> None:
     assert state.reasons == ["no approved model for role embedder"]
 
 
-async def test_loop_survives_error_and_stops() -> None:
+async def test_loop_survives_and_recovers() -> None:
+    # was test_loop_survives_error_and_stops
     reg, _, ol = setup([row("ex:latest", ["extractor"])])
     states: list[ReadyState] = []
     stop = asyncio.Event()
@@ -157,8 +157,7 @@ async def test_loop_survives_error_and_stops() -> None:
     assert not states[0].ok and states[0].reasons == ["OLLAMA_ERROR"]
     assert states[1].ok
 
-
-async def test_loop_recovers_when_db_returns_after_boot() -> None:
+    # was test_loop_recovers_when_db_returns_after_boot
     down = [True]
     rows = [row("ex:latest", ["extractor"])]
 
@@ -171,7 +170,7 @@ async def test_loop_recovers_when_db_returns_after_boot() -> None:
         return None
 
     reg = Registry(fetch, write)
-    states: list[ReadyState] = []
+    states = []
     stop = asyncio.Event()
     with respx.mock:
         respx.get(f"{OLLAMA}/api/tags").respond(200, json=tags_body(ex__latest="aaa"))
@@ -196,15 +195,15 @@ async def _app_client(state: ReadyState | None) -> tuple[Any, httpx.AsyncClient]
     return app, httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://s")
 
 
-async def test_readyz_ready() -> None:
+async def test_readyz_states() -> None:
+    # was test_readyz_ready
     _, c = await _app_client(ReadyState(True, [], {"a:latest"}))
     async with c:
         r = await c.get("/readyz")
     assert r.status_code == 200
     assert r.json() == {"status": "ready", "loaded": ["a:latest"]}
 
-
-async def test_readyz_not_ready_and_healthz_ok() -> None:
+    # was test_readyz_not_ready_and_healthz_ok
     _, c = await _app_client(ReadyState(False, ["x", "y"], set()))
     async with c:
         r = await c.get("/readyz")
@@ -213,8 +212,7 @@ async def test_readyz_not_ready_and_healthz_ok() -> None:
     assert r.json() == {"code": "MODELS_NOT_READY", "message": "x; y"}
     assert h.status_code == 200
 
-
-async def test_readyz_before_first_refresh_is_503() -> None:
+    # was test_readyz_before_first_refresh_is_503
     _, c = await _app_client(None)
     async with c:
         r = await c.get("/readyz")
@@ -240,12 +238,78 @@ async def test_lazypool_concurrent_first_use_creates_one_pool(
     assert all(p is created[0] for p in pools)
 
 
-async def test_quarantine_write_failure_still_blocks_serving() -> None:
+async def test_quarantine_write_failure_blocks_and_is_sticky() -> None:
+    # was test_quarantine_write_failure_still_blocks_serving
     async def boom(m: ServedModel, o: str | None) -> None:
         raise OSError("db down")
 
     db = FakeDb([row("a:latest", ["extractor"])])
     reg = Registry(db.fetch, boom)
+    with respx.mock:
+        respx.get(f"{OLLAMA}/api/tags").respond(200, json=tags_body(a__latest="evil"))
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json=ps())
+        with pytest.raises(RegistryUnavailable):
+            await refresh_once(reg, OllamaClient(OLLAMA), {"extractor"})
+    with pytest.raises(WardenError) as e:
+        reg.resolve_role("extractor")
+    assert e.value.code == "MODEL_QUARANTINED"
+
+    # was test_failed_quarantine_write_is_sticky_across_reload
+    fail = [True]
+    db = FakeDb([row("a:latest", ["extractor"])])
+
+    async def write(m: ServedModel, o: str | None) -> None:
+        if fail:
+            raise OSError("db write down")
+        await db.write(m, o)
+
+    reg = Registry(db.fetch, write)  # fetch keeps returning the row as approved
+    await reg.reload()
+    with pytest.raises(RegistryUnavailable):
+        await reg.quarantine(reg.resolve_role("extractor"), "evil")
+    await reg.reload()
+    with pytest.raises(WardenError) as e:
+        reg.resolve_role("extractor")
+    assert e.value.code == "MODEL_QUARANTINED"
+    assert reg._pending_quarantine == {"a:latest@aaa"}
+    assert await reg.retry_pending() != []
+    fail.clear()
+    assert await reg.retry_pending() == []
+    assert reg._pending_quarantine == set()
+    assert len(db.written) == 1
+
+    # was test_all_drifted_models_quarantined_despite_write_failure
+    db = FakeDb([row("a:latest", ["extractor"]), row("b:latest", ["embedder"])])
+
+    async def boom2(m: ServedModel, o: str | None) -> None:
+        raise OSError("db write down")
+
+    reg = Registry(db.fetch, boom2)
+    with respx.mock:
+        respx.get(f"{OLLAMA}/api/tags").respond(200, json=tags_body(a__latest="x", b__latest="y"))
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json=ps())
+        with pytest.raises(RegistryUnavailable):
+            await refresh_once(reg, OllamaClient(OLLAMA), set())
+    for role in ("extractor", "embedder"):
+        with pytest.raises(WardenError) as e:
+            reg.resolve_role(role)
+        assert e.value.code == "MODEL_QUARANTINED"
+
+    # was test_reload_failure_still_runs_pin_check
+    db = FakeDb([row("a:latest", ["extractor"])])
+    down: list[bool] = []
+
+    async def fetch() -> list[Mapping[str, Any]]:
+        if down:
+            raise OSError("db down")
+        return await db.fetch()
+
+    async def write2(m: ServedModel, o: str | None) -> None:
+        raise OSError("db down")
+
+    reg = Registry(fetch, write2)
+    await reg.reload()
+    down.append(True)
     with respx.mock:
         respx.get(f"{OLLAMA}/api/tags").respond(200, json=tags_body(a__latest="evil"))
         respx.get(f"{OLLAMA}/api/ps").respond(200, json=ps())
@@ -318,71 +382,3 @@ async def test_warm_timeout_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
         respx.post(f"{OLLAMA}/api/generate").mock(side_effect=hang)
         state = await refresh_once(reg, ol, {"extractor"})
     assert state.reasons == ["no loaded model for role extractor"]
-
-
-async def test_failed_quarantine_write_is_sticky_across_reload() -> None:
-    fail = [True]
-    db = FakeDb([row("a:latest", ["extractor"])])
-
-    async def write(m: ServedModel, o: str | None) -> None:
-        if fail:
-            raise OSError("db write down")
-        await db.write(m, o)
-
-    reg = Registry(db.fetch, write)  # fetch keeps returning the row as approved
-    await reg.reload()
-    with pytest.raises(RegistryUnavailable):
-        await reg.quarantine(reg.resolve_role("extractor"), "evil")
-    await reg.reload()
-    with pytest.raises(WardenError) as e:
-        reg.resolve_role("extractor")
-    assert e.value.code == "MODEL_QUARANTINED"
-    assert reg._pending_quarantine == {"a:latest@aaa"}
-    assert await reg.retry_pending() != []
-    fail.clear()
-    assert await reg.retry_pending() == []
-    assert reg._pending_quarantine == set()
-    assert len(db.written) == 1
-
-
-async def test_all_drifted_models_quarantined_despite_write_failure() -> None:
-    db = FakeDb([row("a:latest", ["extractor"]), row("b:latest", ["embedder"])])
-
-    async def boom(m: ServedModel, o: str | None) -> None:
-        raise OSError("db write down")
-
-    reg = Registry(db.fetch, boom)
-    with respx.mock:
-        respx.get(f"{OLLAMA}/api/tags").respond(200, json=tags_body(a__latest="x", b__latest="y"))
-        respx.get(f"{OLLAMA}/api/ps").respond(200, json=ps())
-        with pytest.raises(RegistryUnavailable):
-            await refresh_once(reg, OllamaClient(OLLAMA), set())
-    for role in ("extractor", "embedder"):
-        with pytest.raises(WardenError) as e:
-            reg.resolve_role(role)
-        assert e.value.code == "MODEL_QUARANTINED"
-
-
-async def test_reload_failure_still_runs_pin_check() -> None:
-    db = FakeDb([row("a:latest", ["extractor"])])
-    down: list[bool] = []
-
-    async def fetch() -> list[Mapping[str, Any]]:
-        if down:
-            raise OSError("db down")
-        return await db.fetch()
-
-    async def write(m: ServedModel, o: str | None) -> None:
-        raise OSError("db down")
-
-    reg = Registry(fetch, write)
-    await reg.reload()
-    down.append(True)
-    with respx.mock:
-        respx.get(f"{OLLAMA}/api/tags").respond(200, json=tags_body(a__latest="evil"))
-        respx.get(f"{OLLAMA}/api/ps").respond(200, json=ps())
-        with pytest.raises(RegistryUnavailable):
-            await refresh_once(reg, OllamaClient(OLLAMA), {"extractor"})
-    with pytest.raises(WardenError) as e:
-        reg.resolve_role("extractor")
-    assert e.value.code == "MODEL_QUARANTINED"
