@@ -193,10 +193,14 @@ func TestPipelineHelpers(t *testing.T) {
 			}
 		}
 		// Anything else fails closed and never returns the raw text.
-		for _, in := range []string{"plain id X", `"str"`, `42`, `[1,2]`, `{"a":1} junk`, `[{"a":1},"x"]`, ``} {
+		for _, in := range []string{"plain id X", `"str"`, `42`, `[1,2]`, `{"a":1} junk`, `[{"a":1},"x"]`, ``, `{"a":1}] junk`, `{"a":1}} x`} {
 			if b, _, err := contentOf(wrap(in), true); !errors.Is(err, errShapeMismatch) || b != nil {
 				t.Fatalf("%q: %s %v", in, b, err)
 			}
+		}
+		// Large integers keep their digits.
+		if b, _, err := contentOf(wrap(`{"id":12345678901234567890}`), true); err != nil || string(b) != `{"id":12345678901234567890}` {
+			t.Fatalf("number: %s %v", b, err)
 		}
 		// A tool without field labels is unchanged, and so is an unwrapped structured result.
 		if b, vt, err := contentOf(wrap("plain"), false); err != nil || vt != "text" || string(b) != "plain" {

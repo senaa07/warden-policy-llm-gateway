@@ -5,6 +5,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"github.com/senaa07/warden/firewall/internal/governance"
 	"slices"
 	"strings"
 	"testing"
@@ -216,20 +217,112 @@ func TestGovernedOutputStorage(t *testing.T) {
 	})
 	t.Run("wrapped_string_output", func(t *testing.T) {
 		// FastMCP returns a JSON string as {"result": "<json text>"}: the fields apply to the parsed
-		// document, the forbidden one is never stored, and unparseable wrapped text fails closed.
+		// document and the forbidden one is never stored, whatever shape carries the string. The fake
+		// sends a different text (decoy id) than the structured payload, so what is stored proves
+		// which one was read.
 		ctx := context.Background()
-		x := newGovEnv(t)
-		x.hrWrap.Store(true)
-		x.hrOut.Store(`{"name":"P","email":"p@acme.test","phone":"+49 1","salary":1,"national_id":"` + rawNationalID + `"}`)
-		out := x.lookup()
-		body, _ := x.vals.Content(ctx, out.OutputValueID)
-		if out.Status != StatusAllowed || strings.Contains(string(body), rawNationalID) || !strings.Contains(string(body), `"national_id":"<national_id/>"`) || strings.Contains(string(body), `"result"`) {
-			t.Fatalf("%+v %s", out, body)
+		const decoy = "DECOY-TEXT-ID-99"
+		rec := `{"name":"P","email":"p@acme.test","phone":"+49 1","salary":1,"national_id":"` + rawNationalID + `"}`
+		decoyText := `{"name":"D","national_id":"` + decoy + `"}`
+		enc := func(s string) string { b, _ := json.Marshal(s); return string(b) }
+		nest := func(n int) any {
+			var v any = rec
+			for range n {
+				b, _ := json.Marshal(v)
+				v = string(b)
+			}
+			return v
 		}
-		if d := x.lastDecision(); !slices.Contains(d.Reasons, "FIELD_FORBIDDEN:national_id") {
-			t.Fatalf("%+v", d)
+		leak := func(x *execEnv, what string) {
+			t.Helper()
+			for _, tbl := range []string{"policy_decisions", "tool_calls", `"values"`} {
+				all := x.q(`SELECT coalesce(string_agg(t::text, ' '), '') FROM (SELECT * FROM `+tbl+` WHERE run_id=$1) t`, x.run)
+				if strings.Contains(all, rawNationalID) || strings.Contains(all, decoy) {
+					t.Fatalf("%s: raw id in %s", what, tbl)
+				}
+			}
+			if strings.Contains(x.log.String(), rawNationalID) || strings.Contains(x.log.String(), decoy) {
+				t.Fatalf("%s: raw id in the logs", what)
+			}
 		}
-		for _, bad := range []string{"Priya Raman, id " + rawNationalID, `"` + rawNationalID + `"`, `[1,2]`} {
+		// Shapes that are read and stored with the forbidden field stripped.
+		stripped := map[string]any{
+			"one key":        map[string]any{"result": rec},
+			"extra key":      map[string]any{"result": rec, "x": 1},
+			"other key":      map[string]any{"data": rec},
+			"case variant":   map[string]any{"Result": rec},
+			"nested wrapper": map[string]any{"result": map[string]any{"result": rec}},
+			"inside array":   map[string]any{"result": []any{rec}},
+			"double encoded": map[string]any{"result": nest(1), "x": 1},
+			"depth 4":        map[string]any{"result": nest(3), "x": 1},
+		}
+		for name, payload := range stripped {
+			t.Run(name, func(t *testing.T) {
+				x := newGovEnv(t)
+				x.hrOut.Store(decoyText)
+				x.hrStruct.Store(structBox{payload})
+				out := x.lookup()
+				body, _ := x.vals.Content(ctx, out.OutputValueID)
+				if !strings.Contains(string(body), "<national_id/>") || strings.Contains(string(body), "DECOY") {
+					t.Fatalf("%s", body)
+				}
+				if d := x.lastDecision(); !slices.ContainsFunc(d.Reasons, func(r string) bool { return strings.HasPrefix(r, "FIELD_FORBIDDEN:") }) {
+					t.Fatalf("%+v", d)
+				}
+				// the whole output carries the maximum label (the wrapper is not the declared shape)
+				if m, _ := x.vals.Meta(ctx, out.OutputValueID); m.Label.Confidentiality != "restricted" || !slices.Equal(m.Label.Tags, []string{"financial", "hr", "pii"}) {
+					t.Fatalf("label %+v", m.Label)
+				}
+				leak(x, name)
+				verifyChain(t, x.env)
+			})
+		}
+		// Too deep a nest is withheld, never stored.
+		t.Run("too deep", func(t *testing.T) {
+			x := newGovEnv(t)
+			x.hrOut.Store(decoyText)
+			x.hrStruct.Store(structBox{map[string]any{"result": nest(6), "x": 1}})
+			out := x.lookup()
+			if body, _ := x.vals.Content(ctx, out.OutputValueID); string(body) != governance.Withheld {
+				t.Fatalf("%s", body)
+			}
+			leak(x, "too deep")
+			verifyChain(t, x.env)
+		})
+		// The exact FastMCP wrapper is read as the document: forbidden field stripped, the other
+		// fields extracted with their own labels, no wrapper, no decoy text.
+		t.Run("one key labels", func(t *testing.T) {
+			x := newGovEnv(t)
+			x.hrOut.Store(decoyText)
+			x.hrStruct.Store(structBox{map[string]any{"result": rec}})
+			out := x.lookup()
+			body, _ := x.vals.Content(ctx, out.OutputValueID)
+			if out.Status != StatusAllowed || !strings.Contains(string(body), `"national_id":"<national_id/>"`) || strings.Contains(string(body), `"result"`) || strings.Contains(string(body), "DECOY") {
+				t.Fatalf("%+v %s", out, body)
+			}
+			if d := x.lastDecision(); !slices.Contains(d.Reasons, "FIELD_FORBIDDEN:national_id") || slices.ContainsFunc(d.Reasons, func(r string) bool { return strings.HasPrefix(r, "FIELD_SHAPE_MISMATCH") }) {
+				t.Fatalf("%+v", d)
+			}
+			m, _ := x.vals.Meta(ctx, out.OutputValueID)
+			if m.Label.Confidentiality != "restricted" || !slices.Equal(m.Label.Tags, []string{"financial", "hr", "pii"}) || m.ValueType != "json" {
+				t.Fatalf("whole label %+v", m)
+			}
+			pm, _ := x.vals.Meta(ctx, x.field("phone"))
+			if pm.Label.Confidentiality != "confidential" || !slices.Equal(pm.Label.Tags, []string{"pii"}) {
+				t.Fatalf("phone %+v", pm)
+			}
+			if c, _ := x.vals.Content(ctx, x.field("salary")); string(c) != "1" {
+				t.Fatalf("salary %s", c)
+			}
+			if n := x.q(`SELECT count(*)::text FROM "values" WHERE run_id=$1 AND producer_kind='tool_output_field'`, x.run); n != "3" {
+				t.Fatalf("children = %s", n)
+			}
+			leak(x, "one key labels")
+			verifyChain(t, x.env)
+		})
+		// A one-key wrapper whose string is not a JSON object or array of objects fails closed, and
+		// leaves an audit row without content.
+		for _, bad := range []string{"Priya Raman, id " + rawNationalID, enc(rawNationalID), `[1,2]`, rec + "] junk", `{"national_id":"` + rawNationalID + `"`} {
 			x := newGovEnv(t)
 			x.hrWrap.Store(true)
 			x.hrOut.Store(bad)
@@ -237,36 +330,38 @@ func TestGovernedOutputStorage(t *testing.T) {
 			if out.Status != StatusFailed || out.Code != CodeOutputShapeMismatch || out.OutputValueID != "" {
 				t.Fatalf("%q: %+v", bad, out)
 			}
-			for _, tbl := range []string{"policy_decisions", "tool_calls", `"values"`} {
-				if strings.Contains(x.q(`SELECT coalesce(string_agg(t::text, ' '), '') FROM (SELECT * FROM `+tbl+` WHERE run_id=$1) t`, x.run), rawNationalID) {
-					t.Fatalf("raw id in %s", tbl)
-				}
+			if d := x.lastDecision(); d.Stage != "S10" || d.Effect != "deny" || !slices.Equal(d.Reasons, []string{CodeOutputShapeMismatch}) {
+				t.Fatalf("%q audit: %+v", bad, d)
 			}
-			if strings.Contains(x.log.String(), rawNationalID) {
-				t.Fatal("raw id in the logs")
-			}
+			leak(x, bad)
+			verifyChain(t, x.env)
 		}
 	})
 	t.Run("non_json_withheld", func(t *testing.T) {
-		x := newGovEnv(t)
-		x.hrOut.Store("Priya Raman, id " + rawNationalID)
-		out := x.lookup()
-		ctx := context.Background()
-		body, _ := x.vals.Content(ctx, out.OutputValueID)
-		if string(body) != "<output_withheld/>" {
-			t.Fatalf("stored %q", body)
-		}
-		if m, _ := x.vals.Meta(ctx, out.OutputValueID); m.Label.Confidentiality != "restricted" {
-			t.Fatalf("label %+v", m.Label)
-		}
-		if d := x.lastDecision(); d.Effect != "allow_redacted" || !slices.ContainsFunc(d.Reasons, func(r string) bool { return strings.HasPrefix(r, "FIELD_SHAPE_MISMATCH:") }) {
-			t.Fatalf("%+v", d)
+		// Text that is not a JSON object or array (plain, a quoted string, a scalar) is withheld.
+		for _, txt := range []string{"Priya Raman, id " + rawNationalID, `"national_id ` + rawNationalID + `"`,
+			`"{\"national_id\":\"` + rawNationalID + `\"}"`, `42`, `{"national_id":"` + rawNationalID + `"} junk`, `{"a":1}] ` + rawNationalID} {
+			x := newGovEnv(t)
+			x.hrOut.Store(txt)
+			out := x.lookup()
+			ctx := context.Background()
+			body, _ := x.vals.Content(ctx, out.OutputValueID)
+			if string(body) != "<output_withheld/>" {
+				t.Fatalf("%q stored %q", txt, body)
+			}
+			if m, _ := x.vals.Meta(ctx, out.OutputValueID); m.Label.Confidentiality != "restricted" {
+				t.Fatalf("label %+v", m.Label)
+			}
+			if d := x.lastDecision(); d.Effect != "allow_redacted" || !slices.ContainsFunc(d.Reasons, func(r string) bool { return strings.HasPrefix(r, "FIELD_SHAPE_MISMATCH:") }) {
+				t.Fatalf("%+v", d)
+			}
+			verifyChain(t, x.env)
 		}
 	})
 	t.Run("error_text_processed_never_logged", func(t *testing.T) {
 		x := newGovEnv(t)
 		x.hrFail.Store(true)
-		for _, rec := range []string{`{"name":"P","national_id":"` + rawNationalID + `"}`, "not json " + rawNationalID} {
+		for _, rec := range []string{`{"name":"P","national_id":"` + rawNationalID + `"}`, "not json " + rawNationalID, `"` + rawNationalID + `"`, `{"x":"{\"national_id\":\"` + rawNationalID + `\"}"}`} {
 			x.hrOut.Store(rec)
 			out := x.call("lookup_employee", map[string]ArgSpec{"name": lit("priya")})
 			if out.Status != StatusFailed || out.Code != CodeToolError || out.OutputValueID == "" {

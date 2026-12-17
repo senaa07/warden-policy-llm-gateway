@@ -61,6 +61,28 @@ func TestProcess(t *testing.T) {
 		if err != nil || !r.NotJSON || string(r.Content) != Withheld || len(r.Mismatch) == 0 {
 			t.Fatalf("%+v %v", r, err)
 		}
+		// A JSON string literal or scalar is as opaque as text; trailing brackets are junk.
+		for _, in := range []string{`"AB123"`, `42`, `"{\"national_id\":\"AB123\"}"`, `{"a":1}] AB123`} {
+			if r, err := Process([]byte(in), []Field{{Path: "national_id", Forbidden: true}}); err != nil || !r.NotJSON || string(r.Content) != Withheld {
+				t.Fatalf("%s: %+v %v", in, r, err)
+			}
+		}
+		// JSON documents inside string values are scrubbed in place, nested wrappers included; too deep fails closed.
+		for _, in := range []string{`{"result":"{\"national_id\":\"AB123\"}","x":1}`, `{"Result":["[{\"National_ID\":\"AB123\"}]"]}`,
+			`{"a":{"b":"\"{\\\"national_id\\\":\\\"AB123\\\"}\""}}`} {
+			r, err := Process([]byte(in), []Field{{Path: "national_id", Forbidden: true}})
+			if err != nil || r.NotJSON || strings.Contains(string(r.Content), "AB123") || len(r.Forbidden) == 0 {
+				t.Fatalf("%s: %+v %v", in, r, err)
+			}
+		}
+		deep := `{"national_id":"AB123"}`
+		for range 6 {
+			b, _ := Marshal(deep)
+			deep = string(b)
+		}
+		if r, err := Process([]byte(`{"r":`+deep+`}`), []Field{{Path: "national_id", Forbidden: true}}); err != nil || string(r.Content) != Withheld {
+			t.Fatalf("deep: %+v %v", r, err)
+		}
 		// Without a forbidden field the text is kept but flagged so the caller labels it conservatively.
 		r, err = Process([]byte(`{"a":1} junk`), []Field{{Path: "a"}})
 		if err != nil || !r.NotJSON || len(r.Mismatch) == 0 || string(r.Content) != `{"a":1} junk` {

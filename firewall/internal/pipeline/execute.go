@@ -2,9 +2,11 @@ package pipeline
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/senaa07/warden/firewall/internal/audit"
 	"github.com/senaa07/warden/firewall/internal/capability"
 	"github.com/senaa07/warden/firewall/internal/governance"
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
@@ -123,8 +126,31 @@ func (x *ToolExecutor) failed(ctx context.Context, c *Call, code string, cause e
 			x.logger().Error("tool execution failed", append(attrs, "err", cause)...)
 		}
 	}
-	if tag, err := x.DB.Pool.Exec(ctx, `UPDATE tool_calls SET status='failed', error_code=$2, finished_at=now()
-		WHERE id=$1 AND status IN ('decided','executing')`, c.ToolCallID, code); err != nil || tag.RowsAffected() != 1 {
+	err := x.DB.Tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE tool_calls SET status='failed', error_code=$2, finished_at=now()
+			WHERE id=$1 AND status IN ('decided','executing')`, c.ToolCallID, code)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errors.New("tool call is not open")
+		}
+		if code != CodeOutputShapeMismatch {
+			return nil
+		}
+		// A governance fail-closed: leave a row in the chain (the tool name only, never content).
+		red, err := json.Marshal(map[string]any{"tool": c.Req.Tool})
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(red)
+		_, err = audit.Append(ctx, tx, audit.Decision{
+			RunID: c.Req.RunID, ToolCallID: c.ToolCallID, Stage: "S10", Effect: "deny", Reasons: []string{code},
+			BundleSHA: c.Run.BundleSHA, InputSHA256: sum[:], InputRedacted: red,
+		})
+		return err
+	})
+	if err != nil {
 		x.logger().Error("tool_calls update after failure", "tool_call", c.ToolCallID, "err", err)
 	}
 	x.Metrics.ToolCall(c.Req.Tool, "failed")
@@ -274,8 +300,12 @@ var errShapeMismatch = errors.New("wrapped output is not a JSON object or array 
 // objects, re-encoded without HTML escaping. Anything else fails closed.
 func parseWrapped(s string) ([]byte, error) {
 	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
 	var v any
-	if err := dec.Decode(&v); err != nil || dec.More() {
+	if err := dec.Decode(&v); err != nil {
+		return nil, errShapeMismatch
+	}
+	if _, err := dec.Token(); err != io.EOF {
 		return nil, errShapeMismatch
 	}
 	switch t := v.(type) {
