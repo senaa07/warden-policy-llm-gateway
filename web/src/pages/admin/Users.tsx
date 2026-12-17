@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "@/api/client";
+import { ApiError, api } from "@/api/client";
 import type { AdminUser, AdminUserList, Role } from "@/api/types";
 import { ErrorState } from "@/app/ErrorState";
 import { Badge } from "@/components/ui/badge";
@@ -65,19 +65,32 @@ function CreateUser({ groups }: { groups: string[] }) {
   const [roles, setRoles] = useState<Role[]>(["employee"]);
   const [grp, setGrp] = useState<string[]>([]);
   const [password, setPassword] = useState("");
+  // The password is read from a ref inside a no-arg mutationFn and blanked at once, so it is
+  // never a mutation variable (those stay in the mutation cache).
+  const pwRef = useRef("");
+  const clearForm = () => {
+    setF({ id: "", name: "", email: "" });
+    setRoles(["employee"]);
+    setGrp([]);
+  };
   const m = useMutation({
-    mutationFn: (pw: string) =>
-      api<AdminUser>(base, { method: "POST", body: { ...f, roles, groups: grp, password: pw } }),
-    onSuccess: () => {
-      setF({ id: "", name: "", email: "" });
+    mutationFn: () => {
+      const pw = pwRef.current;
+      pwRef.current = "";
+      return api<AdminUser>(base, { method: "POST", body: { ...f, roles, groups: grp, password: pw } });
+    },
+    onSuccess: clearForm,
+    // saved but the firewalls were not told: the user exists, so a retry would be USER_EXISTS
+    onError: (e) => {
+      if (e instanceof ApiError && e.code === "LABELS_NOT_REFRESHED") clearForm();
     },
     onSettled: () => void qc.invalidateQueries({ queryKey: ["admin", "users"] }),
   });
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    const pw = password;
+    pwRef.current = password;
     setPassword(""); // never kept after submit
-    m.mutate(pw);
+    m.mutate();
   };
   return (
     <Card>
@@ -131,9 +144,16 @@ function UserRow({ u, groups }: { u: AdminUser; groups: string[] }) {
     // LABELS_NOT_REFRESHED (503) means saved: refetch either way
     onError: () => void qc.invalidateQueries({ queryKey: ["admin", "users"] }),
   });
+  const pwRef = useRef("");
   const reset = useMutation({
-    mutationFn: (pw: string) =>
-      api<void>(`${base}/${encodeURIComponent(u.id)}/password`, { method: "POST", body: { password: pw } }),
+    mutationFn: () => {
+      const pw = pwRef.current;
+      pwRef.current = "";
+      return api<void>(`${base}/${encodeURIComponent(u.id)}/password`, {
+        method: "POST",
+        body: { password: pw },
+      });
+    },
     onSuccess: () => setPanel(null),
   });
   const close = () => {
@@ -206,9 +226,9 @@ function UserRow({ u, groups }: { u: AdminUser; groups: string[] }) {
                 className="flex max-w-md flex-col gap-2"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  const pw = password;
+                  pwRef.current = password;
                   setPassword("");
-                  reset.mutate(pw);
+                  reset.mutate();
                 }}
               >
                 <PasswordField id={`pw-${u.id}`} value={password} onChange={setPassword} />

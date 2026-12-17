@@ -22,7 +22,9 @@ function DiffCard({ tool, onClose }: { tool: ToolDef; onClose: () => void }) {
     queryKey: ["admin", "tool-diff", tool.id],
     queryFn: ({ signal }) => api<ToolDiff>(`${path}/diff`, { signal }),
     gcTime: 0,
-    staleTime: 0,
+    staleTime: Infinity, // only "Reload diff" refetches: the hashes on screen are the ones approved
+    refetchOnReconnect: false,
+    refetchOnWindowFocus: false,
   });
   const approve = useMutation({
     // exactly the hashes the diff returned
