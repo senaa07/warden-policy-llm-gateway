@@ -2,6 +2,7 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { api } from "@/api/client";
 import type { RunList } from "@/api/types";
+import { useSession } from "@/auth/session";
 import { ErrorState } from "@/app/ErrorState";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -14,6 +15,7 @@ interface Cursor {
 }
 
 export function MyRuns() {
+  const { hasRole } = useSession();
   const q = useInfiniteQuery({
     queryKey: ["runs"],
     initialPageParam: null as Cursor | null,
@@ -44,6 +46,7 @@ export function MyRuns() {
             <TableHead>Status</TableHead>
             <TableHead>Started</TableHead>
             <TableHead>Ended</TableHead>
+            {hasRole("admin") && <TableHead />}
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -57,6 +60,13 @@ export function MyRuns() {
               <TableCell>{r.status}</TableCell>
               <TableCell>{r.started_at ?? ""}</TableCell>
               <TableCell>{r.ended_at ?? ""}</TableCell>
+              {hasRole("admin") && (
+                <TableCell>
+                  <Link className="underline" to={`/admin/runs/${encodeURIComponent(r.run_id)}/trace`}>
+                    Trace
+                  </Link>
+                </TableCell>
+              )}
             </TableRow>
           ))}
         </TableBody>

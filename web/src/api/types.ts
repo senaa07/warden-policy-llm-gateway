@@ -207,3 +207,62 @@ export interface ChatPlanner {
 export interface DemoReset {
   status: string;
 }
+
+// firewall tool registry (served through /api/v1/admin/tools*)
+export interface ToolSink {
+  [k: string]: unknown;
+}
+export interface ToolDef {
+  id: string;
+  server: string;
+  tool_name: string;
+  version: number;
+  description: string;
+  input_schema: unknown;
+  definition_sha256: string;
+  risk: string;
+  output_confidentiality: string;
+  status: string;
+  approved_by?: string;
+  sinks: ToolSink[] | null;
+  annotation?: unknown;
+  annotation_sha256?: string;
+}
+export interface ToolList {
+  tools: ToolDef[];
+}
+export interface ToolFieldChange {
+  field: string;
+  old: unknown;
+  new: unknown;
+}
+export interface ToolDiff {
+  id: string;
+  tool_name: string;
+  version: number;
+  status: string;
+  definition_sha256: string;
+  annotation_sha256?: string;
+  previous: { id: string; version: number; status: string } | null;
+  changes: ToolFieldChange[];
+}
+export interface ToolSyncReport {
+  server: string;
+  inserted: string[];
+  unchanged: string[];
+  quarantined: string[];
+  updated: string[];
+}
+export interface ToolSyncResult {
+  reports: ToolSyncReport[];
+  failures: Record<string, string>;
+}
+export interface SecurityEventList {
+  events: SecurityEvent[];
+}
+export interface AuthEventList {
+  events: AuthEvent[];
+}
+export interface AuditVerify {
+  [k: string]: unknown;
+}
