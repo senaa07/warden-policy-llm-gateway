@@ -93,6 +93,24 @@ func TestPolicyActivateEndpoint(t *testing.T) {
 	if rec := post("sec", "other", y, string(rego)); rec.Code != http.StatusBadRequest {
 		t.Fatalf("name mismatch: %d", rec.Code)
 	}
+
+	// Re-activating a stored version needs no body beyond {"version"}; an unknown one is 404.
+	byVersion := func(principal, v string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/admin/policy/"+name+"/activate", strings.NewReader(`{"version":"`+v+`"}`))
+		req.Header.Set(PrincipalHeader, principal)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := byVersion("priya", ver); rec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin by version: %d", rec.Code)
+	}
+	if rec := byVersion("sec", "9.9.9"); rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "POLICY_VERSION_NOT_FOUND") {
+		t.Fatalf("unknown version: %d %s", rec.Code, rec.Body)
+	}
+	if rec := byVersion("sec", ver); rec.Code != http.StatusOK {
+		t.Fatalf("re-activate: %d %s", rec.Code, rec.Body)
+	}
 }
 
 func TestPolicyActivateErrorCodes(t *testing.T) {

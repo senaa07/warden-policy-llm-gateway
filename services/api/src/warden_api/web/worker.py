@@ -13,12 +13,12 @@ from typing import Any
 
 from warden_api.graph import abort_run
 from warden_api.runs import WardenRuns
+from warden_api.web.admin_platform import read_chat_planner
 from warden_api.web.sessions import SessionUser
 
 log = logging.getLogger(__name__)
 
 DEFAULT_CONCURRENCY = 4
-PLANNER = "local"  # Task 10 reads the `settings` row instead
 
 
 class RunWorker:
@@ -91,8 +91,10 @@ class WebRuns:
     async def start_web_run(self, user: SessionUser, query: str) -> str:
         """Returns the run id as soon as the run is recorded; refusals (SKILLS_INVALID, no usable
         bundle) raise before anything exists. The user comes from the session, nothing else."""
+        # the admin's chat_planner setting; anything but "claude" is local (fail closed)
+        planner = await read_chat_planner(await self.service.pool())
         run_id, state, rt = await self.service.prepare(
-            user.principal_id, query, PLANNER, source="web"
+            user.principal_id, query, planner, source="web"
         )
 
         async def ended(code: str) -> None:

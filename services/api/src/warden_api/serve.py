@@ -64,6 +64,13 @@ def build_browser_app(main_app: FastAPI) -> FastAPI:
         run_limit=_int_env("WARDEN_UI_RUN_LIMIT", 10),
         run_window_s=_int_env("WARDEN_UI_RUN_WINDOW_S", 600),
         langfuse_public_url=os.environ.get("WARDEN_LANGFUSE_PUBLIC_URL", "").rstrip("/"),
+        firewall_url=os.environ.get("FIREWALL_URL", "http://firewall:8080").rstrip("/"),
+        gateway_url=os.environ.get("GATEWAY_URL", "http://gateway:4000").rstrip("/"),
+        model_serving_url=os.environ.get("MODEL_SERVING_URL", "http://model-serving:8090").rstrip(
+            "/"
+        ),
+        claude_max_calls_5h=_int_env("WARDEN_CLAUDE_MAX_CALLS_PER_5H", 50),
+        claude_max_tokens_day=_int_env("WARDEN_CLAUDE_MAX_TOKENS_PER_DAY", 500000),
     )
     common = main_app.state.settings
     return create_browser_app(

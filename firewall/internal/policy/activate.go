@@ -169,6 +169,22 @@ func (a *Activator) LoadActive(ctx context.Context, name string) (*Bundle, error
 	return b, nil
 }
 
+// ErrVersionNotFound means no stored bundle has that name and version.
+var ErrVersionNotFound = errors.New("policy: no such bundle version")
+
+// LoadVersion rebuilds the stored bundle (name, version) of any status, for re-activating it.
+func (a *Activator) LoadVersion(ctx context.Context, name, version string) (*Bundle, error) {
+	var sha []byte
+	err := a.DB.Pool.QueryRow(ctx, `SELECT sha256 FROM policy_bundles WHERE name=$1 AND version=$2`, name, version).Scan(&sha)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrVersionNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("policy: look up %s %s: %w", name, version, err)
+	}
+	return a.LoadBySHA(ctx, sha)
+}
+
 // LoadBySHA rebuilds the bundle with the given content hash (any status), so a run keeps deciding
 // under the bundle it was pinned to after a newer one is activated. The rebuilt bundle must hash
 // to sha again.

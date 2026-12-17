@@ -99,6 +99,7 @@ class Harness:
     web: Any
     events: RunEvents
     plans: list[dict[str, Any]]
+    planners: dict[str, str]  # run id -> the planner the graph was told to use
     gate: asyncio.Event
     rebuild: Callable[..., tuple[Any, Any]]  # a second "process" on the same checkpoints
 
@@ -132,12 +133,14 @@ async def h(
 ) -> AsyncIterator[Harness]:
     monkeypatch.setenv("REDIS_URL", REDIS_URL)  # the app builds its own trace writer from it
     plans: list[dict[str, Any]] = []
+    planners: dict[str, str] = {}
     gate = asyncio.Event()
     gate.set()
     fw = FakeFW([])
     content = FakeContent({"v1": CANARY, "v9": CANARY})
 
-    async def plan_fn(*_a: Any, **_k: Any) -> dict[str, Any]:
+    async def plan_fn(*a: Any, **k: Any) -> dict[str, Any]:
+        planners[k["run_id"]] = a[3]  # what the graph was told to plan with
         await gate.wait()
         return plans.pop(0) if len(plans) > 1 else plans[0]
 
@@ -190,7 +193,7 @@ async def h(
 
     app, web = build(fw)
     app.state.started.set()  # the lifespan (and its sweep) does not run under ASGITransport
-    yield Harness(pool, redis, app, fw, web, events, plans, gate, build)
+    yield Harness(pool, redis, app, fw, web, events, plans, planners, gate, build)
     gate.set()
     for a, w in started:
         await w.state.web_runs.worker.close()
@@ -227,7 +230,17 @@ async def test_post_returns_immediately(h: Harness, pool: asyncpg.Pool, pw_hash:
         assert long.status_code == 422
         h.gate.set()
         await h.idle()
+        # the admin's chat_planner setting picks the planner of the next web run (local by default)
+        try:
+            await pool.execute(
+                "UPDATE settings SET value = '\"claude\"' WHERE key = 'chat_planner'"
+            )
+            claude_run = (await h.post(c)).json()["run_id"]
+            await h.idle()
+        finally:
+            await pool.execute("UPDATE settings SET value = '\"local\"' WHERE key = 'chat_planner'")
     assert await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", run_id) == "completed"
+    assert (h.planners[run_id], h.planners[claude_run]) == ("local", "claude")
 
 
 async def test_post_needs_session_and_csrf(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:

@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import quote
@@ -333,6 +334,22 @@ class FirewallClient:
         if r.status_code != 200:
             raise WardenError("FIREWALL_ERROR", f"firewall returned {r.status_code}", 502)
         return str(r.json()["caller"])
+
+
+async def probe_health(
+    urls: dict[str, str], transport: httpx.AsyncBaseTransport | None = None
+) -> dict[str, str]:
+    """GET each url (3 s): "ok" on a 200, "down" on anything else. No detail leaves this function."""
+
+    async def up(c: httpx.AsyncClient, url: str) -> bool:
+        try:
+            return (await c.get(url)).status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    async with httpx.AsyncClient(timeout=3, transport=transport) as c:
+        oks = await asyncio.gather(*(up(c, u) for u in urls.values()))
+    return {k: "ok" if ok else "down" for k, ok in zip(urls, oks, strict=True)}
 
 
 def _error_code(r: httpx.Response) -> tuple[str, str]:

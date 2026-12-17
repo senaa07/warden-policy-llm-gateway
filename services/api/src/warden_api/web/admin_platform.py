@@ -1,0 +1,224 @@
+"""Admin routes for tools, policy, audit, usage, health and the chat planner setting.
+
+Tool and policy changes are proxied to the firewall as the logged-in admin (the session principal,
+never a body field); the firewall checks the role again and answers with its own codes, which pass
+through unchanged. Every change is also written to `auth_events`.
+"""
+
+import time
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, Path, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
+
+from warden_api.firewall_client import probe_health
+from warden_api.web import auth_events as ev
+from warden_api.web.app_state import pool_of, settings_of
+from warden_api.web.auth_events import record_auth_event
+from warden_api.web.deps import require_role
+from warden_api.web.sessions import SessionUser
+
+router = APIRouter(prefix="/api/v1/admin")
+
+Admin = Annotated[SessionUser, Depends(require_role("admin"))]
+ToolId = Annotated[str, Path(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9:._@-]+$")]
+BundleName = Annotated[str, Path(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9:._-]+$")]
+Server = Annotated[str, Query(max_length=100, pattern=r"^[A-Za-z0-9._-]*$")]
+RunId = Annotated[str, Query(max_length=100, pattern=r"^[A-Za-z0-9:._-]+$")]
+Day = Annotated[str, Query(pattern=r"^\d{4}-\d{2}-\d{2}$")]
+
+# The gateway's Claude Max usage cap keeps these Redis keys (services/gateway usage_cap.py); the api
+# only reads them. The window and the day are the cap's.
+CLAUDE_CALLS_KEY = "warden:claude:calls"
+CLAUDE_WINDOW_S = 5 * 3600
+CHAT_PLANNER = "chat_planner"
+
+
+class Empty(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class SyncBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    server: Server = ""
+
+
+class ActivateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: Annotated[str, Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9._+-]+$")]
+
+
+class PlannerBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    value: Literal["local", "claude"]
+
+
+def _ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+async def _fw(
+    request: Request, method: str, path: str, admin: SessionUser, body: Any = None
+) -> Any:
+    return await request.app.state.firewall.approvals_call(method, path, admin.principal_id, body)
+
+
+async def _event(request: Request, kind: str, admin: SessionUser, detail: dict[str, Any]) -> None:
+    await record_auth_event(
+        await pool_of(request), kind, None, admin.principal_id, _ip(request), detail
+    )
+
+
+# --- tools ---------------------------------------------------------------------------------------
+
+
+@router.get("/tools")
+async def list_tools(request: Request, admin: Admin, server: Server = "") -> Any:
+    return await _fw(request, "GET", f"/admin/tools?server={quote(server, safe='')}", admin)
+
+
+@router.post("/tools/sync")
+async def sync_tools(request: Request, body: SyncBody, admin: Admin) -> Any:
+    out = await _fw(
+        request, "POST", f"/admin/tools/sync?server={quote(body.server, safe='')}", admin
+    )
+    await _event(request, ev.TOOLS_SYNCED, admin, {"server": body.server})
+    return out
+
+
+@router.get("/tools/{tool_id}/diff")
+async def tool_diff(request: Request, tool_id: ToolId, admin: Admin) -> Any:
+    return await _fw(request, "GET", f"/admin/tools/{quote(tool_id, safe='')}/diff", admin)
+
+
+@router.post("/tools/{tool_id}/approve")
+async def approve_tool(request: Request, tool_id: ToolId, _body: Empty, admin: Admin) -> Any:
+    """The session admin is the approver: the firewall records them as `approved_by`."""
+    out = await _fw(request, "POST", f"/admin/tools/{quote(tool_id, safe='')}/approve", admin)
+    await _event(request, ev.TOOL_APPROVED, admin, {"tool_id": tool_id})
+    return out
+
+
+# --- policy --------------------------------------------------------------------------------------
+
+
+@router.get("/policies")
+async def list_policies(request: Request, _: Admin) -> dict[str, Any]:
+    rows = await (await pool_of(request)).fetch(
+        "SELECT name, version, status::text AS status, encode(sha256, 'hex') AS sha256,"
+        " activated_at FROM policy_bundles ORDER BY name, created_at DESC, version DESC"
+    )
+    return {
+        "policies": [
+            {
+                "name": r["name"],
+                "version": r["version"],
+                "status": r["status"],
+                "sha256": r["sha256"],
+                "activated_at": r["activated_at"].isoformat() if r["activated_at"] else None,
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.post("/policies/{name}/activate")
+async def activate_policy(
+    request: Request, name: BundleName, body: ActivateBody, admin: Admin
+) -> Any:
+    """Re-activates a stored version of the bundle (an unknown one is the firewall's 404)."""
+    out = await _fw(
+        request,
+        "POST",
+        f"/admin/policy/{quote(name, safe='')}/activate",
+        admin,
+        {"version": body.version},
+    )
+    await _event(request, ev.POLICY_ACTIVATED, admin, {"name": name, "version": body.version})
+    return out
+
+
+# --- audit, usage, health -------------------------------------------------------------------------
+
+
+@router.get("/audit/verify")
+async def audit_verify(
+    request: Request, admin: Admin, run_id: RunId | None = None, day: Day | None = None
+) -> Any:
+    q = "&".join(
+        f"{k}={quote(v, safe='')}" for k, v in (("run_id", run_id), ("day", day)) if v is not None
+    )
+    return await _fw(request, "GET", "/admin/audit/verify" + (f"?{q}" if q else ""), admin)
+
+
+@router.get("/usage")
+async def usage(request: Request, _: Admin) -> dict[str, int]:
+    """Claude Max cap usage: calls in the last 5 h and tokens today (UTC), against the caps."""
+    s = settings_of(request)
+    r = request.app.state.redis
+    now = time.time()
+    calls = await r.zcount(CLAUDE_CALLS_KEY, now - CLAUDE_WINDOW_S, "+inf")
+    tokens = await r.get(f"warden:claude:tokens:{datetime.now(UTC).date().isoformat()}")
+    return {
+        "calls_5h": int(calls),
+        "max_calls_5h": s.claude_max_calls_5h,
+        "tokens_day": int(tokens or 0),
+        "max_tokens_day": s.claude_max_tokens_day,
+    }
+
+
+@router.get("/health")
+async def health(request: Request, _: Admin) -> dict[str, str]:
+    s = settings_of(request)
+    return await probe_health(
+        {
+            "model_serving": f"{s.model_serving_url}/healthz",
+            "gateway": f"{s.gateway_url}/health/liveliness",
+            "firewall": f"{s.firewall_url}/healthz",
+        },
+        request.app.state.health_transport,
+    )
+
+
+# --- settings ------------------------------------------------------------------------------------
+
+
+async def read_chat_planner(pool: Any) -> str:
+    """The planner of web runs. Fail closed: only the exact value "claude" selects Claude."""
+    value = await pool.fetchval("SELECT value FROM settings WHERE key = $1", CHAT_PLANNER)
+    return "claude" if value in ('"claude"', "claude") else "local"
+
+
+@router.get("/settings/chat_planner")
+async def get_chat_planner(request: Request, _: Admin) -> dict[str, Any]:
+    pool = await pool_of(request)
+    row = await pool.fetchrow(
+        "SELECT updated_by, updated_at FROM settings WHERE key = $1", CHAT_PLANNER
+    )
+    return {
+        "value": await read_chat_planner(pool),
+        "updated_by": row["updated_by"] if row else None,
+        "updated_at": row["updated_at"].isoformat() if row else None,
+    }
+
+
+@router.put("/settings/chat_planner")
+async def put_chat_planner(request: Request, body: PlannerBody, admin: Admin) -> dict[str, str]:
+    pool = await pool_of(request)
+    async with pool.acquire() as conn, conn.transaction():
+        old = await read_chat_planner(conn)
+        await conn.execute(
+            "INSERT INTO settings (key, value, updated_by) VALUES ($1, to_jsonb($2::text), $3)"
+            " ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value,"
+            " updated_by = EXCLUDED.updated_by, updated_at = now()",
+            CHAT_PLANNER,
+            body.value,
+            admin.principal_id,
+        )
+        await record_auth_event(
+            conn, ev.SETTING_CHANGED, None, admin.principal_id, _ip(request),
+            {"key": CHAT_PLANNER, "old": old, "new": body.value},
+        )  # fmt: skip
+    return {"value": body.value}

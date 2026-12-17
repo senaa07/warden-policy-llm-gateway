@@ -179,6 +179,9 @@ services:
       WARDEN_UI_RUN_LIMIT: ${WARDEN_UI_RUN_LIMIT:-10}
       WARDEN_UI_RUN_WINDOW_S: ${WARDEN_UI_RUN_WINDOW_S:-600}
       WARDEN_LANGFUSE_PUBLIC_URL: ${WARDEN_LANGFUSE_PUBLIC_URL:-}
+      # shown by the admin usage page (the gateway enforces the same caps from the same settings)
+      WARDEN_CLAUDE_MAX_CALLS_PER_5H: ${WARDEN_CLAUDE_MAX_CALLS_PER_5H:-50}
+      WARDEN_CLAUDE_MAX_TOKENS_PER_DAY: ${WARDEN_CLAUDE_MAX_TOKENS_PER_DAY:-500000}
       # :8001 binds to this core address only (core has a fixed subnet below); toolnet cannot reach it.
       WARDEN_WEB_BIND_HOST: 10.231.78.200
       # C0 baseline agent (M1): LLM via the gateway, tools called directly on toolnet.

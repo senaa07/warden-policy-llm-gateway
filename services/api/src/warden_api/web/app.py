@@ -12,6 +12,7 @@ from fastapi import FastAPI
 
 from warden_api.runs import WardenRuns
 from warden_api.web.admin_ops import router as admin_ops_router
+from warden_api.web.admin_platform import router as admin_platform_router
 from warden_api.web.admin_users import router as admin_users_router
 from warden_api.web.app_state import Viewer
 from warden_api.web.approvals_routes import router as approvals_router
@@ -36,6 +37,12 @@ class WebSettings:
     run_window_s: int = 600  # WARDEN_UI_RUN_WINDOW_S
     run_concurrency: int = 4  # runs executing at once in this process
     langfuse_public_url: str = ""  # WARDEN_LANGFUSE_PUBLIC_URL: browser-reachable Langfuse base
+    # admin health and usage: what the status page probes, and the gateway's Claude Max caps it shows
+    firewall_url: str = "http://firewall:8080"
+    gateway_url: str = "http://gateway:4000"
+    model_serving_url: str = "http://model-serving:8090"
+    claude_max_calls_5h: int = 50  # WARDEN_CLAUDE_MAX_CALLS_PER_5H (the gateway's own setting)
+    claude_max_tokens_day: int = 500000  # WARDEN_CLAUDE_MAX_TOKENS_PER_DAY
 
     def __post_init__(self) -> None:
         if min(self.run_limit, self.run_window_s, self.run_concurrency) < 1:
@@ -67,6 +74,7 @@ def create_browser_app(
     run_service: WardenRuns | None = None,
     ready: asyncio.Event | None = None,
     viewer: Viewer | None = None,
+    health_transport: Any = None,
 ) -> FastAPI:
     """`redis` is a redis.asyncio client (closed with the app), `firewall` the service-token
     FirewallClient the api already uses. With a `run_service` (the main app's WardenRuns) the app
@@ -90,6 +98,7 @@ def create_browser_app(
     app.state.web_runs = web_runs
     app.state.streams = StreamCounter()
     app.state.viewer = viewer
+    app.state.health_transport = health_transport  # tests only: fakes the probed services
     app.state.ready = ready  # runs are refused (503 STARTING) until the main app's sweep is done
     install_hardening(app)
     app.include_router(auth_router)
@@ -98,6 +107,7 @@ def create_browser_app(
     app.include_router(approvals_router)
     app.include_router(admin_users_router)
     app.include_router(admin_ops_router)
+    app.include_router(admin_platform_router)
     if web_runs is not None:
         app.include_router(runs_router)
     return app
