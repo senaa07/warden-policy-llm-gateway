@@ -3,7 +3,10 @@ import { Layout } from "@/app/Layout";
 import { RequireRole } from "@/app/RequireRole";
 import { SessionProvider } from "@/auth/session";
 import { Login } from "@/pages/Login";
+import { Chat } from "@/pages/Chat";
+import { MyRuns } from "@/pages/MyRuns";
 import { Placeholder } from "@/pages/Placeholder";
+import { RunRoute } from "@/runs/RunView";
 
 export function App() {
   return (
@@ -17,9 +20,9 @@ export function App() {
             </RequireRole>
           }
         >
-          <Route index element={<Placeholder title="Chat" />} />
-          <Route path="runs" element={<Placeholder title="Runs" />} />
-          <Route path="runs/:runId" element={<Placeholder title="Run" />} />
+          <Route index element={<Chat />} />
+          <Route path="runs" element={<MyRuns />} />
+          <Route path="runs/:runId" element={<RunRoute />} />
           <Route
             path="approvals"
             element={

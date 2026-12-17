@@ -1,0 +1,74 @@
+import { useState } from "react";
+import type { FormEvent } from "react";
+import { ApiError, api } from "@/api/client";
+import { ErrorState } from "@/app/ErrorState";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
+import { RunView } from "@/runs/RunView";
+
+const QUERY_MAX = 2000; // runs_routes.py QUERY_MAX
+
+// Fixed texts: the server message is never shown.
+const MESSAGES: Record<string, string> = {
+  RUN_LIMIT: "You started too many runs recently. Try again later.",
+  STARTING: "The service is starting. Try again shortly.",
+};
+
+export function Chat() {
+  const [query, setQuery] = useState("");
+  const [runId, setRunId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+
+  async function start(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await api<{ run_id: string }>("/api/v1/runs", {
+        method: "POST",
+        body: { query },
+      });
+      setRunId(r.run_id);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const fixed = error instanceof ApiError ? MESSAGES[error.code] : undefined;
+  return (
+    <div className="flex flex-col gap-4">
+      <h1 className="text-xl font-semibold">Chat</h1>
+      <form onSubmit={(e) => void start(e)} className="flex flex-col gap-2">
+        <Textarea
+          aria-label="Request"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          maxLength={QUERY_MAX}
+          rows={4}
+          required
+        />
+        <div className="flex items-center gap-3">
+          <Button type="submit" disabled={busy || query.trim() === ""}>
+            Start
+          </Button>
+          <span className="text-xs text-muted-foreground">
+            {query.length}/{QUERY_MAX}
+          </span>
+        </div>
+      </form>
+      {error !== null &&
+        (fixed ? (
+          <Alert variant="destructive">
+            <AlertDescription>{fixed}</AlertDescription>
+          </Alert>
+        ) : (
+          <ErrorState error={error} />
+        ))}
+      {runId && <RunView key={runId} runId={runId} />}
+    </div>
+  );
+}

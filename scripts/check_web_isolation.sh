@@ -73,9 +73,9 @@ h413=$(curl -si -X POST -H "Host: localhost:$PORT" -H 'Content-Type: application
 [ "$(echo "$h413" | head -1 | awk '{print $2}')" = 413 ] && ok "body over 64k -> 413" || bad "body limit" "want 413"
 check_headers "/api/v1/login (413)" "$h413"
 check_headers "/api/v1/nope (api 404)" "$(curl -si -H "Host: localhost:$PORT" "$BASE/api/v1/nope")"
-h403=$(curl -si -X POST -H "Host: localhost:$PORT" -H 'Origin: http://evil.test' -H 'Content-Type: application/json' --data '{}' "$BASE/api/v1/logout")
+h403=$(curl -si -X POST -H "Host: localhost:$PORT" -H 'Origin: http://evil.test' -H 'Content-Type: application/json' --data '{"username":"a","password":"b"}' "$BASE/api/v1/login")
 [ "$(echo "$h403" | head -1 | awk '{print $2}')" = 403 ] && ok "foreign Origin write -> 403" || bad "foreign Origin" "want 403"
-check_headers "/api/v1/logout (403)" "$h403"
+check_headers "/api/v1/login (403)" "$h403"
 # 502 needs the api stopped; it is not provoked here.
 [ $fail = 0 ] && echo "web isolation ok"
 exit $fail

@@ -1,0 +1,57 @@
+import { render, screen } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { badgeFor, mergeEvents } from "./events";
+import type { RunEvent } from "./events";
+import { RunTimeline } from "./RunTimeline";
+
+function ev(seq: number, over: Partial<RunEvent> = {}): RunEvent {
+  return {
+    seq,
+    at: "2026-12-17T00:00:00+00:00",
+    kind: "step_decided",
+    tool: null,
+    decision: null,
+    code: null,
+    message: null,
+    refs: [],
+    approval_id: null,
+    ...over,
+  };
+}
+
+describe("run timeline", () => {
+  it("renders hostile text as text", () => {
+    const hostile = '<img src=x onerror=alert(1)>';
+    const { container } = render(
+      <RunTimeline events={[ev(1, { message: hostile, tool: "<b>t</b>" })]} />,
+    );
+    expect(screen.getByText(hostile)).toBeTruthy();
+    expect(container.querySelector("img, b")).toBeNull();
+  });
+
+  it("badges", () => {
+    const text = (e: RunEvent) => badgeFor(e).text;
+    const denied = text(ev(1, { decision: "blocked", code: "SINK_UNTRUSTED" }));
+    expect(denied).toContain("denied");
+    expect(denied).toContain("SINK_UNTRUSTED");
+    expect(text(ev(2, { kind: "approval_requested", decision: "pending" }))).toBe(
+      "waiting approval",
+    );
+    expect(text(ev(3, { decision: "pending_approval" }))).toBe("waiting approval");
+    expect(text(ev(4, { kind: "approval_decided", decision: "approved" }))).toBe("approved");
+    expect(text(ev(5, { kind: "approval_decided", decision: "rejected" }))).toBe("rejected");
+    expect(text(ev(6, { decision: "allowed" }))).toBe("allowed");
+    expect(text(ev(7, { kind: "step_result", decision: "failed", code: "TOOL_ERROR" }))).toBe(
+      "failed TOOL_ERROR",
+    );
+    expect(text(ev(8, { kind: "run_ended", decision: "halted", code: "STEP_DENIED" }))).toBe(
+      "halted STEP_DENIED",
+    );
+  });
+
+  it("merge dedups replay", () => {
+    const [e1, e2] = [ev(1), ev(2)];
+    expect(mergeEvents([e1, e2], e2)).toHaveLength(2);
+    expect(mergeEvents([e2], e1).map((e) => e.seq)).toEqual([1, 2]);
+  });
+});

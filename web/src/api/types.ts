@@ -1,3 +1,5 @@
+import type { Ref, RunEvent } from "@/runs/events";
+
 // Response shapes of the browser API (services/api/src/warden_api/web/*) and the firewall
 // approvals View (firewall/internal/approvals). Field names are the server's, exactly.
 
@@ -28,14 +30,6 @@ export interface RunList {
   runs: RunSummary[];
 }
 
-export interface ValueRef {
-  value_id?: string;
-  label?: unknown;
-  integrity?: unknown;
-  confidentiality?: unknown;
-  readers?: string[];
-}
-
 export interface RunApproval {
   approval_id: string;
   tool: string;
@@ -48,20 +42,8 @@ export interface RunView extends RunSummary {
   planner_model: string | null;
   plan_tools: string[];
   error_code: string | null;
-  answer_parts: ValueRef[];
+  answer_parts: Ref[];
   approvals: RunApproval[];
-}
-
-export interface RunEvent {
-  seq: number;
-  at: string | null;
-  kind: string;
-  tool: string | null;
-  decision: string | null;
-  code: string | null;
-  message: string | null;
-  refs: ValueRef[];
-  approval_id: string | null;
 }
 
 export type ValueReveal =
