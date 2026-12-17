@@ -46,6 +46,7 @@ class FakeFW(FirewallClient):
         self.reissued: list[tuple[str, str, str]] = []
         self.reissue_error: WardenError | None = None  # the firewall's refusal
         self.ended: list[str] = []
+        self.derived: list[tuple[list[str], str, str, str, str | None]] = []
 
     async def reissue_capability(self, run_id: str, agent_id: str, user_id: str) -> str:
         if self.reissue_error is not None:
@@ -58,6 +59,17 @@ class FakeFW(FirewallClient):
 
     async def end_run(self, run_id: str) -> None:
         self.ended.append(run_id)
+
+    async def derive(
+        self,
+        parents: list[str],
+        content: str,
+        value_type: str,
+        producer_kind: str,
+        run_id: str | None = None,
+    ) -> str:
+        self.derived.append((parents, content, value_type, producer_kind, run_id))
+        return f"v_lit{len(self.derived)}"
 
     async def toolcall(self, *a: Any, **k: Any) -> ToolCallResult:
         return self.results.pop(0)

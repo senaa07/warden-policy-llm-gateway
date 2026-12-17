@@ -60,3 +60,15 @@ class ContentClient:
                 code, message = "FIREWALL_ERROR", f"firewall returned {r.status_code}"
             raise WardenError(code, message, r.status_code)
         return r.content.decode("utf-8", errors="replace")
+
+
+class ContentViewer:
+    """What the browser app may do with content: reveal one value to its viewer, nothing else.
+    Wraps a ContentClient but exposes only purpose `view`, so no web module can reach another
+    purpose through it."""
+
+    def __init__(self, content: ContentClient) -> None:
+        self._content = content
+
+    async def view(self, value_id: str, viewer: str) -> str:
+        return await self._content.read(value_id, "view", viewer=viewer)

@@ -167,6 +167,27 @@ async def _emit_refs(
     await _emit(deps, run_id, kind, refs=await label_refs(deps.firewall, named), **fields)
 
 
+async def _answer_refs(deps: Deps, s: RunState) -> list[tuple[str, str]]:
+    """The answer's parts as value ids, in order, for the `answer` event. A literal part (text the
+    planner wrote) is stored as a firewall value derived from the run's query: the firewall labels
+    it (trusted, internal, readers the run's user), so a reopened run shows it through the viewer's
+    reader check like any other part. A part that cannot be stored is left out and logged."""
+    out: list[tuple[str, str]] = []
+    for p in s["answer"]:
+        if "ref" in p:
+            out.append(("answer", p["ref"]))
+        elif "literal" in p:
+            try:
+                vid = await deps.firewall.derive(
+                    [s["query_value_id"]], str(p["literal"]), "text", "composed", s["run_id"]
+                )
+            except Exception as e:  # noqa: BLE001 - the run's own result is already decided
+                log.warning("answer text of %s not stored: %s", s["run_id"], type(e).__name__)
+                continue
+            out.append(("answer", vid))
+    return out
+
+
 def _narrow(catalog: Catalog, tools: Sequence[str]) -> Catalog:
     allowed = set(tools)
     return Catalog({n: t for n, t in catalog.tools.items() if n in allowed})
@@ -426,6 +447,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         s = state
         status, code = s.get("status", "failed"), s.get("error_code", "")
         run_id = s["run_id"]
+        answer_refs: list[tuple[str, str]] = []
         try:
             if status == "completed" and s.get("answer"):
                 try:  # content is read for the response only; it never enters graph state
@@ -437,6 +459,8 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                 except Exception as e:  # noqa: BLE001 - still end the run below
                     log.error("render %s failed: %s", run_id, type(e).__name__)
                     status, code = "failed", "INTERNAL_ERROR"
+            if status == "completed" and s.get("answer") and _traced(deps, s):
+                answer_refs = await _answer_refs(deps, s)
             if s.get("started"):
                 try:
                     await deps.firewall.end_run(run_id)
@@ -465,8 +489,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             status = str(stored)
             deps.rendered.pop(run_id, None)
         if status == "completed" and s.get("answer"):
-            parts = [("answer", p["ref"]) for p in s["answer"] if "ref" in p]
-            await _emit_refs(deps, s, "answer", parts)
+            await _emit_refs(deps, s, "answer", answer_refs)
         await _emit(deps, run_id, "run_ended", decision=status, code=code or None)
         return {"status": status, "error_code": code, "route": "end"}
 

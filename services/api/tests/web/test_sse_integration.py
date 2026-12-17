@@ -271,31 +271,29 @@ async def test_heartbeat_and_session_revoked_ends_stream(
     await s.read(10)  # body ends after the next heartbeat check
     await s.finish()
 
-    # the session is re-checked on a clock, not only after silence: events keep flowing here
+    # the session is re-checked on a clock, not only after silence: events keep flowing, and the
+    # stream still ends (it would never end without the clock check)
     uid, c = await env.user()
     rid = await env.run(uid)
     s = await env.raw(c, rid).start()
     await env.pool.execute(
         "UPDATE user_sessions SET revoked_at = now() WHERE principal_id = $1", uid
     )
-
-    async def chatter() -> None:
-        for _ in range(40):
-            await env.emit(rid)
-            await asyncio.sleep(0.05)
-
-    t = asyncio.create_task(chatter())
-    await s.read(100)
+    for _ in range(300):
+        await env.emit(rid)
+        await asyncio.sleep(0.02)
+        if s.task.done():
+            break
+    else:
+        raise AssertionError("a busy stream outlived its revoked session")
     await s.finish()
-    assert not t.done()  # closed while events were still being written
-    t.cancel()
 
-    # a run that has ended (or is not a web run) closes the stream at the next heartbeat
+    # a run that has ended (no run_ended event) closes the stream at the next heartbeat although
+    # the session is fine: without the run check this stream would never end
     uid, c = await env.user()
     rid = await env.run(uid)
     await env.pool.execute("UPDATE runs SET ended_at = now() WHERE id = $1", rid)
     s = await env.raw(c, rid).start()
-    await s.read(10)
     await s.finish()
 
 

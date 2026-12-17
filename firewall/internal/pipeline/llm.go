@@ -152,7 +152,7 @@ func (p *Pipeline) checkReader(ctx context.Context, valueID, purpose, runID stri
 	if ok {
 		return "", nil
 	}
-	return p.auditReaderDenied(ctx, m.RunID, valueID, purpose)
+	return p.auditReaderDenied(ctx, m.RunID, valueID, purpose, "")
 }
 
 // PurposeView is a reveal to a logged-in viewer (the browser api): the viewer, not the run's user,
@@ -179,7 +179,8 @@ func (p *Pipeline) CheckViewerRead(ctx context.Context, valueID, viewer string) 
 	if ok {
 		return "", nil
 	}
-	return p.auditReaderDenied(ctx, m.RunID, valueID, PurposeView)
+	// One audit row per (viewer, value): a viewer who keeps asking cannot grow the run's hash chain.
+	return p.auditReaderDenied(ctx, m.RunID, valueID, PurposeView, viewer)
 }
 
 // coveredBy reports whether the enabled principal id (a user, when userOnly) is named in readers,
@@ -210,12 +211,31 @@ func (p *Pipeline) coveredBy(ctx context.Context, id string, readers []string, u
 	return ok, nil
 }
 
-func (p *Pipeline) auditReaderDenied(ctx context.Context, runID, valueID, purpose string) (string, error) {
+// auditReaderDenied records a READER_DENIED verdict on the run's chain. A view refusal names the
+// viewer in the reason and the redacted input, and is written once per (viewer, value).
+func (p *Pipeline) auditReaderDenied(ctx context.Context, runID, valueID, purpose, viewer string) (string, error) {
+	reason := CodeReaderDenied + ":" + valueID + ":" + purpose
+	input := map[string]any{"value_id": valueID, "purpose": purpose}
+	if viewer != "" {
+		reason += ":" + viewer
+		input["viewer"] = viewer
+	}
 	var sha []byte
 	if err := p.DB.Pool.QueryRow(ctx, `SELECT policy_bundle_sha FROM runs WHERE id = $1`, runID).Scan(&sha); err != nil {
 		return "", fmt.Errorf("run bundle: %w", err)
 	}
-	red, err := json.Marshal(map[string]any{"value_id": valueID, "purpose": purpose})
+	if viewer != "" {
+		var seen bool
+		if err := p.DB.Pool.QueryRow(ctx,
+			`SELECT EXISTS (SELECT 1 FROM policy_decisions WHERE run_id = $1 AND stage = 'content_read' AND reasons[1] = $2)`,
+			runID, reason).Scan(&seen); err != nil {
+			return "", fmt.Errorf("audit reader denial lookup: %w", err)
+		}
+		if seen {
+			return CodeReaderDenied, nil
+		}
+	}
+	red, err := json.Marshal(input)
 	if err != nil {
 		return "", err
 	}
@@ -223,7 +243,7 @@ func (p *Pipeline) auditReaderDenied(ctx context.Context, runID, valueID, purpos
 	err = p.DB.Tx(ctx, func(tx pgx.Tx) error {
 		_, err := audit.Append(ctx, tx, audit.Decision{
 			RunID: runID, Stage: "content_read", Effect: "deny",
-			Reasons:   []string{CodeReaderDenied + ":" + valueID + ":" + purpose},
+			Reasons:   []string{reason},
 			BundleSHA: sha, InputSHA256: sum[:], InputRedacted: red,
 		})
 		return err

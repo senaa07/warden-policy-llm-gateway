@@ -268,6 +268,14 @@ async def test_events_sequence(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> 
         "answer",
         "run_ended",
     ]
+    # the planner's own answer text was stored as a firewall value (derived from the query, so the
+    # firewall labels it) and the answer event names it, never holds it
+    assert h.fw.derived == [(["v_query"], "Sent.", "text", "composed", run_id)]
+    answer_refs = await pool.fetchval(
+        "SELECT refs FROM run_events WHERE run_id=$1 AND kind='answer'", run_id
+    )
+    assert [r["value_id"] for r in json.loads(answer_refs)] == ["v_lit1"]
+    assert "Sent." not in answer_refs
 
 
 async def test_events_never_content(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:

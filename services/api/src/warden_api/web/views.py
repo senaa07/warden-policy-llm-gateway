@@ -10,11 +10,12 @@ import json
 import logging
 from datetime import datetime
 from typing import Annotated, Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Query, Request
 from warden_common.errors import WardenError
 
-from warden_api.web.app_state import pool_of, settings_of
+from warden_api.web.app_state import pool_of, settings_of, viewer_of
 from warden_api.web.deps import current_user, require_role
 from warden_api.web.run_events import REF_KEYS
 from warden_api.web.sessions import SessionUser
@@ -56,17 +57,21 @@ async def list_runs(
     user: Annotated[SessionUser, Depends(current_user)],
     limit: Annotated[int, Query(ge=1, le=LIST_MAX)] = 50,
     before: datetime | None = None,
+    before_id: Annotated[str | None, Query(max_length=100)] = None,
 ) -> dict[str, Any]:
-    """Newest first; `before` is a `started_at` (exclusive) for the next page. Admins see every
-    run, everyone else their own."""
+    """Newest first; the next page is `before` (the last run's `started_at`) with `before_id` (its
+    run id): runs that share that timestamp are ordered by id, so none is skipped. Admins see
+    every run, everyone else their own."""
     rows = await (await pool_of(request)).fetch(
         "SELECT id, user_id, status::text AS status, source, started_at, ended_at FROM runs"
-        " WHERE ($1 OR user_id = $2) AND ($3::timestamptz IS NULL OR started_at < $3)"
+        " WHERE ($1 OR user_id = $2) AND ($3::timestamptz IS NULL OR started_at < $3"
+        " OR ($5::text IS NOT NULL AND started_at = $3 AND id < $5))"
         " ORDER BY started_at DESC, id DESC LIMIT $4",
         "admin" in user.roles,
         user.principal_id,
         before,
         limit,
+        before_id,
     )
     return {
         "runs": [
@@ -152,11 +157,11 @@ async def reveal_value(
     )
     if not referenced:
         raise WardenError("NOT_FOUND", "value not found", 404)
-    content = request.app.state.content
+    content = viewer_of(request)
     if content is None:
         raise WardenError("CONTENT_UNAVAILABLE", "content reveal is not configured", 503)
     try:
-        text = await content.read(value_id, "view", viewer=user.principal_id)
+        text = await content.view(value_id, user.principal_id)
     except WardenError as e:
         if e.code == "READER_DENIED":
             return {"state": "withheld"}  # no content, no length, no hash
@@ -261,5 +266,7 @@ async def run_trace(
     }
     base = settings_of(request).langfuse_public_url
     if base and full is not None and full["langfuse_trace_id"]:
-        out["langfuse_url"] = f"{base}/project/warden/traces/{full['langfuse_trace_id']}"
+        out["langfuse_url"] = (
+            f"{base}/project/warden/traces/{quote(full['langfuse_trace_id'], safe='')}"
+        )
     return out

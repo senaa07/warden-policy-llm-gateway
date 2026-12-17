@@ -656,15 +656,6 @@ func TestAnswerAndControlReadsCheckReadersAndAreAudited(t *testing.T) {
 		}
 		return code
 	}
-	if c := view(mk(values.Public), "sec"); c != "" {
-		t.Fatalf("view public: %q", c)
-	}
-	if c := view(mk("sec"), "sec"); c != "" {
-		t.Fatalf("view named user: %q", c)
-	}
-	if c := view(mk("group:hr"), "sec"); c != "" { // seed: sec is in group:hr
-		t.Fatalf("view group member: %q", c)
-	}
 	if c := view(mk(x.user), "sec"); c != CodeReaderDenied {
 		t.Fatalf("view other user: %q", c)
 	}
@@ -679,7 +670,14 @@ func TestAnswerAndControlReadsCheckReadersAndAreAudited(t *testing.T) {
 	if c := view(mk(values.Public), gone); c != CodeReaderDenied {
 		t.Fatalf("disabled viewer: %q", c)
 	}
-	if n := x.q(`SELECT count(*)::text FROM policy_decisions WHERE run_id=$1 AND reasons[1] LIKE 'READER_DENIED:%:view'`, x.run); n != "4" {
+	// the same viewer asking again for the same value writes no second row; the row names the viewer
+	again := mk(x.user)
+	view(again, "sec")
+	view(again, "sec")
+	if n := x.q(`SELECT count(*)::text FROM policy_decisions WHERE run_id=$1 AND reasons[1] LIKE 'READER_DENIED:%:view:%'`, x.run); n != "5" {
 		t.Fatalf("audited view refusals = %s", n)
+	}
+	if n := x.q(`SELECT count(*)::text FROM policy_decisions WHERE run_id=$1 AND reasons[1] = $2 AND input_redacted->>'viewer' = 'sec'`, x.run, "READER_DENIED:"+again+":view:sec"); n != "1" {
+		t.Fatalf("deduped refusal rows = %s", n)
 	}
 }

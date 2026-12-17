@@ -7,30 +7,22 @@ from test_restart_resume_integration import seed_approval
 from test_runs_integration import agent, make_user
 from test_sessions_integration import ORIGIN, Noclose, login, pool, pw_hash, redis
 from test_sse_integration import Env, env
-from warden_api.content import ContentClient, Purpose
 from warden_api.web.app import WebSettings
 from warden_common.errors import WardenError
 
 pytestmark = pytest.mark.integration
 
 
-class FakeView(ContentClient):
+class FakeView:
     """What the firewall's purpose=view does, for the api tests: readers per value (the Go tests
     cover the real decision). Records every read so the viewer can be checked."""
 
     def __init__(self, readers: dict[str, set[str] | str], text: str) -> None:
-        super().__init__("http://fw", "s")
         self.readers, self.text = readers, text
-        self.calls: list[tuple[str, str, str | None, str | None]] = []
+        self.calls: list[tuple[str, str]] = []
 
-    async def read(
-        self,
-        value_id: str,
-        purpose: Purpose,
-        run_id: str | None = None,
-        viewer: str | None = None,
-    ) -> str:
-        self.calls.append((value_id, purpose, run_id, viewer))
+    async def view(self, value_id: str, viewer: str) -> str:
+        self.calls.append((value_id, viewer))
         r = self.readers[value_id]
         if r == "expired":
             raise WardenError("VALUE_EXPIRED", "gone", 410)
@@ -58,18 +50,23 @@ async def test_run_views_trace_and_reveal(env: Env) -> None:
     def ref(v: str, label: str = "answer") -> dict[str, str]:
         return {"value_id": v, "label": label, "integrity": "trusted"}
 
-    fin, pub, old, other = (f"v_{k}_{uuid.uuid4().hex[:6]}" for k in ("fin", "pub", "old", "oth"))
+    fin, pub, old, other, lit = (
+        f"v_{k}_{uuid.uuid4().hex[:6]}" for k in ("fin", "pub", "old", "oth", "lit")
+    )
     await env.emit(rid, "plan")
     await env.emit(rid, "step_result", refs=[ref(old, "out")])
-    await env.emit(rid, "answer", refs=[ref(fin), ref(pub), ref(old)])
+    await env.emit(rid, "answer", refs=[ref(lit), ref(fin), ref(pub), ref(old)])
     await env.emit(rid, "run_ended", code="DONE")
     await seed_approval(env.pool, rid, f"ap_{rid}", "pending")
     await env.pool.execute("UPDATE runs SET langfuse_trace_id = 'abc123' WHERE id = $1", rid)
     audit, view = (
         FakeAudit(),
-        FakeView({fin: {owner, sec}, pub: "public", old: "expired", other: "public"}, "the text"),
+        FakeView(
+            {fin: {owner, sec}, pub: "public", old: "expired", other: "public", lit: {owner}},
+            "the text",
+        ),
     )
-    env.app.state.firewall, env.app.state.content = audit, view
+    env.app.state.firewall, env.app.state.viewer = audit, view
     env.app.state.settings = WebSettings(ORIGIN, langfuse_public_url="https://lf.test")
 
     # lists: own runs for an employee, everything for an admin; paging and bounds
@@ -79,12 +76,23 @@ async def test_run_views_trace_and_reveal(env: Env) -> None:
     started = (await mine.get("/api/v1/runs")).json()["runs"][0]["started_at"]
     older = await mine.get("/api/v1/runs", params={"before": started})
     assert older.status_code == 200 and rid not in [r["run_id"] for r in older.json()["runs"]]
+    # runs that share a started_at page by id: none is skipped at the boundary
+    twin = await env.run(owner)
+    await env.pool.execute(
+        "UPDATE runs SET started_at = (SELECT started_at FROM runs WHERE id = $1) WHERE id = $2",
+        rid,
+        twin,
+    )
+    big, small = max(rid, twin), min(rid, twin)
+    page = await mine.get("/api/v1/runs", params={"before": started, "before_id": big})
+    ids = [r["run_id"] for r in page.json()["runs"]]
+    assert small in ids and big not in ids
     assert (await mine.get("/api/v1/runs?limit=101")).status_code == 422
 
     # one run: the owner and an admin see it, anyone else gets the missing run's 404
     got = (await mine.get(f"/api/v1/runs/{rid}")).json()
     assert got["status"] == "running" and got["user_id"] == owner  # the runs row, as inserted
-    assert [p["value_id"] for p in got["answer_parts"]] == [fin, pub, old]
+    assert [p["value_id"] for p in got["answer_parts"]] == [lit, fin, pub, old]
     assert got["error_code"] == "DONE" and "content" not in str(got)
     assert [(a["status"], a["tool"]) for a in got["approvals"]] == [("pending", "mail.send")]
     assert (await sec_c.get(f"/api/v1/runs/{rid}")).status_code == 200
@@ -114,13 +122,23 @@ async def test_run_views_trace_and_reveal(env: Env) -> None:
 
     shown = await mine.get(url(fin))
     assert shown.json() == {"state": "shown", "content": "the text"}
+    # the planner's literal answer text is a value too: the owner reads it, an admin who is not a reader cannot
+    assert (await mine.get(url(lit))).json() == {"state": "shown", "content": "the text"}
+    assert (await lena_c.get(url(lit))).json() == {"state": "withheld"}
     assert (await sec_c.get(url(fin))).json()["state"] == "shown"
     withheld = await lena_c.get(url(fin))
     assert withheld.status_code == 200 and withheld.json() == {"state": "withheld"}
     assert (await lena_c.get(url(pub))).json()["state"] == "shown"
     assert (await mine.get(url(old))).json() == {"state": "expired"}
-    assert [c[3] for c in view.calls] == [owner, sec, lena, lena, owner]
-    assert {c[1] for c in view.calls} == {"view"}
+    assert [c[1] for c in view.calls] == [
+        owner,
+        owner,
+        lena,
+        sec,
+        lena,
+        lena,
+        owner,
+    ]  # the session user
     # not the owner of the run: 404 (same as missing); a value the run never referenced: 404
     before = len(view.calls)
     assert (await bob.get(url(fin))).status_code == 404

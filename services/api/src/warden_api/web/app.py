@@ -10,8 +10,8 @@ from urllib.parse import urlsplit
 import asyncpg
 from fastapi import FastAPI
 
-from warden_api.content import ContentClient
 from warden_api.runs import WardenRuns
+from warden_api.web.app_state import Viewer
 from warden_api.web.auth_routes import router as auth_router
 from warden_api.web.hardening import install_hardening
 from warden_api.web.runs_routes import router as runs_router
@@ -63,11 +63,11 @@ def create_browser_app(
     settings: WebSettings,
     run_service: WardenRuns | None = None,
     ready: asyncio.Event | None = None,
-    content: ContentClient | None = None,
+    viewer: Viewer | None = None,
 ) -> FastAPI:
     """`redis` is a redis.asyncio client (closed with the app), `firewall` the service-token
     FirewallClient the api already uses. With a `run_service` (the main app's WardenRuns) the app
-    also starts and traces background runs. `content` reveals a value to its viewer (purpose view)."""
+    also starts and traces background runs. `viewer` reveals a value to its viewer (purpose view only)."""
     web_runs = WebRuns(run_service, RunWorker(settings.run_concurrency)) if run_service else None
 
     @asynccontextmanager
@@ -86,7 +86,7 @@ def create_browser_app(
     app.state.settings = settings
     app.state.web_runs = web_runs
     app.state.streams = StreamCounter()
-    app.state.content = content
+    app.state.viewer = viewer
     app.state.ready = ready  # runs are refused (503 STARTING) until the main app's sweep is done
     install_hardening(app)
     app.include_router(auth_router)
