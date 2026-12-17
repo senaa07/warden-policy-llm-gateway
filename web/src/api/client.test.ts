@@ -43,6 +43,14 @@ describe("api client", () => {
     expect(init.headers as Record<string, string>).not.toHaveProperty("X-CSRF-Token");
   });
 
+  it("failed login 401 does not run the session-expired handler", async () => {
+    fetchMock.mockResolvedValue(json(401, { code: "LOGIN_FAILED", message: "x" }));
+    await expect(
+      api("/api/v1/login", { method: "POST", body: { username: "u", password: "p" } }),
+    ).rejects.toMatchObject({ status: 401, code: "LOGIN_FAILED" });
+    expect(unauthorized).not.toHaveBeenCalled();
+  });
+
   it("401 fails closed", async () => {
     fetchMock.mockResolvedValue(json(401, { code: "SESSION_INVALID", message: "x" }));
     await expect(api("/api/v1/session")).rejects.toMatchObject({

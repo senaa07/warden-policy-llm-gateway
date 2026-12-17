@@ -63,7 +63,8 @@ export async function api<T>(
   }
   if (res.status === 401) {
     const err = await errorFrom(res);
-    onUnauthorized();
+    // a failed login is a 401 too, but there is no session to drop
+    if (path !== "/api/v1/login") onUnauthorized();
     throw err;
   }
   if (!res.ok) throw await errorFrom(res);

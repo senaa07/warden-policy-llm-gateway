@@ -9,6 +9,9 @@ RUN npm run build
 
 FROM nginxinc/nginx-unprivileged:1.29-alpine@sha256:0c79d56aee561a1d81c63f00eee5fb5fe29279560cdc55e91425133104c7fbe6 AS run
 COPY --from=build /app/dist /usr/share/nginx/html
+# the base image's default server would answer on :8080 without the Host check
+USER root
+RUN rm -f /etc/nginx/conf.d/default.conf
 # Rendered by the image's entrypoint (envsubst limited to WEB_HOST_PORT) into the tmpfs conf.d.
 COPY nginx/templates/ /etc/nginx/templates/
 COPY nginx/security-headers.conf nginx/proxy-api.conf /etc/nginx/

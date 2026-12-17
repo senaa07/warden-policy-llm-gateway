@@ -5,6 +5,7 @@ never a body field); the firewall checks the role again and answers with its own
 through unchanged. Every change is also written to `auth_events`.
 """
 
+import logging
 import time
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -197,6 +198,7 @@ async def health(request: Request, _: Admin) -> dict[str, str]:
 
 # --- demo reset ----------------------------------------------------------------------------------
 
+log = logging.getLogger(__name__)
 DEMO_RESET_SUB = "warden-api-demo@acme.test"
 
 
@@ -210,7 +212,8 @@ async def demo_reset(request: Request, admin: Admin) -> dict[str, str]:
         raise WardenError("DEMO_RESET_DISABLED", "demo reset is not configured", 503)
     try:
         token = creds.mint(DEMO_RESET_SUB, "demo.reset", ttl_s=60, key=key)
-    except Exception as e:  # a malformed key (not base64 / not an Ed25519 seed) disables the reset
+    except ValueError as e:  # a malformed key (not base64 / not an Ed25519 seed) disables the reset
+        log.error("demo reset key is not usable: %s: %s", type(e).__name__, e)
         raise WardenError("DEMO_RESET_DISABLED", "demo reset key is not usable", 503) from e
     ok = await post_demo_reset(
         f"{s.mock_backend_url}/demo/reset", token, request.app.state.health_transport

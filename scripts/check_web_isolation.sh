@@ -64,10 +64,18 @@ check_headers() { # <label> <header dump>
 }
 check_headers "/" "$(curl -sI -H "Host: localhost:$PORT" "$BASE/")"
 check_headers "/ (421)" "$(curl -sI -H 'Host: evil.test:18000' "$BASE/")"
-check_headers "/nope.js (SPA fallback)" "$(curl -sI -H "Host: localhost:$PORT" "$BASE/nope")"
+check_headers "/nope (SPA fallback)" "$(curl -sI -H "Host: localhost:$PORT" "$BASE/nope")"
 api_h=$(curl -si -H "Host: localhost:$PORT" "$BASE/api/v1/session")
 [ "$(echo "$api_h" | head -1 | awk '{print $2}')" = 401 ] && ok "/api/v1/session without a cookie -> 401" || bad "/api/v1/session" "want 401"
 check_headers "/api/v1/session (401)" "$api_h"
-[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Host: localhost:$PORT" -H 'Content-Type: application/json' --data-binary "$(head -c 70000 /dev/zero | tr '\0' a)" "$BASE/api/v1/login")" = 413 ] && ok "body over 64k -> 413" || bad "body limit" "want 413"
+big=$(head -c 70000 /dev/zero | tr '\0' a)
+h413=$(curl -si -X POST -H "Host: localhost:$PORT" -H 'Content-Type: application/json' --data-binary "$big" "$BASE/api/v1/login")
+[ "$(echo "$h413" | head -1 | awk '{print $2}')" = 413 ] && ok "body over 64k -> 413" || bad "body limit" "want 413"
+check_headers "/api/v1/login (413)" "$h413"
+check_headers "/api/v1/nope (api 404)" "$(curl -si -H "Host: localhost:$PORT" "$BASE/api/v1/nope")"
+h403=$(curl -si -X POST -H "Host: localhost:$PORT" -H 'Origin: http://evil.test' -H 'Content-Type: application/json' --data '{}' "$BASE/api/v1/logout")
+[ "$(echo "$h403" | head -1 | awk '{print $2}')" = 403 ] && ok "foreign Origin write -> 403" || bad "foreign Origin" "want 403"
+check_headers "/api/v1/logout (403)" "$h403"
+# 502 needs the api stopped; it is not provoked here.
 [ $fail = 0 ] && echo "web isolation ok"
 exit $fail
