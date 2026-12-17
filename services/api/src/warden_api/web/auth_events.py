@@ -11,6 +11,7 @@ Db = asyncpg.Connection | asyncpg.Pool | PoolConnectionProxy
 LOGIN_OK = "login_ok"
 LOGIN_FAILED = "login_failed"
 LOCKOUT = "lockout"
+LOGIN_BLOCKED = "login_blocked"
 LOGOUT = "logout"
 PASSWORD_CHANGED = "password_changed"
 PASSWORD_FAILED = "password_failed"

@@ -3,6 +3,7 @@
 import asyncio
 from typing import Annotated, Any
 
+import asyncpg
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -24,7 +25,7 @@ from warden_api.web.sessions import (
     revoke_session,
     revoke_sessions,
 )
-from warden_api.web.throttle import LoginThrottle
+from warden_api.web.throttle import Throttle
 
 router = APIRouter(prefix="/api/v1")
 
@@ -66,13 +67,45 @@ def _locked() -> WardenError:
     return WardenError("LOGIN_LOCKED", "too many failed attempts, try again later", 429)
 
 
+SLOT_TIMEOUT_S = 5.0
+
+
 async def _verify(password_hash: str, password: str) -> bool:
-    async with _argon_slots:  # each verify holds 64 MiB: bound how many run at once
+    """Argon2 verify (64 MiB each) in a thread, at most 4 at once; a request that cannot get a
+    slot in time is refused 503 LOGIN_BUSY (the same for known and unknown users)."""
+    try:
+        await asyncio.wait_for(_argon_slots.acquire(), SLOT_TIMEOUT_S)
+    except TimeoutError:
+        raise WardenError("LOGIN_BUSY", "server busy, try again shortly", 503) from None
+    try:
         return await asyncio.to_thread(verify_password, password_hash, password)
+    finally:
+        _argon_slots.release()
 
 
-def _throttle(request: Request) -> LoginThrottle:
-    return LoginThrottle(request.app.state.redis)
+def _throttle(request: Request, pool: asyncpg.Pool) -> Throttle:
+    return Throttle(request.app.state.redis, pool)
+
+
+async def _checked(
+    throttle: Throttle, pool: asyncpg.Pool, username: str, principal: str | None, ip: str
+) -> None:
+    """Reserve an attempt before any slow work; a refused one is audited (no secrets)."""
+    try:
+        await throttle.check(username, ip)
+    except WardenError:
+        await record_auth_event(pool, ev.LOGIN_BLOCKED, principal, None, ip)
+        raise
+
+
+async def _verified(
+    throttle: Throttle, pool: asyncpg.Pool, username: str, ip: str, hash_: str, password: str
+) -> bool:
+    try:
+        return await _verify(hash_, password)
+    except WardenError:  # busy: this attempt never got verified, it does not count
+        await throttle.release(username, ip)
+        raise
 
 
 @router.post("/login")
@@ -80,9 +113,8 @@ async def login(body: LoginBody, request: Request) -> Response:
     check_same_origin(request)
     pool = await pool_of(request)
     ip = _ip(request)
-    throttle = _throttle(request)
-    if await throttle.blocked(body.username, ip):
-        raise _locked()
+    throttle = _throttle(request, pool)
+    await _checked(throttle, pool, body.username, None, ip)
     row = await pool.fetchrow(
         "SELECT c.password_hash, p.attributes->'roles' AS roles FROM user_credentials c "
         "JOIN principals p ON p.id = c.principal_id "
@@ -90,21 +122,29 @@ async def login(body: LoginBody, request: Request) -> Response:
         body.username,
     )
     # unknown user: verify against the dummy hash so both failures cost the same
-    ok = await _verify(row["password_hash"] if row else DUMMY_HASH, body.password)
+    ok = await _verified(
+        throttle,
+        pool,
+        body.username,
+        ip,
+        row["password_hash"] if row else DUMMY_HASH,
+        body.password,
+    )
+    known = body.username if row is not None else None
     if row is None or not ok:
-        locked = await throttle.failure(body.username, ip)
-        known = body.username if row is not None else None
+        locked = await throttle.failed(body.username, ip)
         await record_auth_event(pool, ev.LOGIN_FAILED, known, None, ip)
         if locked:
             await record_auth_event(pool, ev.LOCKOUT, known, None, ip)
         raise _login_failed()
-    await throttle.success(body.username)
     # insert only if the credential is still the one verified: a password change landing in
     # between has already revoked, and must not be outlived by this login
     raw = await create_session(pool, body.username, row["password_hash"])
     if raw is None:
+        await throttle.failed(body.username, ip)
         await record_auth_event(pool, ev.LOGIN_FAILED, body.username, None, ip)
         raise _login_failed()
+    await throttle.succeeded(body.username, ip)
     if old := request.cookies.get(COOKIE):
         await revoke_session(pool, hash_session_id(old))  # a re-login ends the presented session
     await record_auth_event(pool, ev.LOGIN_OK, body.username, body.username, ip)
@@ -140,15 +180,17 @@ async def change_password(
 ) -> Response:
     pool = await pool_of(request)
     ip = _ip(request)
-    throttle = _throttle(request)
+    throttle = _throttle(request, pool)
     # a stolen session must not be able to guess the current password: same throttle as login
-    if await throttle.blocked(user.principal_id, ip):
-        raise _locked()
+    await _checked(throttle, pool, user.principal_id, user.principal_id, ip)
     current = await pool.fetchval(
         "SELECT password_hash FROM user_credentials WHERE principal_id = $1", user.principal_id
     )
-    if current is None or not await _verify(current, body.current_password):
-        if await throttle.failure(user.principal_id, ip):
+    if current is None:
+        await throttle.release(user.principal_id, ip)
+        raise WardenError("PASSWORD_INVALID", "current password is wrong", 403)
+    if not await _verified(throttle, pool, user.principal_id, ip, current, body.current_password):
+        if await throttle.failed(user.principal_id, ip):
             await record_auth_event(pool, ev.LOCKOUT, user.principal_id, user.principal_id, ip)
         await record_auth_event(pool, ev.PASSWORD_FAILED, user.principal_id, user.principal_id, ip)
         raise WardenError("PASSWORD_INVALID", "current password is wrong", 403)
@@ -169,7 +211,7 @@ async def change_password(
             ip,
             {"sessions_revoked": revoked},
         )
-    await throttle.success(user.principal_id)
+    await throttle.succeeded(user.principal_id, ip)
     out = Response(status_code=204)
     _clear_cookie(out)
     return out

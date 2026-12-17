@@ -36,12 +36,10 @@ def csrf_token_for(raw_session_id: str) -> str:
     return hmac.new(raw_session_id.encode(), b"warden-csrf-v1", hashlib.sha256).hexdigest()
 
 
-async def create_session(
-    conn: Db, principal_id: str, verified_password_hash: str | None = None
-) -> str | None:
+async def create_session(conn: Db, principal_id: str, verified_password_hash: str) -> str | None:
     """New session (new id every login: no fixation); returns the raw id for the cookie.
 
-    With verified_password_hash the insert happens only while the principal is still an enabled
+    The insert happens only while the principal is still an enabled
     user whose credential hash is still that value, in the same statement: a password change that
     landed after the verify (and already revoked) leaves no session behind. None when refused."""
     raw = secrets.token_urlsafe(32)  # 256 random bits
@@ -50,7 +48,7 @@ async def create_session(
         "SELECT $1, c.principal_id, now() + make_interval(secs => $3) "
         "FROM user_credentials c JOIN principals p ON p.id = c.principal_id "
         "WHERE c.principal_id = $2 AND p.kind = 'user' AND p.disabled_at IS NULL "
-        "AND ($4::text IS NULL OR c.password_hash = $4)",
+        "AND c.password_hash = $4",
         hash_session_id(raw),
         principal_id,
         float(ABSOLUTE_SECONDS),
