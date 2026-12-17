@@ -8,6 +8,7 @@ import { Approvals } from "@/pages/Approvals";
 import { Chat } from "@/pages/Chat";
 import { MyRuns } from "@/pages/MyRuns";
 import { Placeholder } from "@/pages/Placeholder";
+import { Scenarios } from "@/pages/Scenarios";
 import { RunRoute } from "@/runs/RunView";
 
 export function App() {
@@ -41,7 +42,7 @@ export function App() {
               </RequireRole>
             }
           />
-          <Route path="scenarios" element={<Placeholder title="Scenarios" />} />
+          <Route path="scenarios" element={<Scenarios />} />
           <Route
             path="admin/*"
             element={
