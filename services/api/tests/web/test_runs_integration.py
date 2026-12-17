@@ -210,10 +210,16 @@ async def logged_in(
         yield c
 
 
-async def test_post_returns_immediately(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:
-    h.plans.append({"steps": [answer({"literal": "ok"})]})
+async def test_post_runs_and_events(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:
+    """The web run path: needs a session and csrf, answers 202 at once, records an append-only
+    gapless event sequence, and never puts content in an event or on the pub/sub channel."""
+    async with h.client() as anon:
+        assert (await anon.post("/api/v1/runs", json={"query": "x"})).status_code == 401
+    h.plans[:] = [{"steps": [answer({"literal": "ok"})]}]
     h.gate.clear()  # the planner waits: the run is in flight when POST answers
     async with logged_in(h, pool, pw_hash, "zz-run-a") as c:
+        r = await c.post("/api/v1/runs", json={"query": "x"})
+        assert r.status_code == 403 and r.json()["code"] == "CSRF_FAILED"
         r = await h.post(c)
         assert r.status_code == 202
         run_id = r.json()["run_id"]
@@ -226,8 +232,7 @@ async def test_post_returns_immediately(h: Harness, pool: asyncpg.Pool, pw_hash:
             "/api/v1/runs", json={"query": "x", "user": "priya"}, headers=await csrf(c)
         )
         assert bad.status_code == 422 and bad.json()["code"] == "BAD_REQUEST"
-        long = await h.post(c, "x" * 2001)
-        assert long.status_code == 422
+        assert (await h.post(c, "x" * 2001)).status_code == 422
         h.gate.set()
         await h.idle()
         # the admin's chat_planner setting picks the planner of the next web run (local by default)
@@ -239,41 +244,47 @@ async def test_post_returns_immediately(h: Harness, pool: asyncpg.Pool, pw_hash:
             await h.idle()
         finally:
             await pool.execute("UPDATE settings SET value = '\"local\"' WHERE key = 'chat_planner'")
-    assert await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", run_id) == "completed"
-    assert (h.planners[run_id], h.planners[claude_run]) == ("local", "claude")
 
-
-async def test_post_needs_session_and_csrf(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:
-    async with h.client() as anon:
-        assert (await anon.post("/api/v1/runs", json={"query": "x"})).status_code == 401
-    async with logged_in(h, pool, pw_hash, "zz-run-a") as c:
-        r = await c.post("/api/v1/runs", json={"query": "x"})
-        assert r.status_code == 403 and r.json()["code"] == "CSRF_FAILED"
-
-
-async def test_events_sequence(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:
-    h.plans.append(
-        {
-            "steps": [
-                call("mail.send", {"to": {"literal": "a@b.co"}}, "m"),
-                answer({"literal": "Sent."}),
-            ]
-        }
-    )
-    h.fw.results = [ToolCallResult("pending_approval", approval_id="ap_1"), allowed("v9")]
-    async with logged_in(h, pool, pw_hash, "zz-run-a") as c:
-        run_id = (await h.post(c)).json()["run_id"]
+        # a run through an approval: the events in order, the answer named by a firewall value
+        h.plans[:] = [
+            {
+                "steps": [
+                    call("mail.send", {"to": {"literal": "a@b.co"}}, "m"),
+                    answer({"literal": "Sent."}),
+                ]
+            }
+        ]
+        h.fw.results = [ToolCallResult("pending_approval", approval_id="ap_1"), allowed("v9")]
+        seq_run = (await h.post(c)).json()["run_id"]
         for _ in range(100):
-            if (
-                await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", run_id)
-                == "waiting_approval"
-            ):
+            st = await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", seq_run)
+            if st == "waiting_approval":
                 break
             await asyncio.sleep(0.05)
         await h.idle()
-        await h.app.state.run_service.resume_run(run_id, "ap_1", "approved")
-    rows = await pool.fetch("SELECT seq, kind FROM run_events WHERE run_id=$1 ORDER BY seq", run_id)
-    assert [r["seq"] for r in rows] == list(range(1, 8))
+        await h.app.state.run_service.resume_run(seq_run, "ap_1", "approved")
+
+        # content never reaches an event or the pub/sub channel
+        h.plans[:] = [
+            {
+                "steps": [
+                    call("mail.search", {"query": {"literal": CANARY}}, "r"),
+                    answer({"ref": "$r"}),
+                ]
+            }
+        ]
+        h.fw.results = [allowed("v1")]
+        sub = h.redis.pubsub()
+        await sub.psubscribe("warden:run:*")  # before the POST: nothing published is missed
+        canary_run = (await h.post(c)).json()["run_id"]
+        await h.idle()
+    assert await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", run_id) == "completed"
+    assert (h.planners[run_id], h.planners[claude_run]) == ("local", "claude")
+
+    rows = await pool.fetch(
+        "SELECT seq, kind FROM run_events WHERE run_id=$1 ORDER BY seq", seq_run
+    )
+    assert [r["seq"] for r in rows] == list(range(1, 8))  # gapless
     assert [r["kind"] for r in rows] == [
         "plan",
         "step_decided",
@@ -285,31 +296,16 @@ async def test_events_sequence(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> 
     ]
     # the planner's own answer text was stored as a firewall value (derived from the query, so the
     # firewall labels it) and the answer event names it, never holds it
-    assert h.fw.derived == [(["v_query"], "Sent.", "text", "composed", run_id)]
+    assert (["v_query"], "Sent.", "text", "composed", seq_run) in h.fw.derived
     answer_refs = await pool.fetchval(
-        "SELECT refs FROM run_events WHERE run_id=$1 AND kind='answer'", run_id
+        "SELECT refs FROM run_events WHERE run_id=$1 AND kind='answer'", seq_run
     )
-    assert [r["value_id"] for r in json.loads(answer_refs)] == ["v_lit1"]
+    assert [r["value_id"] for r in json.loads(answer_refs)] == [
+        "v_lit3"
+    ]  # the third literal this fake firewall stored
     assert "Sent." not in answer_refs
 
-
-async def test_events_never_content(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:
-    h.plans.append(
-        {
-            "steps": [
-                call("mail.search", {"query": {"literal": CANARY}}, "r"),
-                answer({"ref": "$r"}),
-            ]
-        }
-    )
-    h.fw.results = [allowed("v1")]
-    sub = h.redis.pubsub()
-    await sub.psubscribe("warden:run:*")  # before the POST: nothing published is missed
-    async with logged_in(h, pool, pw_hash, "zz-run-a") as c:
-        r = await h.post(c)
-        run_id = r.json()["run_id"]
-        await h.idle()
-    rows = await pool.fetch("SELECT * FROM run_events WHERE run_id=$1", run_id)
+    rows = await pool.fetch("SELECT * FROM run_events WHERE run_id=$1", canary_run)
     assert len(rows) >= 5
     assert CANARY not in json.dumps([dict(r) for r in rows], default=str)
     assert any(json.loads(r["refs"]) for r in rows)
@@ -320,8 +316,31 @@ async def test_events_never_content(h: Harness, pool: asyncpg.Pool, pw_hash: str
             pushed.append(m["data"])
     await sub.aclose()
     assert pushed and CANARY.encode() not in b"".join(pushed)
-    # the answer itself was produced (the canary reached the run's answer, not the trace)
-    assert await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", run_id) == "completed"
+    assert (
+        await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", canary_run) == "completed"
+    )  # the canary reached the answer, not the trace
+
+    # events are append-only; concurrent emits take gapless seqs; a run ends once
+    rid = f"run_zz_{uuid.uuid4().hex[:10]}"
+    await pool.execute(
+        "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode, source)"
+        " VALUES ($1, $2, 'sec', '\\x00', 'warden', 'web') ON CONFLICT DO NOTHING",
+        rid,
+        AGENT,
+    )
+    base = await pool.fetchval("SELECT count(*) FROM run_events WHERE run_id=$1", rid)
+    seqs = await asyncio.gather(*(h.events.emit(rid, "plan") for _ in range(15)))
+    assert sorted(seqs) == list(range(base + 1, base + 16))
+    first = await h.events.emit(rid, "run_ended", decision="failed")
+    assert first > 0 and await h.events.emit(rid, "run_ended") == 0
+    for sql in (
+        "UPDATE run_events SET code = 'x' WHERE run_id = $1",
+        "DELETE FROM run_events WHERE run_id = $1",
+    ):
+        with pytest.raises(asyncpg.PostgresError):
+            await pool.execute(sql, rid)
+    with pytest.raises(asyncpg.PostgresError):
+        await pool.execute("TRUNCATE run_events")
 
 
 async def test_run_limit(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:
@@ -336,7 +355,8 @@ async def test_run_limit(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:
         await h.idle()
 
 
-async def test_restart_marks_interrupted(h: Harness, pool: asyncpg.Pool, agent: str) -> None:
+async def test_startup_sweep(h: Harness, pool: asyncpg.Pool, agent: str, pw_hash: str) -> None:
+    """The sweep fails interrupted runs and leaves paused ones; runs are refused until it is done."""
     tag = uuid.uuid4().hex[:10]  # fresh rows: run_events is append-only
     ids = {"run": f"run_zz_{tag}_run", "wait": f"run_zz_{tag}_wait"}
     for rid, st in ((ids["run"], "running"), (ids["wait"], "waiting_approval")):
@@ -370,28 +390,19 @@ async def test_restart_marks_interrupted(h: Harness, pool: asyncpg.Pool, agent: 
     assert await pool.fetchval("SELECT count(*) FROM run_events WHERE run_id=$1", ids["wait"]) == 0
     assert ids["run"] in ended and ids["wait"] not in ended
 
-
-async def test_events_append_only_and_gapless(h: Harness, pool: asyncpg.Pool, agent: str) -> None:
-    rid = f"run_zz_{uuid.uuid4().hex[:10]}"
-    await pool.execute(
-        "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode, source)"
-        " VALUES ($1, $2, 'sec', '\\x00', 'warden', 'web') ON CONFLICT DO NOTHING",
-        rid,
-        agent,
-    )
-    base = await pool.fetchval("SELECT count(*) FROM run_events WHERE run_id=$1", rid)
-    seqs = await asyncio.gather(*(h.events.emit(rid, "plan") for _ in range(15)))
-    assert sorted(seqs) == list(range(base + 1, base + 16))
-    first = await h.events.emit(rid, "run_ended", decision="failed")
-    assert first > 0 and await h.events.emit(rid, "run_ended") == 0  # a run ends once
-    for sql in (
-        "UPDATE run_events SET code = 'x' WHERE run_id = $1",
-        "DELETE FROM run_events WHERE run_id = $1",
-    ):
-        with pytest.raises(asyncpg.PostgresError):
-            await pool.execute(sql, rid)
-    with pytest.raises(asyncpg.PostgresError):
-        await pool.execute("TRUNCATE run_events")
+    # a run posted before the sweep is done is refused with nothing recorded (so the sweep can
+    # never fail a live run of this process); after it, runs start normally
+    h.plans.append({"steps": [answer({"literal": "ok"})]})
+    h.app.state.started.clear()
+    before = await pool.fetchval("SELECT count(*) FROM runs WHERE user_id = 'zz-run-a'")
+    async with logged_in(h, pool, pw_hash, "zz-run-a") as c:
+        r = await h.post(c)
+        assert r.status_code == 503 and r.json()["code"] == "STARTING"
+        assert await pool.fetchval("SELECT count(*) FROM runs WHERE user_id = 'zz-run-a'") == before
+        h.app.state.started.set()  # the lifespan's sweep is done
+        run_id = (await h.post(c)).json()["run_id"]
+        await h.idle()
+    assert await pool.fetchval("SELECT status::text FROM runs WHERE id = $1", run_id) == "completed"
 
 
 async def test_service_runs_have_no_events(h: Harness, pool: asyncpg.Pool, agent: str) -> None:
@@ -404,24 +415,6 @@ async def test_service_runs_have_no_events(h: Harness, pool: asyncpg.Pool, agent
     )
     assert await h.events.emit(rid, "plan") == 0
     assert await pool.fetchval("SELECT count(*) FROM run_events WHERE run_id=$1", rid) == 0
-
-
-async def test_runs_refused_until_the_startup_sweep_is_done(
-    h: Harness, pool: asyncpg.Pool, pw_hash: str
-) -> None:
-    """A run posted while the startup sweep has not finished is refused with nothing recorded (so
-    the sweep can never fail a live run of this process); after it, runs start normally."""
-    h.plans.append({"steps": [answer({"literal": "ok"})]})
-    h.app.state.started.clear()
-    before = await pool.fetchval("SELECT count(*) FROM runs WHERE user_id = 'zz-run-a'")
-    async with logged_in(h, pool, pw_hash, "zz-run-a") as c:
-        r = await h.post(c)
-        assert r.status_code == 503 and r.json()["code"] == "STARTING"
-        assert await pool.fetchval("SELECT count(*) FROM runs WHERE user_id = 'zz-run-a'") == before
-        h.app.state.started.set()  # the lifespan's sweep is done
-        run_id = (await h.post(c)).json()["run_id"]
-        await h.idle()
-    assert await pool.fetchval("SELECT status::text FROM runs WHERE id = $1", run_id) == "completed"
 
 
 async def test_worker_ends_failed_and_cancelled_runs() -> None:
