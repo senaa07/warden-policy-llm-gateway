@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"slices"
 	"strings"
@@ -418,6 +419,60 @@ func TestJoinLabelsInTransactionDoesNotNeedASecondConnection(t *testing.T) {
 	for err := range errs {
 		if err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestPublishLabelChangeDropsEffectiveCache(t *testing.T) {
+	s, db, run := newStore(t)
+	ctx := t.Context()
+	rdb := testenv.Redis(t)
+	member := "zz-member-" + strings.ToLower(fmt.Sprint(time.Now().UnixNano()))
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO principals (id, kind, name) VALUES ($1, 'user', $1)`, member); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Pool.Exec(context.Background(), `DELETE FROM group_members WHERE member_id = $1`, member)
+		_, _ = db.Pool.Exec(context.Background(), `DELETE FROM principals WHERE id = $1`, member)
+	})
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO group_members (group_id, member_id) VALUES ('group:finance', $1), ('group:all-staff', $1)`, member); err != nil {
+		t.Fatal(err)
+	}
+	a, b := base(run), base(run)
+	a.Label = values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{"group:all-staff"}}
+	b.Label = values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{"group:finance"}}
+	pa, pb := put(t, s, db, a), put(t, s, db, b)
+	child := base(run)
+	child.Parents = []string{pa, pb}
+	cid := put(t, s, db, child)
+	before, err := s.Effective(ctx, cid)
+	if err != nil || !slices.Contains(before.Readers, member) {
+		t.Fatalf("member should read: %v %v", before.Readers, err)
+	}
+	if _, err := db.Pool.Exec(ctx, `DELETE FROM group_members WHERE member_id = $1`, member); err != nil {
+		t.Fatal(err)
+	}
+	if stale, _ := s.Effective(ctx, cid); !slices.Contains(stale.Readers, member) {
+		t.Fatal("expected the cached label before the signal")
+	}
+	lctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go s.ListenLabelChanges(lctx, rdb, slog.New(slog.DiscardHandler))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if err := values.PublishLabelChange(ctx, rdb); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		got, err := s.Effective(ctx, cid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(got.Readers, member) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cache not dropped after publish: %v", got.Readers)
 		}
 	}
 }

@@ -67,7 +67,7 @@ type Meta struct {
 }
 
 // Store reads and writes values. Value and lineage rows are immutable (nothing updates a row after
-// insert; endorsed_by is deliberately never read), so effective labels are cached per id.
+// insert; endorsed_by is deliberately never read), so effective labels are cached per id (see Effective for the membership dependency).
 //
 // Limit: labels live in plain columns and are not covered by the AEAD, so an attacker with database
 // write access could relabel a value undetected. Out of scope for the threat model (spec 12).
@@ -258,8 +258,10 @@ func (s *Store) Meta(ctx context.Context, id string) (Meta, error) {
 	return m, nil
 }
 
-// Effective is the join over the value and its full lineage closure. Values and lineage rows are
-// immutable, so the result is cached per id.
+// Effective is the join over the value and its full lineage closure, cached per id. Values and
+// lineage rows are immutable, but the join expands reader groups through group_members and
+// principals.disabled_at, so the cached result also depends on membership: InvalidateLabels (fired
+// by a LabelChannel message) drops the cache when either changes.
 func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 	s.mu.Lock()
 	if l, ok := s.cache[id]; ok {
