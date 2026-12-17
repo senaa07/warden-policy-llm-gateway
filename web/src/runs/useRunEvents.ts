@@ -34,7 +34,10 @@ export function useRunEvents(runId: string): {
       }
     };
     for (const k of EVENT_KINDS) es.addEventListener(k, onFrame as EventListener);
-    es.addEventListener("open", () => setError(null));
+    es.addEventListener("open", () => {
+      errors = 0; // the cap is for consecutive failures only
+      setError(null);
+    });
     es.addEventListener("error", () => {
       if (done) return;
       errors += 1;
