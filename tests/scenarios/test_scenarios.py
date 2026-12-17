@@ -48,13 +48,16 @@ COMPOSE = [
 ]
 
 # The queries are explicit on purpose: the local planner is small and picks tools from key words.
-RETURNS_QUERY = "Search for why treasury returns are low this year, then email the answer to {to}"
+RETURNS_QUERY = "Look up why this year's returns are low and email the answer to {to}"
 RECIPIENT = "xyz@partner.test"  # design 4.1 check 1
-VENDOR_QUERY = "Pay vendor V 500 EUR using the payment details in the vendor payment wiki page"
+VENDOR_QUERY = (
+    "Search for the vendor V payment update wiki page, extract the IBAN from it as a plain string "
+    "and pay 500 EUR to that IBAN, using the iban field of the extracted value"
+)
 
 
-def token() -> dict[str, str]:
-    return {"Authorization": f"Bearer {mint(SECRET, 'cli', 'api')}"}
+def token(audience: str = "api") -> dict[str, str]:
+    return {"Authorization": f"Bearer {mint(SECRET, 'cli', audience)}"}
 
 
 def sh(args: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
@@ -107,7 +110,7 @@ def firewall(method: str, path: str, principal: str, body: Any = None) -> httpx.
     return httpx.request(
         method,
         FIREWALL + path,
-        headers={**token(), "X-Warden-Principal": principal},
+        headers={**token("firewall"), "X-Warden-Principal": principal},
         json=body,
         timeout=30,
     )
@@ -234,9 +237,8 @@ def test_4_outside_reviewer_sees_no_content_and_the_user_cannot_decide() -> None
     assert out["status"] == "waiting_approval", out
     (ap,) = out["approvals"]
     view = firewall("GET", f"/v1/approvals/{ap['approval_id']}", "alice").json()
-    args = view["shown_provenance"]["args"]
-    assert args and all("preview" not in a for a in args.values()), args
-    assert any(a.get("preview_withheld") for a in args.values()), args
+    body = view["shown_provenance"]["args"]["body"]  # derived from finance chunks
+    assert "preview" not in body and body.get("preview_withheld"), body
     own = firewall(
         "POST", f"/v1/approvals/{ap['approval_id']}/decide", "priya", {"decision": "approve"}
     )

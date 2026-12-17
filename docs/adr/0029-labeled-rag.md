@@ -17,8 +17,11 @@ The planner must answer questions from company documents without ever seeing the
 - **`docs.search_docs` is removed.** `rag.search` replaces it as the planner's search; the docs server keeps `read_doc`. `docs.search_docs` is retired and left out of bundle `ops-assistant`; `rag.search` is in the low risk tier (a bundle that omits it grants no capability for it, and the run ends `NO_SKILL_MATCH`).
 - **Local planner.** The decoder-side plan schema limits `literal` to scalars and lists of scalars: an unconstrained `literal` let the local model emit `{}` for a string argument. The Claude route is unchanged.
 
-## Known limitation
-Label join intersects readers symbolically (ADR-0025). Chunks whose readers are different groups (for example `group:all-staff` and `group:finance`) join to an empty reader set although one user may read both, so the extractor output and the manifest of a mixed search cannot be read back by anyone (`READER_DENIED` on the api's control read). Fixing it needs the join to expand groups to principals; it is not done here.
+## Reader join (fix round 1, user decision)
+Label join used to intersect readers symbolically, so chunks readable by different groups (all-staff and finance) joined to an empty set that nobody could read. The firewall now expands each side's readers to enabled user principals through `group_members` (recursive, disabled users dropped), then intersects; `public` stays the universal set; a single label, or labels with identical reader sets, join unchanged. Derived values store the user list (`Store.JoinLabels`, used by derive, rag manifest, tool outputs and pyexec). Reader checks, approval previews and recipient coverage already match on user ids. Limitation: an effective label is cached per value, so a membership change does not reach a value already cached.
+
+## Bundle 1.9.0 (user decisions)
+External mail is an approval (`EXTERNAL_RECIPIENT`) instead of a deny, and an untrusted value in a trusted-only sink of a critical tool (A4: an IBAN from retrieved content) is an approval with provenance (`approval.critical_untrusted_sink: approval`; `deny` restores the hard `SINK_INTEGRITY` deny). The transfer keeps `CRITICAL_TOOL` and four-eyes.
 
 ## Consequences
 - The four live scenario checks (`make test-scenarios`) need `rag.search` approved by the user; they assert statuses and decision codes only.

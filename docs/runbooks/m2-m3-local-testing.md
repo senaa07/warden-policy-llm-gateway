@@ -41,7 +41,7 @@ reading the diff: `./bin/warden --as sec tools approve <definition-id>`.
 ## 3. Activate the policy
 
 ```bash
-make activate-policy              # ops-assistant 1.8.0
+make activate-policy              # ops-assistant 1.9.0
 ```
 
 If it says `POLICY_VERSION_CONFLICT`, the YAML changed without a version bump: bump `version:` in
