@@ -80,7 +80,7 @@ fi
 mv "$file.part" "$file"
 # keep the last 5 dumps
 # shellcheck disable=SC2012
-ls -t "$BACKUPS"/warden-*.dump | tail -n +6 | while read -r old; do rm -f "$old"; done
+ls -t "$BACKUPS"/warden-2*.dump | tail -n +6 | while read -r old; do rm -f "$old"; done
 echo "backup: $file ($pending pending migration(s)); restore with: make db-restore FILE=$file"
 
 $DBMATE up

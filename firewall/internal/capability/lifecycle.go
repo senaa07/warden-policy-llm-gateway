@@ -456,21 +456,26 @@ func (r *Runs) RevokeAgent(ctx context.Context, agentID, principal, reason strin
 	return res, nil
 }
 
-// RestoreAgent undoes the kill switch for the agent: in one transaction it clears suspended_at,
-// writes an agent_restored security event (who, which agent, why) and removes the agent from the
-// Redis revoked set. Capability tokens revoked by the kill switch stay revoked (their jti keys and
-// rows are untouched).
+// RestoreAgent undoes the kill switch for the agent: in one transaction it clears suspended_at and
+// writes an agent_restored security event (who, which agent, why); after the commit it removes the
+// agent from the Redis revoked set. Capability tokens revoked by the kill switch stay revoked (their
+// jti keys and rows are untouched).
 //
-// Ordering is what keeps the database and Redis in step with RevokeAgent. Both take the agent's row
-// lock with their UPDATE first and do their Redis write while still holding it, before commit, so a
-// concurrent revoke and restore run one after the other: either revoke wins last (suspended in the
-// DB and in the set) or restore wins last (neither). A restore that SREMs after its commit could
-// erase a revoke's SADD that landed in between, leaving the agent suspended in the DB but not
-// blocked at S1 (which reads only Redis). Failure modes stay closed: if the SREM fails the
-// transaction rolls back (agent stays suspended and in the set; a retry finishes the job); if the
-// commit fails after the SREM, the key is put back.
+// Redis is not transactional, so the order decides what a failure leaves behind, and S1 reads only
+// Redis. Every failure here must leave the agent BLOCKED, never suspended in the DB but allowed:
+//   - The SREM comes after the commit. A crash, a cancelled request or a failed commit before it
+//     leaves the entry set (blocked), and the restore can simply be repeated. (Clearing it before the
+//     commit would leave the agent unblocked in Redis while a rollback leaves it suspended.)
+//   - A RevokeAgent that lands between the commit and the SREM is caught by the re-read: it takes the
+//     agent row lock and writes its SADD before its own commit, so reading suspended_at FOR SHARE
+//     waits for it, sees the suspension and puts the entry back.
+//   - If the re-read fails the entry is put back anyway (unknown state: block).
+//   - The Redis work runs on context.WithoutCancel with a deadline: a client that disconnects after
+//     the commit must not leave the two stores disagreeing.
+//
+// On startup ResyncRevoked re-adds the entry of every suspended agent, which covers a Redis that lost
+// its data.
 func (r *Runs) RestoreAgent(ctx context.Context, agentID, principal, reason string) error {
-	removed := false
 	err := r.DB.Tx(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE agents SET suspended_at = NULL WHERE id = $1`, agentID)
 		if err != nil {
@@ -487,19 +492,44 @@ func (r *Runs) RestoreAgent(ctx context.Context, agentID, principal, reason stri
 			INSERT INTO security_events (kind, severity, details) VALUES ('agent_restored', 'high', $1)`, details); err != nil {
 			return fmt.Errorf("capability: security event: %w", err)
 		}
-		if err := r.RestoreAgentKey(ctx, agentID); err != nil {
-			return err
-		}
-		removed = true
 		return nil
 	})
 	if err != nil {
-		if removed { // the commit failed after the SREM: the DB still says suspended, so block again
-			err = errors.Join(err, r.RevokeAgentKey(ctx, agentID))
-		}
 		return err
 	}
+	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := r.RestoreAgentKey(bg, agentID); err != nil {
+		return err // still in the set: blocked; repeat the restore
+	}
+	var suspended bool
+	if err := r.DB.Pool.QueryRow(bg, `SELECT suspended_at IS NOT NULL FROM agents WHERE id = $1 FOR SHARE`, agentID).Scan(&suspended); err != nil {
+		return errors.Join(fmt.Errorf("capability: re-read suspension: %w", err), r.RevokeAgentKey(bg, agentID))
+	}
+	if suspended { // a revoke won the race: it must stay blocked
+		return r.RevokeAgentKey(bg, agentID)
+	}
 	return nil
+}
+
+// ResyncRevoked puts every suspended agent into the Redis revoked set (S1 reads only Redis). The
+// firewall runs it at startup: after a crash between a commit and its Redis write, or a Redis that
+// lost its data, the database is the truth and the set must never be smaller than it. It only adds.
+func (r *Runs) ResyncRevoked(ctx context.Context) (int, error) {
+	rows, err := r.DB.Pool.Query(ctx, `SELECT id FROM agents WHERE suspended_at IS NOT NULL`)
+	if err != nil {
+		return 0, fmt.Errorf("capability: list suspended agents: %w", err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, fmt.Errorf("capability: list suspended agents: %w", err)
+	}
+	for _, id := range ids {
+		if err := r.RevokeAgentKey(ctx, id); err != nil {
+			return 0, err
+		}
+	}
+	return len(ids), nil
 }
 
 func jtiList(tokens []Revoked) []string {

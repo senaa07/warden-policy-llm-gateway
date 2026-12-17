@@ -112,10 +112,10 @@ up-infra:
 migrate:
 	COMPOSE="$(COMPOSE)" ./scripts/migrate.sh
 
-# Restore a dump from `make migrate` (stop the services that use the database first).
+# Roll the dev database back to a dump from `make migrate`: stops the services, takes a safety dump of
+# the current database, recreates `warden` empty and restores into it (docs/runbooks/migrations.md).
 db-restore:
-	@test -f "$(FILE)" || (echo "usage: make db-restore FILE=backups/warden-<timestamp>.dump" >&2; exit 1)
-	$(COMPOSE) exec -T postgres pg_restore -U warden -d warden --clean --if-exists --single-transaction < "$(FILE)"
+	COMPOSE="$(COMPOSE)" ./scripts/db_restore.sh "$(FILE)"
 
 migrate-new:
 	@./scripts/migrate_new.sh "$(NAME)"
@@ -127,6 +127,8 @@ models:
 	uv run warden-models $(ARGS)
 
 up:
+	@# Migrations go through the safe path (lock + dump); the compose migrate service only checks.
+	COMPOSE="$(COMPOSE)" ./scripts/migrate.sh
 	$(COMPOSE) up -d --build --wait
 	@# The firewall registers the tool_servers rows at start (a moment after it is healthy).
 	@n=0; for i in $$(seq 1 30); do \

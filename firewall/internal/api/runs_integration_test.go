@@ -261,6 +261,16 @@ func TestRunStartEndAndKillSwitch(t *testing.T) {
 		t.Fatalf("start after kill: %d", rec.Code)
 	}
 
+	// A Redis that lost the kill-switch entry gets it back from the database (startup re-sync).
+	if err := e.rt.Redis.SRem(ctx, capability.RevokedAgents, e.agent).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := e.rt.ResyncRevoked(ctx); err != nil || n < 1 {
+		t.Fatalf("resync: %d %v", n, err)
+	}
+	if in, err := e.rt.Redis.SIsMember(ctx, capability.RevokedAgents, e.agent).Result(); err != nil || !in {
+		t.Fatalf("resync did not restore the revoked entry: %v %v", in, err)
+	}
 	// Restore: admin only, reason required, audited as a security event; old tokens stay refused.
 	if in, err := e.rt.Redis.SIsMember(ctx, capability.RevokedAgents, e.agent).Result(); err != nil || !in {
 		t.Fatalf("kill switch did not put the agent in the revoked set: %v %v", in, err)

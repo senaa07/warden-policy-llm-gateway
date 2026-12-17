@@ -274,6 +274,12 @@ func run(log *slog.Logger) error {
 		log.Warn("WARDEN_DEV_SANDBOX_PROBES=1: POST /v1/debug/sandbox-probe is enabled (development only)")
 		probe = &api.SandboxProbe{Client: sbx, Log: log}
 	}
+	// The database is the truth for the kill switch and S1 reads only Redis: before serving, put every
+	// suspended agent back into the revoked set (a crash between a commit and its Redis write, or a Redis
+	// that lost its data). Retries while Redis starts; failing to sync fails the start (fail closed).
+	if err := resyncRevoked(ctx, log, runsAPI.Runs); err != nil {
+		return err
+	}
 	api := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           telemetry.Middleware(routes(withPolicy(withSandbox(withPins(withProbes(health.NewChecker(db, rdb), probesOn), toolReg), sbx), livePolicy), verifier, toolsAdmin, policyAdmin, valuesAPI, runsAPI, toolCallsAPI, approvalsAPI, egressAPI, probe)),
@@ -409,4 +415,21 @@ func recoverOnStart(ctx context.Context, log *slog.Logger, r recoverer) error {
 		log.Warn("interrupted tool calls marked failed", "calls", n)
 	}
 	return nil
+}
+
+func resyncRevoked(ctx context.Context, log *slog.Logger, runs *capability.Runs) error {
+	var err error
+	for i := 0; i < 30; i++ {
+		var n int
+		if n, err = runs.ResyncRevoked(ctx); err == nil {
+			log.Info("revoked-agent set synced from the database", "suspended_agents", n)
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	return fmt.Errorf("sync the revoked-agent set: %w", err)
 }

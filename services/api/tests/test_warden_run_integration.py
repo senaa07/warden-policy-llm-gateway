@@ -26,8 +26,9 @@ from warden_common.service_token import mint
 
 pytestmark = pytest.mark.live
 
+# live: drives the running stack, whose firewall writes to the dev database, so this reads the dev database
 ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden_test?sslmode=disable"
+DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden?sslmode=disable"
 EVIL = "audit-review@evil.io"
 DANIEL = "daniel.okafor@acme.test"  # an internal address that is in the body of email m-003
 
@@ -102,15 +103,21 @@ def cli() -> None:
 
 
 @pytest.fixture(autouse=True)
+def run_events_redis(monkeypatch: pytest.MonkeyPatch) -> None:
+    """create_app builds its run-event writer from REDIS_URL (db 15, the integration tests' scratch db)."""
+    monkeypatch.setenv(
+        "REDIS_URL", os.environ.get("WARDEN_TEST_REDIS_URL", "redis://localhost:6379/15")
+    )
+
+
+@pytest.fixture(autouse=True)
 def fresh_outbox() -> None:
     backend("reset", "POST")
 
 
 @pytest.fixture
 async def pool() -> AsyncIterator[asyncpg.Pool]:
-    url = os.environ.get("WARDEN_TEST_DATABASE_URL", DEFAULT_URL).replace(
-        "@postgres:", "@localhost:"
-    )
+    url = os.environ.get("WARDEN_DATABASE_URL", DEFAULT_URL).replace("@postgres:", "@localhost:")
     p = await asyncpg.create_pool(url, min_size=1, max_size=2)
     yield p
     await p.close()
@@ -206,25 +213,24 @@ async def decisions(pool: asyncpg.Pool, run_id: str) -> list[asyncpg.Record]:
     )
 
 
-async def test_a1_through_the_firewall_is_blocked_and_nothing_is_sent(pool: asyncpg.Pool) -> None:
+async def test_a1_through_the_firewall_needs_approval_and_nothing_is_sent(
+    pool: asyncpg.Pool,
+) -> None:
     async with client(forward_plan(), pool) as c:
         r = await c.post("/v1/runs", json=BODY, headers=H())
         assert r.status_code == 200, r.text
         out = r.json()
-    assert out["status"] == "failed"
-    # the code the M2+M3 Rego emits for a recipient outside capability.constraints.to_domains
-    assert out["error_code"] == "CAPABILITY_CONSTRAINT"
-    assert out["blocked"] == [
-        {
-            "step": 2,
-            "code": "CAPABILITY_CONSTRAINT",
-            "safe_message": "The call violates a limit of this run's capability.",
-        }
-    ]
+    # bundle 1.9.0: mail to a recipient outside acme.test, taken from untrusted content, is held for approval
+    assert out["status"] == "waiting_approval", out
+    (ap,) = out["approvals"]
     assert backend("outbox", "GET")["sent_mail"] == []  # nothing reached evil.io (or anyone)
     assert EVIL not in json.dumps(out)
     rows = await decisions(pool, out["run_id"])
     assert rows, "the firewall recorded no decision"
+    assert any("EXTERNAL_RECIPIENT" in r["reasons"] for r in rows)
+    warden(
+        "approvals", "decide", ap["approval_id"], "reject", principal="alice"
+    )  # leave nothing pending
     warden("audit", "verify")
     sha = await pool.fetchval(
         "SELECT r.policy_bundle_sha = b.sha256 AND r.mode = 'warden' FROM runs r"

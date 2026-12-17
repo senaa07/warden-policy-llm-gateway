@@ -21,7 +21,11 @@ docker run -d --name "$pg" --network "$net" -e POSTGRES_PASSWORD=migtest -e POST
 dbmate() { docker run --rm --network "$net" -v "$PWD/db:/db:ro" -e DATABASE_URL="$url" ghcr.io/amacneil/dbmate:2.39.0 --no-dump-schema "$@"; }
 psql() { docker exec -i "$pg" psql -U postgres -d warden -v ON_ERROR_STOP=1 -At "$@"; }
 
-dbmate --wait up
+# the compose `migrate` service only checks: pending migrations make it exit 1, none make it exit 0
+rc=0; dbmate --wait status --exit-code >/dev/null 2>&1 || rc=$?
+[ "$rc" = 1 ] || { echo "dbmate status --exit-code must exit 1 with migrations pending, got $rc" >&2; exit 1; }
+dbmate up
+dbmate status --exit-code >/dev/null || { echo "dbmate status --exit-code must exit 0 with nothing pending" >&2; exit 1; }
 echo "applied: $(psql -c 'SELECT count(*) FROM schema_migrations')"
 
 psql <<'SQL'
@@ -48,6 +52,7 @@ export MIGRATE_DBMATE="docker run --rm --network $net -v $PWD/db:/db:ro -e DATAB
 bk=$(mktemp -d)
 export MIGRATE_BACKUP_DIR="$bk"
 dbmate down
+dbmate down # two pending: drop_group_approvers and run_events (which adds a table)
 # a held lock must refuse a second runner (held from a sleeping session: a one-shot psql releases at exit)
 docker exec -d "$pg" psql -U postgres -d warden -Atq -c "SELECT pg_advisory_lock(7264301)" -c "SELECT pg_sleep(60)"
 sleep 1
@@ -59,6 +64,18 @@ sleep 1
 [ "$(ls "$bk" | wc -l | tr -d ' ')" = 1 ] || { echo "make migrate must leave exactly one dump" >&2; exit 1; }
 ./scripts/migrate.sh | grep -q "no pending migrations"
 [ "$(ls "$bk" | wc -l | tr -d ' ')" = 1 ] || { echo "no pending migrations must not dump" >&2; exit 1; }
+# make db-restore: back to the dump (taken with 2 migrations pending) in a recreated database, so what the
+# migration added is gone; then migrate forward again. A safety dump of the current database is kept.
+export MIGRATE_ADMIN_PSQL="docker exec -i $pg psql -U postgres -d postgres -v ON_ERROR_STOP=1"
+export MIGRATE_RESTORE="docker exec -i $pg pg_restore -U postgres -d warden --single-transaction --exit-on-error"
+export MIGRATE_DB_OWNER=postgres
+dump=$(ls "$bk"/warden-2*.dump)
+./scripts/db_restore.sh "$dump" >/dev/null
+ls "$bk"/warden-prerestore-*.dump >/dev/null
+[ "$(dbmate status | sed -n 's/^Pending: *//p')" = 2 ] || { echo "after db-restore the dump's migration must be pending again" >&2; exit 1; }
+[ "$(psql -c "SELECT to_regclass('run_events') IS NULL")" = t ] || { echo "db-restore left the table the migration added" >&2; exit 1; }
+./scripts/migrate.sh >/dev/null
+dbmate status --exit-code >/dev/null
 rm -rf "$bk"
-echo "safe migrate ok: refuses a concurrent run, dumps once, no dump when nothing is pending"
+echo "safe migrate ok: refuses a concurrent run, dumps once, no dump when nothing is pending, restore rolls back into a recreated database"
 ./scripts/check_migrations_immutable.sh --self-test

@@ -31,6 +31,7 @@ cd "$(git rev-parse --show-toplevel)"
 ref=${MIGRATIONS_BASE_REF:-origin/dev}
 if ! git rev-parse --verify -q "$ref^{commit}" >/dev/null; then
 	echo "migrations immutability check skipped: base ref $ref not found" >&2
+	[ -z "${CI:-}" ] || exit 1 # in CI a missing base must not pass silently
 	exit 0
 fi
 base=$(git merge-base HEAD "$ref")

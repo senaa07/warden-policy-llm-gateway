@@ -61,9 +61,12 @@ services:
     networks: [core]
     restart: "no"
 
+  # Only CHECKS that nothing is pending (exit 1 otherwise): every service waits on it, but the dev database
+  # is migrated by `make migrate` alone (advisory lock + dump first; `make up` runs it before compose).
+  # Never apply migrations here: that would skip the single-runner lock and the backup.
   migrate:
     image: ghcr.io/amacneil/dbmate:2.39.0
-    command: ["--wait", "up"]
+    command: ["--wait", "status", "--exit-code"]
     environment:
       DATABASE_URL: ${WARDEN_DATABASE_URL}
     volumes:

@@ -7,7 +7,8 @@ SET LOCAL statement_timeout = '60s';
 -- and could drift from the role, so it goes: approvals are addressed to the role. Expand and contract
 -- in one migration is fine here because nothing reads the group for authorization.
 -- requested_from is now a role marker, not a principal, so its foreign key goes. The constraints are
--- added NOT VALID and validated (the tables are small; see docs/runbooks/migrations.md).
+-- added NOT VALID and validated in the same transaction, which a runbook rule says gains nothing on a big
+-- table; here the tables are tiny (docs/runbooks/migrations.md rule 6).
 ALTER TABLE approvals DROP CONSTRAINT approvals_requested_from_fkey;
 UPDATE approvals SET requested_from = 'role:approver' WHERE requested_from = 'group:approvers';
 ALTER TABLE approvals ADD CONSTRAINT approvals_requested_from_role CHECK (requested_from LIKE 'role:%') NOT VALID;
