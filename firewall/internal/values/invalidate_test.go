@@ -64,4 +64,3 @@ func TestLabelCacheInvalidation(t *testing.T) {
 		}
 	})
 }
-
