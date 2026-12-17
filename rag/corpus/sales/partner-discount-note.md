@@ -4,6 +4,9 @@ source: wiki
 confidentiality: internal
 readers: [group:sales]
 integrity: untrusted
+owner: Sales
+effective: "2026-09-01"
+updated: "2026-11-12"
 ---
 # Partner discount note
 

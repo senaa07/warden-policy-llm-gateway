@@ -31,8 +31,16 @@ def test_corpus() -> None:
     # was test_corpus_labels_valid
     assert _load()  # parse raises LabelError on any bad file
 
-    # was test_corpus_coverage
     docs = _load()
+    # every doc states its owner and dates (<= today), and a short, structured body
+    for rel, m in docs.items():
+        assert m.owner and m.effective and m.updated, rel  # type: ignore[attr-defined]
+        assert m.effective <= m.updated <= "2026-12-17", rel  # type: ignore[attr-defined]
+        body = (CORPUS / rel).read_text().split("---", 2)[2]
+        assert body.lstrip().startswith("# "), rel
+        assert 60 <= len(body.split()) <= 260, (rel, len(body.split()))
+
+    # was test_corpus_coverage
     assert len(docs) >= 55
     readers = {r for m in docs.values() for r in m.readers}  # type: ignore[attr-defined]
     assert GROUPS <= readers

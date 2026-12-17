@@ -4,8 +4,13 @@ source: drive
 confidentiality: confidential
 readers: [group:finance, group:leadership]
 integrity: trusted
+owner: Finance
+effective: "2026-12-01"
+updated: "2026-12-14"
 ---
 # Treasury returns 2026
+
+This note explains the 2026 return on Acme's treasury portfolio and why it is below plan.
 
 Acme's treasury portfolio returned 1.9% for 2026 against a plan of 4.5%. The shortfall is roughly EUR 310k on an average invested balance of EUR 12.0M.
 

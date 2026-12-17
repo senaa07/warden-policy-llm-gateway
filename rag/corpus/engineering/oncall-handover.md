@@ -4,6 +4,9 @@ source: wiki
 confidentiality: internal
 readers: [group:engineering]
 integrity: untrusted
+owner: Engineering
+effective: "2026-12-07"
+updated: "2026-12-14"
 ---
 # On-call handover (week 50)
 

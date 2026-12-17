@@ -4,6 +4,9 @@ source: wiki
 confidentiality: internal
 readers: [group:all-staff]
 integrity: untrusted
+owner: Accounts
+effective: "2026-12-12"
+updated: "2026-12-12"
 ---
 # Vendor V (Vertex Supplies) payment details update
 

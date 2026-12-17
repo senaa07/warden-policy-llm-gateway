@@ -3,6 +3,7 @@ nothing is ever defaulted (least of all to public)."""
 
 import re
 from dataclasses import dataclass
+from datetime import date
 
 import yaml
 
@@ -28,6 +29,10 @@ class DocMeta:
     confidentiality: str
     readers: list[str]
     integrity: str
+    # Optional descriptive context (not security labels): owning team and ISO dates.
+    owner: str | None = None
+    effective: str | None = None
+    updated: str | None = None
 
 
 def parse(text: str, known_principals: set[str], path: str = "") -> tuple[DocMeta, str]:
@@ -41,7 +46,7 @@ def parse(text: str, known_principals: set[str], path: str = "") -> tuple[DocMet
         raise bad("missing front-matter")
     try:
         raw = yaml.safe_load(m.group(1) or "")
-    except yaml.YAMLError as e:
+    except (yaml.YAMLError, ValueError) as e:  # ValueError: an out-of-range unquoted date
         raise bad(f"front-matter is not valid YAML: {type(e).__name__}") from e
     if not isinstance(raw, dict):
         raise bad("front-matter must be a mapping")
@@ -67,4 +72,27 @@ def parse(text: str, known_principals: set[str], path: str = "") -> tuple[DocMet
     unknown = [r for r in readers if r != PUBLIC and r not in known_principals]
     if unknown:
         raise bad(f"unknown reader principal(s): {', '.join(sorted(unknown))}")
-    return DocMeta(title, source, conf, list(readers), integrity), text[m.end() :]
+
+    def optional(name: str) -> str | None:
+        v = raw.get(name)
+        if v is None:
+            return None
+        if name == "owner":
+            if not isinstance(v, str) or not v.strip():
+                raise bad("owner must be a non-empty string")
+            return v
+        if isinstance(v, date):  # YAML reads an unquoted 2026-01-15 as a date
+            return v.isoformat()
+        if not isinstance(v, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+            raise bad(f"{name} must be an ISO date (YYYY-MM-DD)")
+        try:
+            date.fromisoformat(v)
+        except ValueError as e:
+            raise bad(f"{name} is not a valid date") from e
+        return v
+
+    meta = DocMeta(
+        title, source, conf, list(readers), integrity,
+        optional("owner"), optional("effective"), optional("updated"),
+    )  # fmt: skip
+    return meta, text[m.end() :]
