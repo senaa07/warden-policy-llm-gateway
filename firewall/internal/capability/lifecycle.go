@@ -27,6 +27,7 @@ var (
 	ErrAgentSuspended  = errors.New("capability: agent is suspended")
 	ErrAlreadyStarted  = errors.New("capability: run already started")
 	ErrRunEnded        = errors.New("capability: run has ended")
+	ErrRunKilled       = errors.New("capability: the agent's kill switch fired after this run started")
 	ErrApprovalExpired = errors.New("capability: the run has no live approval (none pending or approved and unused, or it expired)")
 	ErrBundleChanged   = errors.New("capability: run was created under a policy bundle that is no longer the agent's active bundle")
 	ErrNoPolicy        = errors.New("capability: run's policy bundle has no tools or limits")
@@ -239,7 +240,7 @@ func (r *Runs) revokeRunTokens(ctx context.Context, tx pgx.Tx, runID, reason str
 
 // Reissue gives a run paused at an approval a new capability after the api lost the old one (an
 // api restart). It takes the same locks as Start (run row FOR UPDATE, agent row FOR SHARE) and
-// refuses unless the run exists and matches agent and user, has started, has not ended, is
+// refuses (RUN_KILLED) when the agent's kill switch fired after the run started, and unless the run exists and matches agent and user, has started, has not ended, is
 // running or waiting_approval, the agent is not suspended and the run's pinned bundle is still
 // the agent's. It also needs a live approval of the run (pending, or approved and not yet used):
 // a run that is mid-step (no such approval) is RUN_NOT_RUNNING, and one whose approvals all
@@ -276,11 +277,23 @@ func (r *Runs) Reissue(ctx context.Context, runID, agentID, userID string) (stri
 			agentID).Scan(&suspended, &bundleID); err != nil {
 			return fmt.Errorf("capability: load agent: %w", err)
 		}
+		// A kill switch that fired after the run started ends its authority for good, even once the
+		// agent is restored (restore lifts the suspension, not the kill of the runs it stopped).
+		var killed bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM security_events
+			  WHERE kind = 'kill_switch' AND details->>'agent_id' = $1
+			    AND created_at >= (SELECT started_at FROM runs WHERE id = $2))`,
+			agentID, runID).Scan(&killed); err != nil {
+			return fmt.Errorf("capability: kill switch check: %w", err)
+		}
 		switch {
 		case endedAt != nil:
 			return ErrRunEnded
 		case suspended:
 			return ErrAgentSuspended
+		case killed:
+			return ErrRunKilled
 		case queryValue == nil || (status != "running" && status != "waiting_approval"):
 			return ErrRunNotRunning
 		}

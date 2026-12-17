@@ -544,6 +544,13 @@ func TestRunReissueRefusals(t *testing.T) {
 		if rec := e.reissue("api"); rec.Code != 403 || errCode(rec) != "AGENT_SUSPENDED" {
 			t.Fatalf("%d %s", rec.Code, rec.Body)
 		}
+		// restored: the run the kill switch stopped must not come back with a new capability
+		if rec := e.post("/admin/agents/"+e.agent+"/restore", "sec", map[string]string{"reason": "ok"}); rec.Code != 200 {
+			t.Fatal(rec.Body)
+		}
+		if rec := e.reissue("api"); rec.Code != 409 || errCode(rec) != "RUN_KILLED" {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
 	})
 	t.Run("bundle changed", func(t *testing.T) {
 		e := newRunsEnv(t)
