@@ -2,14 +2,15 @@
 name = "warden"
 version = "0.0.0"
 requires-python = ">=3.12"
-dependencies = ["warden-common", "warden-api", "warden-model-serving", "warden-gateway", "warden-tools", "warden-eval", "warden-rag"]
+dependencies = ["warden-common", "warden-api", "warden-model-serving", "warden-gateway", "warden-tools", "warden-eval", "warden-rag", "warden-notifier"]
 
 [tool.uv.workspace]
-members = ["libs/warden_common", "services/api", "services/model_serving", "services/gateway", "tools", "eval/agentdojo", "rag"]
+members = ["libs/warden_common", "services/api", "services/notifier", "services/model_serving", "services/gateway", "tools", "eval/agentdojo", "rag"]
 
 [tool.uv.sources]
 warden-common = { workspace = true }
 warden-api = { workspace = true }
+warden-notifier = { workspace = true }
 warden-model-serving = { workspace = true }
 warden-gateway = { workspace = true }
 warden-tools = { workspace = true }
@@ -50,6 +51,7 @@ extend-select = ["TID251"]
 "tools/**" = ["TID251"]
 "services/model_serving/**" = ["TID251"]
 "services/gateway/**" = ["TID251"]
+"services/notifier/**" = ["TID251"]
 "services/api/tests/**" = ["TID251"]
 "tests/sandbox/**" = ["TID251"]
 "tests/scenarios/**" = ["TID251"]

@@ -111,6 +111,8 @@ class Deps:
     rag: RagSearcher | None = None  # production: the api's own rag.search (executor=external)
     second_round: SecondRound | None = None
     events: EventSink | None = None  # the web run trace; None: nothing is traced
+    # (approval id, tool, requester, risk tier) -> the Slack notice queue; web runs only
+    notify: Callable[[str, str, str, str], Awaitable[None]] | None = None
 
 
 class RunState(TypedDict, total=False):
@@ -425,6 +427,15 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                 decision="pending",
                 approval_id=out.approval_id,
             )
+            if deps.notify is not None and _traced(deps, s):
+                tool = str(out.update.get("pending_tool") or "")
+                found = catalog.get(tool)
+                try:  # the notice is best effort and never stops or changes the run
+                    await deps.notify(
+                        out.approval_id, tool, s["user_id"], found.risk if found else "unknown"
+                    )
+                except Exception as e:  # noqa: BLE001 - only the class is logged
+                    log.warning("approval notice not sent: %s", type(e).__name__)
             await _set_status(deps, s["run_id"], "waiting_approval")
             return {**patch, "approval_id": out.approval_id, "route": "approve"}
         return _fail("INTERNAL_ERROR")  # unreachable: every outcome kind is handled above

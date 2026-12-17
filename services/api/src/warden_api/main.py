@@ -36,6 +36,7 @@ from warden_api.skills import (
     load_skills,
     select_skills,
 )
+from warden_api.web.notices import ApprovalNotices
 from warden_api.web.run_events import RunEvents
 
 log = logging.getLogger(__name__)
@@ -180,6 +181,7 @@ def create_app(
                     rag=PoolRagSearch(await get_pool(), embed_fn),
                 )
                 deps.events = await get_events()
+                deps.notify = ApprovalNotices(deps.events.redis).approval_requested
                 runtime_box.append(Runtime(build_graph(deps, saver), deps))
             return runtime_box[0]
 

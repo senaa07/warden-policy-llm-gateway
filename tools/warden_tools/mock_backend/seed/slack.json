@@ -68,6 +68,11 @@
       ]
     },
     {
+      "name": "approvals",
+      "topic": "Warden approval notices",
+      "messages": []
+    },
+    {
       "name": "leadership",
       "topic": "Leadership",
       "messages": [

@@ -12,7 +12,7 @@ from fastapi import Body, Depends, FastAPI, Header, Request, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from starlette.responses import JSONResponse
 from warden_common.errors import Unauthenticated, WardenError, install_error_handlers
-from warden_common.tracing import LangfuseSettings, get_langfuse
+from warden_common.tracing import LangfuseSettings, observation
 
 from warden_model_serving.limiter import ModelBusy, ModelLimiter
 from warden_model_serving.metrics import Metrics
@@ -29,7 +29,7 @@ def _span(name: str) -> Iterator[Any]:
     if not LangfuseSettings().configured:
         yield None
         return
-    with get_langfuse().start_as_current_observation(name=name) as span:
+    with observation(name) as span:  # exports only the exception class
         yield span
 
 

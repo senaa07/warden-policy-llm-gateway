@@ -297,6 +297,21 @@ class FirewallClient:
         except (ValueError, KeyError, TypeError) as e:
             raise WardenError("FIREWALL_ERROR", "malformed audit verify response", 502) from e
 
+    async def approvals_call(
+        self, method: str, path: str, principal: str, body: dict[str, Any] | None = None
+    ) -> Any:
+        """One /v1/approvals route as `principal` (the logged-in approver, from the session only).
+        The firewall's answer is returned as parsed JSON; its refusals (FOUR_EYES_REQUIRED,
+        APPROVER_REQUIRED, ALREADY_DECIDED, ...) are raised unchanged with its code and status."""
+        r = await self._send(method, path, body, {**self._auth(), "X-Warden-Principal": principal})
+        if r.status_code != 200:
+            code, message = _error_code(r)
+            raise WardenError(code, message, r.status_code)
+        try:
+            return r.json()
+        except ValueError as e:
+            raise WardenError("FIREWALL_ERROR", "malformed approvals response", 502) from e
+
     async def ready(self) -> bool:
         try:
             async with httpx.AsyncClient(timeout=3) as c:

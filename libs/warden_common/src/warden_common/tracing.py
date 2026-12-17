@@ -47,7 +47,10 @@ class LangfuseSettings(BaseSettings):
     @property
     def cloud_host(self) -> bool:
         """Langfuse Cloud: never allowed (ADR-0028, nothing leaves the machine)."""
-        return (urlsplit(self.host).hostname or "").rstrip(".").lower().endswith("langfuse.com")
+        raw = self.host.strip()
+        if "//" not in raw:  # a scheme-less host parses as a path: give it a scheme first
+            raw = "//" + raw
+        return (urlsplit(raw).hostname or "").rstrip(".").lower().endswith("langfuse.com")
 
     @property
     def configured(self) -> bool:

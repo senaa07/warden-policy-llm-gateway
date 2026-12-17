@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -22,6 +23,7 @@ from warden_api.graph import Decision, RunState, resume_graph, run_graph
 from warden_api.runtime import Runtime
 
 log = logging.getLogger(__name__)
+_TRACE_ID = re.compile(r"[0-9a-f]{32}")
 
 RUN_TIMEOUT_S = 300.0
 FINISHED_KEPT = 100
@@ -159,6 +161,8 @@ class WardenRuns:
         failure, but only for the caller that actually executes it."""
         # a resume continues the run's stored trace: one run, one trace
         prior = await pool.fetchval("SELECT langfuse_trace_id FROM runs WHERE id = $1", run_id)
+        if prior is not None and not _TRACE_ID.fullmatch(str(prior)):
+            prior = None  # not a trace id: start a fresh trace rather than reuse it
         with observation("warden-run", trace_id=prior) as span:
             if set(span.trace_id) != {"0"} and span.trace_id != prior:  # zeros: Langfuse is off
                 try:

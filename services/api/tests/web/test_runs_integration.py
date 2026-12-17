@@ -41,6 +41,7 @@ from warden_api.graph import Deps, build_graph
 from warden_api.main import create_app
 from warden_api.runtime import Runtime
 from warden_api.web.app import WebSettings, create_browser_app
+from warden_api.web.notices import ApprovalNotices
 from warden_api.web.run_events import RunEvents
 
 pytestmark = pytest.mark.integration
@@ -167,6 +168,7 @@ async def h(
             {MAIL.name: MAIL},
         )
         d.events = events
+        d.notify = ApprovalNotices(Noclose(redis)).approval_requested
         a = create_app(
             pool=pool,
             firewall=firewall,

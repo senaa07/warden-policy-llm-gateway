@@ -60,6 +60,10 @@ class RunEvents:
         self._pool = pool
         self._redis = redis
 
+    @property
+    def redis(self) -> Any:
+        return self._redis
+
     async def emit(
         self,
         run_id: str,

@@ -1,0 +1,19 @@
+[project]
+name = "warden-notifier"
+version = "0.0.0"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.29.0",
+    "redis>=8.2.1",
+    "warden-tools",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/warden_notifier"]
+
+[tool.uv.sources]
+warden-tools = { workspace = true }
