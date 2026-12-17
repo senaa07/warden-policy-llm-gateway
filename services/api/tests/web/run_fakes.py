@@ -43,12 +43,21 @@ class FakeFW(FirewallClient):
     def __init__(self, results: list[ToolCallResult]) -> None:
         super().__init__("http://fw", "s")
         self.results = list(results)
+        self.reissued: list[tuple[str, str, str]] = []
+        self.reissue_error: WardenError | None = None  # the firewall's refusal
+        self.ended: list[str] = []
+
+    async def reissue_capability(self, run_id: str, agent_id: str, user_id: str) -> str:
+        if self.reissue_error is not None:
+            raise self.reissue_error
+        self.reissued.append((run_id, agent_id, user_id))
+        return CAP
 
     async def start_run(self, run_id: str, agent_id: str, user_id: str, query: str) -> RunStart:
         return RunStart(CAP, "v_query")
 
     async def end_run(self, run_id: str) -> None:
-        return None
+        self.ended.append(run_id)
 
     async def toolcall(self, *a: Any, **k: Any) -> ToolCallResult:
         return self.results.pop(0)

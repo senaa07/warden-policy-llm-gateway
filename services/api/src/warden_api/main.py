@@ -188,11 +188,38 @@ def create_app(
     async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
         # descriptions are embedded once; an embedder that is down leaves keyword-only selection
         app_.state.skill_index = await build_index(skills, embed_fn())
-        try:  # runs of a previous process can never continue (their capability is gone)
-            n = await fail_orphans(await get_pool(), firewall.end_run, await get_events())
+        try:  # runs of a previous process: paused ones survive, mid-step ones are failed
+            kept: dict[str, str] = {}
+
+            async def paused(run_id: str) -> str | None:
+                """The approval the run's checkpoint waits on; any doubt means not paused."""
+                try:
+                    rt = await get_runtime()
+                    snap = await rt.graph.aget_state({"configurable": {"thread_id": run_id}})
+                    waiting = [i.value for t in snap.tasks for i in t.interrupts]
+                    if tuple(snap.next) != ("approve",) or len(waiting) != 1:
+                        return None
+                    approval = str(waiting[0].get("approval_id") or "")
+                except Exception as e:  # noqa: BLE001 - fail closed: the run is ended
+                    log.warning("checkpoint of %s unreadable: %s", run_id, type(e).__name__)
+                    return None
+                if approval:
+                    kept[run_id] = approval
+                return approval or None
+
+            try:
+                trace: RunEvents | None = await get_events()
+            except Exception as e:  # noqa: BLE001 - no trace writer: the sweep still runs
+                log.error("run trace unavailable at startup: %s", type(e).__name__)
+                trace = None
+            n = await fail_orphans(await get_pool(), firewall.end_run, trace, paused)
             if n:
                 log.warning("ended %d warden runs left open by a previous process", n)
-        except Exception as e:  # noqa: BLE001 - never block startup; they stay unresumable
+            for run_id, approval_id in kept.items():  # the watcher resumes them once decided
+                watcher.start(run_id, approval_id, run_service.resume_run)
+            if kept:
+                log.info("re-armed the approval watcher for %d paused runs", len(kept))
+        except Exception as e:  # noqa: BLE001 - never block startup; they stay as they are
             log.error("orphan sweep failed: %s", type(e).__name__)
         finally:
             started.set()  # the browser app may start runs now: the sweep can no longer hit them

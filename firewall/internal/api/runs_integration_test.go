@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -39,6 +40,7 @@ func newRunsEnv(t *testing.T) *runsEnv {
 	t.Helper()
 	db, rdb := testenv.DB(t), testenv.Redis(t)
 	run := testenv.Run(t, db)
+	testenv.PurgeRunAudit(t, db, run) // reissue writes a (append-only) audit record
 	ctx := context.Background()
 	var agent, user string
 	if err := db.Pool.QueryRow(ctx, `SELECT agent_id, user_id FROM runs WHERE id=$1`, run).Scan(&agent, &user); err != nil {
@@ -353,4 +355,120 @@ func TestStartRevokeRace(t *testing.T) {
 			t.Fatalf("iteration %d: %d live token rows after revoke", i, n)
 		}
 	}
+}
+
+func (e *runsEnv) start(t *testing.T) string {
+	t.Helper()
+	rec := e.post("/v1/runs/"+e.run+"/start", "", map[string]string{"agent_id": e.agent, "user_id": e.user, "query": "q"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("start: %d %s", rec.Code, rec.Body)
+	}
+	var res capability.StartResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	return res.Capability
+}
+
+func (e *runsEnv) reissue(caller string) *httptest.ResponseRecorder {
+	*e.caller = caller
+	defer func() { *e.caller = "api" }()
+	return e.post("/v1/runs/"+e.run+"/reissue", "", map[string]string{"agent_id": e.agent, "user_id": e.user})
+}
+
+func TestRunReissue(t *testing.T) {
+	e := newRunsEnv(t)
+	ctx := context.Background()
+	old := e.start(t)
+	if _, err := e.db.Pool.Exec(ctx, `UPDATE runs SET status='waiting_approval' WHERE id=$1`, e.run); err != nil {
+		t.Fatal(err)
+	}
+	if rec := e.reissue("cli"); rec.Code != 403 || errCode(rec) != "FORBIDDEN" {
+		t.Fatalf("cli reissue: %d %s", rec.Code, rec.Body)
+	}
+	rec := e.reissue("api")
+	if rec.Code != 200 {
+		t.Fatalf("reissue: %d %s", rec.Code, rec.Body)
+	}
+	var out struct{ Capability string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Capability == "" || out.Capability == old {
+		t.Fatalf("body %s %v", rec.Body, err)
+	}
+	c, err := e.rt.Verify(ctx, out.Capability, e.run)
+	if err != nil || c.UserID != e.user || c.AgentID != e.agent || !slices.Equal(c.Tools, []string{"mail.send_email", "weather.get_forecast"}) {
+		t.Fatalf("new token: %+v %v", c, err)
+	}
+	if _, err := e.rt.Verify(ctx, old, e.run); capability.CodeOf(err) != capability.CodeRevoked {
+		t.Fatalf("old token still honored: %v", err)
+	}
+	if live, all := e.tokenRows(t, "AND revoked_at IS NULL"), e.tokenRows(t, ""); live != 1 || all != 2 {
+		t.Fatalf("tokens live=%d all=%d", live, all)
+	}
+	var reason string
+	if err := e.db.Pool.QueryRow(ctx, `SELECT revoked_reason FROM capability_tokens WHERE run_id=$1 AND revoked_at IS NOT NULL`, e.run).Scan(&reason); err != nil || reason != "reissued" {
+		t.Fatalf("reason %q %v", reason, err)
+	}
+	var n int
+	var detail string
+	if err := e.db.Pool.QueryRow(ctx, `SELECT count(*), coalesce(max(input_redacted::text),'') FROM policy_decisions WHERE run_id=$1 AND 'capability_reissued' = ANY(reasons)`, e.run).Scan(&n, &detail); err != nil || n != 1 {
+		t.Fatalf("audit rows %d %v", n, err)
+	}
+	if !strings.Contains(detail, `"revoked_jtis": 1`) && !strings.Contains(detail, `"revoked_jtis":1`) || strings.Contains(detail, out.Capability) || !strings.Contains(detail, c.ID) {
+		t.Fatalf("audit payload %s", detail)
+	}
+}
+
+func TestRunReissueRefusals(t *testing.T) {
+	ctx := context.Background()
+	t.Run("not started", func(t *testing.T) {
+		e := newRunsEnv(t)
+		if rec := e.reissue("api"); rec.Code != 409 || errCode(rec) != "RUN_NOT_RUNNING" {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+	})
+	t.Run("ended", func(t *testing.T) {
+		e := newRunsEnv(t)
+		e.start(t)
+		if rec := e.post("/v1/runs/"+e.run+"/end", "", nil); rec.Code != 200 {
+			t.Fatal(rec.Body)
+		}
+		if rec := e.reissue("api"); rec.Code != 409 || errCode(rec) != "RUN_ENDED" {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+	})
+	t.Run("suspended agent", func(t *testing.T) {
+		e := newRunsEnv(t)
+		e.start(t)
+		if rec := e.post("/admin/agents/"+e.agent+"/revoke", "sec", nil); rec.Code != 200 {
+			t.Fatal(rec.Body)
+		}
+		if rec := e.reissue("api"); rec.Code != 403 || errCode(rec) != "AGENT_SUSPENDED" {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+	})
+	t.Run("bundle changed", func(t *testing.T) {
+		e := newRunsEnv(t)
+		e.start(t)
+		if _, err := e.db.Pool.Exec(ctx, `UPDATE agents SET policy_bundle_id='bundle:none' WHERE id=$1`, e.agent); err != nil {
+			t.Fatal(err)
+		}
+		if rec := e.reissue("api"); rec.Code != 409 || errCode(rec) != "BUNDLE_CHANGED" {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+		if n := e.tokenRows(t, "AND revoked_at IS NULL"); n != 1 {
+			t.Fatalf("a refused reissue must keep the old token: %d live", n)
+		}
+	})
+	t.Run("mismatch and unknown", func(t *testing.T) {
+		e := newRunsEnv(t)
+		e.start(t)
+		rec := e.post("/v1/runs/"+e.run+"/reissue", "", map[string]string{"agent_id": e.agent, "user_id": "user:other"})
+		if rec.Code != 409 || errCode(rec) != "RUN_MISMATCH" {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+		rec = e.post("/v1/runs/run_nope/reissue", "", map[string]string{"agent_id": e.agent, "user_id": e.user})
+		if rec.Code != 404 || errCode(rec) != "RUN_NOT_FOUND" {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+	})
 }

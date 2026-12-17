@@ -11,6 +11,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/senaa07/warden/firewall/internal/audit"
+	"github.com/senaa07/warden/firewall/internal/canon"
 	"github.com/senaa07/warden/firewall/internal/store"
 	"github.com/senaa07/warden/firewall/internal/values"
 )
@@ -199,31 +201,127 @@ func (r *Runs) End(ctx context.Context, runID string) error {
 		if _, err := tx.Exec(ctx, `UPDATE runs SET ended_at = COALESCE(ended_at, now()) WHERE id = $1`, runID); err != nil {
 			return fmt.Errorf("capability: mark ended: %w", err)
 		}
-		rows, err := tx.Query(ctx, `SELECT jti, expires_at FROM capability_tokens WHERE revoked_at IS NULL AND run_id = $1`, runID)
-		if err != nil {
-			return fmt.Errorf("capability: list tokens: %w", err)
-		}
-		jtis, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Revoked])
-		if err != nil {
-			return fmt.Errorf("capability: list tokens: %w", err)
-		}
-		// Redis first, inside the tx: a failure rolls back, so the DB never says "revoked"
-		// while Redis still honors the token.
-		if err := r.Revoke(ctx, jtis); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE capability_tokens SET revoked_at = now(), revoked_reason = 'run_end'
-			WHERE run_id = $1 AND revoked_at IS NULL`, runID); err != nil {
-			return fmt.Errorf("capability: mark revoked: %w", err)
-		}
-		return nil
+		_, err := r.revokeRunTokens(ctx, tx, runID, "run_end")
+		return err
 	})
 	if err != nil {
 		return err
 	}
 	r.Sessions.CloseRun(runID)
 	return nil
+}
+
+// revokeRunTokens revokes every unrevoked token of the run inside tx: the Redis revoked-jti keys
+// first (a failure rolls the transaction back, so the DB never says "revoked" while Redis still
+// honors the token), then revoked_at/revoked_reason. Returns the revoked jtis.
+func (r *Runs) revokeRunTokens(ctx context.Context, tx pgx.Tx, runID, reason string) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT jti, expires_at FROM capability_tokens WHERE revoked_at IS NULL AND run_id = $1`, runID)
+	if err != nil {
+		return nil, fmt.Errorf("capability: list tokens: %w", err)
+	}
+	jtis, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Revoked])
+	if err != nil {
+		return nil, fmt.Errorf("capability: list tokens: %w", err)
+	}
+	if err := r.Revoke(ctx, jtis); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE capability_tokens SET revoked_at = now(), revoked_reason = $2
+		WHERE run_id = $1 AND revoked_at IS NULL`, runID, reason); err != nil {
+		return nil, fmt.Errorf("capability: mark revoked: %w", err)
+	}
+	return jtiList(jtis), nil
+}
+
+// Reissue gives a started, still open run a new capability after the api lost the old one (an api
+// restart while the run waits for an approval). It takes the same locks as Start (run row FOR
+// UPDATE, agent row FOR SHARE) and refuses unless the run exists and matches agent and user, has
+// started, has not ended, is running or waiting_approval, the agent is not suspended and the run's
+// pinned bundle is still the agent's. Every earlier token of the run is revoked (as End does), the
+// new one is minted with the same claims derivation as Start, and a `capability_reissued` record
+// (run, number of revoked tokens, new jti; never the token) is appended to the run's audit chain.
+func (r *Runs) Reissue(ctx context.Context, runID, agentID, userID string) (string, error) {
+	if runID == "" || agentID == "" || userID == "" {
+		return "", fmt.Errorf("%w: run, agent and user are required", ErrInvalidArgument)
+	}
+	var token string
+	err := r.DB.Tx(ctx, func(tx pgx.Tx) error {
+		var dbAgent, dbUser, status string
+		var queryValue *string
+		var sha []byte
+		var endedAt *time.Time
+		err := tx.QueryRow(ctx, `
+			SELECT agent_id, user_id, status::text, query_value_id, policy_bundle_sha, ended_at
+			FROM runs WHERE id = $1 FOR UPDATE`, runID).
+			Scan(&dbAgent, &dbUser, &status, &queryValue, &sha, &endedAt)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return ErrRunNotFound
+		case err != nil:
+			return fmt.Errorf("capability: load run: %w", err)
+		case dbAgent != agentID || dbUser != userID:
+			return ErrRunMismatch
+		}
+		var suspended bool
+		var bundleID string
+		if err := tx.QueryRow(ctx, `SELECT suspended_at IS NOT NULL, policy_bundle_id FROM agents WHERE id = $1 FOR SHARE`,
+			agentID).Scan(&suspended, &bundleID); err != nil {
+			return fmt.Errorf("capability: load agent: %w", err)
+		}
+		switch {
+		case endedAt != nil:
+			return ErrRunEnded
+		case suspended:
+			return ErrAgentSuspended
+		case queryValue == nil || (status != "running" && status != "waiting_approval"):
+			return ErrRunNotRunning
+		}
+		claims, err := r.claimsFromBundle(ctx, tx, bundleID, sha)
+		if err != nil {
+			return err
+		}
+		claims.RunID, claims.AgentID, claims.UserID = runID, agentID, userID
+		old, err := r.revokeRunTokens(ctx, tx, runID, "reissued")
+		if err != nil {
+			return err
+		}
+		tok, claims, err := r.Mint(claims)
+		if err != nil {
+			return err
+		}
+		cj, err := json.Marshal(claims)
+		if err != nil {
+			return fmt.Errorf("capability: marshal claims: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO capability_tokens (jti, run_id, agent_id, claims, issued_at, expires_at)
+			VALUES ($1,$2,$3,$4,$5,$6)`,
+			claims.ID, runID, agentID, cj, claims.IssuedAt.Time, claims.ExpiresAt.Time); err != nil {
+			return fmt.Errorf("capability: insert token: %w", err)
+		}
+		payload := map[string]any{"run_id": runID, "revoked_jtis": len(old), "new_jti": claims.ID}
+		full, err := canon.JCS(payload)
+		if err != nil {
+			return fmt.Errorf("capability: audit payload: %w", err)
+		}
+		red, err := json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("capability: audit payload: %w", err)
+		}
+		if _, err := audit.Append(ctx, tx, audit.Decision{
+			RunID: runID, Stage: "capability", Effect: "allow", Reasons: []string{"capability_reissued"},
+			BundleSHA: sha, InputSHA256: canon.SHA256(full), InputRedacted: red,
+		}); err != nil {
+			return err
+		}
+		token = tok
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return token, nil
 }
 
 // RevokeResult summarizes a kill switch activation.

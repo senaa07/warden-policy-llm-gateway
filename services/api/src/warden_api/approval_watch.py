@@ -141,20 +141,33 @@ class ApprovalWatcher:
 
 
 async def fail_orphans(
-    pool: Any, end_run: Callable[[str], Awaitable[None]], events: Any = None
+    pool: Any,
+    end_run: Callable[[str], Awaitable[None]],
+    events: Any = None,
+    paused: Callable[[str], Awaitable[str | None]] | None = None,
 ) -> int:
     """At startup: warden runs this api drives (driver 'api'; the eval harness owns its own) that are
-    still open belong to a previous process whose capability is gone;
-    they can never continue. End them (firewall run ended too).
+    still open belong to a previous process.
 
-    A web run that was `running` (a worker was driving it) ends RUN_INTERRUPTED; every other open
-    run, a paused one included (its watcher and capability lived in the old process), ends
-    RUN_NOT_RESUMABLE. Web runs get their `run_ended` event so a trace never stays open."""
+    A run paused at an approval survives: `paused(run_id)` returns the approval its checkpoint
+    waits on (None when it is not paused there), and such a run is left open (the caller re-arms
+    its watcher; the resume path asks the firewall for a new capability). Every other open run was
+    mid-step, its work is lost: `running` ends RUN_INTERRUPTED, anything else RUN_NOT_RESUMABLE
+    (firewall run ended too, and a `run_ended` event for web runs)."""
+    keep: list[str] = []
+    if paused is not None:
+        for r in await pool.fetch(
+            "SELECT id FROM runs WHERE mode = 'warden' AND driver = 'api'"
+            " AND status IN ('running', 'waiting_approval')"
+        ):
+            if await paused(r["id"]) is not None:
+                keep.append(r["id"])
     rows = await pool.fetch(
-        "UPDATE runs SET status = 'failed', error = CASE WHEN source = 'web' AND status = 'running'"
+        "UPDATE runs SET status = 'failed', error = CASE WHEN status = 'running'"
         " THEN 'RUN_INTERRUPTED' ELSE 'RUN_NOT_RESUMABLE' END, ended_at = now()"
         " WHERE mode = 'warden' AND driver = 'api' AND status IN ('running', 'waiting_approval')"
-        " RETURNING id, error"
+        " AND NOT (id = ANY($1::text[])) RETURNING id, error",
+        keep,
     )
     for r in rows:
         try:

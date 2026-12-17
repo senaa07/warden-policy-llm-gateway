@@ -180,6 +180,24 @@ class FirewallClient:
         except (ValueError, KeyError, TypeError) as e:
             raise WardenError("FIREWALL_ERROR", "malformed run start response", 502) from e
 
+    async def reissue_capability(self, run_id: str, agent_id: str, user_id: str) -> str:
+        """A new capability for a started, still open run whose token the api lost (a restart while
+        it waited for an approval). The firewall revokes the old tokens and refuses with its own
+        code (RUN_ENDED, AGENT_SUSPENDED, BUNDLE_CHANGED, ...), which is raised as is."""
+        r = await self._send(
+            "POST",
+            f"/v1/runs/{run_id}/reissue",
+            {"agent_id": agent_id, "user_id": user_id},
+            self._auth(),
+        )
+        if r.status_code != 200:
+            code, message = _error_code(r)
+            raise WardenError(code, message, r.status_code)
+        try:
+            return str(r.json()["capability"])
+        except (ValueError, KeyError, TypeError) as e:
+            raise WardenError("FIREWALL_ERROR", "malformed reissue response", 502) from e
+
     async def end_run(self, run_id: str) -> None:
         r = await self._send("POST", f"/v1/runs/{run_id}/end", None, self._auth())
         if r.status_code != 200:

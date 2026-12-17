@@ -24,6 +24,7 @@ type RunsAPI struct {
 // Register mounts the routes on mux, wrapped by auth (service-token middleware).
 func (a *RunsAPI) Register(mux *http.ServeMux, auth func(http.Handler) http.Handler) {
 	mux.Handle("POST /v1/runs/{run_id}/start", auth(http.HandlerFunc(a.start)))
+	mux.Handle("POST /v1/runs/{run_id}/reissue", auth(http.HandlerFunc(a.reissue)))
 	mux.Handle("POST /v1/runs/{run_id}/end", auth(http.HandlerFunc(a.end)))
 	mux.Handle("POST /admin/agents/{id}/revoke", auth(http.HandlerFunc(a.revoke)))
 }
@@ -109,6 +110,30 @@ func (a *RunsAPI) start(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusCreated, res)
+}
+
+type reissueRequest struct {
+	AgentID string `json:"agent_id"`
+	UserID  string `json:"user_id"`
+}
+
+// reissue gives an open, started run a new capability (the api lost the old one in a restart).
+func (a *RunsAPI) reissue(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAPI(w, r) {
+		return
+	}
+	var req reissueRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxStartBody)).Decode(&req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "body must be {agent_id, user_id}")
+		return
+	}
+	tok, err := a.Runs.Reissue(r.Context(), r.PathValue("run_id"), req.AgentID, req.UserID)
+	if err != nil {
+		a.fail(w, "reissue", err)
+		return
+	}
+	a.logger().Warn("capability reissued", "run_id", r.PathValue("run_id"))
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"capability": tok})
 }
 
 func (a *RunsAPI) end(w http.ResponseWriter, r *http.Request) {

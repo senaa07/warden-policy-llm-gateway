@@ -557,11 +557,13 @@ async def abort_run(deps: Deps, run_id: str, code: str) -> dict[str, Any]:
     try:
         stored = await deps.pool.fetchval(
             "UPDATE runs SET status = CASE WHEN status = 'halted' THEN status"
-            " ELSE 'failed'::run_status END, error = $2, ended_at = now() WHERE id = $1"
-            " RETURNING status::text",
+            " ELSE 'failed'::run_status END, error = $2, ended_at = now()"
+            " WHERE id = $1 AND ended_at IS NULL RETURNING status::text",
             run_id,
             code,
         )
+        if stored is None:  # already ended by someone else: report that, never overwrite it
+            stored = await deps.pool.fetchval("SELECT status::text FROM runs WHERE id = $1", run_id)
         status = str(stored) if stored is not None else status
     except Exception as e:  # noqa: BLE001 - nothing more can be done; the run stays as recorded
         log.error("abort %s not recorded: %s", run_id, type(e).__name__)
@@ -640,18 +642,27 @@ async def resume_graph(
             raise WardenError("RUN_NOT_AWAITING_APPROVAL", "the run is not awaiting approval", 409)
         if waiting[0].get("approval_id") != approval_id:
             raise WardenError("APPROVAL_MISMATCH", "the run waits on another approval", 409)
-        if run_id not in deps.capabilities:  # restart: the run can never continue
-            if await _cas_status(deps, run_id, _PAUSED, "failed"):
-                try:
-                    await deps.firewall.end_run(run_id)
-                except WardenError as e:
-                    log.warning("end_run %s failed: %s", run_id, e.code)
-                await deps.pool.execute(
-                    "UPDATE runs SET error = 'RUN_NOT_RESUMABLE', ended_at = now() WHERE id = $1",
-                    run_id,
+        if run_id not in deps.capabilities:  # an api restart: ask the firewall for a new one
+            values = snap.values
+            try:
+                deps.capabilities[run_id] = await deps.firewall.reissue_capability(
+                    run_id, values["agent_id"], values["user_id"]
                 )
-                await _emit(deps, run_id, "run_ended", decision="failed", code="RUN_NOT_RESUMABLE")
-            raise WardenError("RUN_NOT_RESUMABLE", "the run's capability is lost; run failed", 409)
+            except (WardenError, KeyError) as e:
+                # fail closed with the firewall's own code (RUN_ENDED, AGENT_SUSPENDED, ...)
+                code = e.code if isinstance(e, WardenError) else "RUN_NOT_RESUMABLE"
+                if await _cas_status(deps, run_id, _PAUSED, "failed"):
+                    try:
+                        await deps.firewall.end_run(run_id)
+                    except WardenError as end_err:
+                        log.warning("end_run %s failed: %s", run_id, end_err.code)
+                    await deps.pool.execute(
+                        "UPDATE runs SET error = $2, ended_at = now() WHERE id = $1", run_id, code
+                    )
+                    await _emit(deps, run_id, "run_ended", decision="failed", code=code)
+                if isinstance(e, WardenError):
+                    raise
+                raise WardenError(code, "the run's capability is lost; run failed", 409) from None
         if not await _cas_status(deps, run_id, _PAUSED, "running"):
             raise WardenError("RUN_NOT_AWAITING_APPROVAL", "the run is not awaiting approval", 409)
         return await _execute(

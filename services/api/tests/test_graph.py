@@ -61,6 +61,8 @@ class FakeFW(FirewallClient):
         self.calls: list[dict[str, Any]] = []
         self.derived: list[tuple[list[str], str, str, str]] = []
         self.ended = 0
+        self.reissued: list[tuple[str, str, str]] = []
+        self.reissue_error: WardenError | None = None
         self.start_error = start_error
 
     async def start_run(self, run_id: str, agent_id: str, user_id: str, query: str) -> RunStart:
@@ -70,6 +72,12 @@ class FakeFW(FirewallClient):
 
     async def end_run(self, run_id: str) -> None:
         self.ended += 1
+
+    async def reissue_capability(self, run_id: str, agent_id: str, user_id: str) -> str:
+        if self.reissue_error:
+            raise self.reissue_error
+        self.reissued.append((run_id, agent_id, user_id))
+        return CAP
 
     async def toolcall(
         self,
@@ -620,14 +628,29 @@ async def test_concurrent_resumes_resubmit_once() -> None:
     assert len(fw.calls) == 2  # the pending call plus exactly one resubmit
 
 
-async def test_resume_without_capability_ends_firewall_run() -> None:
+async def test_resume_without_capability_reissues_and_continues() -> None:
+    pend = ToolCallResult("pending_approval", approval_id="ap_1")
+    g, deps, fw, _, _, _ = make([pending_plan()], [pend, allowed("v9")])
+    await run_graph(g, deps, inputs())
+    deps.capabilities.clear()  # an api restart
+    out = await resume_graph(g, deps, "run_1", "ap_1", "approved")
+    assert out["status"] == "completed" and fw.reissued == [("run_1", "a", "u")]
+    assert [c["approval_id"] for c in fw.calls] == [None, "ap_1"]
+
+
+async def test_refused_reissue_ends_the_run_with_the_firewalls_code() -> None:
     pend = ToolCallResult("pending_approval", approval_id="ap_1")
     g, deps, fw, pool, _, _ = make([pending_plan()], [pend])
+    deps.events = ev = FakeEvents()
     await run_graph(g, deps, inputs())
     deps.capabilities.clear()
-    with pytest.raises(WardenError):
+    fw.reissue_error = WardenError("AGENT_SUSPENDED", "agent is suspended", 403)
+    with pytest.raises(WardenError) as e:
         await resume_graph(g, deps, "run_1", "ap_1", "approved")
-    assert fw.ended == 1 and pool.status["run_1"] == "failed"
+    assert e.value.code == "AGENT_SUSPENDED"
+    assert fw.ended == 1 and pool.status["run_1"] == "failed" and len(fw.calls) == 1
+    assert pool.final()[1] == "AGENT_SUSPENDED"
+    assert ev.rows[-1]["kind"] == "run_ended" and ev.rows[-1]["code"] == "AGENT_SUSPENDED"
 
 
 async def test_structural_reads_use_control_and_answer_uses_answer_with_the_run() -> None:

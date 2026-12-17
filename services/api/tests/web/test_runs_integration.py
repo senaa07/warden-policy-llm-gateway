@@ -27,6 +27,7 @@ from run_fakes import (
 from test_sessions_integration import (
     ORIGIN,
     PW,
+    REDIS_URL,
     Noclose,
     csrf,
     login,
@@ -98,6 +99,7 @@ class Harness:
     events: RunEvents
     plans: list[dict[str, Any]]
     gate: asyncio.Event
+    rebuild: Callable[[FakeFW], tuple[Any, Any]]  # a second "process" on the same checkpoints
 
     def client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -124,7 +126,10 @@ class Harness:
 
 
 @pytest.fixture
-async def h(pool: asyncpg.Pool, redis: Any, agent: str) -> AsyncIterator[Harness]:
+async def h(
+    pool: asyncpg.Pool, redis: Any, agent: str, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[Harness]:
+    monkeypatch.setenv("REDIS_URL", REDIS_URL)  # the app builds its own trace writer from it
     plans: list[dict[str, Any]] = []
     gate = asyncio.Event()
     gate.set()
@@ -140,7 +145,7 @@ async def h(pool: asyncpg.Pool, redis: Any, agent: str) -> AsyncIterator[Harness
         fw, content, NoExtractor(), pool, load_catalog, plan_fn, select_all, {MAIL.name: MAIL}
     )
     deps.events = events
-    runtime = Runtime(build_graph(deps, InMemorySaver()), deps)
+    saver = InMemorySaver()  # the checkpoints survive a "restart"
 
     async def skills_ok(_: Any) -> None:
         return None
@@ -148,22 +153,46 @@ async def h(pool: asyncpg.Pool, redis: Any, agent: str) -> AsyncIterator[Harness
     async def get_pool() -> asyncpg.Pool:
         return pool
 
-    app = create_app(
-        pool=pool,
-        firewall=fw,
-        runtime=runtime,
-        baseline_agent_id=agent,
-        check_skills_fn=skills_ok,
-        approval_poll_seconds=3600,
-    )
-    web = create_browser_app(
-        get_pool, Noclose(redis), fw, WebSettings(ORIGIN), app.state.run_service, app.state.started
-    )
+    started: list[Any] = []
+
+    def build(firewall: FakeFW) -> tuple[Any, Any]:
+        d = Deps(
+            firewall,
+            content,
+            NoExtractor(),
+            pool,
+            load_catalog,
+            plan_fn,
+            select_all,
+            {MAIL.name: MAIL},
+        )
+        d.events = events
+        a = create_app(
+            pool=pool,
+            firewall=firewall,
+            runtime=Runtime(build_graph(d, saver), d),
+            baseline_agent_id=agent,
+            check_skills_fn=skills_ok,
+            approval_poll_seconds=3600,
+        )
+        w = create_browser_app(
+            get_pool,
+            Noclose(redis),
+            firewall,
+            WebSettings(ORIGIN),
+            a.state.run_service,
+            a.state.started,
+        )
+        started.append((a, w))
+        return a, w
+
+    app, web = build(fw)
     app.state.started.set()  # the lifespan (and its sweep) does not run under ASGITransport
-    yield Harness(pool, redis, app, fw, web, events, plans, gate)
+    yield Harness(pool, redis, app, fw, web, events, plans, gate, build)
     gate.set()
-    await web.state.web_runs.worker.close()
-    await app.state.watcher.close()
+    for a, w in started:
+        await w.state.web_runs.worker.close()
+        await a.state.watcher.close()
 
 
 @asynccontextmanager
@@ -301,7 +330,10 @@ async def test_restart_marks_interrupted(h: Harness, pool: asyncpg.Pool, agent: 
     async def end(run_id: str) -> None:
         ended.append(run_id)
 
-    await fail_orphans(pool, end, h.events)
+    async def paused(run_id: str) -> str | None:
+        return "ap_1" if run_id == ids["wait"] else None  # its checkpoint waits at an approval
+
+    await fail_orphans(pool, end, h.events, paused)
     rows = {
         r["id"]: (r["status"], r["error"])
         for r in await pool.fetch(
@@ -309,14 +341,11 @@ async def test_restart_marks_interrupted(h: Harness, pool: asyncpg.Pool, agent: 
         )
     }
     assert rows[ids["run"]] == ("failed", "RUN_INTERRUPTED")
-    # a paused run's watcher and capability lived in the old process: it cannot resume either
-    assert rows[ids["wait"]] == ("failed", "RUN_NOT_RESUMABLE")
-    for key, code in (("run", "RUN_INTERRUPTED"), ("wait", "RUN_NOT_RESUMABLE")):
-        evs = await pool.fetch(
-            "SELECT kind, code FROM run_events WHERE run_id=$1 ORDER BY seq", ids[key]
-        )
-        assert [(e["kind"], e["code"]) for e in evs] == [("run_ended", code)]
-    assert sorted(ended) >= sorted(ids.values()) or set(ids.values()) <= set(ended)
+    assert rows[ids["wait"]] == (ids and "waiting_approval", None)  # paused: left open
+    evs = await pool.fetch("SELECT kind, code FROM run_events WHERE run_id=$1", ids["run"])
+    assert [(e["kind"], e["code"]) for e in evs] == [("run_ended", "RUN_INTERRUPTED")]
+    assert await pool.fetchval("SELECT count(*) FROM run_events WHERE run_id=$1", ids["wait"]) == 0
+    assert ids["run"] in ended and ids["wait"] not in ended
 
 
 async def test_events_append_only_and_gapless(h: Harness, pool: asyncpg.Pool, agent: str) -> None:
