@@ -184,7 +184,7 @@ async def h(
             get_pool,
             Noclose(redis),
             firewall,
-            WebSettings(ORIGIN),
+            WebSettings((ORIGIN,)),
             a.state.run_service,
             a.state.started,
         )

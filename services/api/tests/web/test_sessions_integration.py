@@ -15,6 +15,7 @@ from warden_api.web.passwords import hash_password
 pytestmark = pytest.mark.integration
 
 ORIGIN = "https://testserver"
+ORIGIN2 = "https://testserver:8443"  # the second configured origin
 PW = "correct horse battery"
 DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden_test?sslmode=disable"
 REDIS_URL = os.environ.get("WARDEN_TEST_REDIS_URL", "redis://localhost:6379/15")
@@ -84,7 +85,7 @@ def make_client(pool: asyncpg.Pool, redis: Any) -> httpx.AsyncClient:
     async def get_pool() -> asyncpg.Pool:
         return pool
 
-    app = create_browser_app(get_pool, Noclose(redis), object(), WebSettings(ORIGIN))
+    app = create_browser_app(get_pool, Noclose(redis), object(), WebSettings((ORIGIN, ORIGIN2)))
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app, client=("10.0.0.7", 1234)),
         base_url=ORIGIN,
@@ -170,12 +171,18 @@ async def test_csrf_derived_token_and_origin(client: httpx.AsyncClient, user: st
         {},  # no token
         {"X-CSRF-Token": "wrong"},
         {**good, "Origin": "https://evil.test"},
+        {**good, "Origin": "https://testserver:8444"},  # not configured
+        {**good, "Origin": "HTTPS://TESTSERVER"},  # exact match only
         {**good, "Sec-Fetch-Site": "cross-site"},
     ):
         r = await client.post(url, headers=headers)
         assert r.status_code == 403 and r.json()["code"] == "CSRF_FAILED", headers
     assert (await client.get("/api/v1/session")).status_code == 200  # nothing was logged out
-    r = await client.post(url, headers={**good, "Sec-Fetch-Site": "same-origin"})
+    # either configured origin passes the Origin check
+    r = await client.post(url, headers={**good, "Origin": ORIGIN2, "Sec-Fetch-Site": "same-origin"})
+    assert r.status_code == 204
+    await login(client, user)
+    r = await client.post(url, headers={**await csrf(client), "Sec-Fetch-Site": "same-origin"})
     assert r.status_code == 204
 
 

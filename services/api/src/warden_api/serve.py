@@ -19,7 +19,7 @@ import redis.asyncio as aioredis
 import uvicorn
 from fastapi import FastAPI
 
-from warden_api.web.app import WebSettings, create_browser_app
+from warden_api.web.app import WebSettings, create_browser_app, parse_origins
 
 log = logging.getLogger(__name__)
 
@@ -58,9 +58,9 @@ def _int_env(name: str, default: int) -> int:
 
 
 def build_browser_app(main_app: FastAPI) -> FastAPI:
-    """Raises ValueError when WARDEN_UI_ORIGIN is empty."""
+    """Raises ValueError when WARDEN_UI_ORIGIN is empty or malformed."""
     settings = WebSettings(
-        ui_origin=os.environ.get("WARDEN_UI_ORIGIN", ""),
+        ui_origins=parse_origins(os.environ.get("WARDEN_UI_ORIGIN", "")),
         run_limit=_int_env("WARDEN_UI_RUN_LIMIT", 10),
         run_window_s=_int_env("WARDEN_UI_RUN_WINDOW_S", 600),
         langfuse_public_url=os.environ.get("WARDEN_LANGFUSE_PUBLIC_URL", "").rstrip("/"),

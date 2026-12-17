@@ -4,7 +4,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from pydantic import BaseModel, ConfigDict
-from warden_api.web.app import WebSettings, create_browser_app
+from warden_api.web.app import WebSettings, create_browser_app, parse_origins
 
 
 class Body(BaseModel):
@@ -20,7 +20,7 @@ def make_app() -> FastAPI:
         async def aclose(self) -> None:
             pass
 
-    app = create_browser_app(no_pool, Redis(), object(), WebSettings("https://testserver"))
+    app = create_browser_app(no_pool, Redis(), object(), WebSettings(("https://testserver",)))
 
     @app.post("/t")
     async def post(body: Body) -> dict[str, str]:
@@ -101,10 +101,18 @@ async def test_error_shapes_headers_and_no_openapi(client: httpx.AsyncClient) ->
         "https://u@x",
         "https://x?q=1",
         " ",
+        "https://a,",
+        "https://a,https://a",
+        "https://a, https://b/",
     ],
 )
 def test_settings_refuse_bad_origin(origin: str) -> None:
     with pytest.raises(ValueError, match="WARDEN_UI_ORIGIN"):
-        WebSettings(origin)
+        parse_origins(origin)
+    for bare in ("https://testserver", ()):  # a bare string or an empty tuple never builds
+        with pytest.raises(ValueError, match="WARDEN_UI_ORIGIN"):
+            WebSettings(bare)  # type: ignore[arg-type]
     for good in ("https://testserver", "http://127.0.0.1:18443"):
-        assert WebSettings(good).ui_origin == good
+        assert WebSettings(parse_origins(good)).ui_origins == (good,)
+    two = WebSettings(parse_origins("http://localhost:18000,http://127.0.0.1:18000"))
+    assert two.ui_origins == ("http://localhost:18000", "http://127.0.0.1:18000")

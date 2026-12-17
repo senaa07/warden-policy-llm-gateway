@@ -88,6 +88,14 @@ async def list_runs(
     }
 
 
+def _plan_tools(plan_json: Any) -> list[str]:
+    """Tool names of the plan's steps, in order. Never arguments."""
+    if isinstance(plan_json, str):
+        plan_json = json.loads(plan_json)
+    steps = plan_json.get("steps", []) if isinstance(plan_json, dict) else []
+    return [s["tool"] for s in steps if isinstance(s, dict) and isinstance(s.get("tool"), str)]
+
+
 @router.get("/runs/{run_id}")
 async def get_run(
     run_id: str, request: Request, user: Annotated[SessionUser, Depends(current_user)]
@@ -113,10 +121,17 @@ async def get_run(
         " WHERE tc.run_id = $1 ORDER BY a.expires_at, a.id",
         run_id,
     )
+    plan = await pool.fetchrow(
+        "SELECT planner_model, plan_json FROM plans WHERE run_id = $1"
+        " ORDER BY revision DESC LIMIT 1",
+        run_id,
+    )
     return {
         "run_id": run["id"],
         "user_id": run["user_id"],
         "status": run["status"],
+        "planner_model": plan["planner_model"] if plan else None,
+        "plan_tools": _plan_tools(plan["plan_json"]) if plan else [],
         "source": run["source"],
         "started_at": _iso(run["started_at"]),
         "ended_at": _iso(run["ended_at"]),

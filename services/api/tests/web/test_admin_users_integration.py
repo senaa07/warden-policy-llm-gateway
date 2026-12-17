@@ -82,7 +82,7 @@ def new_client(pool: asyncpg.Pool, redis: Any, fw: Any) -> httpx.AsyncClient:
     async def get_pool() -> asyncpg.Pool:
         return pool
 
-    app = create_browser_app(get_pool, Noclose(redis), fw, WebSettings(ORIGIN))
+    app = create_browser_app(get_pool, Noclose(redis), fw, WebSettings((ORIGIN,)))
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app, client=("10.0.0.7", 1234)),
         base_url=ORIGIN,
