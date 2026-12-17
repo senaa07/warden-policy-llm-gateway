@@ -17,6 +17,7 @@ const LabelChannel = "warden:labels"
 func (s *Store) InvalidateLabels() {
 	s.mu.Lock()
 	s.cache = map[string]Label{}
+	s.gen++
 	s.mu.Unlock()
 }
 
@@ -27,7 +28,9 @@ func PublishLabelChange(ctx context.Context, rdb redis.Cmdable) error {
 	return rdb.Publish(ctx, LabelChannel, "changed").Err()
 }
 
-// ListenLabelChanges clears the label cache on every LabelChannel message until ctx ends.
+// ListenLabelChanges clears the label cache on every LabelChannel message, and on every
+// (re)confirmed subscription: a signal published while Redis was unreachable is lost, so after a
+// reconnect the cache is dropped too. It runs until ctx ends.
 func (s *Store) ListenLabelChanges(ctx context.Context, rdb *redis.Client, log *slog.Logger) {
 	sub := rdb.Subscribe(ctx, LabelChannel)
 	defer func() { _ = sub.Close() }()
@@ -35,12 +38,25 @@ func (s *Store) ListenLabelChanges(ctx context.Context, rdb *redis.Client, log *
 		select {
 		case <-ctx.Done():
 			return
-		case _, ok := <-sub.Channel():
+		case m, ok := <-sub.ChannelWithSubscriptions():
 			if !ok {
 				return
 			}
+			s.onLabelEvent(m, log)
+		}
+	}
+}
+
+// onLabelEvent drops the cache for a published message or a (re)subscription confirmation.
+func (s *Store) onLabelEvent(m any, log *slog.Logger) {
+	switch e := m.(type) {
+	case *redis.Message:
+		s.InvalidateLabels()
+		log.Info("effective-label cache dropped: membership changed")
+	case *redis.Subscription:
+		if e.Kind == "subscribe" {
 			s.InvalidateLabels()
-			log.Info("effective-label cache dropped: membership changed")
+			log.Info("effective-label cache dropped: label subscription (re)established")
 		}
 	}
 }

@@ -117,6 +117,7 @@ up:
 	@# Ingest needs exactly one approved embedder (the rule of warden_common.embedder.current_embed_model).
 	@e=$$($(COMPOSE) exec -T postgres psql -U warden -d warden -Atq -c "SELECT count(*) FROM served_models WHERE status = 'approved' AND 'embedder' = ANY(roles)") || exit 1; \
 	if [ "$$e" = "1" ]; then $(MAKE) rag-ingest; \
+	elif [ "$$e" -gt 1 ]; then echo "More than one approved embedder ($$e): leave exactly one (make models ARGS=\"list\"), then run make rag-ingest"; \
 	else echo "No approved embedder: approve it (see docs/runbooks/m5-rag-local-testing.md), then run make rag-ingest"; fi
 
 # Tell every firewall that group membership or a principal's disabled state changed (drops its cached labels).

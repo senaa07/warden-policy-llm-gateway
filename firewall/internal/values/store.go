@@ -82,6 +82,7 @@ type Store struct {
 
 	mu    sync.Mutex
 	cache map[string]Label
+	gen   uint64 // bumped by InvalidateLabels; a read that started before a bump must not fill the cache
 
 	scanMu sync.Mutex
 	scans  map[string]*runScan
@@ -268,6 +269,7 @@ func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 		s.mu.Unlock()
 		return cloneLabel(l), nil
 	}
+	gen := s.gen // captured before reading membership
 	s.mu.Unlock()
 
 	rows, err := s.DB.Pool.Query(ctx, `
@@ -300,15 +302,7 @@ func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 	if err != nil {
 		return Label{}, err
 	}
-	s.mu.Lock()
-	if len(s.cache) >= maxCache {
-		for k := range s.cache { // evict one arbitrary entry
-			delete(s.cache, k)
-			break
-		}
-	}
-	s.cache[id] = cloneLabel(out)
-	s.mu.Unlock()
+	s.fill(id, out, gen)
 	return out, nil
 }
 
@@ -535,4 +529,21 @@ func (s *Store) Fingerprint(purpose, salt string, data []byte) string {
 	m.Write([]byte{0})
 	m.Write(data)
 	return hex.EncodeToString(m.Sum(nil))
+}
+
+// fill caches l for id unless the cache was invalidated after gen was captured: that read may
+// have seen the old membership, so it is returned to the caller but never stored.
+func (s *Store) fill(id string, l Label, gen uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gen != gen {
+		return
+	}
+	if len(s.cache) >= maxCache {
+		for k := range s.cache { // evict one arbitrary entry
+			delete(s.cache, k)
+			break
+		}
+	}
+	s.cache[id] = cloneLabel(l)
 }
