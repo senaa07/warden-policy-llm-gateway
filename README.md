@@ -61,7 +61,7 @@ flowchart LR
 | Firewall core: tool pinning (rug-pull defense), capability tokens, OPA decision pipeline, audit chain, `warden` CLI | ✅ M2 |
 | Plan-then-execute planner with skills, quarantined extractor, labeled values, auto-resumed approvals | ✅ M3 |
 | gVisor tool sandboxes, egress proxy, `pyexec`, internal-only core network (credential broker still pending) | ✅ M4 |
-| Human approvals with provenance, labeled RAG, web UI | ⏳ M5 |
+| Human approvals with provenance, labeled RAG, web UI | M5 (UI on `feature/m5-web-ui`) |
 | Evaluation: AgentDojo + custom attack suites, load tests, results | ⏳ M6 |
 | Shadow mode, detector signal, anomaly alerts, tool-description scan, PII redaction | ⏳ M7 |
 
@@ -313,6 +313,8 @@ make test-scenarios    # four live checks of the design (local planner); needs r
 
 The api serves a session-authenticated `/api/v1` on `:8001` (compose `core` only, no host port): login with argon2id and a server-side session in a `__Host-` cookie, CSRF token and Origin check, roles `employee`/`approver`/`admin`, background runs with a stored trace and SSE, approvals with a Slack notice (fake Slack), and an admin backend. Decisions: [ADR-0030](docs/adr/0030-browser-api-sessions.md). Try it: [docs/runbooks/m5-approvals-local-testing.md](docs/runbooks/m5-approvals-local-testing.md).
 
+The React web app is served by a hardened nginx gateway: after `make up`, open **http://localhost:18000** (use `localhost`). Decisions: [ADR-0031](docs/adr/0031-web-ui-gateway.md). Try it: [docs/runbooks/m5-web-ui-local-testing.md](docs/runbooks/m5-web-ui-local-testing.md); e2e with `make test-web`.
+
 ```bash
 make ui-users        # seed the 14 users from WARDEN_UI_PASSWORD in .env (make up runs it)
 make test-web-live   # login, lockout, 403, external mail -> approval -> approve, Slack notice (needs make up)
@@ -328,7 +330,7 @@ make test-web-live   # login, lockout, 403, external mail -> approval -> approve
 | M2 | Firewall core | ✅ |
 | M3 | Plan-then-execute + quarantined extractor | ✅ |
 | M4 | Sandboxes + egress | ✅ |
-| M5 | Approvals, RAG, web UI | in progress (labeled RAG done; secured browser API on `feature/m5-approvals`) |
+| M5 | Approvals, RAG, web UI | in progress (labeled RAG done; secured browser API; web UI on `feature/m5-web-ui`) |
 | M6 | Evaluation and results | |
 | M7 | P1 features | |
 

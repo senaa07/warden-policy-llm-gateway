@@ -101,5 +101,14 @@ export default tseslint.config(
       ],
     },
   },
-  { files: ["eslint.config.js", "vite.config.ts"], languageOptions: { globals: globals.node } },
+  {
+    files: ["eslint.config.js", "vite.config.ts", "playwright.config.ts"],
+    languageOptions: { globals: globals.node },
+  },
+  {
+    // The e2e reads cookie and web storage to assert the app leaves nothing there.
+    files: ["e2e/**/*.ts"],
+    languageOptions: { globals: { ...globals.node, ...globals.browser } },
+    rules: { "no-restricted-properties": "off", "no-restricted-globals": "off" },
+  },
 );
