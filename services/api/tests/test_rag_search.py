@@ -3,11 +3,11 @@ from typing import Any
 from warden_api.rag_search import rrf, search
 
 
-def test_rrf_order() -> None:
+async def test_rrf_order_and_empty_query() -> None:
+    # test_rrf_order
     assert rrf([["a", "b", "c"], ["c", "a"]]) == ["a", "c", "b"]
 
-
-async def test_empty_query_returns_empty() -> None:
+    # test_empty_query_returns_empty
     class Boom:
         def __getattr__(self, name: str) -> Any:
             raise AssertionError("DB touched")
