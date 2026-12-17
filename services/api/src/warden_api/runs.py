@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, Header
 from pydantic import BaseModel
 from warden_common import service_token
 from warden_common.errors import Unauthenticated, WardenError
-from warden_common.tracing import get_langfuse
+from warden_common.tracing import observation
 
 from warden_api.approval_watch import APPROVAL_SQL, ApprovalWatcher, decision_of
 from warden_api.baseline import Agent, ToolCall
@@ -157,8 +157,10 @@ class WardenRuns:
     ) -> dict[str, Any]:
         """Run the graph (or a resume); the graph layer owns the timeout and ends the run on any
         failure, but only for the caller that actually executes it."""
-        with get_langfuse().start_as_current_observation(name="warden-run") as span:
-            if set(span.trace_id) != {"0"}:  # all zeros when Langfuse is disabled
+        # a resume continues the run's stored trace: one run, one trace
+        prior = await pool.fetchval("SELECT langfuse_trace_id FROM runs WHERE id = $1", run_id)
+        with observation("warden-run", trace_id=prior) as span:
+            if set(span.trace_id) != {"0"} and span.trace_id != prior:  # zeros: Langfuse is off
                 try:
                     await pool.execute(
                         "UPDATE runs SET langfuse_trace_id = $2 WHERE id = $1",
@@ -241,7 +243,7 @@ def build_router(
         calls: list[ToolCall] = []
         trace_id = None
         try:
-            with get_langfuse().start_as_current_observation(name="c0-run") as span:
+            with observation("c0-run") as span:
                 if set(span.trace_id) != {"0"}:  # all zeros when Langfuse is disabled
                     trace_id = span.trace_id
                 async with asyncio.timeout(RUN_TIMEOUT_S):

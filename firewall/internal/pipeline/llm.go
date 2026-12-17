@@ -224,23 +224,28 @@ func (p *Pipeline) auditReaderDenied(ctx context.Context, runID, valueID, purpos
 	if err := p.DB.Pool.QueryRow(ctx, `SELECT policy_bundle_sha FROM runs WHERE id = $1`, runID).Scan(&sha); err != nil {
 		return "", fmt.Errorf("run bundle: %w", err)
 	}
-	if viewer != "" {
-		var seen bool
-		if err := p.DB.Pool.QueryRow(ctx,
-			`SELECT EXISTS (SELECT 1 FROM policy_decisions WHERE run_id = $1 AND stage = 'content_read' AND reasons[1] = $2)`,
-			runID, reason).Scan(&seen); err != nil {
-			return "", fmt.Errorf("audit reader denial lookup: %w", err)
-		}
-		if seen {
-			return CodeReaderDenied, nil
-		}
-	}
 	red, err := json.Marshal(input)
 	if err != nil {
 		return "", err
 	}
 	sum := sha256.Sum256(red)
 	err = p.DB.Tx(ctx, func(tx pgx.Tx) error {
+		if viewer != "" {
+			// Dedupe under the run's chain lock (the one Append takes), so two identical views
+			// cannot both pass the check.
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, runID); err != nil {
+				return fmt.Errorf("lock chain: %w", err)
+			}
+			var seen bool
+			if err := tx.QueryRow(ctx,
+				`SELECT EXISTS (SELECT 1 FROM policy_decisions WHERE run_id = $1 AND stage = 'content_read' AND reasons[1] = $2)`,
+				runID, reason).Scan(&seen); err != nil {
+				return fmt.Errorf("lookup: %w", err)
+			}
+			if seen {
+				return nil
+			}
+		}
 		_, err := audit.Append(ctx, tx, audit.Decision{
 			RunID: runID, Stage: "content_read", Effect: "deny",
 			Reasons:   []string{reason},

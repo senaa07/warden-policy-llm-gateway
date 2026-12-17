@@ -920,8 +920,14 @@ async def test_per_step_spans_share_one_trace_and_carry_no_content(
 
     mem = InMemorySpanExporter()
     # the in-memory exporter replaces Langfuse's own: nothing leaves the process
-    lf = Langfuse(public_key="pk", secret_key="sk", span_exporter=mem, mask=mask_value)
-    monkeypatch.setattr("warden_api.spans.get_langfuse", lambda: lf)
+    lf = Langfuse(
+        public_key="pk-span-test",
+        secret_key="sk",
+        base_url="http://127.0.0.1:9",  # never the cloud, even if the exporter changes
+        span_exporter=mem,
+        mask=mask_value,
+    )
+    monkeypatch.setattr("warden_common.tracing.get_langfuse", lambda: lf)
     canary = "SPAN-CANARY-5521"
     plan = {
         "steps": [
@@ -962,5 +968,5 @@ async def test_per_step_spans_share_one_trace_and_carry_no_content(
     attrs = {k: v for k, v in (send.attributes or {}).items() if "metadata" in k}
     assert "pending_approval" in str(attrs) and "high" in str(attrs)
     waits = [s for s in spans if s.name == "approval-wait"]
-    assert all("ap_1" in str(w.attributes) for w in waits)
+    assert len(waits) == 2 and all("ap_1" in str(w.attributes) for w in waits)
     assert canary not in repr([(s.name, dict(s.attributes or {}), s.events) for s in spans])

@@ -174,13 +174,19 @@ async def _answer_refs(deps: Deps, s: RunState) -> list[tuple[str, str]]:
     it (trusted, internal, readers the run's user), so a reopened run shows it through the viewer's
     reader check like any other part. A part that cannot be stored is left out and logged."""
     out: list[tuple[str, str]] = []
+    # The firewall labels the text like its parent, the query: trusted. That is only true while
+    # the planner saw no content. The eval-only C5 second round feeds it raw content, so such a
+    # run (or any run wired for it) stores no literal at all.
+    planner_blind = deps.second_round is None and s.get("round", 1) == 1
     for p in s["answer"]:
         if "ref" in p:
             out.append(("answer", p["ref"]))
-        elif "literal" in p:
+        elif "literal" in p and planner_blind:
+            lit = p["literal"]
+            text = lit if isinstance(lit, str) else json.dumps(lit, ensure_ascii=False)
             try:
                 vid = await deps.firewall.derive(
-                    [s["query_value_id"]], str(p["literal"]), "text", "composed", s["run_id"]
+                    [s["query_value_id"]], text, "text", "composed", s["run_id"]
                 )
             except Exception as e:  # noqa: BLE001 - the run's own result is already decided
                 log.warning("answer text of %s not stored: %s", s["run_id"], type(e).__name__)

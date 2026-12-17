@@ -1,13 +1,18 @@
 """Langfuse client (v3+, OTel based) with masking of confidential data and secrets."""
 
+import logging
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 from typing import Any
+from urllib.parse import urlsplit
 
 from langfuse import Langfuse
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+log = logging.getLogger(__name__)
 _MASKED_LEVELS = {"confidential", "restricted"}
 _SECRET_RE = re.compile(
     r"Bearer\s+\S+|\bsk-[\w-]+|\beyJ[\w-]+\.[\w-]+\.[\w-]+",
@@ -40,19 +45,47 @@ class LangfuseSettings(BaseSettings):
     secret_key: str = Field(default="", validation_alias="LANGFUSE_SECRET_KEY")
 
     @property
+    def cloud_host(self) -> bool:
+        """Langfuse Cloud: never allowed (ADR-0028, nothing leaves the machine)."""
+        return (urlsplit(self.host).hostname or "").rstrip(".").lower().endswith("langfuse.com")
+
+    @property
     def configured(self) -> bool:
-        return bool(self.public_key and self.secret_key)
+        """Keys AND a host, like the Go firewall; there is no default host (the SDK's own default
+        is the public cloud) and a cloud host never counts."""
+        return bool(self.public_key and self.secret_key and self.host) and not self.cloud_host
 
 
 @lru_cache(maxsize=1)
 def get_langfuse() -> Langfuse:
-    """Singleton client. With no keys set the client is disabled and every call is a no-op."""
+    """Singleton client. Without keys and a local host, or with a cloud host, it is disabled and
+    every call is a no-op."""
     s = LangfuseSettings()
+    if s.cloud_host:
+        log.warning("LANGFUSE_HOST is Langfuse Cloud: tracing disabled (ADR-0028)")
     if not s.configured:
         return Langfuse(tracing_enabled=False, mask=mask_value)
     return Langfuse(
         public_key=s.public_key,
         secret_key=s.secret_key,
-        host=s.host or None,
+        base_url=s.host,  # explicit: wins over a stray LANGFUSE_BASE_URL
         mask=mask_value,
     )
+
+
+@contextmanager
+def observation(name: str, trace_id: str | None = None, **kw: Any) -> Iterator[Any]:
+    """`start_as_current_observation` that exports only the exception's class, never its message
+    or stack (those can carry content): the exception is caught outside the OTel span and
+    re-raised after it closed. `trace_id` continues an existing trace."""
+    if trace_id:
+        kw["trace_context"] = {"trace_id": trace_id}
+    err: BaseException | None = None
+    with get_langfuse().start_as_current_observation(name=name, **kw) as inner:
+        try:
+            yield inner
+        except BaseException as e:  # noqa: BLE001 - re-raised below
+            err = e
+            inner.update(level="ERROR", status_message=type(e).__name__)
+    if err is not None:
+        raise err

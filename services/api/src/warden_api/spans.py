@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from warden_common.tracing import get_langfuse
+from warden_common.tracing import observation
 
 ALLOWED = frozenset({"decision", "code", "risk_tier", "approval_id", "revision", "parents"})
 MAX_LEN = 80
@@ -31,5 +31,5 @@ class Span:
 
 @contextmanager
 def span(name: str, **attrs: Any) -> Iterator[Span]:
-    with get_langfuse().start_as_current_observation(name=name, metadata=_clean(attrs)) as inner:
+    with observation(name, metadata=_clean(attrs)) as inner:
         yield Span(inner)
