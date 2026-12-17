@@ -350,7 +350,9 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         try:
             if status == "completed" and s.get("answer"):
                 try:  # content is read for the response only; it never enters graph state
-                    deps.rendered[run_id] = await render_answer(deps.content, run_id, s["answer"])
+                    deps.rendered[run_id] = await render_answer(
+                        deps.content, run_id, s["answer"], deps.firewall
+                    )
                 except (RunStop, WardenError) as e:
                     status, code = "failed", e.code
                 except Exception as e:  # noqa: BLE001 - still end the run below

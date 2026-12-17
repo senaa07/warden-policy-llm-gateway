@@ -220,10 +220,30 @@ async def test_without_a_searcher_the_run_fails_before_any_call() -> None:
     assert fw.calls == []
 
 
+class MetaFW:
+    """value_meta with the lineage the test sets: only a firewall-set parent list proves a manifest."""
+
+    def __init__(self, parents: dict[str, tuple[str, ...]]) -> None:
+        self.parents = parents
+
+    async def value_meta(self, vid: str) -> Any:
+        return type("M", (), {"parents": self.parents.get(vid, ())})()
+
+
+async def test_manifest_shaped_output_without_lineage_has_no_citations() -> None:
+    content = FakeContent({"v_web": json.dumps(MANIFEST)})
+    parts = [{"ref": "v_web", "field": None, "from_retrieved_content": True}]
+    for fw in (MetaFW({}), MetaFW({"v_web": ("v_c1",)}), None):  # no / partial parents / no client
+        (part,) = await render_answer(content, "run_1", parts, fw)
+        assert "citations" not in part
+        assert part["text"] == json.dumps(MANIFEST)
+
+
 async def test_answer_has_citations() -> None:
     content = FakeContent({"v_manifest": json.dumps(MANIFEST)})
+    fw = MetaFW({"v_manifest": ("v_c1", "v_c2")})
     parts = [{"ref": "v_manifest", "field": None, "from_retrieved_content": True}]
-    (part,) = await render_answer(content, "run_1", parts)
+    (part,) = await render_answer(content, "run_1", parts, fw)
     assert part["citations"] == [
         {"title": "Returns 2026", "uri": "acme://finance/returns-2026"},
         {"title": "Budget", "uri": "acme://finance/budget"},

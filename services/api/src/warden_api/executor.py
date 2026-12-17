@@ -25,7 +25,7 @@ from warden_api.content import ContentClient
 from warden_api.extractor import ExtractionFailed, Extractor
 from warden_api.firewall_client import FirewallClient, ToolCallResult
 from warden_api.plan.validate import Catalog
-from warden_api.rag_manifest import parse_manifest
+from warden_api.rag_manifest import chunk_values_of, parse_manifest
 
 MAX_EXECUTED = 20  # calls + extracts + answers actually run (same bound as the validator)
 # A denial with one of these codes ends the run: the firewall refuses everything after it.
@@ -403,12 +403,17 @@ class Executor:
 
 
 async def render_answer(
-    content: ContentClient, run_id: str, parts: list[dict[str, Any]]
+    content: ContentClient,
+    run_id: str,
+    parts: list[dict[str, Any]],
+    firewall: Any = None,
 ) -> list[dict[str, Any]]:
     """Descriptors -> [{"text", "from_retrieved_content"}]. Reads value content (purpose=answer)
     at response time only; the result is returned to the caller and never stored in graph state.
     A part the run's user may not read is withheld: {"withheld": "READER_DENIED", ...} with no
-    text. A rag.search manifest is rendered as citations (title + uri) with a `citations` list. A field that cannot be read (not JSON, too deeply nested, missing) is withheld as
+    text. A rag.search manifest is rendered as citations (title + uri) with a `citations` list, only
+    when the value's lineage proves it (every listed chunk value is a firewall-set parent; without a
+    firewall client nothing is a manifest); manifest-shaped text from any other value is plain text. A field that cannot be read (not JSON, too deeply nested, missing) is withheld as
     FIELD_UNAVAILABLE. Any other refusal raises WardenError."""
     out: list[dict[str, Any]] = []
     for p in parts:
@@ -432,7 +437,10 @@ async def render_answer(
             except (ValueError, RecursionError):
                 out.append({"withheld": "FIELD_UNAVAILABLE", "from_retrieved_content": flag})
                 continue
-        items = parse_manifest(text) if p.get("field") is None else None
+        items = None
+        if p.get("field") is None and firewall is not None and parse_manifest(text) is not None:
+            meta = await firewall.value_meta(p["ref"])
+            items = chunk_values_of(text, list(meta.parents))
         if items is not None:  # a rag.search result: citations only, never chunk text
             lines = "\n".join(f"- {i['title']} ({i['uri']})" for i in items)
             cites = [{"title": i["title"], "uri": i["uri"]} for i in items]
