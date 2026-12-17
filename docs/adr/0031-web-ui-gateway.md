@@ -23,7 +23,7 @@ A React app lets the 14 seeded users log in, run requests, decide approvals and 
 - **R14 Dev loop.** No Vite proxy to the stack (`:8001` has no host port). Check with Vitest and `make web` against `make up`.
 - **R15 Users page groups.** Group checkboxes come from the union of `groups` in `GET /admin/users`; `UNKNOWN_GROUP` shows as an error.
 
-Other properties: CSP exactly as spec section 6 on every response (plus nosniff, no-referrer, a deny-all Permissions-Policy, COOP same-origin, `server_tokens off`); no secrets in the bundle; no `dangerouslySetInnerHTML`/`innerHTML`; all server text is a React text node; no tokens or ids in web storage (the CSRF token lives in memory); on 401 the client drops every cached record and goes to `/login`. Tests: three Vitest files, one Playwright file (`make test-web`, local only, fails on any CSP violation), the isolation script and the branch 2 live checks.
+Other properties: CSP exactly as spec section 6 on every response (plus nosniff, no-referrer, a deny-all Permissions-Policy, COOP same-origin, `server_tokens off`); no secrets in the bundle; no `dangerouslySetInnerHTML`/`innerHTML`; all server text is a React text node; no tokens or ids in web storage (the CSRF token lives in memory); on 401 the client drops every cached record and goes to `/login` (the redirect is proven by the e2e; the cache clear is by design, not separately tested). Tests: three Vitest files, one Playwright file (`make test-web`, local only, fails on any CSP violation), the isolation script and the branch 2 live checks.
 
 ## Known limitations / decisions
 
