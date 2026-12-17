@@ -72,8 +72,14 @@ func (p *Pipeline) stageS5(ctx context.Context, c *Call) *Deny {
 	if constraints == nil {
 		constraints = map[string]any{}
 	}
+	// The run user's enabled groups come from the database at decision time, never from the
+	// client. If they cannot be read the call is denied (fail closed).
+	groups, err := p.runGroups(ctx, c.Run.User)
+	if err != nil {
+		return deny(CodePDPUnavailable, err)
+	}
 	c.Input = map[string]any{
-		"run":        map[string]any{"id": c.Req.RunID, "user": c.Run.User, "agent": c.Run.Agent, "step": c.Req.Step},
+		"run":        map[string]any{"id": c.Req.RunID, "user": c.Run.User, "agent": c.Run.Agent, "step": c.Req.Step, "groups": groups},
 		"capability": map[string]any{"tools": nonNil(c.Claims.Tools), "constraints": constraints},
 		"tool": map[string]any{"name": c.Req.Tool, "risk": c.Pin.Risk, "annotated": p.Annotated(c.Req.Tool),
 			"sinks": sinks},
@@ -198,4 +204,27 @@ func paramOf(err error) string {
 		return "unknown"
 	}
 	return p
+}
+
+// runGroups is the sorted list of the user's enabled groups (one level, like principalsOf in
+// rag_result.go): empty when the user is missing or disabled; disabled groups do not count. It never
+// includes the user id or "public".
+func (p *Pipeline) runGroups(ctx context.Context, user string) ([]string, error) {
+	rows, err := p.DB.Pool.Query(ctx, `SELECT m.group_id FROM group_members m
+		JOIN principals g ON g.id = m.group_id AND g.disabled_at IS NULL
+		JOIN principals u ON u.id = m.member_id AND u.disabled_at IS NULL
+		WHERE m.member_id = $1 ORDER BY m.group_id`, user)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var g string
+		if err := rows.Scan(&g); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
 }

@@ -80,6 +80,21 @@ deny contains "TOOL_NOT_IN_CAPABILITY" if {
 	not input.tool.name in input.capability.tools
 }
 
+# ---------- group-limited tools ----------
+
+# Bundle `tool_groups` lists the groups allowed to call a tool. The run user's enabled groups come
+# from the firewall (input.run.groups). A missing or non-list groups value leaves in_allowed_group
+# undefined, so the call is denied (fail closed). A tool without an entry is unaffected.
+deny contains sprintf("GROUP_REQUIRED:%s", [input.tool.name]) if {
+	allowed := data.bundle.tool_groups[input.tool.name]
+	not in_allowed_group(allowed)
+}
+
+in_allowed_group(allowed) if {
+	some g in input.run.groups
+	g in allowed
+}
+
 # A high/critical tool needs a real annotation: sinks present, non-empty, and annotated != false.
 deny contains "UNANNOTATED_HIGH_RISK_TOOL" if {
 	risk in {"high", "critical"}

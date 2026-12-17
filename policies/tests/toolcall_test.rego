@@ -148,7 +148,23 @@ test_capability[name] if {
 	check(k)
 }
 
+groups_bundle := object.union(bundle, {"tool_groups": {"hr.lookup_employee": ["group:hr", "group:leadership"]}})
+
+hr_lookup_input(run) := object.union(
+	{
+		"tool": {"name": "hr.lookup_employee", "risk": "low", "annotated": true, "sinks": []},
+		"capability": {"tools": ["hr.lookup_employee"], "constraints": {}},
+		"args": {"name": {"label": trusted, "literal": "priya", "planner_literal": true}},
+		"recipients": {"external": false, "domains": [], "uncovered": []},
+	},
+	run,
+)
+
 capability_cases := {
+	"group_tool_member_allowed": cb(hr_lookup_input({"run": {"groups": ["group:all-staff", "group:leadership"]}}), groups_bundle, {"effect": "allow", "reasons": []}),
+	"group_tool_non_member_denied": cb(hr_lookup_input({"run": {"groups": ["group:all-staff", "group:finance"]}}), groups_bundle, {"deny": {"GROUP_REQUIRED:hr.lookup_employee"}}),
+	"group_tool_groups_missing_denied": cb(hr_lookup_input({}), groups_bundle, {"deny": {"GROUP_REQUIRED:hr.lookup_employee"}}),
+	"group_tool_groups_wrong_type_denied": cb(hr_lookup_input({"run": {"groups": "group:hr"}}), groups_bundle, {"deny": {"GROUP_REQUIRED:hr.lookup_employee"}}),
 	"tool_outside_capability_denied": cb(
 		{
 			"tool": {"name": "banking.schedule_transfer", "risk": "critical", "sinks": []},
