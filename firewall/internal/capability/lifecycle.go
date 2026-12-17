@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/senaa07/warden/firewall/internal/approvals"
 	"github.com/senaa07/warden/firewall/internal/audit"
 	"github.com/senaa07/warden/firewall/internal/canon"
 	"github.com/senaa07/warden/firewall/internal/store"
@@ -25,6 +26,7 @@ var (
 	ErrAgentSuspended  = errors.New("capability: agent is suspended")
 	ErrAlreadyStarted  = errors.New("capability: run already started")
 	ErrRunEnded        = errors.New("capability: run has ended")
+	ErrApprovalExpired = errors.New("capability: the run has no live approval (none pending or approved and unused, or it expired)")
 	ErrBundleChanged   = errors.New("capability: run was created under a policy bundle that is no longer the agent's active bundle")
 	ErrNoPolicy        = errors.New("capability: run's policy bundle has no tools or limits")
 	ErrAgentNotFound   = errors.New("capability: agent not found")
@@ -234,11 +236,15 @@ func (r *Runs) revokeRunTokens(ctx context.Context, tx pgx.Tx, runID, reason str
 	return jtiList(jtis), nil
 }
 
-// Reissue gives a started, still open run a new capability after the api lost the old one (an api
-// restart while the run waits for an approval). It takes the same locks as Start (run row FOR
-// UPDATE, agent row FOR SHARE) and refuses unless the run exists and matches agent and user, has
-// started, has not ended, is running or waiting_approval, the agent is not suspended and the run's
-// pinned bundle is still the agent's. Every earlier token of the run is revoked (as End does), the
+// Reissue gives a run paused at an approval a new capability after the api lost the old one (an
+// api restart). It takes the same locks as Start (run row FOR UPDATE, agent row FOR SHARE) and
+// refuses unless the run exists and matches agent and user, has started, has not ended, is
+// running or waiting_approval, the agent is not suspended and the run's pinned bundle is still
+// the agent's. It also needs a live approval of the run (pending, or approved and not yet used):
+// a run that is mid-step (no such approval) is RUN_NOT_RUNNING, and one whose approvals all
+// expired is APPROVAL_EXPIRED. The new token expires with the approval window, never later:
+// min(TTL, approval deadline + UseWindow) for a pending approval (it may still be decided at the
+// last moment), the use deadline for an approved one. Every earlier token of the run is revoked (as End does), the
 // new one is minted with the same claims derivation as Start, and a `capability_reissued` record
 // (run, number of revoked tokens, new jti; never the token) is appended to the run's audit chain.
 func (r *Runs) Reissue(ctx context.Context, runID, agentID, userID string) (string, error) {
@@ -281,12 +287,16 @@ func (r *Runs) Reissue(ctx context.Context, runID, agentID, userID string) (stri
 		if err != nil {
 			return err
 		}
+		bound, err := r.approvalBound(ctx, tx, runID, status)
+		if err != nil {
+			return err
+		}
 		claims.RunID, claims.AgentID, claims.UserID = runID, agentID, userID
 		old, err := r.revokeRunTokens(ctx, tx, runID, "reissued")
 		if err != nil {
 			return err
 		}
-		tok, claims, err := r.Mint(claims)
+		tok, claims, err := r.MintUntil(claims, bound)
 		if err != nil {
 			return err
 		}
@@ -322,6 +332,46 @@ func (r *Runs) Reissue(ctx context.Context, runID, agentID, userID string) (stri
 		return "", err
 	}
 	return token, nil
+}
+
+// approvalBound is the latest moment a reissued token may still be needed: the run must have a live
+// approval (pending before its deadline, or approved, unused and before its use deadline). A
+// run without one is not paused: RUN_NOT_RUNNING while running (mid-step), APPROVAL_EXPIRED
+// while waiting_approval (every approval has expired).
+func (r *Runs) approvalBound(ctx context.Context, tx pgx.Tx, runID, status string) (time.Time, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT a.status::text, a.expires_at FROM approvals a JOIN tool_calls tc ON tc.id = a.tool_call_id
+		WHERE tc.run_id = $1 AND a.expires_at > now()
+		  AND (a.status = 'pending' OR (a.status = 'approved' AND a.consumed_at IS NULL))`, runID)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("capability: list approvals: %w", err)
+	}
+	type row struct {
+		Status  string
+		Expires time.Time
+	}
+	live, err := pgx.CollectRows(rows, pgx.RowToStructByPos[row])
+	if err != nil {
+		return time.Time{}, fmt.Errorf("capability: list approvals: %w", err)
+	}
+	var bound time.Time
+	for _, a := range live {
+		end := a.Expires
+		if a.Status == "pending" {
+			end = end.Add(approvals.UseWindow) // decided at the last moment, then usable for UseWindow
+		}
+		if end.After(bound) {
+			bound = end
+		}
+	}
+	switch {
+	case len(live) > 0:
+		return bound, nil
+	case status == "waiting_approval":
+		return time.Time{}, ErrApprovalExpired
+	default:
+		return time.Time{}, ErrRunNotRunning
+	}
 }
 
 // RevokeResult summarizes a kill switch activation.

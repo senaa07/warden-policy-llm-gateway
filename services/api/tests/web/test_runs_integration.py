@@ -99,7 +99,7 @@ class Harness:
     events: RunEvents
     plans: list[dict[str, Any]]
     gate: asyncio.Event
-    rebuild: Callable[[FakeFW], tuple[Any, Any]]  # a second "process" on the same checkpoints
+    rebuild: Callable[..., tuple[Any, Any]]  # a second "process" on the same checkpoints
 
     def client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -155,7 +155,7 @@ async def h(
 
     started: list[Any] = []
 
-    def build(firewall: FakeFW) -> tuple[Any, Any]:
+    def build(firewall: FakeFW, poll_s: float = 3600) -> tuple[Any, Any]:
         d = Deps(
             firewall,
             content,
@@ -173,7 +173,7 @@ async def h(
             runtime=Runtime(build_graph(d, saver), d),
             baseline_agent_id=agent,
             check_skills_fn=skills_ok,
-            approval_poll_seconds=3600,
+            approval_poll_seconds=poll_s,
         )
         w = create_browser_app(
             get_pool,
@@ -341,7 +341,7 @@ async def test_restart_marks_interrupted(h: Harness, pool: asyncpg.Pool, agent: 
         )
     }
     assert rows[ids["run"]] == ("failed", "RUN_INTERRUPTED")
-    assert rows[ids["wait"]] == (ids and "waiting_approval", None)  # paused: left open
+    assert rows[ids["wait"]] == ("waiting_approval", None)  # paused: left open
     evs = await pool.fetch("SELECT kind, code FROM run_events WHERE run_id=$1", ids["run"])
     assert [(e["kind"], e["code"]) for e in evs] == [("run_ended", "RUN_INTERRUPTED")]
     assert await pool.fetchval("SELECT count(*) FROM run_events WHERE run_id=$1", ids["wait"]) == 0

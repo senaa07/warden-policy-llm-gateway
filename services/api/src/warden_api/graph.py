@@ -642,7 +642,9 @@ async def resume_graph(
             raise WardenError("RUN_NOT_AWAITING_APPROVAL", "the run is not awaiting approval", 409)
         if waiting[0].get("approval_id") != approval_id:
             raise WardenError("APPROVAL_MISMATCH", "the run waits on another approval", 409)
-        if run_id not in deps.capabilities:  # an api restart: ask the firewall for a new one
+        # An api restart lost the capability. Only an approved call needs one (the resubmit): ask
+        # the firewall for a new one. A rejected or expired approval ends the run without it.
+        if decision == "approved" and run_id not in deps.capabilities:
             values = snap.values
             try:
                 deps.capabilities[run_id] = await deps.firewall.reissue_capability(
@@ -651,14 +653,19 @@ async def resume_graph(
             except (WardenError, KeyError) as e:
                 # fail closed with the firewall's own code (RUN_ENDED, AGENT_SUSPENDED, ...)
                 code = e.code if isinstance(e, WardenError) else "RUN_NOT_RESUMABLE"
-                if await _cas_status(deps, run_id, _PAUSED, "failed"):
+                failed = await deps.pool.fetchval(
+                    "UPDATE runs SET status = 'failed', error = $2, ended_at = now()"
+                    " WHERE id = $1 AND status = ANY($3::run_status[]) AND ended_at IS NULL"
+                    " RETURNING id",
+                    run_id,
+                    code,
+                    list(_PAUSED),
+                )
+                if failed is not None:
                     try:
                         await deps.firewall.end_run(run_id)
                     except WardenError as end_err:
                         log.warning("end_run %s failed: %s", run_id, end_err.code)
-                    await deps.pool.execute(
-                        "UPDATE runs SET error = $2, ended_at = now() WHERE id = $1", run_id, code
-                    )
                     await _emit(deps, run_id, "run_ended", decision="failed", code=code)
                 if isinstance(e, WardenError):
                     raise

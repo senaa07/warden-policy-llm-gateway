@@ -13,7 +13,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/senaa07/warden/firewall/internal/approvals"
+	"github.com/senaa07/warden/firewall/internal/audit"
 	"github.com/senaa07/warden/firewall/internal/auth"
 	"github.com/senaa07/warden/firewall/internal/capability"
 	"github.com/senaa07/warden/firewall/internal/registry"
@@ -380,9 +383,7 @@ func TestRunReissue(t *testing.T) {
 	e := newRunsEnv(t)
 	ctx := context.Background()
 	old := e.start(t)
-	if _, err := e.db.Pool.Exec(ctx, `UPDATE runs SET status='waiting_approval' WHERE id=$1`, e.run); err != nil {
-		t.Fatal(err)
-	}
+	seedApproval(t, e.db, e.run, "mail.send_email") // pending, parks the run in waiting_approval
 	if rec := e.reissue("cli"); rec.Code != 403 || errCode(rec) != "FORBIDDEN" {
 		t.Fatalf("cli reissue: %d %s", rec.Code, rec.Body)
 	}
@@ -400,6 +401,9 @@ func TestRunReissue(t *testing.T) {
 	}
 	if _, err := e.rt.Verify(ctx, old, e.run); capability.CodeOf(err) != capability.CodeRevoked {
 		t.Fatalf("old token still honored: %v", err)
+	}
+	if brk, err := (&audit.Log{DB: e.db}).Verify(ctx, e.run); err != nil || brk != nil {
+		t.Fatalf("audit chain after the reissue record: %v %v", brk, err)
 	}
 	if live, all := e.tokenRows(t, "AND revoked_at IS NULL"), e.tokenRows(t, ""); live != 1 || all != 2 {
 		t.Fatalf("tokens live=%d all=%d", live, all)
@@ -468,6 +472,103 @@ func TestRunReissueRefusals(t *testing.T) {
 		}
 		rec = e.post("/v1/runs/run_nope/reissue", "", map[string]string{"agent_id": e.agent, "user_id": e.user})
 		if rec.Code != 404 || errCode(rec) != "RUN_NOT_FOUND" {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+	})
+}
+
+// reissueExp reissues and returns the new token's expiry.
+func (e *runsEnv) reissueExp(t *testing.T) time.Time {
+	t.Helper()
+	rec := e.reissue("api")
+	if rec.Code != 200 {
+		t.Fatalf("reissue: %d %s", rec.Code, rec.Body)
+	}
+	var out struct{ Capability string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	c, err := e.rt.Verify(context.Background(), out.Capability, e.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.ExpiresAt.Time
+}
+
+func TestRunReissueExpiryFollowsTheApprovalWindow(t *testing.T) {
+	ctx := context.Background()
+	t.Run("pending: deadline plus use window, never beyond the TTL", func(t *testing.T) {
+		e := newRunsEnv(t)
+		e.start(t)
+		seedApproval(t, e.db, e.run, "mail.send_email")
+		var deadline time.Time
+		if err := e.db.Pool.QueryRow(ctx, `UPDATE approvals SET expires_at = now() + interval '2 minutes' WHERE tool_call_id = 'tc_'||$1 RETURNING expires_at`, e.run).Scan(&deadline); err != nil {
+			t.Fatal(err)
+		}
+		exp := e.reissueExp(t)
+		if limit := deadline.Add(approvals.UseWindow); exp.After(limit.Add(time.Second)) || exp.Before(limit.Add(-time.Minute)) {
+			t.Fatalf("exp %v, want about %v", exp, limit)
+		}
+	})
+	t.Run("pending with a long deadline: the normal TTL", func(t *testing.T) {
+		e := newRunsEnv(t)
+		e.start(t)
+		seedApproval(t, e.db, e.run, "mail.send_email")
+		if exp := e.reissueExp(t); time.Until(exp) > capability.TTL+time.Second {
+			t.Fatalf("exp %v beyond the TTL", exp)
+		}
+	})
+	t.Run("approved and unused: the use deadline", func(t *testing.T) {
+		e := newRunsEnv(t)
+		e.start(t)
+		seedApproval(t, e.db, e.run, "mail.send_email")
+		var deadline time.Time
+		if err := e.db.Pool.QueryRow(ctx, `UPDATE approvals SET status='approved', decided_by='sec', decided_at=now(), expires_at = now() + interval '3 minutes' WHERE tool_call_id = 'tc_'||$1 RETURNING expires_at`, e.run).Scan(&deadline); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.db.Pool.Exec(ctx, `UPDATE runs SET status='running' WHERE id=$1`, e.run); err != nil { // the firewall unparks a decided run
+			t.Fatal(err)
+		}
+		if exp := e.reissueExp(t); exp.After(deadline.Add(time.Second)) {
+			t.Fatalf("exp %v after the approval's use deadline %v", exp, deadline)
+		}
+	})
+}
+
+func TestRunReissueNeedsALiveApproval(t *testing.T) {
+	ctx := context.Background()
+	t.Run("a running run with no approval is refused", func(t *testing.T) {
+		e := newRunsEnv(t)
+		e.start(t)
+		if rec := e.reissue("api"); rec.Code != 409 || errCode(rec) != "RUN_NOT_RUNNING" {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+		if n := e.tokenRows(t, "AND revoked_at IS NULL"); n != 1 {
+			t.Fatalf("the refusal must keep the token: %d", n)
+		}
+	})
+	t.Run("an expired approval is refused", func(t *testing.T) {
+		e := newRunsEnv(t)
+		e.start(t)
+		seedApproval(t, e.db, e.run, "mail.send_email")
+		if _, err := e.db.Pool.Exec(ctx, `UPDATE approvals SET expires_at = now() - interval '1 second' WHERE tool_call_id = 'tc_'||$1`, e.run); err != nil {
+			t.Fatal(err)
+		}
+		if rec := e.reissue("api"); rec.Code != 409 || errCode(rec) != "APPROVAL_EXPIRED" {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+	})
+	t.Run("an approval that was already used does not count", func(t *testing.T) {
+		e := newRunsEnv(t)
+		e.start(t)
+		seedApproval(t, e.db, e.run, "mail.send_email")
+		if _, err := e.db.Pool.Exec(ctx, `UPDATE approvals SET status='approved', decided_by='sec', decided_at=now(), consumed_at=now(), expires_at = now() + interval '5 minutes' WHERE tool_call_id = 'tc_'||$1`, e.run); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.db.Pool.Exec(ctx, `UPDATE runs SET status='running' WHERE id=$1`, e.run); err != nil {
+			t.Fatal(err)
+		}
+		if rec := e.reissue("api"); rec.Code != 409 || errCode(rec) != "RUN_NOT_RUNNING" {
 			t.Fatalf("%d %s", rec.Code, rec.Body)
 		}
 	})

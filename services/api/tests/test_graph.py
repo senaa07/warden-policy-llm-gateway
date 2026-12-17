@@ -161,6 +161,14 @@ class FakePool:
             self.status[args[0]] = args[1]
 
     async def fetchval(self, query: str, *args: Any) -> str | None:
+        if "SET status = 'failed', error = $2" in query:  # a refused reissue ends the run
+            run_id, code, expect = args
+            self.sql.append((query, (run_id, code, expect)))
+            if self.status.get(run_id) not in expect:
+                return None
+            self.status[run_id] = "failed"
+            self.sql.append(("ended_at = now()", (run_id, "failed", code)))
+            return str(run_id)
         if "RETURNING status::text" in query:  # finalize: keeps a halted run halted
             await self.execute(query, *args)
             return str(self.status[args[0]]) if args[0] in self.status else None
@@ -649,7 +657,7 @@ async def test_refused_reissue_ends_the_run_with_the_firewalls_code() -> None:
         await resume_graph(g, deps, "run_1", "ap_1", "approved")
     assert e.value.code == "AGENT_SUSPENDED"
     assert fw.ended == 1 and pool.status["run_1"] == "failed" and len(fw.calls) == 1
-    assert pool.final()[1] == "AGENT_SUSPENDED"
+    assert pool.final()[-1] == "AGENT_SUSPENDED"
     assert ev.rows[-1]["kind"] == "run_ended" and ev.rows[-1]["code"] == "AGENT_SUSPENDED"
 
 
@@ -888,3 +896,14 @@ async def test_non_web_runs_write_only_the_end_marker() -> None:
     # plan, decision and result events (and their label lookups) are skipped; run_ended is a
     # no-op in RunEvents for a non-web run
     assert ev.kinds() == ["run_ended"]
+
+
+async def test_rejected_or_expired_approval_needs_no_capability_after_a_restart() -> None:
+    for decision, code in (("rejected", "APPROVAL_REJECTED"), ("expired", "APPROVAL_TIMEOUT")):
+        pend = ToolCallResult("pending_approval", approval_id="ap_1")
+        g, deps, fw, _, _, _ = make([pending_plan()], [pend])
+        await run_graph(g, deps, inputs())
+        deps.capabilities.clear()
+        fw.reissue_error = WardenError("AGENT_SUSPENDED", "agent is suspended", 403)  # not asked
+        out = await resume_graph(g, deps, "run_1", "ap_1", decision)  # type: ignore[arg-type]
+        assert out["error_code"] == code and fw.reissued == [] and fw.ended == 1

@@ -7,7 +7,10 @@ firewall's approval routes need an approver principal and reveal the call's argu
 must never forward a principal. The decision therefore always comes from the record, never from a
 caller. It resumes through the same guarded path as POST /v1/runs/{id}/resume (per-run lock + CAS),
 so a manual resume and the watcher cannot both resubmit. Tasks live in this process only: after a
-restart the capability is gone, and `fail_orphans` ends such runs RUN_NOT_RESUMABLE.
+restart `fail_orphans` leaves the runs whose checkpoint waits at an approval open and re-arms a
+watcher for each; the resume path asks the firewall for a new capability (an approved call needs
+one), and a refusal ends the run with the firewall's code. Runs that were mid-step end
+RUN_INTERRUPTED.
 """
 
 import asyncio

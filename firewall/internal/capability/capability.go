@@ -113,15 +113,24 @@ func (s *Service) now() time.Time {
 
 // Mint signs claims with a fresh jti and the standard 15 minute expiry, and returns the token.
 func (s *Service) Mint(c Claims) (string, Claims, error) {
+	return s.MintUntil(c, time.Time{})
+}
+
+// MintUntil is Mint with an expiry that never passes notAfter (zero: no bound beyond the TTL).
+func (s *Service) MintUntil(c Claims, notAfter time.Time) (string, Claims, error) {
 	jti, err := newJTI()
 	if err != nil {
 		return "", Claims{}, err
 	}
 	now := s.now()
+	exp := now.Add(TTL)
+	if !notAfter.IsZero() && notAfter.Before(exp) {
+		exp = notAfter
+	}
 	c.RegisteredClaims = jwt.RegisteredClaims{
 		ID:        jti,
 		IssuedAt:  jwt.NewNumericDate(now),
-		ExpiresAt: jwt.NewNumericDate(now.Add(TTL)),
+		ExpiresAt: jwt.NewNumericDate(exp),
 	}
 	tok, err := jwt.NewWithClaims(jwt.SigningMethodEdDSA, c).SignedString(s.Key)
 	if err != nil {

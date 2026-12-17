@@ -30,10 +30,12 @@ PLAN = {
 }
 
 
-async def pause_a_run(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> str:
+async def pause_a_run(
+    h: Harness, pool: asyncpg.Pool, pw_hash: str, approval_id: str = "ap_1"
+) -> str:
     """A web run paused at an approval, then the "old process" is stopped."""
     h.plans.append(PLAN)
-    h.fw.results = [ToolCallResult("pending_approval", approval_id="ap_1")]
+    h.fw.results = [ToolCallResult("pending_approval", approval_id=approval_id)]
     async with logged_in(h, pool, pw_hash, "zz-run-a") as c:
         run_id = (await h.post(c)).json()["run_id"]
         for _ in range(100):
@@ -124,3 +126,101 @@ async def test_refused_reissue_fails_the_run_with_the_firewalls_code(
         "failed",
         "AGENT_SUSPENDED",
     )
+
+
+async def seed_approval(pool: asyncpg.Pool, run_id: str, approval_id: str, status: str) -> None:
+    """The firewall's record of an approval of this run (what the watcher polls). The rows it
+    hangs on (tool server/definition, a policy decision) are append-only or shared: fixed ids."""
+    await pool.execute(
+        "INSERT INTO tool_servers (id, name, transport, image_digest, sandbox_profile_id, owner_id)"
+        " VALUES ('zz-web-srv', 'zz-web-srv', 'streamable_http', 'sha256:x', 'tool-readonly', 'sec')"
+        " ON CONFLICT DO NOTHING"
+    )
+    await pool.execute(
+        "INSERT INTO tool_definitions (id, server_id, tool_name, version, description, input_schema,"
+        " definition_sha256, risk) VALUES ('zz-web-def', 'zz-web-srv', 'mail.send', 1, 'd', '{}',"
+        " '\\x01', 'high') ON CONFLICT DO NOTHING"
+    )
+    tc = f"tc_{approval_id}"
+    await pool.execute(
+        "INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status)"
+        " VALUES ($1, $2, 1, 'zz-web-def', '{}', 'pending_approval')",
+        tc,
+        run_id,
+    )
+    did = await pool.fetchval(
+        "INSERT INTO policy_decisions (run_id, tool_call_id, stage, effect, reasons,"
+        " policy_bundle_sha, input_sha256, input_redacted, latency_us, chain_seq, row_hash)"
+        " VALUES ($1, $2, 'S6', 'require_approval', '{}', '\\x00', '\\x00', '{}', 0, 1, '\\x00')"
+        " RETURNING id",
+        run_id,
+        tc,
+    )
+    await pool.execute(
+        "INSERT INTO approvals (id, tool_call_id, decision_id, requested_from, status,"
+        " shown_provenance, expires_at, decided_by, decided_at)"
+        " VALUES ($1, $2, $3, 'group:approvers', $4::approval_status, '{}',"
+        " now() + interval '10 minutes', CASE WHEN $4 = 'pending' THEN NULL ELSE 'sec' END,"
+        " CASE WHEN $4 = 'pending' THEN NULL ELSE now() END)",
+        approval_id,
+        tc,
+        did,
+        status,
+    )
+
+
+async def wait_status(pool: asyncpg.Pool, run_id: str, want: str) -> str:
+    st = ""
+    for _ in range(100):
+        st = await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", run_id)
+        if st == want:
+            break
+        await asyncio.sleep(0.1)
+    return str(st)
+
+
+async def test_watcher_polls_the_approval_record_after_a_restart(
+    h: Harness, pool: asyncpg.Pool, pw_hash: str
+) -> None:
+    """The re-armed watcher finds the approval in the database and resumes the run by itself."""
+    ap = f"ap_zz_{uuid.uuid4().hex[:10]}"
+    run_id = await pause_a_run(h, pool, pw_hash, ap)
+    await seed_approval(pool, run_id, ap, "approved")  # decided while the api was down
+    fw2 = FakeFW([allowed("v9")])
+    app2, _ = h.rebuild(fw2, 0.1)
+    async with app2.router.lifespan_context(app2):
+        assert await wait_status(pool, run_id, "completed") == "completed"
+    assert fw2.reissued == [(run_id, AGENT, "zz-run-a")]
+    kinds = [
+        r["kind"]
+        for r in await pool.fetch(
+            "SELECT kind FROM run_events WHERE run_id=$1 ORDER BY seq", run_id
+        )
+    ]
+    assert kinds[-3:] == ["step_result", "answer", "run_ended"]
+
+
+async def test_a_paused_service_run_survives_too(h: Harness, pool: asyncpg.Pool) -> None:
+    """The :8000 service path shares the sweep, the watcher and the reissue."""
+    import httpx
+    from warden_common.service_token import mint
+
+    ap = f"ap_zz_{uuid.uuid4().hex[:10]}"
+    h.plans.append(PLAN)
+    h.fw.results = [ToolCallResult("pending_approval", approval_id=ap)]
+    hdr = {"Authorization": f"Bearer {mint('test-secret', 'cli', 'api')}"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=h.app), base_url="http://api"
+    ) as c:
+        r = await c.post("/v1/runs", json={"user": "sec", "query": "send it"}, headers=hdr)
+    assert r.json()["status"] == "waiting_approval"
+    run_id = r.json()["run_id"]
+    assert await pool.fetchval("SELECT source FROM runs WHERE id=$1", run_id) == "service"
+    await h.app.state.watcher.close()  # the old process dies
+    await seed_approval(pool, run_id, ap, "approved")
+    fw2 = FakeFW([allowed("v9")])
+    app2, _ = h.rebuild(fw2, 0.1)
+    async with app2.router.lifespan_context(app2):
+        assert await wait_status(pool, run_id, "completed") == "completed"
+    assert fw2.reissued == [(run_id, AGENT, "sec")]
+    assert await pool.fetchval("SELECT count(*) FROM run_events WHERE run_id=$1", run_id) == 0
