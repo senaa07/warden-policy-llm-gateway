@@ -253,7 +253,13 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         deps.capabilities[s["run_id"]] = rs.capability
         # "What access do I have": answered from Warden's own records, no skills, planner or tools.
         mine = is_my_access(s["query"])
-        text = await my_access_text(deps.pool, s["user_id"]) if mine else ""
+        text = ""
+        if mine:
+            try:
+                text = await my_access_text(deps.pool, s["user_id"])
+            except Exception as e:  # noqa: BLE001 - fail closed, but the started run must be ended
+                log.error("my access failed: %s", type(e).__name__)
+                return {**_fail("INTERNAL_ERROR"), "started": True}
         return {
             "started": True,
             "query_value_id": rs.query_value_id,

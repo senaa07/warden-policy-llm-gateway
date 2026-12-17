@@ -971,6 +971,17 @@ async def test_my_access_answers_without_planner(monkeypatch: pytest.MonkeyPatch
         is_my_access(q)
         for q in ["what access do I have?", "My groups", "which team am I in", "list my roles"]
     )
+
+    # a database error fails the run closed and still ends the firewall run
+    async def boom(db: Any, user: str) -> str:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr("warden_api.graph.my_access_text", boom)
+    g, deps, fw, pool, planner, _ = make([], [])
+    out = await run_graph(g, deps, start, timeout=5)
+    assert out["status"] == "failed" and out["error_code"] == "INTERNAL_ERROR"
+    assert fw.ended == 1 and not planner.seen
+
     assert not any(
         is_my_access(q)
         for q in [
