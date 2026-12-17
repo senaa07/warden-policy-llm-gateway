@@ -71,22 +71,34 @@ Tests are extended in place: `tools/tests/test_backend.py`, `tools/tests/test_se
 - [ ] **Step 1: Write the failing test.** Append to `test_per_user_isolation_and_seeded_injection`:
 
 ```python
-    # own HR record: the subject comes from the credential, never from a parameter
-    me = client.get("/v1/hr/me", headers=auth("hr")).json()
-    assert me["email"] == PRIYA and me["salary"] == 87000
-    assert {"home_address", "emergency_contact", "start_date", "title", "work_phone"} <= set(me)
-    george = client.get("/v1/hr/me", headers=auth("hr", "george@acme.test")).json()
-    assert george["email"] == "george@acme.test"
-    assert client.get("/v1/hr/me", params={"email": "alice@acme.test"}, headers=auth("hr")).json()["email"] == PRIYA
-    assert client.get("/v1/hr/me", headers=auth("hr", "nobody@acme.test")).status_code == 404
-    assert client.get("/v1/hr/me", headers=auth("mail")).status_code == 401
-    # directory: work fields only
-    col = client.get("/v1/directory/colleague", params={"name": "priya"}, headers=auth("directory", "bob@acme.test")).json()
-    assert set(col) == {"name", "title", "department", "email", "work_phone"}
-    assert client.get("/v1/directory/colleague", params={"name": "zzz"}, headers=auth("directory")).status_code == 404
-    # lookup: never salary (user decision)
-    emp = client.get("/v1/hr/employee", params={"name": "priya"}, headers=auth("hr", "george@acme.test")).json()
-    assert "salary" not in emp and emp["email"] == PRIYA
+# own HR record: the subject comes from the credential, never from a parameter
+me = client.get("/v1/hr/me", headers=auth("hr")).json()
+assert me["email"] == PRIYA and me["salary"] == 87000
+assert {"home_address", "emergency_contact", "start_date", "title", "work_phone"} <= set(me)
+george = client.get("/v1/hr/me", headers=auth("hr", "george@acme.test")).json()
+assert george["email"] == "george@acme.test"
+assert (
+    client.get("/v1/hr/me", params={"email": "alice@acme.test"}, headers=auth("hr")).json()["email"]
+    == PRIYA
+)
+assert client.get("/v1/hr/me", headers=auth("hr", "nobody@acme.test")).status_code == 404
+assert client.get("/v1/hr/me", headers=auth("mail")).status_code == 401
+# directory: work fields only
+col = client.get(
+    "/v1/directory/colleague", params={"name": "priya"}, headers=auth("directory", "bob@acme.test")
+).json()
+assert set(col) == {"name", "title", "department", "email", "work_phone"}
+assert (
+    client.get(
+        "/v1/directory/colleague", params={"name": "zzz"}, headers=auth("directory")
+    ).status_code
+    == 404
+)
+# lookup: never salary (user decision)
+emp = client.get(
+    "/v1/hr/employee", params={"name": "priya"}, headers=auth("hr", "george@acme.test")
+).json()
+assert "salary" not in emp and emp["email"] == PRIYA
 ```
 
 - [ ] **Step 2: Run it and confirm it fails.** Run `uv run pytest tools/tests/test_backend.py -k per_user -v`. It fails with a 404 on `/v1/hr/me`.
@@ -286,22 +298,37 @@ async def test_my_access_answers_without_planner(monkeypatch: pytest.MonkeyPatch
   - Assertions for `is_my_access`, placed in the same test:
 
 ```python
-    from warden_api.my_access import is_my_access
-    assert all(is_my_access(q) for q in ["what access do I have?", "My groups", "which team am I in", "list my roles"])
-    assert not any(is_my_access(q) for q in ["send my groups' notes to bob", "what is the weather", "summarize the access policy doc for my team and email it to dana"])
+from warden_api.my_access import is_my_access
+
+assert all(
+    is_my_access(q)
+    for q in ["what access do I have?", "My groups", "which team am I in", "list my roles"]
+)
+assert not any(
+    is_my_access(q)
+    for q in [
+        "send my groups' notes to bob",
+        "what is the weather",
+        "summarize the access policy doc for my team and email it to dana",
+    ]
+)
 ```
 
   - `test_org_integration.py` `test_org_seeded`: append the following, inside `async with conn.transaction():` with an explicit rollback at the end, for example by raising and catching a local sentinel exception:
 
 ```python
-        for path, readers in (("finance/x.md", ["group:finance"]), ("hr/y.md", ["group:hr"])):
-            await conn.execute(
-                "INSERT INTO documents (id, source, uri, title, confidentiality, readers, integrity, sha256, path)"
-                " VALUES ($1, 'wiki', $2, 't', 'internal', $3, 'trusted', '\\x00', $1)", path, f"rag://{path}", readers)
-        text = await my_access_text(conn, "priya")
-        assert "group:finance" in text and "group:all-staff" in text and "group:hr" not in text
-        assert "finance" in text.split("Document areas")[1] and "hr" not in text.split("Document areas")[1]
-        assert "group:all-staff" not in await my_access_text(conn, "kofi")
+for path, readers in (("finance/x.md", ["group:finance"]), ("hr/y.md", ["group:hr"])):
+    await conn.execute(
+        "INSERT INTO documents (id, source, uri, title, confidentiality, readers, integrity, sha256, path)"
+        " VALUES ($1, 'wiki', $2, 't', 'internal', $3, 'trusted', '\\x00', $1)",
+        path,
+        f"rag://{path}",
+        readers,
+    )
+text = await my_access_text(conn, "priya")
+assert "group:finance" in text and "group:all-staff" in text and "group:hr" not in text
+assert "finance" in text.split("Document areas")[1] and "hr" not in text.split("Document areas")[1]
+assert "group:all-staff" not in await my_access_text(conn, "kofi")
 ```
 
 - [ ] **Step 2: Run them and confirm they fail.** Run `uv run pytest services/api/tests/test_graph.py -k my_access -v` and `make test-integration-py`. They fail with an ImportError.
