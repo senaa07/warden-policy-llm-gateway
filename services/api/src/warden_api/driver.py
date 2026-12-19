@@ -28,13 +28,12 @@ from warden_api.graph import (
     abort_run,
     stage_of,
 )
-from warden_api.run_steps import Claim, RunSteps
+from warden_api.run_steps import MAX_AGE_S, MAX_WORK_S, Claim, RunSteps
 from warden_api.web.run_events import STEP
 
 log = logging.getLogger(__name__)
 
 # seconds one message of a stage may take (the tool stage is bound by the firewall's own limit)
-RUN_WORK_S = 300.0  # working time of all finished steps of a run (waits and approvals do not count)
 STAGE_TIMEOUT_S = {"control": 30.0, "plan": 120.0, "extract": 120.0, "tool": 120.0, "notice": 15.0}
 
 # opens a run's first checkpoint input from its row; None: it ended the run itself (refused, or
@@ -80,13 +79,12 @@ class StepDriver:
         async def mine() -> bool:
             return await self.steps.renew(claim)
 
-        used = await pool.fetchval(
-            "SELECT coalesce(sum(extract(epoch FROM finished_at - started_at)), 0) FROM run_steps"
-            " WHERE run_id = $1 AND status = 'done'",
-            claim.run_id,
-        )
-        if used > RUN_WORK_S:  # the run has used its time: it ends, whatever stage is next
+        age, work = await self.steps.times(claim.run_id)
+        if (
+            age > MAX_AGE_S or work > MAX_WORK_S
+        ):  # the run has used its time, whatever stage is next
             out = await abort_run(rt.deps, claim.run_id, "RUN_TIMEOUT")
+            await self.steps.end_all(claim.run_id)
             if self.settled is not None:
                 await self.settled(claim.run_id, out)
             return None

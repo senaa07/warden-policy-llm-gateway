@@ -31,6 +31,18 @@ class Step:
     status: str = "ready"
 
 
+# A run's own time limits (RUN_TIMEOUT when over). The age leaves out the waits for approvals (no
+# step is live then); the working time counts every try of every step, failed ones and waits between
+# tries too, so a model that stays busy cannot keep a run going for ever.
+MAX_AGE_S = 3600.0
+MAX_WORK_S = 300.0
+_AGE = "sum(extract(epoch FROM coalesce(finished_at, now()) - created_at))"
+_WORK = (
+    "coalesce(sum(extract(epoch FROM coalesce(finished_at, now()) - started_at))"
+    " FILTER (WHERE started_at IS NOT NULL), 0)"
+)
+
+
 class RunSteps:
     def __init__(
         self, pool: Any, lease_s: float = 30, max_attempts: int = 3, hint_s: float = 30
@@ -179,6 +191,37 @@ class RunSteps:
             limit,
         )
         return [Step(r["run_id"], r["seq"], r["stage"], r["status"]) for r in rows]
+
+    async def times(self, run_id: str) -> tuple[float, float]:
+        """(age, working time) of the run in seconds, as defined above."""
+        row = await self._pool.fetchrow(
+            f"SELECT coalesce({_AGE}, 0) AS age, {_WORK} AS work FROM run_steps WHERE run_id = $1",
+            run_id,
+        )
+        assert row is not None
+        return float(row["age"]), float(row["work"])
+
+    async def overdue(self, limit: int = 100) -> list[str]:
+        """Runs with a live step that are over the age or working-time limit (also when nobody
+        picks the step up)."""
+        rows = await self._pool.fetch(
+            f"SELECT run_id FROM run_steps WHERE run_id IN"
+            f" (SELECT run_id FROM run_steps WHERE status IN ('ready', 'working'))"
+            f" GROUP BY run_id HAVING {_AGE} > $1 OR {_WORK} > $2 LIMIT $3",
+            MAX_AGE_S,
+            MAX_WORK_S,
+            limit,
+        )
+        return [r["run_id"] for r in rows]
+
+    async def end_all(self, run_id: str) -> None:
+        """The run is over: its live steps are dead and counted as ended (a working one loses its
+        lease at the next renewal and writes nothing)."""
+        await self._pool.execute(
+            "UPDATE run_steps SET status = 'dead', finished_at = now(), ended_at = now(),"
+            " owner = NULL, lease_until = NULL WHERE run_id = $1 AND status IN ('ready', 'working')",
+            run_id,
+        )
 
     async def mark_ended(self, run_id: str, seq: int) -> None:
         await self._pool.execute(

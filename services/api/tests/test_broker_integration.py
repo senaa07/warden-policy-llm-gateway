@@ -546,3 +546,43 @@ async def test_admission_fair_order_room_limits_and_expiry(pool: asyncpg.Pool) -
     assert got is not None and got.expired
     assert await pool.fetchval("SELECT error FROM runs WHERE id = 'a3'") == "RUN_EXPIRED"
     assert await pool.fetchval("SELECT count(*) FROM run_steps WHERE run_id = 'a3'") == 0
+
+
+async def test_run_time_limits_count_failed_tries_and_leave_out_approval_waits(rig: Rig) -> None:
+    async def never(c: Claim) -> str | None:
+        return None
+
+    runner = rig.runner_for({"tool": never})
+    runner._stopping = True
+    for t in runner._loops:
+        t.cancel()
+    for r in ("t_old", "t_work", "t_wait"):
+        await rig.steps.create(r, 1, "tool")
+    # older than an hour while its step is never picked up
+    await rig.pool.execute(
+        "UPDATE run_steps SET created_at = now() - interval '2 h' WHERE run_id = 't_old'"
+    )
+    # 200 s in a step that failed, 200 s in the live one: 400 s of work although none is `done`
+    await rig.pool.execute(
+        "UPDATE run_steps SET status = 'dead', started_at = now() - interval '400 s',"
+        " finished_at = now() - interval '200 s', ended_at = now() WHERE run_id = 't_work'"
+    )
+    await rig.steps.create("t_work", 2, "tool")
+    await rig.pool.execute(
+        "UPDATE run_steps SET status = 'working', started_at = now() - interval '200 s',"
+        " lease_until = now() + interval '30 s' WHERE run_id = 't_work' AND seq = 2"
+    )
+    # a step 2 h ago, the approval wait, then a new step: the wait is not age
+    await rig.pool.execute(
+        "UPDATE run_steps SET status = 'done', created_at = now() - interval '2 h',"
+        " started_at = now() - interval '2 h', finished_at = now() - interval '2 h' + interval '5 s'"
+        " WHERE run_id = 't_wait'"
+    )
+    await rig.steps.create("t_wait", 2, "tool")
+    assert sorted(await rig.steps.overdue()) == ["t_old", "t_work"]
+    await runner.reconcile()
+    assert sorted(rig.ended) == [("t_old", "RUN_TIMEOUT"), ("t_work", "RUN_TIMEOUT")]
+    assert await rig.status("t_old", 1) == "dead" and await rig.status("t_work", 2) == "dead"
+    assert await rig.status("t_wait", 2) == "ready"
+    await runner.reconcile()
+    assert len(rig.ended) == 2  # ended once

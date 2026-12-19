@@ -206,6 +206,9 @@ class StageRunner:
                     continue
             await self.broker.publish(s.stage, s.run_id, s.seq)
             n += 1
+        for run_id in await self.steps.overdue():  # over its time: ends, picked up or not
+            await self.end_run(run_id, "RUN_TIMEOUT")
+            await self.steps.end_all(run_id)
         for d in await self.steps.dead_unended():
             await self.end_run(d.run_id, "STEP_FAILED")
             await self.steps.mark_ended(d.run_id, d.seq)
