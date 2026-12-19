@@ -86,6 +86,8 @@ def build_browser_app(main_app: FastAPI) -> FastAPI:
         main_app.state.run_service,
         main_app.state.started,
         main_app.state.viewer,
+        cache=main_app.state.cache,
+        sealer=main_app.state.sealer,
     )
 
 

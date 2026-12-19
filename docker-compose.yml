@@ -28,6 +28,20 @@ services:
       timeout: 3s
       retries: 10
 
+  # Answer cache (api only): evicts, forgets on restart, needs the password. No host port.
+  cache-redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${CACHE_REDIS_PASSWORD:?set CACHE_REDIS_PASSWORD}", "--maxmemory", "128mb", "--maxmemory-policy", "volatile-lru", "--save", "", "--appendonly", "no"]
+    environment:
+      CACHE_REDIS_PASSWORD: ${CACHE_REDIS_PASSWORD}
+    networks: [core]
+    healthcheck:
+      # REDISCLI_AUTH keeps the password off the command line; grep -q prints nothing.
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$CACHE_REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   objectstore:
     image: chrislusf/seaweedfs:4.57
     command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-volume.max=64"]
@@ -174,6 +188,7 @@ services:
       WARDEN_SERVICE_SECRET_CLI: ${WARDEN_SERVICE_SECRET_CLI}  # verifies the cli's calls to :8000
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
+      CACHE_REDIS_URL: ${CACHE_REDIS_URL:-}  # empty: answer caching off
       FIREWALL_URL: http://firewall:8080
       DEMO_RESET_SIGNING_KEY: ${DEMO_RESET_SIGNING_KEY}  # signs only the admin demo reset
       LANGSMITH_TRACING: "false"  # nothing in the stack sends traces out (ADR-0028)
@@ -212,6 +227,8 @@ services:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      cache-redis:
         condition: service_healthy
     networks:  # toolnet is temporary: the firewall fronts tools from M2
       core:

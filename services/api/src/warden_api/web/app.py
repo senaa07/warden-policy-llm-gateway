@@ -12,6 +12,7 @@ import asyncpg
 from fastapi import FastAPI
 from pydantic import SecretStr
 
+from warden_api.cache import Cache, Sealer
 from warden_api.runs import WardenRuns
 from warden_api.web.admin_ops import router as admin_ops_router
 from warden_api.web.admin_platform import router as admin_platform_router
@@ -112,6 +113,8 @@ def create_browser_app(
     ready: asyncio.Event | None = None,
     viewer: Viewer | None = None,
     health_transport: Any = None,
+    cache: Cache | None = None,
+    sealer: Sealer | None = None,
 ) -> FastAPI:
     """`redis` is a redis.asyncio client (closed with the app), `firewall` the service-token
     FirewallClient the api already uses. With a `run_service` (the main app's WardenRuns) the app
@@ -135,6 +138,8 @@ def create_browser_app(
     app.state.web_runs = web_runs
     app.state.streams = StreamCounter()
     app.state.viewer = viewer
+    app.state.cache = cache  # the api's answer cache client (the main app owns and closes it)
+    app.state.sealer = sealer
     app.state.health_transport = health_transport  # tests only: fakes the probed services
     app.state.ready = ready  # runs are refused (503 STARTING) until the main app's sweep is done
     install_hardening(app)

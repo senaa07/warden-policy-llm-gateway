@@ -40,6 +40,7 @@ from langgraph.types import Command, interrupt
 from warden_common.errors import WardenError
 from warden_common.tracing import tracing_enabled
 
+from warden_api.cache import Cache, Sealer
 from warden_api.content import ContentClient
 from warden_api.executor import (
     Executor,
@@ -117,6 +118,8 @@ class Deps:
     events: EventSink | None = None  # the web run trace; None: nothing is traced
     # (approval id, tool, requester, risk tier) -> the Slack notice queue; web runs only
     notify: Callable[[str, str, str, str], Awaitable[None]] | None = None
+    cache: Cache | None = None  # the answer cache (production wiring only); None: no caching
+    sealer: Sealer | None = None
 
 
 class RunState(TypedDict, total=False):

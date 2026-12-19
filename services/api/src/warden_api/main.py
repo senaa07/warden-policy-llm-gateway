@@ -17,6 +17,7 @@ from warden_common.tracing import get_langfuse
 
 from warden_api.approval_watch import ApprovalWatcher, fail_orphans, poll_seconds
 from warden_api.baseline import build_agent
+from warden_api.cache import Cache, OutboxWorker, Sealer
 from warden_api.catalog import load_catalog
 from warden_api.content import ContentClient, ContentViewer
 from warden_api.firewall_client import FirewallClient
@@ -71,6 +72,7 @@ def create_app(
     runtime: Runtime | None = None,
     extractor: Extractor | None = None,
     approval_poll_seconds: float | None = None,
+    cache: Cache | None = None,
 ) -> FastAPI:
     settings = CommonSettings.from_env()
     fw_url = firewall_url or os.environ.get("FIREWALL_URL", "http://firewall:8080")
@@ -104,6 +106,10 @@ def create_app(
     rd = check_redis or redis_check
 
     pools: list[asyncpg.Pool] = [pool] if pool else []
+    # Answer cache (cache-redis): an empty CACHE_REDIS_URL turns it off, every lookup is then a miss.
+    cache = cache if cache is not None else Cache(os.environ.get("CACHE_REDIS_URL", ""))
+    sealer = Sealer(svc_secret)
+    outbox = OutboxWorker(settings.database_url, cache)  # its own Postgres connection, not the pool
 
     async def get_pool() -> asyncpg.Pool:
         if not pools:
@@ -190,6 +196,8 @@ def create_app(
                     rag=PoolRagSearch(await get_pool(), embed_fn),
                 )
                 deps.events = await get_events()
+                deps.cache = cache
+                deps.sealer = sealer
                 deps.notify = ApprovalNotices(deps.events.redis).approval_requested
                 runtime_box.append(Runtime(build_graph(deps, saver), deps))
             return runtime_box[0]
@@ -235,6 +243,8 @@ def create_app(
             log.error("orphan sweep failed: %s", type(e).__name__)
         finally:
             started.set()  # the browser app may start runs now: the sweep can no longer hit them
+        if cache.enabled:
+            outbox.start()
         defs = None
         port = os.environ.get("WARDEN_RAG_DEFS_PORT", "")
         if port:  # list-only MCP definitions of rag.search for the firewall registry (core only)
@@ -243,6 +253,8 @@ def create_app(
         if defs is not None:
             await stop_defs(*defs)
         await watcher.close()
+        await outbox.close()
+        await cache.close()
         await stack.aclose()
         if events_box:
             await events_box[0].close()
@@ -256,6 +268,8 @@ def create_app(
     app.state.firewall = firewall
     app.state.viewer = ContentViewer(ContentClient(fw_url, svc_secret))  # browser app: view only
     app.state.settings = settings
+    app.state.cache = cache  # shared with the browser app (warden_api.serve)
+    app.state.sealer = sealer
     app.state.skill_index = SkillIndex(skills)
     install_error_handlers(app)
     run_service = WardenRuns(get_pool, get_runtime, ensure_skills, baseline_agent_id, watcher)
