@@ -33,6 +33,7 @@ const usage = `usage: warden [--url URL] [--as PRINCIPAL] <command> [args]
   policy activate <bundle.yaml> [--rego-dir DIR]
                                         upload and activate a policy bundle
   agents revoke <agent-id>              kill switch: revoke every live capability of the agent
+  agents restore <agent-id> --reason T  lift the kill switch (old capabilities stay revoked)
   approvals list [--status S]           pending (default), approved, rejected, expired or all
   approvals get <id>                    show one approval
   approvals decide <id> approve|reject [--comment TEXT]
@@ -41,7 +42,7 @@ const usage = `usage: warden [--url URL] [--as PRINCIPAL] <command> [args]
 
 --as (or WARDEN_PRINCIPAL) names the acting principal: admin for tools, policy, agents and audit;
 approver for approvals. Settings come from the process environment, then .env, then env.example
-in the current directory: WARDEN_SERVICE_SECRET, FIREWALL_URL (default http://127.0.0.1:<FIREWALL_HOST_PORT>).
+in the current directory: WARDEN_SERVICE_SECRET_CLI, FIREWALL_URL (default http://127.0.0.1:<FIREWALL_HOST_PORT>).
 `
 
 func main() {
@@ -69,6 +70,9 @@ func run(args []string, out, errw io.Writer, env func(string) string, client *ht
 	if len(rest) == 0 || rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help" {
 		a.errf("%s", usage)
 		return exitUsage
+	}
+	if env("WARDEN_SERVICE_SECRET") != "" {
+		a.errln("warden: warning: WARDEN_SERVICE_SECRET is set but no longer read; the cli signs with WARDEN_SERVICE_SECRET_CLI")
 	}
 	a.url = strings.TrimRight(firstNonEmpty(url, env("FIREWALL_URL"), "http://127.0.0.1:"+firstNonEmpty(env("FIREWALL_HOST_PORT"), "18080")), "/")
 	a.principal = firstNonEmpty(principal, env("WARDEN_PRINCIPAL"))

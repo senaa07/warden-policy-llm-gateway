@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/senaa07/warden/firewall/internal/literals"
 	"github.com/senaa07/warden/firewall/internal/values"
@@ -49,6 +50,31 @@ func validateData(d map[string]any) error {
 			}
 		}
 	}
+	if v, ok := d["tool_groups"]; ok {
+		m, isMap := v.(map[string]any)
+		if !isMap {
+			add("tool_groups must be a map")
+		}
+		tools := make([]string, 0, len(m))
+		for t := range m {
+			tools = append(tools, t)
+		}
+		sort.Strings(tools)
+		for _, tool := range tools {
+			if _, known := tierOf[tool]; !known {
+				add("tool_groups.%s: tool is not in risk_tiers", tool)
+			}
+			gs, ok := stringList(m[tool])
+			if !ok || len(gs) == 0 {
+				add("tool_groups.%s must be a non-empty list of group ids", tool)
+			}
+			for _, g := range gs {
+				if !strings.HasPrefix(g, "group:") {
+					add("tool_groups.%s: %q is not a group id", tool, g)
+				}
+			}
+		}
+	}
 	if v, ok := d["approval"]; ok {
 		m, isMap := v.(map[string]any)
 		if !isMap {
@@ -67,6 +93,10 @@ func validateData(d map[string]any) error {
 			case "four_eyes":
 				if _, ok := stringList(val); !ok {
 					add("approval.four_eyes must be a list of tool names")
+				}
+			case "critical_untrusted_sink":
+				if val != "approval" && val != "deny" {
+					add("approval.critical_untrusted_sink must be \"approval\" or \"deny\"")
 				}
 			case "external_mail_allowed_with_approval":
 				if _, ok := val.(bool); !ok {

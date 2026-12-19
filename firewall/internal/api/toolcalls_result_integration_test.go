@@ -105,6 +105,16 @@ func TestResultRoute(t *testing.T) {
 	if rec := do("api", ext, "garbage", body); rec.Code != 403 || !strings.Contains(rec.Body.String(), "CAPABILITY_INVALID") {
 		t.Fatalf("bad token: %d %s", rec.Code, rec.Body)
 	}
+	// chunk_ids: no content or is_error alongside, at most 20, and only for rag.search.
+	ids := `"` + strings.Repeat(`c","`, 20) + `c"`
+	for name, b := range map[string]string{"content": `{"chunk_ids":["c"],"content":"x"}`, "is_error": `{"chunk_ids":[],"is_error":true}`, "too many": `{"chunk_ids":[` + ids + `]}`} {
+		if rec := do("api", ext, tok, b); rec.Code != 400 || !strings.Contains(rec.Body.String(), "BAD_REQUEST") {
+			t.Fatalf("chunk_ids with %s: %d %s", name, rec.Code, rec.Body)
+		}
+	}
+	if rec := do("api", ext, tok, `{"chunk_ids":["c"]}`); rec.Code != 400 || !strings.Contains(rec.Body.String(), "CHUNKS_NOT_ALLOWED") {
+		t.Fatalf("chunk_ids on another tool: %d %s", rec.Code, rec.Body)
+	}
 	rec := do("api", ext, tok, body)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"status":"succeeded"`) || strings.Contains(rec.Body.String(), "hello") {
 		t.Fatalf("result: %d %s", rec.Code, rec.Body)

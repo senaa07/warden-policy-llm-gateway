@@ -5,6 +5,9 @@ import pytest
 
 # warden_api.main builds the app at import and settings now require a secret.
 os.environ.setdefault("WARDEN_SERVICE_SECRET", "test-secret")
+os.environ.setdefault(
+    "WARDEN_SERVICE_SECRET_CLI", "test-cli-secret"
+)  # the api refuses to start without it
 
 from cryptography.hazmat.primitives import serialization as ser
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey

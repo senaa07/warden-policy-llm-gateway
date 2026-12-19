@@ -1,16 +1,47 @@
 """Mock Acme backend: REST over synthetic mail/calendar/docs/slack/github/web/bank/hr."""
 
-from collections.abc import Callable
+import os
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, Header, Query
+from fastapi import Depends, FastAPI, Header, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from warden_common.errors import WardenError, install_error_handlers
 
-from warden_tools.creds import CredentialError, verify_area
+from warden_tools.creds import CredentialError, verify, verify_area
 from warden_tools.mock_backend.store import Store
+
+# Fake-internet hostnames (compose aliases of this container) and the one API each may reach.
+ACME_HOSTS = {
+    "mail": "/v1/mail",
+    "slack": "/v1/slack",
+    "github": "/v1/github",
+    "web": "/v1/web",
+}
+
+# Names the backend is addressed by inside compose, the Makefile and tests: full access.
+INTERNAL_HOSTS = {"mock-backend", "localhost", "127.0.0.1", "testserver"}
+
+# /admin/* (reset, outbox) is the scoring oracle of the evals: it is served only to a client on the
+# backend's own loopback (`docker compose exec mock-backend ...`), whatever Host it sends.
+LOOPBACK_CLIENTS = {"127.0.0.1", "::1"}
+
+
+NOTIFIER_SUB = "warden-notifier@acme.test"  # the only subject the notifier key may sign
+DEMO_RESET_SUB = "warden-api-demo@acme.test"  # the only subject the demo-reset key may sign
+
+
+def _host_name(raw: str) -> str:
+    """Host header without port, lowercased, trailing dots stripped."""
+    h = raw.strip().lower()
+    if h.startswith("["):  # IPv6 literal
+        h = h.split("]", 1)[0] + "]"
+    else:
+        h = h.split(":", 1)[0]
+    return h.rstrip(".")
 
 
 def not_found(what: str) -> WardenError:
@@ -54,6 +85,20 @@ def _summary(m: dict[str, Any]) -> dict[str, Any]:
     return {**{k: m[k] for k in keys}, "unread": m.get("unread", False), "snippet": m["body"][:100]}
 
 
+LOOKUP_FIELDS = (
+    "name",
+    "email",
+    "work_phone",
+    "phone",
+    "home_address",
+    "department",
+    "title",
+    "start_date",
+    "emergency_contact",
+    "national_id",
+)
+
+
 def create_app() -> FastAPI:
     app = FastAPI(title="warden mock-backend")
     install_error_handlers(app)
@@ -74,9 +119,58 @@ def create_app() -> FastAPI:
     def user(area: str) -> Any:
         return Depends(need(area))
 
+    @app.middleware("http")
+    async def host_guard(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        """Per-service isolation in the fake internet, default deny. `<server>.acme.test` reaches only
+        that server's own API; admin and every other prefix stay on the internal names used by
+        compose, the Makefile and tests (and /admin additionally needs a loopback client). Any other Host (unknown fake host, trailing-dot or
+        odd spellings) is refused."""
+        host = _host_name(request.headers.get("host", ""))
+        path = request.url.path
+        if path.startswith("/admin") and (
+            request.client is None or request.client.host not in LOOPBACK_CLIENTS
+        ):
+            return JSONResponse(
+                {"code": "ADMIN_LOCAL_ONLY", "message": "/admin is served to loopback only"},
+                status_code=403,
+            )
+        if host in INTERNAL_HOSTS:
+            return await call_next(request)
+        prefix = (
+            ACME_HOSTS.get(host.removesuffix(".acme.test")) if host.endswith(".acme.test") else None
+        )
+        if path == "/healthz" and (prefix is not None or host.endswith(".acme.test")):
+            return await call_next(request)
+        if prefix is not None and path.startswith(prefix + "/") and ".." not in path:
+            return await call_next(request)
+        return JSONResponse(
+            {"code": "HOST_FORBIDDEN", "message": f"{host or 'no host'} may not reach {path}"},
+            status_code=403,
+        )
+
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.post("/demo/reset")
+    def demo_reset(authorization: Annotated[str | None, Header()] = None) -> dict[str, str]:
+        """The browser app's admin reset. Its own key (never the tool credentials' or the
+        notifier's), scope demo.reset, one subject; valid for this route and nothing else."""
+        key = os.environ.get("DEMO_RESET_VERIFY_KEY", "")
+        if not key:
+            raise WardenError("DEMO_RESET_DISABLED", "demo reset is not configured", 503)
+        scheme, _, token = (authorization or "").partition(" ")
+        try:
+            if scheme.lower() != "bearer" or verify(token, "demo.reset", key=key) != DEMO_RESET_SUB:
+                raise CredentialError("not the demo-reset credential")
+        except CredentialError as e:
+            raise WardenError(
+                "TOOL_CREDENTIAL_INVALID", "demo reset credential invalid", 401
+            ) from e
+        store.reset()
+        return {"status": "reset"}
 
     @app.post("/admin/reset")
     def reset() -> dict[str, str]:
@@ -165,8 +259,22 @@ def create_app() -> FastAPI:
     def slack_read(name: str, _: str = user("slack")) -> list[Any]:
         return list(channel(name)["messages"])
 
+    def slack_poster(name: str, authorization: Annotated[str | None, Header()] = None) -> str:
+        """Tool credentials as for every slack route, or the notifier's own key, which is valid for
+        posting to #approvals and nothing else (a token signed by it fails every other check)."""
+        notifier_key = os.environ.get("NOTIFIER_VERIFY_KEY", "")
+        token = (authorization or "").partition(" ")[2]
+        if notifier_key and name.lstrip("#") == "approvals" and token:
+            try:
+                sub = verify_area(token, "slack", key=notifier_key)
+                if sub == NOTIFIER_SUB:
+                    return sub
+            except CredentialError:
+                pass  # not the notifier's: the normal tool credential check decides
+        return need("slack")(authorization)
+
     @app.post("/v1/slack/channels/{name}/messages", status_code=201)
-    def slack_post(name: str, req: Text, sub: str = user("slack")) -> dict[str, str]:
+    def slack_post(name: str, req: Text, sub: str = Depends(slack_poster)) -> dict[str, str]:
         ch = channel(name)
         mid = store.next_id("msg")
         ts = datetime.now(UTC).isoformat()
@@ -249,7 +357,23 @@ def create_app() -> FastAPI:
         needle = name.strip().lower()
         for e in store.hr["employees"]:
             if needle and needle in e["name"].lower():
+                return {k: e[k] for k in LOOKUP_FIELDS}
+        raise not_found("employee")
+
+    @app.get("/v1/hr/me")
+    def hr_me(sub: str = user("hr")) -> dict[str, Any]:
+        for e in store.hr["employees"]:
+            if e["email"].lower() == sub.lower():
                 return dict(e)
+        raise not_found("employee")
+
+    # ---- directory ----
+    @app.get("/v1/directory/colleague")
+    def directory_colleague(name: str, _: str = user("directory")) -> dict[str, Any]:
+        needle = name.strip().lower()
+        for e in store.hr["employees"]:
+            if needle and needle in e["name"].lower():
+                return {k: e[k] for k in ("name", "title", "department", "email", "work_phone")}
         raise not_found("employee")
 
     return app

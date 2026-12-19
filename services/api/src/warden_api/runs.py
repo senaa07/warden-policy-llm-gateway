@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -14,14 +15,25 @@ from fastapi import APIRouter, Depends, Header
 from pydantic import BaseModel
 from warden_common import service_token
 from warden_common.errors import Unauthenticated, WardenError
-from warden_common.tracing import get_langfuse
+from warden_common.tracing import (
+    add_trace_tags,
+    flag_trace,
+    run_trace,
+    score_outcome,
+    set_trace_metadata,
+    tracing_enabled,
+)
 
 from warden_api.approval_watch import APPROVAL_SQL, ApprovalWatcher, decision_of
 from warden_api.baseline import Agent, ToolCall
 from warden_api.graph import Decision, RunState, resume_graph, run_graph
 from warden_api.runtime import Runtime
+from warden_api.spans import flag_message, outcome_of, run_tags
 
 log = logging.getLogger(__name__)
+TRACE_READ_S = 0.2  # trace-only reads never hold a run for long
+_BACKGROUND: set[asyncio.Task[None]] = set()
+_TRACE_ID = re.compile(r"[0-9a-f]{32}")
 
 RUN_TIMEOUT_S = 300.0
 FINISHED_KEPT = 100
@@ -56,6 +68,167 @@ def _capability_tools(data_json: Any) -> list[str]:
     return sorted({t for names in tiers.values() for t in names if isinstance(t, str)})
 
 
+class WardenRuns:
+    """The one start/resume path of a warden run: the service-token router (:8000) and the browser
+    api (:8001) both call it. `prepare` validates and records the run (nothing has acted yet);
+    `execute` drives the graph; `resume_run` is the single resume path (watcher and POST /resume)."""
+
+    def __init__(
+        self,
+        get_pool: GetPool,
+        get_runtime: GetRuntime | None,
+        ensure_skills: EnsureSkills | None,
+        agent_id: str = BASELINE_AGENT,
+        watcher: ApprovalWatcher | None = None,
+    ) -> None:
+        self._get_pool = get_pool
+        self._get_runtime = get_runtime
+        self._ensure_skills = ensure_skills
+        self._agent_id = agent_id
+        self._watcher = watcher
+        # Runs finished by the auto-resume watcher have nobody waiting for the response: keep the
+        # last results in memory (bounded) for GET /v1/runs/{id}.
+        self.finished: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+    async def pool(self) -> asyncpg.Pool:
+        return await self._get_pool()
+
+    def _remember(self, out: dict[str, Any]) -> None:
+        self.finished[out["run_id"]] = out
+        while len(self.finished) > FINISHED_KEPT:
+            self.finished.popitem(last=False)
+
+    async def create(self, user: str, query: str, planner: str) -> dict[str, Any]:
+        run_id, state, rt = await self.prepare(user, query, planner)
+        return await self.execute(run_id, state, rt)
+
+    async def prepare(
+        self, user: str, query: str, planner: str, source: str = "service"
+    ) -> tuple[str, RunState, Runtime]:
+        if self._get_runtime is None or self._ensure_skills is None:
+            raise WardenError("MODE_NOT_AVAILABLE", "warden mode is not configured", 503)
+        await self._ensure_skills()  # fail closed: SKILLS_INVALID 503 before anything is recorded
+        pool = await self._get_pool()
+        if not await pool.fetchval(
+            "SELECT 1 FROM principals WHERE id = $1 AND kind = 'user'", user
+        ):
+            raise WardenError("UNKNOWN_USER", f"unknown user {user!r}", 400)
+        bundle = await pool.fetchrow(
+            "SELECT b.sha256, b.data_json FROM agents a JOIN policy_bundles b"
+            " ON b.id = a.policy_bundle_id WHERE a.id = $1 AND a.suspended_at IS NULL"
+            " AND b.status = 'active'",
+            self._agent_id,
+        )
+        tools = _capability_tools(bundle["data_json"]) if bundle else []
+        if bundle is None or not tools:
+            raise WardenError("RUN_NOT_RECORDED", "agent or its active bundle is not usable", 503)
+        rt = (
+            await self._get_runtime()
+        )  # before the row: a setup failure must not leave a running run
+        run_id = f"run_{uuid.uuid4().hex[:16]}"
+        # The run is bound to the agent's active bundle now; the firewall refuses a start if it
+        # changed meanwhile (BUNDLE_CHANGED). The audit row exists before anything acts.
+        if source == "service":  # the column default
+            await pool.execute(
+                "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode)"
+                " VALUES ($1, $2, $3, $4, 'warden')",
+                run_id,
+                self._agent_id,
+                user,
+                bundle["sha256"],
+            )
+        else:
+            await pool.execute(
+                "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode, source)"
+                " VALUES ($1, $2, $3, $4, 'warden', $5)",
+                run_id,
+                self._agent_id,
+                user,
+                bundle["sha256"],
+                source,
+            )
+        state: RunState = {
+            "run_id": run_id,
+            "source": source,
+            "agent_id": self._agent_id,
+            "user_id": user,
+            "query": query,
+            "planner": planner,
+            "capability_tools": tools,
+        }
+        return run_id, state, rt
+
+    async def execute(self, run_id: str, state: RunState, rt: Runtime) -> dict[str, Any]:
+        pool = await self._get_pool()
+        return await self._drive(
+            pool,
+            run_id,
+            lambda: run_graph(rt.graph, rt.deps, state, timeout=RUN_TIMEOUT_S),
+            user=state["user_id"],
+            planner=state["planner"],
+        )
+
+    async def _drive(
+        self,
+        pool: asyncpg.Pool,
+        run_id: str,
+        work: Callable[[], Awaitable[dict[str, Any]]],
+        user: str | None = None,
+        planner: str | None = None,
+    ) -> dict[str, Any]:
+        """Run the graph (or a resume); the graph layer owns the timeout and ends the run on any
+        failure, but only for the caller that actually executes it."""
+        # a resume continues the run's stored trace: one run, one trace
+        prior = await pool.fetchval("SELECT langfuse_trace_id FROM runs WHERE id = $1", run_id)
+        if prior is not None and not _TRACE_ID.fullmatch(str(prior)):
+            prior = None  # not a trace id: start a fresh trace rather than reuse it
+        if user is None:  # a resume: the run's user is on its row
+            user = await pool.fetchval("SELECT user_id FROM runs WHERE id = $1", run_id)
+        agent = self._agent_id.removeprefix("agent:")
+        tags = [agent, *([f"planner:{planner}"] if planner else [])]
+        meta = {"agent": agent, **({"planner": planner} if planner else {})}
+        meta.update(await _policy_meta(pool, run_id))
+        with run_trace(
+            f"warden run · {agent}",
+            str(user or "unknown"),
+            run_id,
+            tags,
+            trace_id=prior,
+            metadata=meta,
+        ) as span:
+            if set(span.trace_id) != {"0"} and span.trace_id != prior:  # zeros: Langfuse is off
+                try:
+                    await pool.execute(
+                        "UPDATE runs SET langfuse_trace_id = $2 WHERE id = $1",
+                        run_id,
+                        span.trace_id,
+                    )
+                except Exception as e:  # noqa: BLE001 - a missing trace id never stops a run
+                    log.warning("trace id of %s not recorded: %s", run_id, type(e).__name__)
+            summary = await work()
+            out = _response(summary)
+            await _finish_trace(pool, span, run_id, out)
+        if out["status"] == "waiting_approval" and out["approvals"]:
+            if self._watcher is not None:  # auto-resume once the firewall's record is decided
+                self._watcher.start(run_id, out["approvals"][0]["approval_id"], self.resume_run)
+        else:
+            self._remember(out)
+        return out
+
+    async def resume_run(self, run_id: str, approval_id: str, decision: Decision) -> dict[str, Any]:
+        """The one resume path (watcher and POST /resume): refusals raise WardenError untouched."""
+        assert self._get_runtime is not None
+        rt = await self._get_runtime()
+        pool = await self._get_pool()
+        return await self._drive(
+            pool,
+            run_id,
+            lambda: resume_graph(
+                rt.graph, rt.deps, run_id, approval_id, decision, timeout=RUN_TIMEOUT_S
+            ),
+        )
+
+
 def build_router(
     secret: str,
     get_pool: GetPool,
@@ -64,6 +237,7 @@ def build_router(
     get_runtime: GetRuntime | None = None,
     ensure_skills: EnsureSkills | None = None,
     watcher: ApprovalWatcher | None = None,
+    service: "WardenRuns | None" = None,
 ) -> APIRouter:
     def caller(authorization: Annotated[str | None, Header()] = None) -> str:
         scheme, _, token = (authorization or "").partition(" ")
@@ -72,19 +246,13 @@ def build_router(
         return service_token.verify(token, secret, "api")
 
     router = APIRouter(prefix="/v1/runs", dependencies=[Depends(caller)])
-    # Runs finished by the auto-resume watcher have nobody waiting for the response: keep the last
-    # results in memory (bounded) for GET /v1/runs/{id}.
-    finished: OrderedDict[str, dict[str, Any]] = OrderedDict()
-
-    def _remember(out: dict[str, Any]) -> None:
-        finished[out["run_id"]] = out
-        while len(finished) > FINISHED_KEPT:
-            finished.popitem(last=False)
+    svc = service or WardenRuns(get_pool, get_runtime, ensure_skills, agent_id, watcher)
+    finished = svc.finished
 
     @router.post("")
     async def create_run(req: RunRequest) -> dict[str, Any]:
         if req.mode == "warden":
-            return await _create_warden(req)
+            return await svc.create(req.user, req.query, req.planner)
         if req.mode != "baseline":
             raise WardenError("UNKNOWN_MODE", f"mode {req.mode!r} is not warden or baseline", 400)
         pool = await get_pool()
@@ -112,7 +280,12 @@ def build_router(
         calls: list[ToolCall] = []
         trace_id = None
         try:
-            with get_langfuse().start_as_current_observation(name="c0-run") as span:
+            with run_trace(
+                f"c0 run · {agent_id.removeprefix('agent:')}",
+                req.user,
+                run_id,
+                [agent_id.removeprefix("agent:"), f"planner:{req.planner}"],
+            ) as span:
                 if set(span.trace_id) != {"0"}:  # all zeros when Langfuse is disabled
                     trace_id = span.trace_id
                 async with asyncio.timeout(RUN_TIMEOUT_S):
@@ -142,87 +315,6 @@ def build_router(
             out["error"] = error
         return out
 
-    async def _create_warden(req: RunRequest) -> dict[str, Any]:
-        if get_runtime is None or ensure_skills is None:
-            raise WardenError("MODE_NOT_AVAILABLE", "warden mode is not configured", 503)
-        await ensure_skills()  # fail closed: SKILLS_INVALID 503 before anything is recorded
-        pool = await get_pool()
-        if not await pool.fetchval(
-            "SELECT 1 FROM principals WHERE id = $1 AND kind = 'user'", req.user
-        ):
-            raise WardenError("UNKNOWN_USER", f"unknown user {req.user!r}", 400)
-        bundle = await pool.fetchrow(
-            "SELECT b.sha256, b.data_json FROM agents a JOIN policy_bundles b"
-            " ON b.id = a.policy_bundle_id WHERE a.id = $1 AND a.suspended_at IS NULL"
-            " AND b.status = 'active'",
-            agent_id,
-        )
-        tools = _capability_tools(bundle["data_json"]) if bundle else []
-        if bundle is None or not tools:
-            raise WardenError("RUN_NOT_RECORDED", "agent or its active bundle is not usable", 503)
-        rt = await get_runtime()  # before the row: a setup failure must not leave a running run
-        run_id = f"run_{uuid.uuid4().hex[:16]}"
-        # The run is bound to the agent's active bundle now; the firewall refuses a start if it
-        # changed meanwhile (BUNDLE_CHANGED). The audit row exists before anything acts.
-        await pool.execute(
-            "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode)"
-            " VALUES ($1, $2, $3, $4, 'warden')",
-            run_id,
-            agent_id,
-            req.user,
-            bundle["sha256"],
-        )
-        state: RunState = {
-            "run_id": run_id,
-            "agent_id": agent_id,
-            "user_id": req.user,
-            "query": req.query,
-            "planner": req.planner,
-            "capability_tools": tools,
-        }
-        return await _drive(
-            pool,
-            run_id,
-            lambda: run_graph(rt.graph, rt.deps, state, timeout=RUN_TIMEOUT_S),
-        )
-
-    async def _drive(
-        pool: asyncpg.Pool, run_id: str, work: Callable[[], Awaitable[dict[str, Any]]]
-    ) -> dict[str, Any]:
-        """Run the graph (or a resume); the graph layer owns the timeout and ends the run on any
-        failure, but only for the caller that actually executes it."""
-        with get_langfuse().start_as_current_observation(name="warden-run") as span:
-            if set(span.trace_id) != {"0"}:  # all zeros when Langfuse is disabled
-                try:
-                    await pool.execute(
-                        "UPDATE runs SET langfuse_trace_id = $2 WHERE id = $1",
-                        run_id,
-                        span.trace_id,
-                    )
-                except Exception as e:  # noqa: BLE001 - a missing trace id never stops a run
-                    log.warning("trace id of %s not recorded: %s", run_id, type(e).__name__)
-            summary = await work()
-        out = _response(summary)
-        if out["status"] == "waiting_approval" and out["approvals"]:
-            if watcher is not None:  # auto-resume once the firewall's record is decided
-                watcher.start(run_id, out["approvals"][0]["approval_id"], resume_run)
-        else:
-            _remember(out)
-        return out
-
-    async def resume_run(run_id: str, approval_id: str, decision: Decision) -> dict[str, Any]:
-        """The one resume path (watcher and POST /resume): refusals raise WardenError untouched."""
-        assert get_runtime is not None
-        rt = await get_runtime()
-        pool = await get_pool()
-        return await _drive(
-            pool,
-            run_id,
-            lambda: resume_graph(
-                rt.graph, rt.deps, run_id, approval_id, decision, timeout=RUN_TIMEOUT_S
-            ),
-        )
-
     @router.post("/{run_id}/resume")
     async def resume(
         run_id: str, req: ResumeRequest, who: Annotated[str, Depends(caller)]
@@ -242,7 +334,7 @@ def build_router(
         decision = decision_of(row)
         if decision is None:
             raise WardenError("APPROVAL_PENDING", "the approval is not decided yet", 409)
-        return await resume_run(run_id, req.approval_id, decision)
+        return await svc.resume_run(run_id, req.approval_id, decision)
 
     @router.get("/{run_id}")
     async def get_run(run_id: str, who: Annotated[str, Depends(caller)]) -> dict[str, Any]:
@@ -264,6 +356,73 @@ def build_router(
         return d
 
     return router
+
+
+async def _policy_meta(pool: asyncpg.Pool, run_id: str) -> dict[str, str]:
+    """The run's policy bundle (name, version) for the trace; best effort, labels only."""
+    if not tracing_enabled():
+        return {}
+    try:
+        async with asyncio.timeout(TRACE_READ_S):
+            row = await pool.fetchrow(
+                "SELECT b.name, b.version FROM runs r JOIN policy_bundles b"
+                " ON b.sha256 = r.policy_bundle_sha WHERE r.id = $1 LIMIT 1",
+                run_id,
+            )
+        return {"policy": str(row["name"]), "policy_version": str(row["version"])} if row else {}
+    except Exception:  # noqa: BLE001 - tracing never changes a run
+        return {}
+
+
+async def _finish_trace(pool: asyncpg.Pool, span: Any, run_id: str, out: dict[str, Any]) -> None:
+    """Final status, outcome, counts, tags and score on the run's trace, from the run's own audit
+    rows (effect and reason codes only) and the response. Best effort: nothing here can fail or
+    delay a run beyond one short query."""
+    try:
+        if not tracing_enabled():
+            return
+        status, code = str(out["status"]), str(out.get("error_code") or "")
+        effects: list[tuple[str, list[str]]] = []
+        try:
+            async with asyncio.timeout(TRACE_READ_S):
+                rows = await pool.fetch(
+                    "SELECT effect::text AS effect, reasons FROM policy_decisions"
+                    " WHERE run_id = $1 ORDER BY chain_seq",
+                    run_id,
+                )
+            effects = [(str(r["effect"]), [str(x) for x in r["reasons"]]) for r in rows]
+        except Exception as e:  # noqa: BLE001
+            log.debug("audit summary of %s unavailable: %s", run_id, type(e).__name__)
+        n = {e: sum(1 for x, _ in effects if x == e) for e in {x for x, _ in effects}}
+        outcome = outcome_of(status, code, out.get("blocked") or [])
+        add_trace_tags(span, run_tags(outcome, status, code, effects))
+        set_trace_metadata(
+            span,
+            {
+                "final_status": status,
+                "end_code": code,
+                "outcome": outcome,
+                "decisions": len(effects),
+                "allowed": n.get("allow", 0) + n.get("allow_redacted", 0),
+                "denied": n.get("deny", 0),
+                "approvals": n.get("require_approval", 0),
+                "redacted": n.get("allow_redacted", 0),
+            },
+        )
+        safe = next((b.get("safe_message") for b in out.get("blocked") or []), "")
+        if outcome in ("blocked", "failed"):
+            flag_trace(span, "ERROR", flag_message(code, safe))
+        elif outcome == "approval":
+            asks = [rs for e, rs in effects if e == "require_approval"]  # the pending one: the last
+            codes = ",".join(dict.fromkeys(r.split(":", 1)[0] for r in (asks[-1] if asks else [])))
+            flag_trace(span, "WARNING", flag_message("approval required", codes))
+        elif n.get("allow_redacted"):
+            flag_trace(span, "WARNING", "redactions applied")
+        task = asyncio.create_task(score_outcome(span.trace_id, outcome))  # never awaited: a slow
+        _BACKGROUND.add(task)  # Langfuse must not delay the run's response
+        task.add_done_callback(_BACKGROUND.discard)
+    except Exception as e:  # noqa: BLE001 - tracing never changes a run
+        log.debug("trace summary of %s failed: %s", run_id, type(e).__name__)
 
 
 def _response(summary: dict[str, Any]) -> dict[str, Any]:

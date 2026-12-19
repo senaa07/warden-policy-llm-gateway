@@ -47,7 +47,8 @@ async def client() -> AsyncIterator[httpx.AsyncClient]:
         yield c
 
 
-async def test_chat_passthrough(client: httpx.AsyncClient) -> None:
+async def test_passthrough_and_role_forwarding(client: httpx.AsyncClient) -> None:
+    # was test_chat_passthrough
     reply = {"id": "x", "choices": [{"message": {"role": "assistant", "content": "ok"}}]}
     with respx.mock:
         route = respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=reply)
@@ -56,8 +57,7 @@ async def test_chat_passthrough(client: httpx.AsyncClient) -> None:
     assert r.json() == reply
     assert json.loads(route.calls.last.request.content) == {**CHAT, "model": "llama3.1:latest"}
 
-
-async def test_embeddings_passthrough(client: httpx.AsyncClient) -> None:
+    # was test_embeddings_passthrough
     body = {"model": "embedder", "input": "hi"}
     reply = {"data": [{"embedding": [0.1]}]}
     with respx.mock:
@@ -65,6 +65,24 @@ async def test_embeddings_passthrough(client: httpx.AsyncClient) -> None:
         r = await client.post("/v1/embeddings", json=body, headers=AUTH)
     assert r.status_code == 200
     assert r.json() == reply
+
+    # was test_role_resolved_to_tag_on_forward
+    with respx.mock:
+        route = respx.post(f"{OLLAMA}/v1/embeddings").respond(200, json={"data": []})
+        r = await client.post(
+            "/v1/embeddings", json={"model": "embedder", "input": "x"}, headers=AUTH
+        )
+    assert r.status_code == 200
+    assert json.loads(route.calls.last.request.content)["model"] == "nomic-embed-text:latest"
+
+    # was test_extractor_message_names_role
+    r = await client.post("/v1/chat/completions", json={**CHAT, "model": "extractor"}, headers=AUTH)
+    assert r.json()["message"] == "no approved model for role extractor"
+
+    # was test_stream_rejected
+    r = await client.post("/v1/chat/completions", json={**CHAT, "stream": True}, headers=AUTH)
+    assert r.status_code == 400
+    assert r.json()["code"] == "STREAMING_NOT_SUPPORTED"
 
 
 @pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer wrong"}])
@@ -74,26 +92,15 @@ async def test_missing_or_bad_token_401(client: httpx.AsyncClient, headers: dict
     assert r.json()["code"] == "UNAUTHENTICATED"
 
 
-async def test_chat_ollama_down(client: httpx.AsyncClient) -> None:
+async def test_upstream_failures_are_503_502_never_echo(client: httpx.AsyncClient) -> None:
+    # was test_chat_ollama_down
     with respx.mock:
         respx.post(f"{OLLAMA}/v1/chat/completions").mock(side_effect=httpx.ConnectError("down"))
         r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
     assert r.status_code == 503
     assert r.json()["code"] == "OLLAMA_UNAVAILABLE"
 
-
-async def test_stream_rejected(client: httpx.AsyncClient) -> None:
-    r = await client.post("/v1/chat/completions", json={**CHAT, "stream": True}, headers=AUTH)
-    assert r.status_code == 400
-    assert r.json()["code"] == "STREAMING_NOT_SUPPORTED"
-
-
-def test_empty_token_fails_closed() -> None:
-    with pytest.raises(RuntimeError):
-        create_app(ollama_url=OLLAMA, token="")
-
-
-async def test_chat_connect_timeout(client: httpx.AsyncClient) -> None:
+    # was test_chat_connect_timeout
     with respx.mock:
         respx.post(f"{OLLAMA}/v1/chat/completions").mock(
             side_effect=httpx.ConnectTimeout("blackhole")
@@ -102,13 +109,33 @@ async def test_chat_connect_timeout(client: httpx.AsyncClient) -> None:
     assert r.status_code == 503
     assert r.json()["code"] == "OLLAMA_UNAVAILABLE"
 
-
-async def test_chat_non_json_200_is_502(client: httpx.AsyncClient) -> None:
+    # was test_chat_non_json_200_is_502
     with respx.mock:
         respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, text="not json")
         r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
     assert r.status_code == 502
     assert r.json()["code"] == "OLLAMA_ERROR"
+
+    # was test_ollama_rejection_does_not_echo_body
+    with respx.mock:
+        respx.post(f"{OLLAMA}/v1/chat/completions").respond(400, text="SECRET-UPSTREAM-BODY")
+        r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
+    assert r.status_code == 400
+    assert r.json() == {"code": "OLLAMA_REJECTED", "message": "ollama rejected the request (400)"}
+
+    # was test_ps_failure_during_guard_is_503_without_reply
+    with respx.mock:
+        respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=_reply(10))
+        respx.get(f"{OLLAMA}/api/ps").mock(side_effect=httpx.ConnectError("down"))
+        r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
+    assert r.status_code == 503
+    assert r.json()["code"] == "OLLAMA_UNAVAILABLE"
+    assert "choices" not in r.json()
+
+
+def test_empty_token_fails_closed() -> None:
+    with pytest.raises(RuntimeError):
+        create_app(ollama_url=OLLAMA, token="")
 
 
 async def test_client_connect_timeout_is_2s(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -165,21 +192,6 @@ async def test_role_routing_refusals_no_ollama_call(
     assert not route.called
 
 
-async def test_extractor_message_names_role(client: httpx.AsyncClient) -> None:
-    r = await client.post("/v1/chat/completions", json={**CHAT, "model": "extractor"}, headers=AUTH)
-    assert r.json()["message"] == "no approved model for role extractor"
-
-
-async def test_role_resolved_to_tag_on_forward(client: httpx.AsyncClient) -> None:
-    with respx.mock:
-        route = respx.post(f"{OLLAMA}/v1/embeddings").respond(200, json={"data": []})
-        r = await client.post(
-            "/v1/embeddings", json={"model": "embedder", "input": "x"}, headers=AUTH
-        )
-    assert r.status_code == 200
-    assert json.loads(route.calls.last.request.content)["model"] == "nomic-embed-text:latest"
-
-
 async def test_db_down_at_startup_serves_503(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("WARDEN_DATABASE_URL", "postgres://u:p@127.0.0.1:1/x")
     app = create_app(ollama_url=OLLAMA, token="test-token")
@@ -229,14 +241,6 @@ async def test_disconnected_client_skips_ollama_call(
     assert 'code="499",endpoint="chat"' in m.text
 
 
-async def test_ollama_rejection_does_not_echo_body(client: httpx.AsyncClient) -> None:
-    with respx.mock:
-        respx.post(f"{OLLAMA}/v1/chat/completions").respond(400, text="SECRET-UPSTREAM-BODY")
-        r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
-    assert r.status_code == 400
-    assert r.json() == {"code": "OLLAMA_REJECTED", "message": "ollama rejected the request (400)"}
-
-
 async def test_busy_http_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MODEL_SERVING_QUEUE_MAX", "0")
     reg = await make_registry("llama3.1:latest")
@@ -265,6 +269,7 @@ async def test_busy_http_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
 class _FakeSpan:
     def __init__(self) -> None:
         self.updates: list[dict[str, Any]] = []
+        self.trace_context: dict[str, str] | None = None
 
     def update(self, **kw: Any) -> None:
         self.updates.append(kw)
@@ -275,8 +280,11 @@ class _FakeLangfuse:
         self.spans: list[tuple[str, _FakeSpan]] = []
 
     @contextlib.contextmanager
-    def start_as_current_observation(self, name: str) -> Iterator[_FakeSpan]:
+    def start_as_current_observation(
+        self, name: str, trace_context: dict[str, str] | None = None
+    ) -> Iterator[_FakeSpan]:
         span = _FakeSpan()
+        span.trace_context = trace_context
         self.spans.append((name, span))
         yield span
 
@@ -287,7 +295,8 @@ async def test_langfuse_span_metadata_only(
     fake = _FakeLangfuse()
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk")
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk")
-    monkeypatch.setattr("warden_model_serving.main.get_langfuse", lambda: fake)
+    monkeypatch.setenv("LANGFUSE_HOST", "http://langfuse-web:3000")  # keys alone no longer count
+    monkeypatch.setattr("warden_common.tracing.get_langfuse", lambda: fake)
     reply = {
         "choices": [{"message": {"role": "assistant", "content": "COMPLETION-TXT"}}],
         "usage": {"prompt_tokens": 3, "completion_tokens": 5},
@@ -296,10 +305,15 @@ async def test_langfuse_span_metadata_only(
     with respx.mock:
         respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=reply)
         respx.get(f"{OLLAMA}/api/ps").respond(200, json={"models": []})
-        await client.post("/v1/chat/completions", json=body, headers=AUTH)
+        tp = "00-" + "ab" * 16 + "-" + "cd" * 8 + "-01"  # the gateway generation's traceparent
+        r = await client.post(
+            "/v1/chat/completions", json=body, headers={**AUTH, "traceparent": tp}
+        )
+    assert r.headers["x-warden-served-model"] == "llama3.1:latest"  # the gateway names the model
     assert len(fake.spans) == 1
     name, span = fake.spans[0]
-    assert name == "model-serving:chat"
+    assert name == "model-serving · chat (planner_local)"
+    assert span.trace_context == {"trace_id": "ab" * 16, "parent_span_id": "cd" * 8}
     sent = span.updates[-1]
     assert set(sent) == {"metadata"}
     assert set(sent["metadata"]) == {
@@ -366,13 +380,3 @@ async def test_unavailable_logs_the_cause(
         r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
     assert r.status_code == 503
     assert "ReadTimeout" in caplog.text
-
-
-async def test_ps_failure_during_guard_is_503_without_reply(client: httpx.AsyncClient) -> None:
-    with respx.mock:
-        respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=_reply(10))
-        respx.get(f"{OLLAMA}/api/ps").mock(side_effect=httpx.ConnectError("down"))
-        r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
-    assert r.status_code == 503
-    assert r.json()["code"] == "OLLAMA_UNAVAILABLE"
-    assert "choices" not in r.json()

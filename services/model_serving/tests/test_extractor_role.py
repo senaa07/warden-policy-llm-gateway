@@ -39,23 +39,29 @@ def _env(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> None:
     respx_mock.get(f"{OLLAMA}/api/tags").respond(json={"models": [{"name": TAG, "digest": DIGEST}]})
 
 
-def test_add_role_passes_at_0885_and_keeps_planner_local(monkeypatch: pytest.MonkeyPatch) -> None:
-    _bench(monkeypatch, 0.885)
-    db = _approved(["planner_local"])
-    assert cli.main(["add-role", TAG, "extractor"], db) == 0
-    assert db.writes[-1] == ("add_role", (MID, "extractor"))  # added, nothing removed
-    assert [k for k, _ in db.writes] == ["bench", "add_role"]
-    assert db.rows[0]["roles"] == ["planner_local"]  # approve() was never called
-
-
-def test_add_role_refused_at_086(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    ("exact", "want", "kinds", "err"),
+    [
+        pytest.param(0.885, 0, ["bench", "add_role"], "", id="passes_at_0885"),
+        pytest.param(0.86, 2, ["bench"], "exact-match bar 0.88", id="refused_at_086"),
+    ],
+)
+def test_add_role_extraction_bar(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    exact: float,
+    want: int,
+    kinds: list[str],
+    err: str,
 ) -> None:
-    _bench(monkeypatch, 0.86)
+    _bench(monkeypatch, exact)
     db = _approved(["planner_local"])
-    assert cli.main(["add-role", TAG, "extractor"], db) == 2
-    assert [k for k, _ in db.writes] == ["bench"]
-    assert "exact-match bar 0.88" in capsys.readouterr().err
+    assert cli.main(["add-role", TAG, "extractor"], db) == want
+    assert [k for k, _ in db.writes] == kinds
+    assert err in capsys.readouterr().err
+    if want == 0:
+        assert db.writes[-1] == ("add_role", (MID, "extractor"))  # added, nothing removed
+    assert db.rows[0]["roles"] == ["planner_local"]  # approve() was never called
 
 
 def test_add_role_refused_on_role_conflict_and_replace_takes_over(

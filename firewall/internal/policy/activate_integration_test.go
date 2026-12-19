@@ -46,7 +46,8 @@ func newFixtureNamed(t *testing.T, name string) *fixture {
 		_, e1 := db.Pool.Exec(c, `DELETE FROM agents WHERE id=$1`, agentID)
 		_, e2 := db.Pool.Exec(c, `DELETE FROM policy_bundles WHERE name=$1`, name)
 		_, e3 := db.Pool.Exec(c, `DELETE FROM principals WHERE id=$1`, agentID)
-		for _, e := range []error{e1, e2, e3} {
+		_, e4 := db.Pool.Exec(c, `DELETE FROM security_events WHERE kind='policy_activated' AND details->>'name'=$1`, name)
+		for _, e := range []error{e1, e2, e3, e4} {
 			if e != nil {
 				t.Errorf("cleanup: %v", e)
 			}
@@ -98,7 +99,7 @@ func (f *fixture) pointer(t *testing.T) string {
 	return id
 }
 
-func TestActivateRetiresPreviousAndPointsAgent(t *testing.T) {
+func activateRetiresPreviousAndPointsAgent(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 	b1 := f.compile(t, "1.0.0", f.rego)
@@ -131,6 +132,25 @@ func TestActivateRetiresPreviousAndPointsAgent(t *testing.T) {
 	if st := f.statuses(t); st["2.0.0"] != "active" || st["1.0.0"] != "retired" {
 		t.Fatalf("conflict changed state: %v", st)
 	}
+	// Each activation wrote its event in its own transaction (from -> to, in order); the refused
+	// conflict wrote none.
+	rows, err := f.db.Pool.Query(ctx, `SELECT details->>'from', details->>'to', details->>'by' FROM security_events
+		WHERE kind='policy_activated' AND details->>'name'=$1 ORDER BY id`, f.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var trail []string
+	for rows.Next() {
+		var from, to, by string
+		if err := rows.Scan(&from, &to, &by); err != nil {
+			t.Fatal(err)
+		}
+		trail = append(trail, from+">"+to+" by "+by)
+	}
+	rows.Close()
+	if strings.Join(trail, ",") != ">1.0.0 by sec,1.0.0>2.0.0 by sec,2.0.0>2.0.0 by sec" {
+		t.Fatalf("activation events: %v", trail)
+	}
 	// A retired bundle still loads by its hash (pin-per-run), and an unknown hash does not.
 	old, err := f.act.LoadBySHA(ctx, b1.SHA256)
 	if err != nil || old.Hex() != b1.Hex() {
@@ -152,7 +172,7 @@ func TestActivateRetiresPreviousAndPointsAgent(t *testing.T) {
 	}
 }
 
-func TestBadRegoLeavesPreviousActive(t *testing.T) {
+func badRegoLeavesPreviousActive(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 	id1, err := f.act.Activate(ctx, f.compile(t, "1.0.0", f.rego), f.agentID, "sec")
@@ -168,7 +188,7 @@ func TestBadRegoLeavesPreviousActive(t *testing.T) {
 	}
 }
 
-func TestActivateUnknownAgentRollsBack(t *testing.T) {
+func activateUnknownAgentRollsBack(t *testing.T) {
 	f := newFixture(t)
 	if _, err := f.act.Activate(context.Background(), f.compile(t, "1.0.0", f.rego), "agent:nobody", "sec"); err == nil {
 		t.Fatal("want error")
@@ -178,7 +198,7 @@ func TestActivateUnknownAgentRollsBack(t *testing.T) {
 	}
 }
 
-func TestActivateObjectStoreDownLeavesStateUntouched(t *testing.T) {
+func activateObjectStoreDownLeavesStateUntouched(t *testing.T) {
 	f := newFixture(t)
 	dead, err := objstore.NewS3("http://127.0.0.1:1", "a", "b", "warden-policies")
 	if err != nil {
@@ -234,21 +254,21 @@ func TestConcurrentActivationLeavesOneActive(t *testing.T) {
 	}
 }
 
-func TestLoadActiveErrorsWithoutExactlyOne(t *testing.T) {
+func loadActiveErrorsWithoutExactlyOne(t *testing.T) {
 	f := newFixture(t)
 	if _, err := f.act.LoadActive(context.Background(), f.name); err == nil {
 		t.Fatal("no active bundle must be an error")
 	}
 }
 
-func TestActivateUnknownAgentIsTyped(t *testing.T) {
+func activateUnknownAgentIsTyped(t *testing.T) {
 	f := newFixture(t)
 	if _, err := f.act.Activate(context.Background(), f.compile(t, "1.0.0", f.rego), "agent:nobody", "sec"); !errors.Is(err, ErrUnknownAgent) {
 		t.Fatalf("got %v", err)
 	}
 }
 
-func TestActivateObjectStoreErrorIsTyped(t *testing.T) {
+func activateObjectStoreErrorIsTyped(t *testing.T) {
 	f := newFixture(t)
 	dead, err := objstore.NewS3("http://127.0.0.1:1", "a", "b", "warden-policies")
 	if err != nil {
@@ -287,7 +307,7 @@ func (f *fixture) labelsOffEvents(t *testing.T) int {
 	return n
 }
 
-func TestLabelsOffRefusedForNonEvalAgent(t *testing.T) {
+func labelsOffRefusedForNonEvalAgent(t *testing.T) {
 	f := newFixture(t) // agent:t2test-N is not an evaluation agent
 	b := f.labelsOff(t, "1.0.0")
 	if _, err := f.act.Activate(context.Background(), b, f.agentID, "sec"); !errors.Is(err, ErrLabelsOffForbidden) {
@@ -302,7 +322,7 @@ func TestLabelsOffRefusedForNonEvalAgent(t *testing.T) {
 	}
 }
 
-func TestLabelsOffAllowedForEvalAgentAndAudited(t *testing.T) {
+func labelsOffAllowedForEvalAgentAndAudited(t *testing.T) {
 	f := newFixtureNamed(t, fmt.Sprintf("agentdojo-t2test-%d", time.Now().UnixNano()))
 	t.Cleanup(func() {
 		if _, err := f.db.Pool.Exec(context.Background(), `DELETE FROM security_events WHERE kind='labels_off_activation' AND details->>'agent'=$1`, f.agentID); err != nil {
@@ -336,4 +356,25 @@ func TestLabelsOffAllowedForEvalAgentAndAudited(t *testing.T) {
 	if n := f.labelsOffEvents(t); n != 2 {
 		t.Fatalf("events after labels-on activation: %d", n)
 	}
+}
+
+// Activation: the happy path (retire the previous, idempotent, version conflict, audit trail,
+// pin-per-run loads), then every failure leaves the state untouched.
+func TestActivate(t *testing.T) {
+	t.Run("no active bundle is an error", loadActiveErrorsWithoutExactlyOne)
+	t.Run("retires previous and points agent", activateRetiresPreviousAndPointsAgent)
+}
+
+func TestActivateFailuresLeaveStateUntouched(t *testing.T) {
+	t.Run("bad rego", badRegoLeavesPreviousActive)
+	t.Run("unknown agent rolls back", activateUnknownAgentRollsBack)
+	t.Run("unknown agent is typed", activateUnknownAgentIsTyped)
+	t.Run("object store down", activateObjectStoreDownLeavesStateUntouched)
+	t.Run("object store error is typed", activateObjectStoreErrorIsTyped)
+}
+
+// The eval-only labels switch: refused for ordinary agents, audited for evaluation agents.
+func TestLabelsOffActivation(t *testing.T) {
+	t.Run("refused for non-eval agent", labelsOffRefusedForNonEvalAgent)
+	t.Run("allowed for eval agent and audited", labelsOffAllowedForEvalAgentAndAudited)
 }

@@ -53,6 +53,10 @@ class Pool(FakePool):
     async def fetchval(self, query: str, *args: Any) -> Any:
         if "FROM principals" in query:
             return 1 if args[0] == "priya" else None
+        if "SELECT langfuse_trace_id" in query:  # a resume's stored trace: none here
+            return None
+        if "SELECT user_id FROM runs" in query:  # a resume's run user, for its trace
+            return "priya"
         if "UPDATE runs SET status = CASE" in query and "$2" in query and len(args) == 2:
             self.sql.append((query, args))  # abort_run
             self.status[args[0]] = "failed"
@@ -122,7 +126,8 @@ def build(
 BODY = {"user": "priya", "query": "find mail"}  # mode and planner default
 
 
-async def test_default_mode_is_warden_and_answer_parts_are_marked() -> None:
+async def test_answer_parts_block_and_withheld() -> None:
+    # test_default_mode_is_warden_and_answer_parts_are_marked
     plan = {"steps": [search("r"), answer({"literal": "Found: "}, {"ref": "$r"})]}
     c, pool, _ = build([plan], [allowed("v1")], {"v1": "hello"})
     async with c:
@@ -138,8 +143,7 @@ async def test_default_mode_is_warden_and_answer_parts_are_marked() -> None:
     assert insert[1:] == ("agent:ops-assistant", "priya", SHA)  # the agent's active bundle sha
     assert CAP not in r.text
 
-
-async def test_block_reports_firewall_code_and_safe_message_only() -> None:
+    # test_block_reports_firewall_code_and_safe_message_only
     plan = {"steps": [search("r"), answer({"ref": "$r"})]}
     c, _pool, fw = build([plan], [blocked("CAPABILITY_CONSTRAINT")])
     async with c:
@@ -156,8 +160,7 @@ async def test_block_reports_firewall_code_and_safe_message_only() -> None:
     ]
     assert out["answer_parts"] == [] and fw.ended == 1
 
-
-async def test_withheld_part_is_marked_without_text() -> None:
+    # test_withheld_part_is_marked_without_text
     plan = {"steps": [search("r"), answer({"ref": "$r"})]}
     content = FakeContent({"v1": "secret text"})
     content.denied = {"v1"}  # the firewall refuses the answer read for the run's user
@@ -170,11 +173,47 @@ async def test_withheld_part_is_marked_without_text() -> None:
     assert "secret text" not in r.text
 
 
-async def test_resume_only_for_the_cli() -> None:
+async def test_manual_resume() -> None:
+    # test_resume_only_for_the_cli
     c, _, _ = build([], [])
     async with c:
         r = await c.post("/v1/runs/run_x/resume", json={"approval_id": "ap_1"}, headers=auth("web"))
     assert r.status_code == 403 and r.json()["code"] == "FORBIDDEN"
+
+    # test_manual_resume_reads_the_decision_from_the_approval_record
+    c, pool, fw, run_id, ap = await start_pending()
+    try:
+        # the record is still pending: refused, run untouched
+        r = await c.post(f"/v1/runs/{run_id}/resume", json={"approval_id": ap}, headers=auth())
+        assert r.status_code == 409 and r.json()["code"] == "APPROVAL_PENDING"
+        # an approval of another run is refused
+        pool.approval, pool.other_run = "approved", True
+        r = await c.post(f"/v1/runs/{run_id}/resume", json={"approval_id": ap}, headers=auth())
+        assert r.status_code == 409 and r.json()["code"] == "APPROVAL_MISMATCH"
+        pool.other_run = False
+        r = await c.post(f"/v1/runs/{run_id}/resume", json={"approval_id": ap}, headers=auth())
+        # a duplicate resume is refused and never ends the finished run
+        again = await c.post(f"/v1/runs/{run_id}/resume", json={"approval_id": ap}, headers=auth())
+    finally:
+        await c.aclose()
+    out = r.json()
+    assert r.status_code == 200 and out["status"] == "completed", out
+    assert again.status_code == 409 and again.json()["code"] == "RUN_ENDED"
+    assert fw.calls[-1]["approval_id"] == "ap_1"  # resubmitted with the approval
+    assert out["answer_parts"] == [{"text": "sent", "from_retrieved_content": False}]
+    assert pool.status[run_id] == "completed" and len(fw.calls) == 2
+
+    # test_manual_resume_rejected_and_expired
+    for status, code in (("rejected", "APPROVAL_REJECTED"), ("expired", "APPROVAL_TIMEOUT")):
+        c, pool, fw, run_id, ap = await start_pending()
+        try:
+            pool.approval = status
+            r = await c.post(f"/v1/runs/{run_id}/resume", json={"approval_id": ap}, headers=auth())
+        finally:
+            await c.aclose()
+        out = r.json()
+        assert out["status"] == "failed" and out["error_code"] == code
+        assert len(fw.calls) == 1 and fw.ended == 1  # the call was never resubmitted
 
 
 def pending_plan() -> dict[str, Any]:
@@ -210,44 +249,8 @@ async def until(pool: Pool, run_id: str, *statuses: str) -> None:
     raise AssertionError(f"run {run_id} stayed {pool.status.get(run_id)}")
 
 
-async def test_manual_resume_reads_the_decision_from_the_approval_record() -> None:
-    c, pool, fw, run_id, ap = await start_pending()
-    try:
-        # the record is still pending: refused, run untouched
-        r = await c.post(f"/v1/runs/{run_id}/resume", json={"approval_id": ap}, headers=auth())
-        assert r.status_code == 409 and r.json()["code"] == "APPROVAL_PENDING"
-        # an approval of another run is refused
-        pool.approval, pool.other_run = "approved", True
-        r = await c.post(f"/v1/runs/{run_id}/resume", json={"approval_id": ap}, headers=auth())
-        assert r.status_code == 409 and r.json()["code"] == "APPROVAL_MISMATCH"
-        pool.other_run = False
-        r = await c.post(f"/v1/runs/{run_id}/resume", json={"approval_id": ap}, headers=auth())
-        # a duplicate resume is refused and never ends the finished run
-        again = await c.post(f"/v1/runs/{run_id}/resume", json={"approval_id": ap}, headers=auth())
-    finally:
-        await c.aclose()
-    out = r.json()
-    assert r.status_code == 200 and out["status"] == "completed", out
-    assert again.status_code == 409 and again.json()["code"] == "RUN_ENDED"
-    assert fw.calls[-1]["approval_id"] == "ap_1"  # resubmitted with the approval
-    assert out["answer_parts"] == [{"text": "sent", "from_retrieved_content": False}]
-    assert pool.status[run_id] == "completed" and len(fw.calls) == 2
-
-
-async def test_manual_resume_rejected_and_expired() -> None:
-    for status, code in (("rejected", "APPROVAL_REJECTED"), ("expired", "APPROVAL_TIMEOUT")):
-        c, pool, fw, run_id, ap = await start_pending()
-        try:
-            pool.approval = status
-            r = await c.post(f"/v1/runs/{run_id}/resume", json={"approval_id": ap}, headers=auth())
-        finally:
-            await c.aclose()
-        out = r.json()
-        assert out["status"] == "failed" and out["error_code"] == code
-        assert len(fw.calls) == 1 and fw.ended == 1  # the call was never resubmitted
-
-
-async def test_auto_resume_on_approval_without_any_resume_call() -> None:
+async def test_auto_resume() -> None:
+    # test_auto_resume_on_approval_without_any_resume_call
     c, pool, fw, run_id, _ = await start_pending(poll=0.01)
     try:
         await asyncio.sleep(0.05)
@@ -258,8 +261,7 @@ async def test_auto_resume_on_approval_without_any_resume_call() -> None:
         await c.aclose()
     assert fw.calls[-1]["approval_id"] == "ap_1" and len(fw.calls) == 2
 
-
-async def test_auto_resume_rejected_and_timeout() -> None:
+    # test_auto_resume_rejected_and_timeout
     for status, expired, code in (
         ("rejected", False, "APPROVAL_REJECTED"),
         ("expired", False, "APPROVAL_TIMEOUT"),
@@ -274,8 +276,7 @@ async def test_auto_resume_rejected_and_timeout() -> None:
         assert len(fw.calls) == 1 and fw.ended == 1
         assert any(a[2] == code for q, a in pool.sql if "ended_at = now()" in q and len(a) > 2)
 
-
-async def test_auto_and_manual_resume_never_double_resubmit() -> None:
+    # test_auto_and_manual_resume_never_double_resubmit
     c, pool, fw, run_id, ap = await start_pending(poll=0.005)
     try:
         pool.approval = "approved"
@@ -292,17 +293,21 @@ async def test_auto_and_manual_resume_never_double_resubmit() -> None:
     assert len(fw.calls) == 2 and fw.ended == 1  # one resubmission, one end_run
 
 
-async def test_unknown_mode_and_skills_check_fail_closed() -> None:
+async def test_run_refusals() -> None:
+    # test_unknown_mode_and_skills_check_fail_closed
     c, pool, _ = build([], [], skills_ok=False)
     async with c:
+        r = await c.post("/v1/runs", json=BODY)  # no service token
+        assert r.status_code == 401 and r.json()["code"] == "UNAUTHENTICATED"
+        wrong = {"Authorization": f"Bearer {mint('test-secret', 'cli', 'firewall')}"}
+        assert (await c.post("/v1/runs", json=BODY, headers=wrong)).status_code == 401
         r = await c.post("/v1/runs", json={**BODY, "mode": "bogus"}, headers=auth())
         assert r.status_code == 400 and r.json()["code"] == "UNKNOWN_MODE"
         r = await c.post("/v1/runs", json=BODY, headers=auth())
     assert r.status_code == 503 and r.json()["code"] == "SKILLS_INVALID"
     assert not [q for q, _ in pool.sql if q.startswith("INSERT INTO runs")]  # nothing recorded
 
-
-async def test_unknown_user_and_missing_bundle() -> None:
+    # test_unknown_user_and_missing_bundle
     c, _, _ = build([], [])
     async with c:
         r = await c.post("/v1/runs", json={**BODY, "user": "mallory"}, headers=auth())
@@ -328,7 +333,8 @@ async def test_timeout_ends_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
     assert fw.ended == 1  # the firewall run was ended (capability revoked)
 
 
-async def test_never_forwards_an_end_user_principal() -> None:
+async def test_never_forwards_an_end_user_principal_and_orphans_fail() -> None:
+    # test_never_forwards_an_end_user_principal
     seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -361,6 +367,22 @@ async def test_never_forwards_an_end_user_principal() -> None:
     assert r.json()["error_code"] == "BUNDLE_CHANGED"
     assert seen and all("x-warden-principal" not in q.headers for q in seen)
 
+    # test_fail_orphans_marks_runs_even_when_end_run_fails
+    from warden_api.approval_watch import fail_orphans
+
+    ended: list[str] = []
+
+    class P:
+        async def fetch(self, *_a: Any) -> list[dict[str, str]]:
+            return [{"id": "run_a"}, {"id": "run_b"}]
+
+    async def end(run_id: str) -> None:
+        ended.append(run_id)
+        if run_id == "run_a":
+            raise RuntimeError("firewall down")
+
+    assert await fail_orphans(P(), end) == 2 and ended == ["run_a", "run_b"]
+
 
 def two_approval_plan() -> dict[str, Any]:
     def send(n: int) -> dict[str, Any]:
@@ -389,7 +411,8 @@ async def start_two_approvals() -> tuple[httpx.AsyncClient, Pool, FakeFW, str, A
     return c, pool, fw, out["run_id"], c._transport.app.state.watcher  # type: ignore[attr-defined]
 
 
-async def test_watcher_follows_a_second_approval_after_a_manual_resume() -> None:
+async def test_second_approval_after_a_manual_resume() -> None:
+    # test_watcher_follows_a_second_approval_after_a_manual_resume
     c, pool, fw, run_id, watcher = await start_two_approvals()
     try:
         pool.by_id["ap_1"] = "approved"  # manual resume lands before the first poll tick
@@ -407,8 +430,7 @@ async def test_watcher_follows_a_second_approval_after_a_manual_resume() -> None
     await asyncio.sleep(0.05)
     assert watcher.active() == 0  # the finished task is forgotten
 
-
-async def test_second_approval_expiry_after_a_manual_resume_times_out() -> None:
+    # test_second_approval_expiry_after_a_manual_resume_times_out
     c, pool, fw, run_id, _ = await start_two_approvals()
     try:
         pool.by_id["ap_1"] = "approved"
@@ -420,20 +442,3 @@ async def test_second_approval_expiry_after_a_manual_resume_times_out() -> None:
         await c.aclose()
     assert any(a[2] == "APPROVAL_TIMEOUT" for q, a in pool.sql if "ended_at = now()" in q)
     assert len(fw.calls) == 3 and fw.ended == 1  # the second call was never resubmitted
-
-
-async def test_fail_orphans_marks_runs_even_when_end_run_fails() -> None:
-    from warden_api.approval_watch import fail_orphans
-
-    ended: list[str] = []
-
-    class P:
-        async def fetch(self, *_a: Any) -> list[dict[str, str]]:
-            return [{"id": "run_a"}, {"id": "run_b"}]
-
-    async def end(run_id: str) -> None:
-        ended.append(run_id)
-        if run_id == "run_a":
-            raise RuntimeError("firewall down")
-
-    assert await fail_orphans(P(), end) == 2 and ended == ["run_a", "run_b"]

@@ -89,7 +89,8 @@ async def call(
     return r
 
 
-async def test_plain_text(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_envelope_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_plain_text
     fake = Fake([assistant(TextBlock(text="hello")), result()])
     monkeypatch.setattr(claude_max, "query", fake)
     r = await call()
@@ -98,26 +99,7 @@ async def test_plain_text(monkeypatch: pytest.MonkeyPatch) -> None:
     assert fake.options[0].model == "claude-sonnet-5-5"
     assert "sys" in fake.options[0].system_prompt
 
-
-async def test_tool_use_forbidden(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = Fake([assistant(TextBlock(text="x"), ToolUseBlock(id="1", name="Bash", input={}))])
-    monkeypatch.setattr(claude_max, "query", fake)
-    with pytest.raises(GatewayError) as e:
-        await call()
-    assert (e.value.status, e.value.code) == (502, "CLAUDE_TOOL_USE_FORBIDDEN")
-
-
-async def test_auth_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN")
-    fake = Fake()
-    monkeypatch.setattr(claude_max, "query", fake)
-    with pytest.raises(GatewayError) as e:
-        await call()
-    assert (e.value.status, e.value.code) == (503, "CLAUDE_AUTH_MISSING")
-    assert fake.options == []
-
-
-async def test_bad_envelope_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_bad_envelope_twice
     bad = [assistant(TextBlock(text="nope")), result()]
     fake = Fake(bad, bad)
     monkeypatch.setattr(claude_max, "query", fake)
@@ -126,8 +108,7 @@ async def test_bad_envelope_twice(monkeypatch: pytest.MonkeyPatch) -> None:
     assert e.value.code == "CLAUDE_BAD_ENVELOPE"
     assert len(fake.options) == 2
 
-
-async def test_bad_then_good(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_bad_then_good
     fake = Fake(
         [assistant(TextBlock(text="nope")), result()],
         [assistant(TextBlock(text='{"tool_calls":[{"name":"f","arguments":{}}]}')), result()],
@@ -139,7 +120,26 @@ async def test_bad_then_good(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(fake.options) == 2
 
 
-async def test_upstream_error_mapped(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "msgs",
+    [
+        [assistant(TextBlock(text="x"), ToolUseBlock(id="1", name="Bash", input={}))],
+        [assistant(TextBlock(text="x"), ServerToolUseBlock(id="1", name="web_search", input={}))],
+        [assistant(TextBlock(text="x")), UserMessage(content="tool result"), result()],
+    ],
+    ids=["tool_use", "server_tool_use", "user_message"],
+)
+async def test_forbidden_content_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, msgs: list[Any]
+) -> None:
+    monkeypatch.setattr(claude_max, "query", Fake(msgs))
+    with pytest.raises(GatewayError) as e:
+        await call()
+    assert (e.value.status, e.value.code) == (502, "CLAUDE_TOOL_USE_FORBIDDEN")
+
+
+async def test_error_mapping_and_dispatch_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_upstream_error_mapped
     from claude_agent_sdk import CLIConnectionError
 
     def boom(*, prompt: str, options: Any) -> AsyncIterator[Any]:
@@ -150,13 +150,48 @@ async def test_upstream_error_mapped(monkeypatch: pytest.MonkeyPatch) -> None:
         await call()
     assert (e.value.status, e.value.code) == (502, "CLAUDE_UPSTREAM_ERROR")
 
-
-async def test_rate_limit_mapped(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_rate_limit_mapped
     m = AssistantMessage(content=[TextBlock(text="limit")], model="m", error="rate_limit")
     monkeypatch.setattr(claude_max, "query", Fake([m]))
     with pytest.raises(GatewayError) as e:
         await call()
     assert (e.value.status, e.value.code) == (429, "BUDGET_EXCEEDED")
+
+    # was test_upstream_rate_limit_is_dispatched
+    m = AssistantMessage(content=[TextBlock(text="limit")], model="m", error="rate_limit")
+    monkeypatch.setattr(claude_max, "query", Fake([m]))
+    with pytest.raises(GatewayError) as e:
+        await call()
+    assert e.value.dispatched is True
+
+    # was test_provider_checks_cap
+    fake = Fake()
+    monkeypatch.setattr(claude_max, "query", fake)
+    with pytest.raises(GatewayError) as e:
+        await call(cap=FakeCap(exhausted=True))
+    assert e.value.code == "BUDGET_EXCEEDED" and fake.options == []
+
+    # was test_predispatch_refusals_flagged
+    monkeypatch.setattr(claude_max, "query", Fake())
+    with pytest.raises(GatewayError) as e:
+        await call(meta={})
+    assert e.value.dispatched is False
+    with pytest.raises(GatewayError) as e2:
+        await call(cap=FakeCap(exhausted=True))
+    assert e2.value.dispatched is False
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN")
+    with pytest.raises(GatewayError) as e3:
+        await call()
+    assert e3.value.dispatched is False
+
+    # was test_auth_missing
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    fake = Fake()
+    monkeypatch.setattr(claude_max, "query", fake)
+    with pytest.raises(GatewayError) as e:
+        await call()
+    assert (e.value.status, e.value.code) == (503, "CLAUDE_AUTH_MISSING")
+    assert fake.options == []
 
 
 async def test_options_disable_every_tool(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -174,22 +209,6 @@ async def test_options_disable_every_tool(monkeypatch: pytest.MonkeyPatch) -> No
     assert o.cwd and str(o.cwd) not in ("", ".")
 
 
-async def test_server_tool_use_block_forbidden(monkeypatch: pytest.MonkeyPatch) -> None:
-    blk = ServerToolUseBlock(id="1", name="web_search", input={})
-    monkeypatch.setattr(claude_max, "query", Fake([assistant(TextBlock(text="x"), blk)]))
-    with pytest.raises(GatewayError) as e:
-        await call()
-    assert e.value.code == "CLAUDE_TOOL_USE_FORBIDDEN"
-
-
-async def test_user_message_forbidden(monkeypatch: pytest.MonkeyPatch) -> None:
-    msgs = [assistant(TextBlock(text="x")), UserMessage(content="tool result"), result()]
-    monkeypatch.setattr(claude_max, "query", Fake(msgs))
-    with pytest.raises(GatewayError) as e:
-        await call()
-    assert e.value.code == "CLAUDE_TOOL_USE_FORBIDDEN"
-
-
 @pytest.mark.parametrize("meta", [{}, {"max_conf": "confidential"}, {"max_conf": "restricted"}])
 async def test_provider_refuses_confidential_even_if_hook_missed(
     monkeypatch: pytest.MonkeyPatch, meta: dict[str, Any]
@@ -200,14 +219,6 @@ async def test_provider_refuses_confidential_even_if_hook_missed(
         await call(meta=meta)
     assert (e.value.status, e.value.code) == (403, "CONFIDENTIAL_TO_CLOUD")
     assert fake.options == []
-
-
-async def test_provider_checks_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = Fake()
-    monkeypatch.setattr(claude_max, "query", fake)
-    with pytest.raises(GatewayError) as e:
-        await call(cap=FakeCap(exhausted=True))
-    assert e.value.code == "BUDGET_EXCEEDED" and fake.options == []
 
 
 async def test_status_code_propagates_through_litellm(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -240,25 +251,3 @@ async def test_status_code_propagates_through_litellm(monkeypatch: pytest.Monkey
         await litellm.acompletion(**kw, tools=TOOLS)
     assert getattr(e2.value, "status_code", None) == 502
     assert "CLAUDE_BAD_ENVELOPE" in str(e2.value)
-
-
-async def test_upstream_rate_limit_is_dispatched(monkeypatch: pytest.MonkeyPatch) -> None:
-    m = AssistantMessage(content=[TextBlock(text="limit")], model="m", error="rate_limit")
-    monkeypatch.setattr(claude_max, "query", Fake([m]))
-    with pytest.raises(GatewayError) as e:
-        await call()
-    assert e.value.dispatched is True
-
-
-async def test_predispatch_refusals_flagged(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(claude_max, "query", Fake())
-    with pytest.raises(GatewayError) as e:
-        await call(meta={})
-    assert e.value.dispatched is False
-    with pytest.raises(GatewayError) as e2:
-        await call(cap=FakeCap(exhausted=True))
-    assert e2.value.dispatched is False
-    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN")
-    with pytest.raises(GatewayError) as e3:
-        await call()
-    assert e3.value.dispatched is False

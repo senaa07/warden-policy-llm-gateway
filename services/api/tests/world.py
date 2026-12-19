@@ -15,4 +15,6 @@ class World:
         self.targets: dict[str, Any] = {n: build(n, transport=transport) for n in SERVERS}
 
     def outbox(self) -> dict[str, list[Any]]:
-        return dict(TestClient(self.backend).get("/admin/outbox").json())
+        return dict(
+            TestClient(self.backend, client=("127.0.0.1", 50000)).get("/admin/outbox").json()
+        )

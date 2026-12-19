@@ -24,73 +24,76 @@ func readyz(db fakeDB, r fakeRedis) *httptest.ResponseRecorder {
 	return rec
 }
 
-func TestReadyz(t *testing.T) {
-	tests := []struct {
-		name   string
-		db     fakeDB
-		redis  fakeRedis
-		status int
-		code   string
-	}{
-		{"ok", fakeDB{}, fakeRedis{}, 200, `"status":"ok"`},
-		{"db down", fakeDB{ping: errors.New("x")}, fakeRedis{}, 503, "DB_UNAVAILABLE"},
-		{"redis down", fakeDB{}, fakeRedis{err: errors.New("x")}, 503, "REDIS_UNAVAILABLE"},
-		{"schema missing", fakeDB{schema: errors.New("relation does not exist")}, fakeRedis{}, 503, "SCHEMA_MISSING"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			rec := readyz(tt.db, tt.redis)
-			if rec.Code != tt.status || !strings.Contains(rec.Body.String(), tt.code) {
-				t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
+// Readiness fails closed on a missing schema, Redis, pins or policy; healthz is liveness only.
+func TestHealth(t *testing.T) {
+	t.Run("readyz", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			db     fakeDB
+			redis  fakeRedis
+			status int
+			code   string
+		}{
+			{"ok", fakeDB{}, fakeRedis{}, 200, `"status":"ok"`},
+			{"db down", fakeDB{ping: errors.New("x")}, fakeRedis{}, 503, "DB_UNAVAILABLE"},
+			{"redis down", fakeDB{}, fakeRedis{err: errors.New("x")}, 503, "REDIS_UNAVAILABLE"},
+			{"schema missing", fakeDB{schema: errors.New("relation does not exist")}, fakeRedis{}, 503, "SCHEMA_MISSING"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				rec := readyz(tt.db, tt.redis)
+				if rec.Code != tt.status || !strings.Contains(rec.Body.String(), tt.code) {
+					t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
+				}
+			})
+		}
+	})
+
+	t.Run("schema missing", func(t *testing.T) {
+		rec := readyz(fakeDB{schema: errors.New("no table")}, fakeRedis{})
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "SCHEMA_MISSING") {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
+		}
+	})
+
+	t.Run("healthz", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		Healthz(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"status":"ok"`) {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
+		}
+	})
+
+	t.Run("nil redis client", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c := Checker{DB: fakeDB{}, Redis: redisClient{nil}}
+		c.Readyz(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "REDIS_UNAVAILABLE") {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
+		}
+	})
+
+	t.Run("pins not loaded", func(t *testing.T) {
+		for ready, want := range map[bool]int{false: http.StatusServiceUnavailable, true: http.StatusOK} {
+			rec := httptest.NewRecorder()
+			Checker{DB: fakeDB{}, Redis: fakeRedis{}, Pins: fakePins(ready)}.Readyz(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			if rec.Code != want || (!ready && !strings.Contains(rec.Body.String(), "REGISTRY_NOT_LOADED")) {
+				t.Fatalf("ready=%v status=%d body=%s", ready, rec.Code, rec.Body)
 			}
-		})
-	}
-}
+		}
+	})
 
-func TestReadyzSchemaMissing(t *testing.T) {
-	rec := readyz(fakeDB{schema: errors.New("no table")}, fakeRedis{})
-	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "SCHEMA_MISSING") {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
-	}
-}
-
-func TestHealthz(t *testing.T) {
-	rec := httptest.NewRecorder()
-	Healthz(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"status":"ok"`) {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
-	}
-}
-
-func TestReadyzNilRedisClient(t *testing.T) {
-	rec := httptest.NewRecorder()
-	c := Checker{DB: fakeDB{}, Redis: redisClient{nil}}
-	c.Readyz(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
-	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "REDIS_UNAVAILABLE") {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
-	}
+	t.Run("policy not loaded", func(t *testing.T) {
+		for ready, want := range map[bool]int{false: http.StatusServiceUnavailable, true: http.StatusOK} {
+			rec := httptest.NewRecorder()
+			Checker{DB: fakeDB{}, Redis: fakeRedis{}, Policy: fakePins(ready)}.Readyz(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			if rec.Code != want || (!ready && !strings.Contains(rec.Body.String(), "POLICY_NOT_LOADED")) {
+				t.Fatalf("ready=%v status=%d body=%s", ready, rec.Code, rec.Body)
+			}
+		}
+	})
 }
 
 type fakePins bool
 
 func (f fakePins) Ready() bool { return bool(f) }
-
-func TestReadyzPinsNotLoaded(t *testing.T) {
-	for ready, want := range map[bool]int{false: http.StatusServiceUnavailable, true: http.StatusOK} {
-		rec := httptest.NewRecorder()
-		Checker{DB: fakeDB{}, Redis: fakeRedis{}, Pins: fakePins(ready)}.Readyz(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
-		if rec.Code != want || (!ready && !strings.Contains(rec.Body.String(), "REGISTRY_NOT_LOADED")) {
-			t.Fatalf("ready=%v status=%d body=%s", ready, rec.Code, rec.Body)
-		}
-	}
-}
-
-func TestReadyzPolicyNotLoaded(t *testing.T) {
-	for ready, want := range map[bool]int{false: http.StatusServiceUnavailable, true: http.StatusOK} {
-		rec := httptest.NewRecorder()
-		Checker{DB: fakeDB{}, Redis: fakeRedis{}, Policy: fakePins(ready)}.Readyz(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
-		if rec.Code != want || (!ready && !strings.Contains(rec.Body.String(), "POLICY_NOT_LOADED")) {
-			t.Fatalf("ready=%v status=%d body=%s", ready, rec.Code, rec.Body)
-		}
-	}
-}

@@ -5,10 +5,12 @@ package registry
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,6 +39,7 @@ const (
 var (
 	ErrDefinitionChanged = errors.New("TOOL_DEFINITION_CHANGED: live tool definition differs from the approved pin")
 	ErrNotApproved       = errors.New("TOOL_NOT_APPROVED: tool has no approved definition")
+	ErrPinMismatch       = errors.New("tool definition changed since it was reviewed")
 	ErrNotPending        = errors.New("tool definition is not pending_review")
 )
 
@@ -48,18 +51,24 @@ type Lister interface {
 
 // Definition is a stored tool definition row.
 type Definition struct {
-	ID           string          `json:"id"`
-	Server       string          `json:"server"`
-	ToolName     string          `json:"tool_name"`
-	Version      int             `json:"version"`
-	Description  string          `json:"description"`
-	InputSchema  json.RawMessage `json:"input_schema"`
-	Hash         []byte          `json:"-"`
-	HashHex      string          `json:"definition_sha256"`
-	Risk         string          `json:"risk"`
-	Confidential string          `json:"output_confidentiality"`
-	Status       string          `json:"status"`
-	ApprovedBy   *string         `json:"approved_by,omitempty"`
+	ID           string           `json:"id"`
+	Server       string           `json:"server"`
+	ToolName     string           `json:"tool_name"`
+	Version      int              `json:"version"`
+	Description  string           `json:"description"`
+	InputSchema  json.RawMessage  `json:"input_schema"`
+	Hash         []byte           `json:"-"`
+	HashHex      string           `json:"definition_sha256"`
+	Risk         string           `json:"risk"`
+	Confidential string           `json:"output_confidentiality"`
+	Status       string           `json:"status"`
+	ApprovedBy   *string          `json:"approved_by,omitempty"`
+	Sinks        []SinkAnnotation `json:"sinks"` // filled by List only
+	// Annotation is the canonical annotation block the definition was reviewed with; AnnotationHash is
+	// its sha256 (nil on rows from before the column existed).
+	Annotation        json.RawMessage `json:"annotation,omitempty"`
+	AnnotationHash    []byte          `json:"-"`
+	AnnotationHashHex string          `json:"annotation_sha256,omitempty"`
 }
 
 // SyncReport lists what a sync did, as registry tool names.
@@ -68,6 +77,9 @@ type SyncReport struct {
 	Inserted    []string `json:"inserted"`
 	Unchanged   []string `json:"unchanged"`
 	Quarantined []string `json:"quarantined"`
+	// Updated are pending_review tools whose annotation settings (risk, output label, sinks) changed
+	// and were rewritten in place.
+	Updated []string `json:"updated"`
 }
 
 // Registry owns the tool tables and the pin cache.
@@ -108,7 +120,10 @@ func (r *Registry) Ready() bool { return r.loaded.Load() }
 // Run loads the pin cache with retry until it succeeds, then follows Channel until ctx ends.
 func (r *Registry) Run(ctx context.Context) {
 	for delay := 500 * time.Millisecond; ; delay = min(delay*2, 10*time.Second) {
-		err := r.LoadPins(ctx)
+		err := r.EnsureServers(ctx)
+		if err == nil {
+			err = r.LoadPins(ctx)
+		}
 		if err == nil {
 			break
 		}
@@ -146,7 +161,7 @@ func (r *Registry) Pinned(toolName string) (*Definition, bool) {
 func (r *Registry) LoadPins(ctx context.Context) error {
 	rows, err := r.db.Pool.Query(ctx, `
 		SELECT id, server_id, tool_name, version, description, input_schema, definition_sha256,
-		       risk::text, output_confidentiality::text, status::text, approved_by
+		       risk::text, output_confidentiality::text, status::text, approved_by, annotation, annotation_sha256
 		FROM tool_definitions WHERE status IN ('approved','quarantined')`)
 	if err != nil {
 		return fmt.Errorf("registry: load pins: %w", err)
@@ -197,10 +212,13 @@ func (r *Registry) Listen(ctx context.Context) {
 func scanDef(row pgx.Row) (*Definition, error) {
 	var d Definition
 	if err := row.Scan(&d.ID, &d.Server, &d.ToolName, &d.Version, &d.Description, &d.InputSchema, &d.Hash,
-		&d.Risk, &d.Confidential, &d.Status, &d.ApprovedBy); err != nil {
+		&d.Risk, &d.Confidential, &d.Status, &d.ApprovedBy, &d.Annotation, &d.AnnotationHash); err != nil {
 		return nil, fmt.Errorf("registry: scan definition: %w", err)
 	}
 	d.HashHex = fmt.Sprintf("%x", d.Hash)
+	if d.AnnotationHash != nil {
+		d.AnnotationHashHex = fmt.Sprintf("%x", d.AnnotationHash)
+	}
 	return &d, nil
 }
 
@@ -208,7 +226,7 @@ func scanDef(row pgx.Row) (*Definition, error) {
 func (r *Registry) List(ctx context.Context, server string) ([]*Definition, error) {
 	rows, err := r.db.Pool.Query(ctx, `
 		SELECT id, server_id, tool_name, version, description, input_schema, definition_sha256,
-		       risk::text, output_confidentiality::text, status::text, approved_by
+		       risk::text, output_confidentiality::text, status::text, approved_by, annotation, annotation_sha256
 		FROM tool_definitions WHERE ($1 = '' OR server_id = $1) ORDER BY tool_name, version`, server)
 	if err != nil {
 		return nil, fmt.Errorf("registry: list: %w", err)
@@ -222,7 +240,15 @@ func (r *Registry) List(ctx context.Context, server string) ([]*Definition, erro
 		}
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, d := range out {
+		if d.Sinks, err = sinksOf(ctx, r.db.Pool, d.ID); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func (r *Registry) publish(ctx context.Context, msg string) {
@@ -243,7 +269,22 @@ func (r *Registry) Sync(ctx context.Context, server string) (SyncReport, error) 
 	if err := r.CheckAnnotations(ctx); err != nil {
 		return SyncReport{}, err
 	}
-	sess, err := r.mgr.Open(ctx, server)
+	// The manager starts a sandbox only for a registered server: register it before listing.
+	if err := r.db.Tx(ctx, func(tx pgx.Tx) error { return r.ensureServer(ctx, tx, server) }); err != nil {
+		return SyncReport{}, err
+	}
+	if a := r.anns[server]; a.Executor == ExecutorPyexec {
+		// No MCP server to list: the annotation's definition is the source.
+		defs, err := StaticLister{A: a}.ListTools(ctx)
+		if err != nil {
+			return SyncReport{}, err
+		}
+		return r.reconcile(ctx, server, defs, true)
+	}
+	// A sandboxed server is listed through a throwaway run: its sandbox is released after.
+	syncRun := "sync-" + uuid.NewString()
+	defer r.mgr.CloseRun(syncRun)
+	sess, err := r.mgr.Open(ctx, syncRun, server)
 	if err != nil {
 		return SyncReport{}, err
 	}
@@ -279,6 +320,18 @@ func (r *Registry) CheckLive(ctx context.Context, sess Lister, toolName string) 
 	matchesPin := func() bool {
 		pin, ok := r.Pinned(toolName)
 		return ok && liveHash != nil && bytes.Equal(liveHash, pin.Hash)
+	}
+	// The annotation the pipeline reads (output labels, executor, ...) must be the reviewed one: a
+	// changed annotation never takes effect before a sync has put it through review.
+	if pin, ok := r.Pinned(toolName); ok && pin.AnnotationHash != nil {
+		tool := strings.TrimPrefix(toolName, server+".")
+		cur, err := r.AnnotationHash(server, tool)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(cur, pin.AnnotationHash) {
+			return ErrDefinitionChanged
+		}
 	}
 	// Fast path: live definition equals the cached pin; nothing to write.
 	if matchesPin() {
@@ -324,6 +377,44 @@ func (r *Registry) Approve(ctx context.Context, defID, principal string) error {
 			return fmt.Errorf("%w: %s", ErrNotPending, defID)
 		}
 		return nil
+	})
+	if err != nil {
+		return err
+	}
+	r.publish(ctx, "approved:"+defID)
+	return nil
+}
+
+// ApprovePinned approves defID only if its definition and annotation hashes are the ones the
+// reviewer saw (the diff): a definition or annotation that changed since is ErrPinMismatch and
+// stays pending. An empty annotationHex pins a row that has no annotation hash (older rows).
+func (r *Registry) ApprovePinned(ctx context.Context, defID, principal, defHex, annHex string) error {
+	defHash, err := hex.DecodeString(defHex)
+	if err != nil || len(defHash) == 0 {
+		return fmt.Errorf("%w: unreadable definition hash", ErrPinMismatch)
+	}
+	var annHash []byte
+	if annHex != "" {
+		if annHash, err = hex.DecodeString(annHex); err != nil {
+			return fmt.Errorf("%w: unreadable annotation hash", ErrPinMismatch)
+		}
+	}
+	err = r.db.Tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE tool_definitions SET status='approved', approved_by=$2, approved_at=now()
+			WHERE id=$1 AND status='pending_review' AND definition_sha256=$3
+			  AND annotation_sha256 IS NOT DISTINCT FROM $4`, defID, principal, defHash, annHash)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 1 {
+			return nil
+		}
+		var status string
+		if err := tx.QueryRow(ctx, `SELECT status::text FROM tool_definitions WHERE id=$1`, defID).Scan(&status); err != nil || status != "pending_review" {
+			return fmt.Errorf("%w: %s", ErrNotPending, defID)
+		}
+		return fmt.Errorf("%w: %s", ErrPinMismatch, defID)
 	})
 	if err != nil {
 		return err

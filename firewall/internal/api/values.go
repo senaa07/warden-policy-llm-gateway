@@ -33,7 +33,14 @@ type Values struct {
 // ContentGate is the pipeline's LLM confidentiality gate (pipeline.Pipeline.CheckContentUse).
 type ContentGate interface {
 	CheckContentUse(ctx context.Context, valueID, purpose, runID string) (denyCode string, err error)
+	// CheckViewerRead gates purpose=view: the viewer must be an enabled user who is a reader.
+	CheckViewerRead(ctx context.Context, valueID, viewer string) (denyCode string, err error)
 }
+
+// ViewerHeader names the user a purpose=view read is for. Like X-Warden-Principal it is trusted
+// only because the sole caller allowed on the route is the api service (checked in content), and
+// the api sets it from the logged-in session, never from a request.
+const ViewerHeader = "X-Warden-Viewer"
 
 // Register mounts the routes on mux, wrapped by auth (service-token middleware).
 func (v *Values) Register(mux *http.ServeMux, auth func(http.Handler) http.Handler) {
@@ -149,8 +156,13 @@ func (v *Values) derive(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "VALUE_NOT_FOUND", "parents must all belong to the same run")
 		return
 	}
+	joined, err := v.Store.JoinLabels(ctx, nil, labels...)
+	if err != nil {
+		v.unavailable(w, "derive join", err)
+		return
+	}
 	nv := values.NewValue{
-		RunID: runID, ProducerKind: req.ProducerKind, Label: values.Join(labels...),
+		RunID: runID, ProducerKind: req.ProducerKind, Label: joined,
 		ValueType: req.ValueType, Content: []byte(*req.Content), Parents: req.Parents,
 	}
 	nv.Label.Endorsed = false
@@ -179,6 +191,12 @@ type valueView struct {
 
 func (v *Values) get(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	// Labels and lineage are metadata, but only the api service (and the operator cli) need them.
+	if caller := auth.Caller(r.Context()); caller != "api" && caller != "cli" {
+		v.logger().Warn("value metadata read denied", "caller", caller, "value_id", id)
+		httpx.WriteError(w, http.StatusForbidden, "FORBIDDEN", "only the api service and the cli may read value metadata")
+		return
+	}
 	m, err := v.Store.Meta(r.Context(), id)
 	if errors.Is(err, values.ErrNotFound) {
 		httpx.WriteError(w, http.StatusNotFound, "VALUE_NOT_FOUND", "value not found")
@@ -213,13 +231,18 @@ func (v *Values) content(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	purpose := r.URL.Query().Get("purpose")
-	if purpose != "extract" && purpose != "answer" && purpose != "control" {
-		httpx.WriteError(w, http.StatusBadRequest, "PURPOSE_REQUIRED", "purpose must be extract (text goes to an LLM), answer (user-facing render) or control (executor structural read)")
+	if purpose != "extract" && purpose != "answer" && purpose != "control" && purpose != "view" {
+		httpx.WriteError(w, http.StatusBadRequest, "PURPOSE_REQUIRED", "purpose must be extract (text goes to an LLM), answer (user-facing render), control (executor structural read) or view (reveal to a logged-in viewer)")
 		return
 	}
 	// answer and control reads are on behalf of a run's user: the run must be named and own the value.
 	runID := r.URL.Query().Get("run_id")
-	if purpose != "extract" {
+	viewer := r.Header.Get(ViewerHeader)
+	if purpose == "view" && viewer == "" {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "purpose view needs the "+ViewerHeader+" header")
+		return
+	}
+	if purpose == "answer" || purpose == "control" {
 		if runID == "" {
 			httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "run_id is required for purpose answer and control")
 			return
@@ -233,7 +256,13 @@ func (v *Values) content(w http.ResponseWriter, r *http.Request) {
 		v.unavailable(w, "content gate", errors.New("no content gate configured"))
 		return
 	}
-	deny, err := v.Gate.CheckContentUse(r.Context(), id, purpose, runID)
+	var deny string
+	if purpose == "view" {
+		// No run ownership check: the api only asks for values of a run the session user may see.
+		deny, err = v.Gate.CheckViewerRead(r.Context(), id, viewer)
+	} else {
+		deny, err = v.Gate.CheckContentUse(r.Context(), id, purpose, runID)
+	}
 	if err != nil {
 		v.unavailable(w, "content gate", err)
 		return
@@ -242,13 +271,13 @@ func (v *Values) content(w http.ResponseWriter, r *http.Request) {
 		v.logger().Warn("value content read refused", "caller", caller, "value_id", id, "run_id", m.RunID, "purpose", purpose, "code", deny)
 		msg := "this value may not be read for an LLM"
 		if deny == "READER_DENIED" {
-			msg = "the run's user is not a reader of this value"
+			msg = "the reader is not allowed to see this value"
 		}
 		httpx.WriteError(w, http.StatusForbidden, deny, msg)
 		return
 	}
 	// Log before returning content so every read is recorded even if the write to the client fails.
-	v.logger().Info("value content read", "caller", caller, "value_id", id, "run_id", m.RunID, "purpose", purpose)
+	v.logger().Info("value content read", "caller", caller, "value_id", id, "run_id", m.RunID, "purpose", purpose, "viewer", viewer)
 	b, err := v.Store.Content(r.Context(), id)
 	switch {
 	case err == nil:

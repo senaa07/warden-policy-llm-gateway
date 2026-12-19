@@ -20,6 +20,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.prebuilt import create_react_agent
 from mcp.client import Client
 from warden_common.errors import WardenError
+from warden_common.tracing import llm_trace_meta
 from warden_tools import creds
 from warden_tools.servers.common import SERVERS
 
@@ -76,7 +77,13 @@ def _gateway_model(planner: str, run_id: str) -> BaseChatModel:
         api_key=key,  # type: ignore[arg-type]
         model=model,
         temperature=0,
-        extra_body={"metadata": {"max_conf": "internal", "run_id": run_id}},
+        extra_body={
+            "metadata": {
+                "max_conf": "internal",
+                "run_id": run_id,
+                **llm_trace_meta(f"c0 · {planner}"),
+            }
+        },
     )
 
 

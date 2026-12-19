@@ -11,6 +11,15 @@ permissions:
 
 # No Claude or Ollama calls in CI (ADR-009): tests use scripted/fake LLMs only.
 jobs:
+  migrations-immutable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # a merged migration is never edited, renamed or deleted: fix forward with a new one
+      - run: MIGRATIONS_BASE_REF=origin/${{ github.base_ref || 'dev' }} ./scripts/check_migrations_immutable.sh
+
   python:
     runs-on: ubuntu-latest
     steps:
@@ -28,7 +37,28 @@ jobs:
           uv run mypy tools
           uv run mypy eval/agentdojo
           for d in services/*/; do uv run mypy "$d"; done
-      - run: uv run pytest -m "not integration and not live"
+      - run: uv run pytest -m "not integration and not live and not sandbox"
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm audit --audit-level=high
+      - run: npm run build
+      # every dependency is pinned exactly (no ^ or ~)
+      - run: "! grep -nE '\"[~^]' package.json"
 
   rego:
     runs-on: ubuntu-latest
@@ -85,6 +115,8 @@ jobs:
     env:
       WARDEN_DATABASE_URL: postgres://warden:ci-only@localhost:5432/warden?sslmode=disable
       WARDEN_ADMIN_DATABASE_URL: postgres://warden:ci-only@localhost:5432/warden?sslmode=disable # warden-models CLI (host-side admin URL)
+      WARDEN_TEST_DATABASE_URL: postgres://warden:ci-only@localhost:5432/warden?sslmode=disable # CI's own fresh database
+      WARDEN_TEST_SANDBOXMGR_DATABASE_URL: postgres://warden_sandboxmgr:sandboxmgr-dev-only@localhost:5432/warden?sslmode=disable
       REDIS_URL: redis://localhost:6379/0
     steps:
       - uses: actions/checkout@v4
@@ -98,7 +130,14 @@ jobs:
           docker run --rm --network host -v "$PWD/db:/db:ro" \
             -e DATABASE_URL="$WARDEN_DATABASE_URL" \
             ghcr.io/amacneil/dbmate:2.39.0 --wait up
+      - name: Set the sandbox manager role password (the migration only sets a placeholder)
+        run: |
+          docker run --rm --network host pgvector/pgvector:pg16 \
+            psql "$WARDEN_DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "ALTER ROLE warden_sandboxmgr PASSWORD 'sandboxmgr-dev-only'"
       - run: uv run pytest -m integration
+      - name: Migration round trip with egress rows (throwaway Postgres container)
+        run: DOCKER_CONTEXT=default ./scripts/test_migrations.sh
       - uses: actions/setup-go@v5
         with:
           go-version: "1.25"

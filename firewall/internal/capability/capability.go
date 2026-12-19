@@ -113,15 +113,24 @@ func (s *Service) now() time.Time {
 
 // Mint signs claims with a fresh jti and the standard 15 minute expiry, and returns the token.
 func (s *Service) Mint(c Claims) (string, Claims, error) {
+	return s.MintUntil(c, time.Time{})
+}
+
+// MintUntil is Mint with an expiry that never passes notAfter (zero: no bound beyond the TTL).
+func (s *Service) MintUntil(c Claims, notAfter time.Time) (string, Claims, error) {
 	jti, err := newJTI()
 	if err != nil {
 		return "", Claims{}, err
 	}
 	now := s.now()
+	exp := now.Add(TTL)
+	if !notAfter.IsZero() && notAfter.Before(exp) {
+		exp = notAfter
+	}
 	c.RegisteredClaims = jwt.RegisteredClaims{
 		ID:        jti,
 		IssuedAt:  jwt.NewNumericDate(now),
-		ExpiresAt: jwt.NewNumericDate(now.Add(TTL)),
+		ExpiresAt: jwt.NewNumericDate(exp),
 	}
 	tok, err := jwt.NewWithClaims(jwt.SigningMethodEdDSA, c).SignedString(s.Key)
 	if err != nil {
@@ -222,6 +231,15 @@ func (s *Service) Revoke(ctx context.Context, tokens []Revoked) error {
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("%w: revoke jtis: %w", ErrRedis, err)
+	}
+	return nil
+}
+
+// RestoreAgentKey removes the agent from the revoked-agent set. Tokens revoked by the kill switch
+// keep their own revoked-jti keys, so they stay dead.
+func (s *Service) RestoreAgentKey(ctx context.Context, agentID string) error {
+	if err := s.Redis.SRem(ctx, RevokedAgents, agentID).Err(); err != nil {
+		return fmt.Errorf("%w: restore agent: %w", ErrRedis, err)
 	}
 	return nil
 }

@@ -21,4 +21,5 @@ os.environ["TOOLS_VERIFY_KEY"] = VERIFY_KEY
 def client() -> TestClient:
     from warden_tools.mock_backend.app import create_app
 
-    return TestClient(create_app())
+    # /admin is served to loopback clients only, so the test client connects from 127.0.0.1
+    return TestClient(create_app(), client=("127.0.0.1", 50000))

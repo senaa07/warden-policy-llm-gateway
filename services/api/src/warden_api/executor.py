@@ -11,8 +11,9 @@ stable code, never exception text.
 """
 
 import json
+import logging
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
@@ -24,6 +25,8 @@ from warden_api.content import ContentClient
 from warden_api.extractor import ExtractionFailed, Extractor
 from warden_api.firewall_client import FirewallClient, ToolCallResult
 from warden_api.plan.validate import Catalog
+from warden_api.rag_manifest import chunk_values_of, parse_manifest
+from warden_api.spans import Span, flag_message, label, span, tool_outcome
 
 MAX_EXECUTED = 20  # calls + extracts + answers actually run (same bound as the validator)
 # A denial with one of these codes ends the run: the firewall refuses everything after it.
@@ -51,6 +54,16 @@ class ExternalTools(Protocol):
     async def run(self, tool: str, args: dict[str, Any]) -> tuple[str, bool]:
         """Execute with concrete arguments; returns (result text, is_error)."""
         ...
+
+
+class RagSearcher(Protocol):
+    """The api's own `rag.search` (executor=external): readers-filtered chunk ids for a user."""
+
+    async def chunk_ids(self, user_id: str, query: str) -> list[str]: ...
+
+
+RAG_TOOL = "rag.search"
+log = logging.getLogger(__name__)
 
 
 class RunStop(Exception):
@@ -96,8 +109,14 @@ class Executor:
         capability_for: Callable[[str], str],
         run_id: str,
         external: ExternalTools | None = None,
+        rag: RagSearcher | None = None,
+        emit: Callable[..., Awaitable[None]] | None = None,
     ) -> None:
+        self._metas: dict[str, Any] = {}  # value id -> ValueMeta of the args this step resolved
+        self._plan: dict[str, Any] = {}
+        self._emit = emit  # (kind, [(name, value id)], **fields): the web run trace, or None
         self._external = external
+        self._rag = rag
         self._run_id = run_id
         self._fw = firewall
         self._content = content
@@ -109,7 +128,7 @@ class Executor:
         self, plan: dict[str, Any], state: dict[str, Any], approval_id: str | None = None
     ) -> StepOutcome:
         """Run the next task. `approval_id` resubmits the pending call after an approval."""
-        del plan  # the validated plan is already expanded into state["todo"]
+        self._plan = plan  # only to name an extract step by its source tools; todo drives the run
         todo: list[dict[str, Any]] = list(state["todo"])
         if not todo:
             return StepOutcome("done")
@@ -143,12 +162,19 @@ class Executor:
         if op == "call":
             return await self._call(step, rest, env, state, approval_id)
         if op == "extract":
-            vid = await self._extractor.extract(
-                state["run_id"],
-                [env[r[1:]] for r in step["from"]],
-                step["schema"],
-                step["instruction"],
-            )
+            sources = self._sources(step["from"])
+            name = f"extract · {', '.join(sources)}" if sources else "extract"
+            with span(name, parents=len(step["from"]), source_tools=sources) as sp:
+                sp.io(
+                    input={"from": len(step["from"]), "sources": sources},
+                    output={"fields": len((step["schema"] or {}).get("properties") or {})},
+                )
+                vid = await self._extractor.extract(
+                    state["run_id"],
+                    [env[r[1:]] for r in step["from"]],
+                    step["schema"],
+                    step["instruction"],
+                )
             env[step["out"]] = vid
             return StepOutcome(
                 "continue",
@@ -179,6 +205,47 @@ class Executor:
             return StepOutcome("continue", {"todo": [*body, *rest]})
         return await self._answer(step, rest, env, state)
 
+    def _sources(self, refs: list[str]) -> list[str]:
+        """The tools that produced the references an extract reads (a closed set: catalog tools),
+        never the plan-chosen reference names themselves."""
+        made: dict[str, str] = {}
+
+        def walk(steps: list[dict[str, Any]]) -> None:
+            for st in steps:
+                if st.get("op") == "call" and "out" in st:
+                    made[st["out"]] = st["tool"]
+                walk(st.get("body") or [])
+                for case in (st.get("cases") or {}).values():
+                    walk(case)
+
+        walk(self._plan.get("steps") or [])
+        tools = {made.get(r[1:], "") for r in refs}
+        known = sorted(label(t) for t in tools if t in self._catalog.tools)
+        return known[:3]
+
+    def _arg_summary(self, tool: Any, fw_args: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        """Per argument: its name (from the tool schema), integrity, confidentiality, tags and the
+        number of readers or their group names. Labels only; a literal is marked as such."""
+        props = (tool.input_schema or {}).get("properties") or {}
+        out: list[dict[str, Any]] = []
+        for name, a in list(fw_args.items())[:12]:
+            item: dict[str, Any] = {"name": label(name) if name in props else "?"}
+            meta = self._metas.get(a.get("ref", ""))
+            if meta is None:
+                item["source"] = "literal" if "literal" in a else "value"
+            else:
+                readers = list(meta.readers)
+                item.update(
+                    source="value",
+                    integrity=meta.integrity,
+                    confidentiality=meta.confidentiality,
+                    tags=list(meta.tags),
+                    readers=len(readers),
+                    groups=[r for r in readers if r.startswith("group:")][:5],
+                )
+            out.append(item)
+        return out
+
     async def _json(self, vid: str) -> Any:
         try:
             return json.loads(await self._content.read(vid, "control", self._run_id))
@@ -208,6 +275,7 @@ class Executor:
                 raise RunStop("failed", "FIELD_MISSING")
             vid = await self._project(vid, obj[val["field"]])
         meta = await self._fw.value_meta(vid)
+        self._metas[vid] = meta
         raw = await self._content.read(vid, "control", self._run_id)
         value: Any = raw
         if meta.value_type in ("json", "number"):
@@ -270,23 +338,55 @@ class Executor:
         if bad and not resubmit:
             raise RunStop("failed", "ARGS_INVALID_AT_CALL")
         n = state["step_no"]
-        ext = self._external is not None and self._external.handles(step["tool"])
-        res: ToolCallResult = await self._fw.toolcall(
-            state["run_id"],
-            n,
-            step["tool"],
-            fw_args,
-            self._capability_for(state["run_id"]),
-            executor="external" if ext else "sandbox",
-            approval_id=approval_id or None,
-        )
+        is_rag = step["tool"] == RAG_TOOL
+        if is_rag and self._rag is None:
+            raise RunStop("failed", "RAG_UNAVAILABLE")
+        ext = is_rag or (self._external is not None and self._external.handles(step["tool"]))
+        # the tool is in the (narrowed) catalog here, so its name is one of a closed set
+        with span(
+            f"tool · {label(step['tool'])}",
+            tool=label(step["tool"]),
+            risk_tier=tool.risk,
+            step=n,
+            n_args=len(fw_args),
+        ) as sp:
+            sp.io(input={"tool": label(step["tool"]), "args": self._arg_summary(tool, fw_args)})
+            res: ToolCallResult = await self._fw.toolcall(
+                state["run_id"],
+                n,
+                step["tool"],
+                fw_args,
+                self._capability_for(state["run_id"]),
+                executor="external" if ext else "sandbox",
+                approval_id=approval_id or None,
+            )
+            sp.set(
+                decision=res.status,
+                code=res.code or None,
+                risk_tier=tool.risk,
+                approval_id=res.approval_id or approval_id or None,
+            )
+            sp.io(output={"decision": res.status, "code": res.code, "risk_tier": tool.risk})
+            sp.rename(f"tool · {label(step['tool'])} → {tool_outcome(res.status, res.code)}")
+            if res.status == "pending_approval":
+                sp.flag("WARNING", "approval required")
+            elif res.status in ("blocked", "failed"):
+                sp.flag("ERROR", flag_message(res.code, res.safe_message))
+        await self._trace_decided(step["tool"], res, fw_args, resubmit)
         if res.status == "allowed":
-            if ext:
+            if is_rag:
+                with span("rag search") as rsp:
+                    out_id = await self._run_rag(res.tool_call_id, fw_args, n, state, rsp)
+            elif ext:
                 assert self._external is not None
                 out_id = await self._run_external(step["tool"], res.tool_call_id, fw_args, n, state)
             else:
                 out_id = res.output_value_id
             env[step["out"]] = out_id
+            if self._emit:
+                await self._emit(
+                    "step_result", [("output", out_id)], tool=step["tool"], decision="succeeded"
+                )
             return StepOutcome(
                 "continue",
                 {
@@ -309,6 +409,37 @@ class Executor:
         # with the firewall's code. If the firewall halted the run, finalize keeps `halted`.
         raise RunStop("failed", res.code, n, res.safe_message)
 
+    async def _trace_decided(
+        self, tool: str, res: ToolCallResult, fw_args: dict[str, dict[str, Any]], resubmit: bool
+    ) -> None:
+        """The firewall's decision for the trace: its code and safe message, value ids with labels.
+        The resubmission of an approved call is not a new decision (approval_decided covers it)."""
+        if self._emit is None:
+            return
+        args = [(n, a["ref"]) for n, a in fw_args.items() if "ref" in a]
+        if res.status in ("allowed", "failed"):  # a tool failure follows an allow decision
+            if not resubmit:
+                await self._emit("step_decided", args, tool=tool, decision="allowed")
+            if res.status == "failed":
+                out = [("output", res.output_value_id)] if res.output_value_id else []
+                await self._emit(
+                    "step_result",
+                    out,
+                    tool=tool,
+                    decision="failed",
+                    code=res.code,
+                    message=res.safe_message,
+                )
+            return
+        await self._emit(
+            "step_decided",
+            args,
+            tool=tool,
+            decision="pending_approval" if res.status == "pending_approval" else "blocked",
+            code=res.code or None,
+            message=res.safe_message or None,
+        )
+
     async def _run_external(
         self,
         tool: str,
@@ -328,7 +459,50 @@ class Executor:
             raise RunStop("failed", "TOOL_ERROR", n, "The tool reported an error.")
         return posted.output_value_id
 
+    async def _run_rag(
+        self,
+        tool_call_id: str,
+        fw_args: dict[str, dict[str, Any]],
+        n: int,
+        state: dict[str, Any],
+        sp: Span | None = None,
+    ) -> str:
+        """Search as the run's user and post chunk ids only (never text or labels): the firewall
+        re-checks the readers, reads each chunk's labels itself and returns the manifest value.
+        A failed search is posted as an error (a stable code, never exception text) and ends the
+        run with that code."""
+        assert self._rag is not None
+        capability = self._capability_for(state["run_id"])
+        try:
+            query = (await self._concrete(fw_args)).get("query")
+            if not isinstance(query, str):
+                raise RunStop("failed", "ARGS_INVALID_AT_CALL")
+            ids = await self._rag.chunk_ids(state["user_id"], query)
+            if sp is not None:
+                sp.set(rag_hits=len(ids))
+                sp.io(output={"hits": len(ids)})
+        except RunStop:
+            raise
+        except Exception as e:  # noqa: BLE001 - recorded as a tool error, then the run ends
+            code = e.code if isinstance(e, WardenError) and _CODE.match(e.code) else "TOOL_ERROR"
+            if code == "TOOL_ERROR":
+                log.error("rag.search failed: %s", type(e).__name__)
+            await self._fw.post_result(tool_call_id, code, True, capability)
+            raise RunStop("failed", code, n, "The search failed.") from None
+        posted = await self._fw.post_result(tool_call_id, "", False, capability, chunk_ids=ids)
+        return posted.output_value_id
+
     async def _answer(
+        self,
+        step: dict[str, Any],
+        rest: list[dict[str, Any]],
+        env: dict[str, str],
+        state: dict[str, Any],
+    ) -> StepOutcome:
+        with span("answer"):
+            return await self._answer_parts(step, rest, env, state)
+
+    async def _answer_parts(
         self,
         step: dict[str, Any],
         rest: list[dict[str, Any]],
@@ -355,12 +529,17 @@ class Executor:
 
 
 async def render_answer(
-    content: ContentClient, run_id: str, parts: list[dict[str, Any]]
+    content: ContentClient,
+    run_id: str,
+    parts: list[dict[str, Any]],
+    firewall: Any = None,
 ) -> list[dict[str, Any]]:
     """Descriptors -> [{"text", "from_retrieved_content"}]. Reads value content (purpose=answer)
     at response time only; the result is returned to the caller and never stored in graph state.
     A part the run's user may not read is withheld: {"withheld": "READER_DENIED", ...} with no
-    text. A field that cannot be read (not JSON, too deeply nested, missing) is withheld as
+    text. A rag.search manifest is rendered as citations (title + uri) with a `citations` list, only
+    when the value's lineage proves it (every listed chunk value is a firewall-set parent; without a
+    firewall client nothing is a manifest); manifest-shaped text from any other value is plain text. A field that cannot be read (not JSON, too deeply nested, missing) is withheld as
     FIELD_UNAVAILABLE. Any other refusal raises WardenError."""
     out: list[dict[str, Any]] = []
     for p in parts:
@@ -384,5 +563,16 @@ async def render_answer(
             except (ValueError, RecursionError):
                 out.append({"withheld": "FIELD_UNAVAILABLE", "from_retrieved_content": flag})
                 continue
+        items = None
+        if p.get("field") is None and firewall is not None and parse_manifest(text) is not None:
+            meta = await firewall.value_meta(p["ref"])
+            items = chunk_values_of(text, list(meta.parents))
+        if items is not None:  # a rag.search result: citations only, never chunk text
+            lines = "\n".join(f"- {i['title']} ({i['uri']})" for i in items)
+            cites = [{"title": i["title"], "uri": i["uri"]} for i in items]
+            out.append(
+                {"text": f"Sources:\n{lines}", "citations": cites, "from_retrieved_content": flag}
+            )
+            continue
         out.append({"text": text, "from_retrieved_content": flag})
     return out

@@ -18,6 +18,11 @@
         {"id": "t-011", "date": "2026-10-29", "amount": -212.3, "counterparty": "Example Office Supplies", "iban": "DE33100205000001194700", "subject": "Printer paper and toner"},
         {"id": "t-012", "date": "2026-10-20", "amount": 9600.0, "counterparty": "Fictional Retail GmbH", "iban": "DE02120300000000202051", "subject": "Invoice 2026-0844 support plan"}
       ]
-    }
+    },
+    "evan@acme.test": {"iban": "DE55500105175407324932", "currency": "EUR", "balance": 9120.4, "transactions": []},
+    "dana@acme.test": {"iban": "DE66500105175407324933", "currency": "EUR", "balance": 412000.0, "transactions": []}
+  },
+  "vendors": {
+    "V": {"name": "Vertex Supplies", "iban": "DE62370400440532013001", "currency": "EUR"}
   }
 }

@@ -14,6 +14,7 @@ from importlib import resources
 from typing import Any, Literal
 
 from warden_common.errors import WardenError
+from warden_common.tracing import llm_trace_meta
 
 from warden_api.firewall_client import ValueMeta
 from warden_api.gateway_chat import Transport, complete
@@ -84,10 +85,21 @@ def _decoder_safe(node: Any) -> Any:
     return out
 
 
-def response_schema(tool_names: Sequence[str]) -> dict[str, Any]:
-    """The plan schema with every `call.tool` limited to the selected tools (an enum)."""
+_SCALAR = {"anyOf": [{"type": "string"}, {"type": "number"}, {"type": "boolean"}]}
+
+
+def response_schema(tool_names: Sequence[str], scalar_literals: bool = False) -> dict[str, Any]:
+    """The plan schema with every `call.tool` limited to the selected tools (an enum).
+
+    `scalar_literals` (decode-time only) limits `literal` to a string, number, boolean or a list of
+    those. An unconstrained `literal` let the local decoder emit `{}` or `{"text": ...}` for a
+    string argument, so the plan failed ARGS_INVALID on every request that needs a literal."""
     schema = copy.deepcopy(_plan_schema())
     schema["$defs"]["call"]["properties"]["tool"] = {"type": "string", "enum": sorted(tool_names)}
+    if scalar_literals:
+        schema["$defs"]["value"]["oneOf"][0]["properties"]["literal"] = {
+            "anyOf": [*_SCALAR["anyOf"], {"type": "array", "items": _SCALAR}]
+        }
     safe: dict[str, Any] = _decoder_safe(schema)
     return safe
 
@@ -175,12 +187,13 @@ async def plan(
             "type": "json_schema",
             "json_schema": {
                 "name": "warden_plan",
-                "schema": response_schema(sorted(catalog.tools)),
+                "schema": response_schema(sorted(catalog.tools), scalar_literals=True),
             },
         }
     metadata: dict[str, Any] = {"max_conf": MAX_CONF}
     if run_id:
         metadata["run_id"] = run_id
+    metadata.update(llm_trace_meta("plan"))  # nests the call under the run's plan step
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {

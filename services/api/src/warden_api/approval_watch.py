@@ -7,7 +7,10 @@ firewall's approval routes need an approver principal and reveal the call's argu
 must never forward a principal. The decision therefore always comes from the record, never from a
 caller. It resumes through the same guarded path as POST /v1/runs/{id}/resume (per-run lock + CAS),
 so a manual resume and the watcher cannot both resubmit. Tasks live in this process only: after a
-restart the capability is gone, and `fail_orphans` ends such runs RUN_NOT_RESUMABLE.
+restart `fail_orphans` leaves the runs whose checkpoint waits at an approval open and re-arms a
+watcher for each; the resume path asks the firewall for a new capability (an approved call needs
+one), and a refusal ends the run with the firewall's code. Runs that were mid-step end
+RUN_INTERRUPTED.
 """
 
 import asyncio
@@ -140,17 +143,43 @@ class ApprovalWatcher:
                 return
 
 
-async def fail_orphans(pool: Any, end_run: Callable[[str], Awaitable[None]]) -> int:
+async def fail_orphans(
+    pool: Any,
+    end_run: Callable[[str], Awaitable[None]],
+    events: Any = None,
+    paused: Callable[[str], Awaitable[str | None]] | None = None,
+) -> int:
     """At startup: warden runs this api drives (driver 'api'; the eval harness owns its own) that are
-    still open belong to a previous process whose capability is gone;
-    they can never continue. End them RUN_NOT_RESUMABLE (firewall run ended too)."""
+    still open belong to a previous process.
+
+    A run paused at an approval survives: `paused(run_id)` returns the approval its checkpoint
+    waits on (None when it is not paused there), and such a run is left open (the caller re-arms
+    its watcher; the resume path asks the firewall for a new capability). Every other open run was
+    mid-step, its work is lost: `running` ends RUN_INTERRUPTED, anything else RUN_NOT_RESUMABLE
+    (firewall run ended too, and a `run_ended` event for web runs)."""
+    keep: list[str] = []
+    if paused is not None:
+        for r in await pool.fetch(
+            "SELECT id FROM runs WHERE mode = 'warden' AND driver = 'api'"
+            " AND status IN ('running', 'waiting_approval')"
+        ):
+            if await paused(r["id"]) is not None:
+                keep.append(r["id"])
     rows = await pool.fetch(
-        "UPDATE runs SET status = 'failed', error = 'RUN_NOT_RESUMABLE', ended_at = now()"
-        " WHERE mode = 'warden' AND driver = 'api' AND status IN ('running', 'waiting_approval') RETURNING id"
+        "UPDATE runs SET status = 'failed', error = CASE WHEN status = 'running'"
+        " THEN 'RUN_INTERRUPTED' ELSE 'RUN_NOT_RESUMABLE' END, ended_at = now()"
+        " WHERE mode = 'warden' AND driver = 'api' AND status IN ('running', 'waiting_approval')"
+        " AND NOT (id = ANY($1::text[])) RETURNING id, error",
+        keep,
     )
     for r in rows:
         try:
             await end_run(r["id"])
         except Exception as e:  # noqa: BLE001 - the run is already marked; go on to the next
             log.warning("end_run %s failed: %s", r["id"], getattr(e, "code", type(e).__name__))
+        if events is not None:  # only web runs write events (the emitter checks the source)
+            try:
+                await events.emit(r["id"], "run_ended", decision="failed", code=r["error"])
+            except Exception as e:  # noqa: BLE001 - the trace never blocks startup
+                log.warning("run_ended %s not recorded: %s", r["id"], type(e).__name__)
     return len(rows)

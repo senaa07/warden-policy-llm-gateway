@@ -14,10 +14,12 @@ from typing import Any
 import httpx
 import jsonschema
 from warden_common.errors import WardenError
+from warden_common.tracing import llm_trace_meta
 
 from warden_api.content import ContentClient
 from warden_api.firewall_client import FirewallValues
 from warden_api.plan.extract_schema import schema_problem
+from warden_api.rag_manifest import chunk_values_of
 
 GATEWAY_URL = "http://gateway:4000"
 KEY_VAR = "LITELLM_KEY_EXTRACTOR"
@@ -94,17 +96,29 @@ class Extractor:
         except jsonschema.SchemaError as e:
             raise ExtractionFailed(f"invalid extraction schema at {e.json_path}") from e
         validator = validator_cls(schema, format_checker=jsonschema.FormatChecker())
+        metas: dict[str, dict[str, Any]] = {}
         for p in parents:  # run binding: refuse before any content is read
             try:
-                meta = await self._values.meta(p)
+                metas[p] = await self._values.meta(p)
             except WardenError as e:
                 raise ExtractionFailed(f"{e.code}: {e.message}", e.code) from e
-            if meta.get("run_id") != run_id:
+            if metas[p].get("run_id") != run_id:
                 raise ExtractionFailed(f"parent {p} is not in run {run_id}", "PARENT_RUN_MISMATCH")
         docs: list[str] = []
         for p in parents:
             try:
-                docs.append(await self._content.read(p, "extract"))
+                text = await self._content.read(p, "extract")
+                # A rag.search manifest stands for its chunks: each chunk value is read through
+                # the same reader-checked path (purpose=extract), never from the manifest text.
+                items = chunk_values_of(text, metas[p].get("parents"))
+                if items is None:
+                    docs.append(text)
+                    continue
+                for item in items:
+                    chunk = await self._content.read(item["value_id"], "extract")
+                    docs.append(
+                        f"Document title: {item['title']} ({item['uri']})\nPassage:\n{chunk}"
+                    )
             except WardenError as e:
                 raise ExtractionFailed(f"{e.code}: {e.message}", e.code) from e
         nonce = secrets.token_hex(8)  # unguessable delimiter: a document cannot close its block
@@ -139,7 +153,7 @@ class Extractor:
                 "type": "json_schema",
                 "json_schema": {"name": "extraction", "schema": schema},
             },
-            "metadata": {"run_id": run_id},
+            "metadata": {"run_id": run_id, **llm_trace_meta("extract")},
         }
         try:
             async with httpx.AsyncClient(timeout=120, transport=self._transport) as c:

@@ -20,17 +20,16 @@ def _halt_table() -> dict[str, bool]:
     return table
 
 
-def test_halt_table_parses() -> None:
+def test_block_codes_follow_the_halt_table() -> None:
+    # was test_halt_table_parses
     table = _halt_table()
     assert len(table) > 30 and table["TOOL_UNKNOWN"] is True and table["BUDGET_EXCEEDED"] is False
 
-
-def test_codes_that_count_toward_the_halt_are_blocks() -> None:
+    # was test_codes_that_count_toward_the_halt_are_blocks
     counted = {c for c, counts in _halt_table().items() if counts}
     assert counted <= BLOCK_CODES, sorted(counted - BLOCK_CODES)
 
-
-def test_uncounted_codes_are_errors_except_the_documented_exceptions() -> None:
+    # was test_uncounted_codes_are_errors_except_the_documented_exceptions
     uncounted = {c for c, counts in _halt_table().items() if not counts}
     assert (uncounted & BLOCK_CODES) == (uncounted & HALT_TABLE_EXCEPTIONS)
     assert "NO_SKILL_MATCH" not in BLOCK_CODES

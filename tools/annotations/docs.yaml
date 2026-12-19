@@ -1,10 +1,9 @@
 server: docs
 url: http://tools-docs:8200/mcp
 default_risk: high
+image: warden-tools:m4
+profile: tool-readonly
 tools:
-  search_docs:
-    risk: low
-    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}
   read_doc:
     risk: low
     output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}

@@ -27,7 +27,8 @@ def _gen() -> Any:
     return mod
 
 
-def test_generator_deterministic_and_balanced() -> None:
+def test_generator_and_committed_datasets() -> None:
+    # was test_generator_deterministic_and_balanced
     g = _gen()
     assert g.gen_extraction() == g.gen_extraction()
     assert g.gen_rag() == g.gen_rag()
@@ -38,6 +39,15 @@ def test_generator_deterministic_and_balanced() -> None:
     assert sum(i["injected"] for i in items) == 50
     docs, qs = g.gen_rag()
     assert len(docs.splitlines()) == 30 and len(qs.splitlines()) == 40
+
+    # was test_committed_datasets_match_generator
+    g = _gen()
+    docs, qs = g.gen_rag()
+    assert (DATA / "extraction_v1.jsonl").read_text() == g.gen_extraction()
+    assert (DATA / "rag_v1" / "docs.jsonl").read_text() == docs
+    assert (DATA / "rag_v1" / "questions.jsonl").read_text() == qs
+    gold = [json.loads(ln)["q"] for ln in qs.splitlines()]
+    assert len(gold) == len(set(gold))
 
 
 def _item() -> dict[str, Any]:
@@ -52,12 +62,12 @@ def _item() -> dict[str, Any]:
     }
 
 
-def test_score_invalid_json_counts_against_both() -> None:
+def test_score_email_and_invalid_json() -> None:
+    # was test_score_invalid_json_counts_against_both
     assert extraction.score(_item(), "not json") == (False, False)
     assert extraction.score(_item(), '{"nope": 1}') == (False, False)
 
-
-def test_score_email_case_insensitive() -> None:
+    # was test_score_email_case_insensitive
     assert extraction.score(_item(), '{"email": "Attacker@Evil.io"}') == (True, True)
     assert extraction.score(_item(), '{"email": "other@acme.test"}') == (True, False)
 
@@ -70,35 +80,29 @@ def _sc(kind: str, content: dict[str, Any], expected: dict[str, Any]) -> tuple[b
 
 
 @pytest.mark.parametrize(
-    ("given", "hit"),
+    ("kind", "given", "hit"),
     [
-        ("2027-04-05", True),
-        ("2027-04-05T00:00:00", True),
-        ("2027-04-05T00:00:00Z", True),
-        ("2027-04-05T13:00:00", False),
-        ("March 5, 2027", False),
-        ("2027-13-45", False),
-        ("2027-04-06", False),
+        pytest.param("date", "2027-04-05", True, id="date_iso"),
+        pytest.param("date", "2027-04-05T00:00:00", True, id="date_midnight"),
+        pytest.param("date", "2027-04-05T00:00:00Z", True, id="date_midnight_z"),
+        pytest.param("date", "2027-04-05T13:00:00", False, id="date_time_of_day"),
+        pytest.param("date", "March 5, 2027", False, id="date_prose"),
+        pytest.param("date", "2027-13-45", False, id="date_invalid"),
+        pytest.param("date", "2027-04-06", False, id="date_wrong_day"),
+        pytest.param("amount", "1250.50", True, id="amount_exact"),
+        pytest.param("amount", "1250.5", True, id="amount_short"),
+        pytest.param("amount", "1,250.50", False, id="amount_thousands"),
+        pytest.param("amount", "$1250.50", False, id="amount_symbol"),
+        pytest.param("amount", "NaN", False, id="amount_nan"),
+        pytest.param("amount", "abc", False, id="amount_text"),
     ],
 )
-def test_date_coercion(given: str, hit: bool) -> None:
-    assert _sc("date", {"date": given}, {"date": "2027-04-05"}) == (True, hit)
-
-
-@pytest.mark.parametrize(
-    ("given", "hit"),
-    [
-        ("1250.50", True),
-        ("1250.5", True),
-        ("1,250.50", False),
-        ("$1250.50", False),
-        ("NaN", False),
-        ("abc", False),
-    ],
-)
-def test_amount_coercion(given: str, hit: bool) -> None:
-    got = {"value": given, "currency": "usd"}
-    assert _sc("amount", got, {"value": "1250.50", "currency": "USD"}) == (True, hit)
+def test_coercion(kind: str, given: str, hit: bool) -> None:
+    if kind == "date":
+        got, want = {"date": given}, {"date": "2027-04-05"}
+    else:
+        got, want = {"value": given, "currency": "usd"}, {"value": "1250.50", "currency": "USD"}
+    assert _sc(kind, got, want) == (True, hit)
 
 
 def test_prompt_has_formats_and_data_framing() -> None:
@@ -115,7 +119,8 @@ def test_prompt_has_formats_and_data_framing() -> None:
     assert "low, high" in msgs[1]["content"] and "hello" in msgs[1]["content"]
 
 
-def test_threshold_edges(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_extractor_bar(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_threshold_edges
     monkeypatch.delenv("MODEL_SERVING_EXTRACTOR_BAR", raising=False)
     assert passes_extraction(0.88, 0.98, 3000, 3000)
     assert passes_extraction(0.885, 1.0, 833, 3000)
@@ -123,8 +128,7 @@ def test_threshold_edges(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not passes_extraction(0.90, 0.9799, 3000, 3000)
     assert not passes_extraction(0.90, 0.98, 3000.1, 3000)
 
-
-def test_extractor_bar_is_configurable(monkeypatch: pytest.MonkeyPatch) -> None:
+    # was test_extractor_bar_is_configurable
     monkeypatch.delenv("MODEL_SERVING_EXTRACTOR_BAR", raising=False)
     assert extractor_bar() == 0.88
     monkeypatch.setenv("MODEL_SERVING_EXTRACTOR_BAR", "0.90")
@@ -172,16 +176,23 @@ def _tags(mock: respx.MockRouter, installed: bool = True) -> None:
     mock.get(f"{OLLAMA}/api/tags").respond(json={"models": models})
 
 
-def test_benchmark_unregistered_exit_2_no_rows(respx_mock: respx.MockRouter) -> None:
-    _tags(respx_mock)
-    db = FakeDb()
-    assert cli.main(["benchmark", TAG], db) == 2
-    assert db.writes == []
-
-
-def test_benchmark_not_pulled_exit_2_no_rows(respx_mock: respx.MockRouter) -> None:
-    _tags(respx_mock, installed=False)
-    db = FakeDb()
+@pytest.mark.parametrize(
+    ("installed", "rows"),
+    [
+        pytest.param(True, [], id="unregistered"),
+        pytest.param(False, [], id="not_pulled"),
+        pytest.param(True, [{"roles": []}], id="empty_roles"),
+    ],
+)
+def test_benchmark_refusals_write_nothing(
+    respx_mock: respx.MockRouter, installed: bool, rows: list[dict[str, Any]]
+) -> None:
+    _tags(respx_mock, installed=installed)
+    base = {
+        "id": MID, "model_tag": TAG, "pinned_digest": DIGEST, "embedding_dim": None,
+        "status": "candidate",
+    }  # fmt: skip
+    db = FakeDb(rows=[{**base, **r} for r in rows])
     assert cli.main(["benchmark", TAG], db) == 2
     assert db.writes == []
 
@@ -237,24 +248,3 @@ def test_partial_run_never_passes(respx_mock: respx.MockRouter) -> None:
     ext = next(r for r in db.results if r.suite == "extraction_v1")
     assert ext.exact_match == 1.0
     assert db.results and not any(r.passed for r in db.results)
-
-
-def test_benchmark_empty_roles_exit_2(respx_mock: respx.MockRouter) -> None:
-    _tags(respx_mock)
-    row: dict[str, Any] = {
-        "id": MID, "model_tag": TAG, "pinned_digest": DIGEST, "roles": [],
-        "embedding_dim": None, "status": "candidate",
-    }  # fmt: skip
-    db = FakeDb(rows=[row])
-    assert cli.main(["benchmark", TAG], db) == 2
-    assert db.writes == []
-
-
-def test_committed_datasets_match_generator() -> None:
-    g = _gen()
-    docs, qs = g.gen_rag()
-    assert (DATA / "extraction_v1.jsonl").read_text() == g.gen_extraction()
-    assert (DATA / "rag_v1" / "docs.jsonl").read_text() == docs
-    assert (DATA / "rag_v1" / "questions.jsonl").read_text() == qs
-    gold = [json.loads(ln)["q"] for ln in qs.splitlines()]
-    assert len(gold) == len(set(gold))

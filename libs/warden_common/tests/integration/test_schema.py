@@ -8,7 +8,7 @@ import pytest
 
 pytestmark = pytest.mark.integration
 
-DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden?sslmode=disable"
+DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden_test?sslmode=disable"
 
 SPEC_TABLES = {
     "principals", "group_members", "policy_bundles", "agents", "sandbox_profiles",
@@ -21,7 +21,7 @@ SPEC_TABLES = {
 
 
 def _url() -> str:
-    url = os.environ.get("WARDEN_DATABASE_URL", DEFAULT_URL)
+    url = os.environ.get("WARDEN_TEST_DATABASE_URL", DEFAULT_URL)
     # Compose hostname is not resolvable from the host; the DB is published on localhost.
     return url.replace("@postgres:", "@localhost:")
 
@@ -60,12 +60,12 @@ async def _fixtures(c: asyncpg.Connection) -> None:
     )
 
 
-async def test_extensions(tx: asyncpg.Connection) -> None:
+async def test_tables_and_extensions_exist(tx: asyncpg.Connection) -> None:
+    # was test_extensions
     rows = await tx.fetch("SELECT extname FROM pg_extension")
     assert {"vector", "pgcrypto"} <= {r["extname"] for r in rows}
 
-
-async def test_all_tables_exist(tx: asyncpg.Connection) -> None:
+    # was test_all_tables_exist
     rows = await tx.fetch(
         "SELECT table_name FROM information_schema.tables WHERE table_schema='public'"
     )

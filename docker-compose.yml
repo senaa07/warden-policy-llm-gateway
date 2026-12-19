@@ -10,8 +10,6 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
-    ports:
-      - "127.0.0.1:5432:5432"
     networks: [core]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U warden -d warden"]
@@ -23,8 +21,6 @@ services:
     image: redis:7-alpine
     volumes:
       - redisdata:/data
-    ports:
-      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"  # host-side integration tests (go test -tags integration)
     networks: [core]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -41,8 +37,6 @@ services:
       AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
     volumes:
       - objectdata:/data
-    ports:
-      - "127.0.0.1:8333:8333"
     networks: [core]
     healthcheck:
       # Any HTTP answer from the S3 gateway (403 for anonymous) proves it is serving.
@@ -67,9 +61,12 @@ services:
     networks: [core]
     restart: "no"
 
+  # Only CHECKS that nothing is pending (exit 1 otherwise): every service waits on it, but the dev database
+  # is migrated by `make migrate` alone (advisory lock + dump first; `make up` runs it before compose).
+  # Never apply migrations here: that would skip the single-runner lock and the backup.
   migrate:
     image: ghcr.io/amacneil/dbmate:2.39.0
-    command: ["--wait", "up"]
+    command: ["--wait", "status", "--exit-code"]
     environment:
       DATABASE_URL: ${WARDEN_DATABASE_URL}
     volumes:
@@ -77,6 +74,40 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    networks: [core]
+    restart: "no"
+
+  # Same migrations on the warden_test database (`make test-db`, profile tools); never part of `make up`.
+  migrate-test:
+    profiles: [tools]
+    image: ghcr.io/amacneil/dbmate:2.39.0
+    command: ["--no-dump-schema", "--wait", "up"]
+    environment:
+      DATABASE_URL: ${WARDEN_TEST_DATABASE_URL}
+    volumes:
+      - ./db:/db:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [core]
+    restart: "no"
+
+  # Sets the warden_sandboxmgr role password (the migration creates the role with a placeholder, so
+  # no secret is committed). It runs before sandboxmgr starts, so a fresh volume comes up in one
+  # `make up`. The password comes from the environment only.
+  sandboxmgr-db-init:
+    image: pgvector/pgvector:pg16
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      WARDEN_SANDBOXMGR_DB_PASSWORD: ${WARDEN_SANDBOXMGR_DB_PASSWORD}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        echo "ALTER ROLE warden_sandboxmgr PASSWORD :'pw'" |
+        psql -h postgres -U warden -d warden -q -v ON_ERROR_STOP=1 -v pw="$$WARDEN_SANDBOXMGR_DB_PASSWORD"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     networks: [core]
     restart: "no"
 
@@ -88,11 +119,17 @@ services:
     environment:
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
-      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET}
+      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET_FIREWALL}  # its own key (signs to sandboxmgr)
+      WARDEN_SERVICE_SECRET_API: ${WARDEN_SERVICE_SECRET_API}
+      WARDEN_SERVICE_SECRET_CLI: ${WARDEN_SERVICE_SECRET_CLI}
+      WARDEN_SERVICE_SECRET_EGRESS: ${WARDEN_SERVICE_SECRET_EGRESS}
       LANGFUSE_HOST: ${LANGFUSE_HOST:-}
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
       WARDEN_ANNOTATIONS_DIR: /annotations
+      WARDEN_SANDBOXMGR_URL: ${WARDEN_SANDBOXMGR_URL:-http://sandboxmgr:8300}
+      # Dev only, off by default: mounts POST /v1/debug/sandbox-probe. `make test-sandbox` sets it.
+      WARDEN_DEV_SANDBOX_PROBES: ${WARDEN_DEV_SANDBOX_PROBES:-}
       WARDEN_CAPABILITY_SIGNING_KEY: ${WARDEN_CAPABILITY_SIGNING_KEY}
       WARDEN_BROKER_SIGNING_KEY: ${WARDEN_BROKER_SIGNING_KEY}
       WARDEN_VALUE_KEY: ${WARDEN_VALUE_KEY}
@@ -116,9 +153,9 @@ services:
         condition: service_healthy
       objectstore-init:
         condition: service_completed_successfully
-    ports:
-      - "127.0.0.1:${FIREWALL_HOST_PORT:-18080}:8080"
-    networks: [core, toolnet]
+    # Warden-mode tools run in per-run sandboxes the manager attaches to the firewall; the fixed
+    # toolnet containers are baseline-only (the C0 agent calls them directly, not via the firewall).
+    networks: [core]
     healthcheck:
       # Distroless has no shell or curl; the binary probes itself.
       test: ["CMD", "/firewall", "-healthcheck"]
@@ -133,16 +170,32 @@ services:
     environment:
       WARDEN_SERVICE_NAME: api
       OTEL_SERVICE_NAME: warden-api  # Langfuse resource attribute service.name
-      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET}
+      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET_API}
+      WARDEN_SERVICE_SECRET_CLI: ${WARDEN_SERVICE_SECRET_CLI}  # verifies the cli's calls to :8000
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       FIREWALL_URL: http://firewall:8080
+      DEMO_RESET_SIGNING_KEY: ${DEMO_RESET_SIGNING_KEY}  # signs only the admin demo reset
+      LANGSMITH_TRACING: "false"  # nothing in the stack sends traces out (ADR-0028)
+      # Browser app (:8001, core only, never published): the one site origin it serves (CSRF Origin
+      # check). No default in the app: it refuses to start without it. The nginx of branch 3 sets the
+      # real value (a comma-separated list of exact origins).
+      WARDEN_UI_ORIGIN: ${WARDEN_UI_ORIGIN:-http://localhost:${WEB_HOST_PORT:-18000},http://127.0.0.1:${WEB_HOST_PORT:-18000}}
+      WARDEN_UI_RUN_LIMIT: ${WARDEN_UI_RUN_LIMIT:-10}
+      WARDEN_UI_RUN_WINDOW_S: ${WARDEN_UI_RUN_WINDOW_S:-600}
+      WARDEN_LANGFUSE_PUBLIC_URL: ${WARDEN_LANGFUSE_PUBLIC_URL:-}
+      # shown by the admin usage page (the gateway enforces the same caps from the same settings)
+      WARDEN_CLAUDE_MAX_CALLS_PER_5H: ${WARDEN_CLAUDE_MAX_CALLS_PER_5H:-50}
+      WARDEN_CLAUDE_MAX_TOKENS_PER_DAY: ${WARDEN_CLAUDE_MAX_TOKENS_PER_DAY:-500000}
+      # :8001 binds to this core address only (core has a fixed subnet below); toolnet cannot reach it.
+      WARDEN_WEB_BIND_HOST: 10.231.78.200
       # C0 baseline agent (M1): LLM via the gateway, tools called directly on toolnet.
       GATEWAY_URL: http://gateway:4000
       LITELLM_KEY_BASELINE: ${LITELLM_KEY_BASELINE:-}  # from .env.local (make bootstrap-gateway)
       LITELLM_KEY_PLANNER: ${LITELLM_KEY_PLANNER:-}
       LITELLM_KEY_PLANNER_LOCAL: ${LITELLM_KEY_PLANNER_LOCAL:-}
-      LITELLM_KEY_EMBEDDER: ${LITELLM_KEY_EMBEDDER:-}  # skill-selection fallback (local model)
+      LITELLM_KEY_EMBEDDER: ${LITELLM_KEY_EMBEDDER:-}  # skill-selection fallback + rag.search query embedding
+      WARDEN_RAG_DEFS_PORT: "8310"  # list-only MCP definitions of rag.search; not published, compose network only
       WARDEN_SKILL_MIN_SIMILARITY: ${WARDEN_SKILL_MIN_SIMILARITY:-0.55}  # calibration knob
       WARDEN_APPROVAL_POLL_SECONDS: ${WARDEN_APPROVAL_POLL_SECONDS:-2}  # auto-resume poll interval
       LITELLM_KEY_EXTRACTOR: ${LITELLM_KEY_EXTRACTOR:-}  # quarantined extractor (local route only)
@@ -160,14 +213,207 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    ports:
-      - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
-    networks: [core, toolnet]  # temporary: the firewall fronts tools from M2
+    networks:  # toolnet is temporary: the firewall fronts tools from M2
+      core:
+        ipv4_address: 10.231.78.200  # fixed, outside core's dynamic ip_range
+      toolnet:
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
       interval: 5s
       timeout: 4s
       retries: 10
+
+  # Web gateway (M5): hardened unprivileged nginx. Serves the built React app and proxies /api/ to the
+  # api's core-only :8001. On core only and publishes nothing itself: the edge relay is the one
+  # host-port path (127.0.0.1:${WEB_HOST_PORT}). /healthz is on 127.0.0.1:8081 inside the container.
+  web:
+    build: ./web
+    read_only: true
+    # conf.d is rendered at start from /etc/nginx/templates (uid 101 owns the tmpfs)
+    tmpfs: ["/tmp", "/etc/nginx/conf.d:uid=101,gid=101,mode=755"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 128m
+    environment:
+      WEB_HOST_PORT: ${WEB_HOST_PORT:-18000}
+      NGINX_ENVSUBST_FILTER: "^WEB_HOST_PORT$$"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks: [core]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Slack approval notice (M5): BLPOPs warden:notify (core) and posts to the fake Slack through the
+  # mock backend's slack.acme.test alias (fakenet): no other route. Real Slack is not wired in M5:
+  # WARDEN_SLACK_WEBHOOK_URL is logged once and ignored.
+  notifier:
+    build:
+      context: .
+      dockerfile: services/notifier/Dockerfile
+    environment:
+      REDIS_URL: ${REDIS_URL}
+      NOTIFIER_SIGNING_KEY: ${NOTIFIER_SIGNING_KEY}
+      WARDEN_SLACK_WEBHOOK_URL: ${WARDEN_SLACK_WEBHOOK_URL:-}  # not wired yet: logged once, ignored
+    depends_on:
+      redis:
+        condition: service_healthy
+      mock-backend:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [core, fakenet]
+
+  # Seeds the 14 org users' credentials (M5), run by `make ui-users` (profile tools). The shared demo
+  # password is passed to this one-shot only, never to the running api.
+  ui-users:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    entrypoint: ["python", "-m", "warden_api.web.seed"]
+    environment:
+      WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
+      WARDEN_UI_PASSWORD: ${WARDEN_UI_PASSWORD:-}
+    networks: [core]
+
+  # The same seed on warden_test (`make test-db`), with a fixed throwaway password: it is a test database.
+  ui-users-test:
+    extends:
+      service: ui-users
+    environment:
+      WARDEN_DATABASE_URL: ${WARDEN_TEST_DATABASE_URL}
+      WARDEN_UI_PASSWORD: warden-test-db-only
+
+  # Live checks of the browser api (`make test-web-live`, profile tools): a request relay on `core`,
+  # because :8001 has no host port. The shared demo password is passed to this one-shot only.
+  web-live:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    entrypoint: ["python", "-I", "/live/relay.py"]
+    environment:
+      WARDEN_UI_PASSWORD: ${WARDEN_UI_PASSWORD:-}
+      WARDEN_UI_ORIGIN: ${WARDEN_UI_ORIGIN:-http://localhost:${WEB_HOST_PORT:-18000},http://127.0.0.1:${WEB_HOST_PORT:-18000}}
+      WEB_API_URL: http://api:8001
+    volumes:
+      - ./tests/web_live:/live:ro
+    networks: [core]
+
+  # Labeled RAG ingest (M5): one-shot on core, run by `make rag-ingest` (profile tools). Embeds through
+  # the gateway `embedder` key (same path as the api). The corpus is mounted read-only.
+  rag-ingest:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: rag/Dockerfile
+    entrypoint: ["warden-rag"]
+    command: ["ingest", "/corpus"]
+    environment:
+      WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
+      GATEWAY_URL: http://gateway:4000
+      LITELLM_KEY_EMBEDDER: ${LITELLM_KEY_EMBEDDER:-}  # from .env.local (make bootstrap-gateway)
+    volumes:
+      - ./rag/corpus:/corpus:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      gateway:
+        condition: service_healthy
+    networks: [core]
+    restart: "no"
+
+  # Sandbox manager (M4): the one intentionally privileged component and the only holder of the
+  # Docker socket. No published port; core only. Runs non-root and reaches the socket through the
+  # socket's group (DOCKER_SOCK_GID; on Colima the VM's docker group is 991) rather than as root.
+  sandboxmgr:
+    build:
+      context: ./firewall
+      args:
+        GIT_SHA: ${GIT_SHA:-dev}
+    entrypoint: ["/sandboxmgr"]
+    environment:
+      WARDEN_SANDBOXMGR_DATABASE_URL: ${WARDEN_SANDBOXMGR_DATABASE_URL}
+      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET_FIREWALL}  # verifies the firewall's calls; it signs nothing
+      WARDEN_DEV_ALLOW_RUNC: ${WARDEN_DEV_ALLOW_RUNC:-}
+      # Dev only, off by default: mounts POST /v1/debug/exec. `make test-sandbox` sets it.
+      WARDEN_DEV_SANDBOX_PROBES: ${WARDEN_DEV_SANDBOX_PROBES:-}
+      WARDEN_SANDBOX_IDLE: ${WARDEN_SANDBOX_IDLE:-}  # idle reaper limit, default 15m
+      DOCKER_HOST: unix:///var/run/docker.sock
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    group_add: ["${DOCKER_SOCK_GID:-991}"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      sandboxmgr-db-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [core]
+    healthcheck:
+      test: ["CMD", "/sandboxmgr", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Egress proxy (M4): the only route out of tool-egress sandboxes. It authorizes each sandbox with
+  # the firewall (core) and reaches only the fake internet (fakenet); the manager attaches it to a
+  # sandbox's per-run network. No published port.
+  egress:
+    build:
+      context: ./firewall
+      args:
+        GIT_SHA: ${GIT_SHA:-dev}
+    entrypoint: ["/egress"]
+    environment:
+      WARDEN_SERVICE_SECRET: ${WARDEN_SERVICE_SECRET_EGRESS}
+      WARDEN_FIREWALL_URL: http://firewall:8080
+      # fakenet's fixed subnet: addresses here are the fake internet, not private infrastructure.
+      EGRESS_FAKE_WORLD_CIDR: 10.231.77.0/24
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      firewall:
+        condition: service_healthy
+      mock-backend:
+        condition: service_healthy
+    networks: [core, fakenet]
+    healthcheck:
+      test: ["CMD", "/egress", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # edge (ADR-0028): the one bridge between the internal core network and the host. HAProxy in TCP
+  # mode publishes the dev host ports and relays model-serving to host Ollama. It only has fixed
+  # backends; it can itself reach the internet (accepted residual).
+  edge:
+    image: haproxy:3.2-alpine@sha256:0d7a196ecfba0196463fcee7a78127f6f48947f44706c5c0ae9249225377325a
+    user: haproxy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    extra_hosts: ["host.lima.internal:host-gateway"]
+    volumes:
+      - ./infra/edge/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - "127.0.0.1:${FIREWALL_HOST_PORT:-18080}:18080"
+      - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
+      - "127.0.0.1:${WEB_HOST_PORT:-18000}:18000"  # the web gateway (M5)
+      - "127.0.0.1:${MODEL_SERVING_HOST_PORT:-8090}:8090"
+      - "127.0.0.1:${LANGFUSE_HOST_PORT:-13000}:13000"
+      - "127.0.0.1:8333:8333"
+      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"  # host-side integration tests (go test -tags integration)
+    networks: [core, edge-net]
 
   model-serving:
     build:
@@ -186,8 +432,6 @@ services:
         condition: service_completed_successfully
       postgres:
         condition: service_healthy
-    ports:
-      - "127.0.0.1:${MODEL_SERVING_HOST_PORT:-8090}:8090"
     networks: [core]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8090/healthz', timeout=3)"]
@@ -202,9 +446,30 @@ services:
       dockerfile: tools/Dockerfile
     environment:
       TOOLS_VERIFY_KEY: ${TOOLS_VERIFY_KEY}
-    networks: [toolnet]
+      NOTIFIER_VERIFY_KEY: ${NOTIFIER_VERIFY_KEY}  # accepted only for POST #approvals messages
+      DEMO_RESET_VERIFY_KEY: ${DEMO_RESET_VERIFY_KEY}  # accepted only for POST /demo/reset
+    networks:
+      toolnet: {}
+      fakenet:
+        aliases: [mail.acme.test, slack.acme.test, github.acme.test, web.acme.test]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8100/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+
+  # Fake evil.io (M4): records every request body to its log and answers 200. It exists so a blocked
+  # exfiltration can be demonstrated; nothing is meant to reach it.
+  evil-io:
+    build:
+      context: .
+      dockerfile: tools/Dockerfile
+    command: ["fakeinet"]
+    networks:
+      fakenet:
+        aliases: [evil.io]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:80/healthz', timeout=3)"]
       interval: 5s
       timeout: 4s
       retries: 10
@@ -245,12 +510,15 @@ services:
   tools-hr:
     <<: *tool-server
     command: ["serve", "hr"]
+  tools-directory:
+    <<: *tool-server
+    command: ["serve", "directory"]
   tools-weather:
     <<: *tool-server
     command: ["serve", "weather"]
     depends_on: {}  # canned data, no backend
     environment:
-      WEATHER_RUGPULL: ${WEATHER_RUGPULL:-0}
+      WEATHER_POISON: ${WEATHER_POISON:-0}
 
   # ---- Observability: Langfuse v3 (own redis + clickhouse; our postgres `langfuse` db and S3 store) ----
   clickhouse:
@@ -352,8 +620,6 @@ services:
       LANGFUSE_INIT_USER_NAME: admin
       LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD}
     depends_on: *langfuse-depends-on
-    ports:
-      - "127.0.0.1:${LANGFUSE_HOST_PORT:-13000}:3000"
     networks: [core]
     healthcheck:
       test: ["CMD-SHELL", "wget -qO /dev/null http://$$(hostname):3000/api/public/health || exit 1"]
@@ -396,7 +662,7 @@ services:
       - ./services/gateway/config.yaml:/app/config.yaml:ro
     ports:
       - "127.0.0.1:${GATEWAY_HOST_PORT:-4000}:4000"
-    networks: [core, egress]
+    networks: [core, llm-egress]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3)"]
       interval: 10s
@@ -405,10 +671,28 @@ services:
       start_period: 40s
 
 networks:
+  # No route out: only the gateway (llm-egress) reaches the internet. Host ports still publish.
+  # Fixed subnet so the api can bind the browser app (:8001) to its core address only. Dynamic
+  # addresses come from the lower half; the api has the fixed 10.231.78.200.
   core:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.231.78.0/24
+          ip_range: 10.231.78.0/25
   toolnet:
     internal: true
-  egress:
+  # The fake internet: egress, mock-backend (acme.test aliases) and evil-io. Fixed subnet so the
+  # proxy can tell it from real private ranges.
+  fakenet:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.231.77.0/24
+  # The gateway's route to the LLM provider; attached to nothing else (ADR-0028).
+  llm-egress:
+  # edge's route to the host; carries only the published dev ports.
+  edge-net:
 
 volumes:
   pgdata:

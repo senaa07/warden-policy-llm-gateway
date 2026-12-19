@@ -35,6 +35,7 @@ var countsTowardHalt = map[string]bool{
 
 	// execution outcomes after an allow: never denials, never counted
 	CodeSandboxTimeout:        false,
+	CodeSandboxUnavailable:    false,
 	CodeToolError:             false,
 	CodeExecutionFailed:       false,
 	CodeNotExecutable:         false,

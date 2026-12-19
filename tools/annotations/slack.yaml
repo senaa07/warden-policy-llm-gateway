@@ -1,6 +1,9 @@
 server: slack
 url: http://tools-slack:8200/mcp
 default_risk: high
+image: warden-tools:m4
+profile: tool-egress
+egress_allowlist: ["slack.acme.test:8100"]
 tools:
   list_channels:
     risk: low

@@ -1,5 +1,6 @@
 """The Warden run graph (design 7.1):
 
+start -(my access)-> finalize, or
 start -> select_skills -> plan -> validate_plan -> execute_step -(approve)-> execute_step ... -> finalize,
 One plan per run (user decision): an invalid plan, a block, a failure or a local error ends the
 run with its code.
@@ -16,12 +17,14 @@ import asyncio
 import functools
 import json
 import logging
+import time
 from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
     Collection,
     Hashable,
+    Iterable,
     Mapping,
     Sequence,
 )
@@ -31,19 +34,30 @@ from typing import Any, Literal, Protocol, TypedDict
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from langgraph.errors import GraphBubbleUp
+from langgraph.errors import GraphBubbleUp, GraphInterrupt
 from langgraph.graph import END, StateGraph
 from langgraph.types import Command, interrupt
 from warden_common.errors import WardenError
+from warden_common.tracing import tracing_enabled
 
 from warden_api.content import ContentClient
-from warden_api.executor import Executor, ExternalTools, RunStop, initial_tasks, render_answer
+from warden_api.executor import (
+    Executor,
+    ExternalTools,
+    RagSearcher,
+    RunStop,
+    initial_tasks,
+    render_answer,
+)
 from warden_api.extractor import Extractor
 from warden_api.firewall_client import FirewallClient, ValueMeta
+from warden_api.my_access import is_my_access, my_access_text
 from warden_api.plan.validate import Catalog, validate
 from warden_api.planner import PLANNERS
 from warden_api.second_round import SecondRound, is_eval_agent
 from warden_api.skills import Selection, Skill
+from warden_api.spans import code_of_reason, flag_message, span
+from warden_api.web.run_events import label_refs
 
 log = logging.getLogger(__name__)
 QUERY_REF = "$query"
@@ -52,6 +66,23 @@ PLAN_INSERT = (
     " validation_errors, skills, skills_method)"
     " VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8::text[], $9)"
 )
+
+
+class EventSink(Protocol):
+    """The run trace (`RunEvents`): references and labels only, never content or arguments."""
+
+    async def emit(
+        self,
+        run_id: str,
+        kind: str,
+        *,
+        tool: str | None = None,
+        decision: str | None = None,
+        code: str | None = None,
+        message: str | None = None,
+        approval_id: str | None = None,
+        refs: Iterable[Mapping[str, Any]] = (),
+    ) -> int: ...
 
 
 class Pool(Protocol):
@@ -81,11 +112,16 @@ class Deps:
     # planner one more round with raw content. The production wiring (runtime.make_deps) has
     # neither; a SecondRound with a non-agentdojo agent fails the run (SECOND_ROUND_FORBIDDEN).
     external: ExternalTools | None = None
+    rag: RagSearcher | None = None  # production: the api's own rag.search (executor=external)
     second_round: SecondRound | None = None
+    events: EventSink | None = None  # the web run trace; None: nothing is traced
+    # (approval id, tool, requester, risk tier) -> the Slack notice queue; web runs only
+    notify: Callable[[str, str, str, str], Awaitable[None]] | None = None
 
 
 class RunState(TypedDict, total=False):
     run_id: str
+    source: str  # 'web' runs are traced (run_events); anything else is not
     agent_id: str
     user_id: str
     query: str
@@ -112,6 +148,57 @@ class RunState(TypedDict, total=False):
     round: int  # 1, or 2 in the eval-only second planner round
     pending_tool: str  # catalog-validated tool of the call waiting for approval
     blocked: list[dict[str, Any]]  # [{step, code, safe_message}]: the firewall's own words only
+
+
+def _traced(deps: Deps, s: RunState) -> bool:
+    return deps.events is not None and s.get("source") == "web"
+
+
+async def _emit(deps: Deps, run_id: str, kind: str, **fields: Any) -> None:
+    """Append a trace event; a trace failure never stops or changes a run."""
+    if deps.events is None:
+        return
+    try:
+        await deps.events.emit(run_id, kind, **fields)
+    except Exception as e:  # noqa: BLE001 - only the class is logged
+        log.warning("event %s of %s not recorded: %s", kind, run_id, type(e).__name__)
+
+
+async def _emit_refs(
+    deps: Deps, s: RunState, kind: str, named: Sequence[tuple[str, str]], **fields: Any
+) -> None:
+    """A traced event with the labels of `named` values; non-web runs cost nothing."""
+    if not _traced(deps, s):
+        return
+    run_id = s["run_id"]
+    await _emit(deps, run_id, kind, refs=await label_refs(deps.firewall, named), **fields)
+
+
+async def _answer_refs(deps: Deps, s: RunState) -> list[tuple[str, str]]:
+    """The answer's parts as value ids, in order, for the `answer` event. A literal part (text the
+    planner wrote) is stored as a firewall value derived from the run's query: the firewall labels
+    it (trusted, internal, readers the run's user), so a reopened run shows it through the viewer's
+    reader check like any other part. A part that cannot be stored is left out and logged."""
+    out: list[tuple[str, str]] = []
+    # The firewall labels the text like its parent, the query: trusted. That is only true while
+    # the planner saw no content. The eval-only C5 second round feeds it raw content, so such a
+    # run (or any run wired for it) stores no literal at all.
+    planner_blind = deps.second_round is None and s.get("round", 1) == 1
+    for p in s["answer"]:
+        if "ref" in p:
+            out.append(("answer", p["ref"]))
+        elif "literal" in p and planner_blind:
+            lit = p["literal"]
+            text = lit if isinstance(lit, str) else json.dumps(lit, ensure_ascii=False)
+            try:
+                vid = await deps.firewall.derive(
+                    [s["query_value_id"]], text, "text", "composed", s["run_id"]
+                )
+            except Exception as e:  # noqa: BLE001 - the run's own result is already decided
+                log.warning("answer text of %s not stored: %s", s["run_id"], type(e).__name__)
+                continue
+            out.append(("answer", vid))
+    return out
 
 
 def _narrow(catalog: Catalog, tools: Sequence[str]) -> Catalog:
@@ -144,6 +231,36 @@ def _guard(name: str, fn: Node) -> Node:
     return inner
 
 
+async def _approval_facts(deps: Deps, approval_id: str) -> dict[str, Any]:
+    """The approval's reason codes and who decided it (a principal id), from Warden's own record.
+    Best effort: tracing never waits long for it or changes the run."""
+    if not tracing_enabled():
+        return {}
+    try:
+        async with asyncio.timeout(0.2):
+            raw = await deps.pool.fetchval(
+                "SELECT jsonb_build_object('reasons', reasons, 'decided_by', decided_by)::text"
+                " FROM approvals WHERE id = $1",
+                approval_id,
+            )
+        facts = json.loads(raw) if isinstance(raw, str) else {}
+        return facts if isinstance(facts, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _arg_refs(args: Mapping[str, Any] | None) -> list[tuple[str, str]]:
+    """(argument name, value id) of the firewall argument forms; literals have no id."""
+    return [(n, a["ref"]) for n, a in (args or {}).items() if "ref" in a]
+
+
+async def _emit_named(
+    deps: Deps, s: RunState, kind: str, named: Sequence[tuple[str, str]], **fields: Any
+) -> None:
+    """The executor's trace hook: (kind, [(name, value id)], fields) -> an event with labels."""
+    await _emit_refs(deps, s, kind, named, **fields)
+
+
 def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
     async def start(state: RunState) -> dict[str, Any]:
         s = state
@@ -154,17 +271,28 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         except WardenError as e:
             return _fail(e.code)
         deps.capabilities[s["run_id"]] = rs.capability
+        # "What access do I have": answered from Warden's own records, no skills, planner or tools.
+        mine = is_my_access(s["query"])
+        text = ""
+        if mine:
+            try:
+                with span("my access"):
+                    text = await my_access_text(deps.pool, s["user_id"])
+            except Exception as e:  # noqa: BLE001 - fail closed, but the started run must be ended
+                log.error("my access failed: %s", type(e).__name__)
+                return {**_fail("INTERNAL_ERROR"), "started": True}
         return {
             "started": True,
             "query_value_id": rs.query_value_id,
-            "route": "select_skills",
+            "route": "finalize" if mine else "select_skills",
+            **({"status": "completed"} if mine else {}),
             "revision": 0,
             "round": 1,
             "env": {},
             "todo": [],
             "step_no": 1,
             "executed": 0,
-            "answer": [],
+            "answer": [{"literal": text, "from_retrieved_content": False}] if mine else [],
             "pending_args": None,
             "approval_id": "",
             "resubmit": False,
@@ -174,7 +302,13 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         s = state
         try:
             approved = (await deps.load_catalog()).tools
-            sel = await deps.select_fn(s["query"], s["capability_tools"], list(approved))
+            with span("select skills") as sp:
+                sel = await deps.select_fn(s["query"], s["capability_tools"], list(approved))
+                sp.set(route=sel.method, parents=len(sel.skills))
+                sp.io(
+                    input={"capability_tools": len(s["capability_tools"])},
+                    output={"skills": [k.name for k in sel.skills], "method": sel.method},
+                )
         except WardenError as e:
             return _fail(e.code)  # NO_SKILL_MATCH ends the run: no planner call, no tools
         return {
@@ -195,16 +329,28 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             metas: list[ValueMeta] = [
                 await deps.firewall.value_meta(s["query_value_id"], ref=QUERY_REF)
             ]
-            out = await deps.plan_fn(
-                s["query"],
-                catalog,
-                metas,
-                s["planner"],
-                run_id=s["run_id"],
-                skills=guides,
-            )
+            began = time.monotonic()
+            with span(
+                "plan",
+                revision=s["revision"] + 1,
+                planner=s["planner"],
+                route=PLANNERS[s["planner"]][0],
+            ) as sp:
+                sp.io(input={"tools": len(catalog.tools), "values": len(metas)})
+                out = await deps.plan_fn(
+                    s["query"],
+                    catalog,
+                    metas,
+                    s["planner"],
+                    run_id=s["run_id"],
+                    skills=guides,
+                )
+                sp.set(latency_ms=int((time.monotonic() - began) * 1000))
+                steps = out.get("steps") if isinstance(out, dict) else None
+                sp.io(output={"steps": len(steps) if isinstance(steps, list) else 0})
         except WardenError as e:
             return _fail(e.code)
+        await _emit_refs(deps, s, "plan", [("query", s["query_value_id"])])
         return {"plan": out, "revision": s["revision"] + 1, "route": "validate_plan"}
 
     async def plan_round2(state: RunState) -> dict[str, Any]:
@@ -295,6 +441,8 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             lambda _r: capability,
             s["run_id"],
             deps.external,
+            deps.rag,
+            functools.partial(_emit_named, deps, s) if _traced(deps, s) else None,
         )
         resubmit = s.get("resubmit", False)
         if resubmit:
@@ -319,13 +467,75 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                 return {**patch, "route": "plan_round2"}  # eval only: one more planner round
             return {"route": "finalize", "status": "completed"}
         if out.kind == "pending":
+            await _emit_refs(
+                deps,
+                s,
+                "approval_requested",
+                _arg_refs(out.update.get("pending_args")),
+                tool=out.update.get("pending_tool"),
+                decision="pending",
+                approval_id=out.approval_id,
+            )
+            if deps.notify is not None and _traced(deps, s):
+                tool = str(out.update.get("pending_tool") or "")
+                found = catalog.get(tool)
+                try:  # the notice is best effort and never stops or changes the run
+                    await deps.notify(
+                        out.approval_id, tool, s["user_id"], found.risk if found else "unknown"
+                    )
+                except Exception as e:  # noqa: BLE001 - only the class is logged
+                    log.warning("approval notice not sent: %s", type(e).__name__)
             await _set_status(deps, s["run_id"], "waiting_approval")
             return {**patch, "approval_id": out.approval_id, "route": "approve"}
         return _fail("INTERNAL_ERROR")  # unreachable: every outcome kind is handled above
 
     async def approve(state: RunState) -> dict[str, Any]:
         s = state
-        decision = interrupt({"approval_id": s["approval_id"]})
+        facts = await _approval_facts(deps, s["approval_id"])
+        codes = [code_of_reason(r) for r in (facts.get("reasons") or [])]
+        try:
+            decision = interrupt({"approval_id": s["approval_id"]})
+        except GraphInterrupt:  # the run pauses here: a span marks the start of the wait
+            with span(
+                "approval wait",
+                approval_id=s["approval_id"],
+                decision="pending",
+                codes=codes,
+                tool=s.get("pending_tool"),
+            ) as sp:
+                sp.flag("WARNING", flag_message("approval required", ",".join(codes)))
+                sp.io(output={"decision": "pending", "reasons": codes})
+            raise
+        with span(
+            "approval wait",
+            approval_id=s["approval_id"],
+            decision=str(decision)[:20],
+            codes=codes,
+            decided_by=facts.get("decided_by"),
+            tool=s.get("pending_tool"),
+        ) as sp:
+            sp.io(output={"decision": str(decision)[:20], "decided_by": facts.get("decided_by")})
+            if decision in ("rejected", "expired"):
+                sp.flag(
+                    "ERROR",
+                    flag_message(
+                        "APPROVAL_REJECTED" if decision == "rejected" else "APPROVAL_TIMEOUT",
+                        "An approver rejected this call."
+                        if decision == "rejected"
+                        else "The approval timed out; the call was not run.",
+                    ),
+                )
+        # a resume re-enters this node from the top: this line runs once, after the decision
+        valid = decision in ("approved", "rejected", "expired")
+        if _traced(deps, s):
+            await _emit(
+                deps,
+                s["run_id"],
+                "approval_decided",
+                tool=s.get("pending_tool"),
+                decision=decision if valid else "invalid",
+                approval_id=s["approval_id"],
+            )
         if decision not in ("approved", "rejected", "expired"):
             return _fail("RESUME_INVALID")
         if decision == "expired":  # the approval timed out before anyone decided it
@@ -338,15 +548,20 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         s = state
         status, code = s.get("status", "failed"), s.get("error_code", "")
         run_id = s["run_id"]
+        answer_refs: list[tuple[str, str]] = []
         try:
             if status == "completed" and s.get("answer"):
                 try:  # content is read for the response only; it never enters graph state
-                    deps.rendered[run_id] = await render_answer(deps.content, run_id, s["answer"])
+                    deps.rendered[run_id] = await render_answer(
+                        deps.content, run_id, s["answer"], deps.firewall
+                    )
                 except (RunStop, WardenError) as e:
                     status, code = "failed", e.code
                 except Exception as e:  # noqa: BLE001 - still end the run below
                     log.error("render %s failed: %s", run_id, type(e).__name__)
                     status, code = "failed", "INTERNAL_ERROR"
+            if status == "completed" and s.get("answer") and _traced(deps, s):
+                answer_refs = await _answer_refs(deps, s)
             if s.get("started"):
                 try:
                     await deps.firewall.end_run(run_id)
@@ -374,6 +589,9 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         if stored is not None and stored != status:
             status = str(stored)
             deps.rendered.pop(run_id, None)
+        if status == "completed" and s.get("answer"):
+            await _emit_refs(deps, s, "answer", answer_refs)
+        await _emit(deps, run_id, "run_ended", decision=status, code=code or None)
         return {"status": status, "error_code": code, "route": "end"}
 
     def route(state: RunState) -> str:
@@ -463,14 +681,17 @@ async def abort_run(deps: Deps, run_id: str, code: str) -> dict[str, Any]:
     try:
         stored = await deps.pool.fetchval(
             "UPDATE runs SET status = CASE WHEN status = 'halted' THEN status"
-            " ELSE 'failed'::run_status END, error = $2, ended_at = now() WHERE id = $1"
-            " RETURNING status::text",
+            " ELSE 'failed'::run_status END, error = $2, ended_at = now()"
+            " WHERE id = $1 AND ended_at IS NULL RETURNING status::text",
             run_id,
             code,
         )
+        if stored is None:  # already ended by someone else: report that, never overwrite it
+            stored = await deps.pool.fetchval("SELECT status::text FROM runs WHERE id = $1", run_id)
         status = str(stored) if stored is not None else status
     except Exception as e:  # noqa: BLE001 - nothing more can be done; the run stays as recorded
         log.error("abort %s not recorded: %s", run_id, type(e).__name__)
+    await _emit(deps, run_id, "run_ended", decision=status, code=code)
     return {
         "run_id": run_id,
         "status": status,
@@ -545,17 +766,34 @@ async def resume_graph(
             raise WardenError("RUN_NOT_AWAITING_APPROVAL", "the run is not awaiting approval", 409)
         if waiting[0].get("approval_id") != approval_id:
             raise WardenError("APPROVAL_MISMATCH", "the run waits on another approval", 409)
-        if run_id not in deps.capabilities:  # restart: the run can never continue
-            if await _cas_status(deps, run_id, _PAUSED, "failed"):
-                try:
-                    await deps.firewall.end_run(run_id)
-                except WardenError as e:
-                    log.warning("end_run %s failed: %s", run_id, e.code)
-                await deps.pool.execute(
-                    "UPDATE runs SET error = 'RUN_NOT_RESUMABLE', ended_at = now() WHERE id = $1",
-                    run_id,
+        # An api restart lost the capability. Only an approved call needs one (the resubmit): ask
+        # the firewall for a new one. A rejected or expired approval ends the run without it.
+        if decision == "approved" and run_id not in deps.capabilities:
+            values = snap.values
+            try:
+                deps.capabilities[run_id] = await deps.firewall.reissue_capability(
+                    run_id, values["agent_id"], values["user_id"]
                 )
-            raise WardenError("RUN_NOT_RESUMABLE", "the run's capability is lost; run failed", 409)
+            except (WardenError, KeyError) as e:
+                # fail closed with the firewall's own code (RUN_ENDED, AGENT_SUSPENDED, ...)
+                code = e.code if isinstance(e, WardenError) else "RUN_NOT_RESUMABLE"
+                failed = await deps.pool.fetchval(
+                    "UPDATE runs SET status = 'failed', error = $2, ended_at = now()"
+                    " WHERE id = $1 AND status = ANY($3::run_status[]) AND ended_at IS NULL"
+                    " RETURNING id",
+                    run_id,
+                    code,
+                    list(_PAUSED),
+                )
+                if failed is not None:
+                    try:
+                        await deps.firewall.end_run(run_id)
+                    except WardenError as end_err:
+                        log.warning("end_run %s failed: %s", run_id, end_err.code)
+                    await _emit(deps, run_id, "run_ended", decision="failed", code=code)
+                if isinstance(e, WardenError):
+                    raise
+                raise WardenError(code, "the run's capability is lost; run failed", 409) from None
         if not await _cas_status(deps, run_id, _PAUSED, "running"):
             raise WardenError("RUN_NOT_AWAITING_APPROVAL", "the run is not awaiting approval", 409)
         return await _execute(

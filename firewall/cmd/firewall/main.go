@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -37,6 +38,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/policy"
 	"github.com/senaa07/warden/firewall/internal/registry"
 	"github.com/senaa07/warden/firewall/internal/retention"
+	"github.com/senaa07/warden/firewall/internal/sandboxclient"
 	"github.com/senaa07/warden/firewall/internal/store"
 	"github.com/senaa07/warden/firewall/internal/telemetry"
 	"github.com/senaa07/warden/firewall/internal/values"
@@ -138,14 +140,28 @@ func run(log *slog.Logger) error {
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	metrics := telemetry.NewMetrics(reg)
 
-	verifier := auth.Verifier{Secret: []byte(cfg.ServiceSecret), Audience: serviceName}
+	callerKeys := make(map[string][]byte, len(cfg.CallerSecrets))
+	for caller, key := range cfg.CallerSecrets {
+		callerKeys[caller] = []byte(key)
+	}
+	verifier := auth.Verifier{Secrets: callerKeys, Audience: serviceName}
 
 	anns, err := registry.LoadAnnotations(cfg.AnnotationsDir)
 	if err != nil {
 		return fmt.Errorf("annotations: %w", err)
 	}
 	sdb := store.Wrap(db)
-	mcpMgr := mcpclient.NewManager(mcpclient.HTTPTransport(registry.URLs(anns)))
+	// Sandboxed servers run in per-run sandboxes from the manager; the annotation url is never
+	// dialled for them. External-executor servers have no sandbox: their url serves definitions only.
+	sbx := &sandboxclient.Client{
+		BaseURL: cfg.SandboxMgrURL,
+		Mint: func() (string, error) {
+			return auth.Mint([]byte(cfg.ServiceSecret), serviceName, "sandboxmgr", time.Now())
+		},
+	}
+	mcpMgr := mcpclient.NewManager(serverTransport(anns, sbx.Transport()))
+	mcpMgr.SetReleaser(sbx.ReleaseRun)
+	mcpMgr.SetToucher(sbx.Touch)
 	toolReg := registry.New(sdb, rdb, mcpMgr, anns, log)
 	// Fail closed: with an empty cache no tool is approved, so every call is denied; /readyz
 	// stays failing until the first load succeeds (Run retries with backoff).
@@ -162,6 +178,8 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// Group membership or a disabled principal changed (published by the writer): drop cached labels.
+	go valueStore.ListenLabelChanges(ctx, rdb, log)
 	// Hourly retention sweep (design 6.4): expired values lose their content, rows and lineage
 	// stay; unreferenced objects older than an hour are removed. Single-instance assumption.
 	go (&retention.Job{DB: sdb, Objects: valueObjects, Log: log}).Run(ctx, retention.DefaultInterval)
@@ -178,6 +196,10 @@ func run(log *slog.Logger) error {
 	pipe := &pipeline.Pipeline{
 		DB: sdb, Caps: capSvc, Pins: toolReg, Values: valueStore, Policy: livePolicy,
 		Sessions: func(ctx context.Context, runID, server string) (registry.Lister, error) {
+			if a, ok := anns[server]; ok && a.Executor == registry.ExecutorPyexec {
+				// No MCP server: the annotation's definition is what the per-call check compares.
+				return registry.StaticLister{A: a}, nil
+			}
 			s, err := mcpMgr.Get(ctx, runID, server)
 			if err != nil {
 				return nil, err
@@ -209,7 +231,7 @@ func run(log *slog.Logger) error {
 	}
 	valuesAPI.Gate = pipe
 	executor := &pipeline.ToolExecutor{
-		DB: sdb, Values: valueStore, Caps: capSvc, Broker: &broker.Broker{Key: brokerKey},
+		DB: sdb, Values: valueStore, Caps: capSvc, Broker: &broker.Broker{Key: brokerKey}, Code: sbx,
 		Callers: func(ctx context.Context, runID, server string) (pipeline.ToolCaller, error) {
 			s, err := mcpMgr.Get(ctx, runID, server)
 			if err != nil {
@@ -238,6 +260,7 @@ func run(log *slog.Logger) error {
 	toolCallsAPI := &api.ToolCalls{Pipe: pipe, Log: log, Admin: toolsAdmin, Audit: auditLog, Results: executor}
 	approvalSvc := &approvals.Service{DB: sdb, FourEyes: pipe.FourEyes, Content: valueStore.Content, LiteralContent: pipe.LiteralContent, Log: log}
 	go approvalSvc.Sweep(ctx, 30*time.Second)
+	egressAPI := &api.Egress{DB: sdb, Halt: pipe.HaltRun, Log: log}
 	approvalsAPI := &api.ApprovalsAPI{Svc: approvalSvc, Admin: toolsAdmin, Log: log}
 	objects, err := objstore.NewS3(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.PolicyBucket)
 	if err != nil {
@@ -249,9 +272,21 @@ func run(log *slog.Logger) error {
 	// The load retries with backoff until it succeeds (object store or DB may start late).
 	go loadPolicy(ctx, log, activator, livePolicy, cfg.PolicyName)
 	policyAdmin := &api.PolicyAdmin{Admin: toolsAdmin, Act: activator, Live: livePolicy, LiveName: cfg.PolicyName, Log: log}
+	probesOn := os.Getenv("WARDEN_DEV_SANDBOX_PROBES") == "1"
+	var probe *api.SandboxProbe
+	if probesOn { // the live sandbox suite only; off by default
+		log.Warn("WARDEN_DEV_SANDBOX_PROBES=1: POST /v1/debug/sandbox-probe is enabled (development only)")
+		probe = &api.SandboxProbe{Client: sbx, Log: log}
+	}
+	// The database is the truth for the kill switch and S1 reads only Redis: before serving, put every
+	// suspended agent back into the revoked set (a crash between a commit and its Redis write, or a Redis
+	// that lost its data). Retries while Redis starts; failing to sync fails the start (fail closed).
+	if err := resyncRevoked(ctx, log, runsAPI.Runs); err != nil {
+		return err
+	}
 	api := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           telemetry.Middleware(routes(withPolicy(withPins(health.NewChecker(db, rdb), toolReg), livePolicy), verifier, toolsAdmin, policyAdmin, valuesAPI, runsAPI, toolCallsAPI, approvalsAPI)),
+		Handler:           telemetry.Middleware(routes(withPolicy(withSandbox(withPins(withProbes(health.NewChecker(db, rdb), probesOn), toolReg), sbx), livePolicy), verifier, toolsAdmin, policyAdmin, valuesAPI, runsAPI, toolCallsAPI, approvalsAPI, egressAPI, probe)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	metricsSrv := &http.Server{
@@ -261,6 +296,10 @@ func run(log *slog.Logger) error {
 	}
 
 	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		runsAPI.Runs.WatchRevoked(gctx, revokedResyncInterval, log)
+		return nil
+	})
 	for _, s := range []*http.Server{api, metricsSrv} {
 		g.Go(func() error {
 			log.Info("listening", "addr", s.Addr, "version", version.Version)
@@ -279,7 +318,7 @@ func run(log *slog.Logger) error {
 	return g.Wait()
 }
 
-func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol *api.PolicyAdmin, vals *api.Values, runs *api.RunsAPI, tcs *api.ToolCalls, apprs *api.ApprovalsAPI) http.Handler {
+func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol *api.PolicyAdmin, vals *api.Values, runs *api.RunsAPI, tcs *api.ToolCalls, apprs *api.ApprovalsAPI, eg *api.Egress, probe *api.SandboxProbe) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", health.Healthz)
 	mux.HandleFunc("GET /readyz", checker.Readyz)
@@ -292,6 +331,10 @@ func routes(checker health.Checker, v auth.Verifier, tools *api.ToolsAdmin, pol 
 	runs.Register(mux, v.Middleware)
 	tcs.Register(mux, v.Middleware)
 	apprs.Register(mux, v.Middleware)
+	eg.Register(mux, v.Middleware)
+	if probe != nil {
+		probe.Register(mux, v.Middleware)
+	}
 	return mux
 }
 
@@ -304,6 +347,38 @@ func metricsMux(reg *prometheus.Registry) http.Handler {
 func withPins(c health.Checker, r *registry.Registry) health.Checker {
 	c.Pins = r
 	return c
+}
+
+func withProbes(c health.Checker, on bool) health.Checker {
+	c.DebugProbes = on
+	return c
+}
+
+func withSandbox(c health.Checker, s *sandboxclient.Client) health.Checker {
+	c.Sandbox = s
+	return c
+}
+
+// serverTransport routes external-executor servers to their definitions URL and every other
+// server to the sandbox transport.
+func serverTransport(anns map[string]*registry.ServerAnnotation, sandboxed mcpclient.TransportFunc) mcpclient.TransportFunc {
+	external := map[string]string{}
+	for name, a := range anns {
+		if a.Executor == "external" {
+			external[name] = a.URL
+		}
+	}
+	direct := mcpclient.HTTPTransport(external)
+	return func(ctx context.Context, runID, server string) (mcp.Transport, error) {
+		if _, ok := external[server]; ok {
+			return direct(ctx, runID, server)
+		}
+		a, ok := anns[server]
+		if !ok || a.Executor == registry.ExecutorPyexec { // pyexec has no MCP server to dial
+			return nil, fmt.Errorf("%w %q", mcpclient.ErrUnknownServer, server)
+		}
+		return sandboxed(ctx, runID, server)
+	}
 }
 
 func withPolicy(c health.Checker, h *policy.Holder) health.Checker {
@@ -348,4 +423,24 @@ func recoverOnStart(ctx context.Context, log *slog.Logger, r recoverer) error {
 		log.Warn("interrupted tool calls marked failed", "calls", n)
 	}
 	return nil
+}
+
+// revokedResyncInterval is how often the revoked-agent set is repaired from the database.
+const revokedResyncInterval = 30 * time.Second
+
+func resyncRevoked(ctx context.Context, log *slog.Logger, runs *capability.Runs) error {
+	var err error
+	for i := 0; i < 30; i++ {
+		var n int
+		if n, err = runs.ResyncRevoked(ctx); err == nil {
+			log.Info("revoked-agent set synced from the database", "suspended_agents", n)
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	return fmt.Errorf("sync the revoked-agent set: %w", err)
 }

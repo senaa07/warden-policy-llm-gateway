@@ -1,0 +1,14 @@
+# rag.search: labeled document search, run by the api itself (executor: external, design 4).
+# The url is the api's list-only MCP definitions server (WARDEN_RAG_DEFS_PORT); the registry reads
+# tool definitions from it and it never searches. The api posts only chunk ids as the result; the
+# firewall reads each chunk's own labels from the chunks table. The output label below is NOT used
+# for chunk results (it only labels an error text a failed search posts, so it is the strictest
+# plausible one: untrusted, confidential, readable by the run's user).
+server: rag
+url: http://api:8310/mcp
+default_risk: high
+executor: external
+tools:
+  search:
+    risk: low
+    output: {integrity: untrusted, confidentiality: confidential, readers: ["$user"]}

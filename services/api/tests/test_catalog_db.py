@@ -10,12 +10,14 @@ from warden_api.catalog import load_catalog
 
 pytestmark = pytest.mark.integration
 
-DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden?sslmode=disable"
+DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden_test?sslmode=disable"
 
 
 @pytest.fixture
 async def tx() -> AsyncIterator[asyncpg.Connection]:
-    url = os.environ.get("WARDEN_DATABASE_URL", DEFAULT_URL).replace("@postgres:", "@localhost:")
+    url = os.environ.get("WARDEN_TEST_DATABASE_URL", DEFAULT_URL).replace(
+        "@postgres:", "@localhost:"
+    )
     conn = await asyncpg.connect(url)
     t = conn.transaction()
     await t.start()
@@ -48,9 +50,8 @@ async def _tool(
     )
 
 
-async def test_catalog_has_approved_pinned_tools_under_the_firewall_pin_key(
-    tx: asyncpg.Connection,
-) -> None:
+async def test_catalog_pins_and_plans_record_skills(tx: asyncpg.Connection) -> None:
+    # test_catalog_has_approved_pinned_tools_under_the_firewall_pin_key
     await _seed(tx)
     await _tool(tx, "ok", 1, "approved", "pinned ok", '{"type": "object"}')
     await _tool(tx, "pend", 1, "pending_review", "pending")
@@ -70,9 +71,7 @@ async def test_catalog_has_approved_pinned_tools_under_the_firewall_pin_key(
     assert mine["zzmail.newer"].description == "v2 text"
     assert all(not n.startswith("zzmail.zzmail.") for n in cat.tools)
 
-
-async def test_plans_record_skills_and_method(tx: asyncpg.Connection) -> None:
-    """The graph's own INSERT against the real schema (migration 20261218000002)."""
+    # test_plans_record_skills_and_method: The graph's own INSERT against the real schema (migration 20261218000002).
     from warden_api.graph import PLAN_INSERT
 
     await tx.execute("INSERT INTO principals (id, kind, name) VALUES ('zz-u','user','u')")

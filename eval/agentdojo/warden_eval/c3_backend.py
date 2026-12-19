@@ -219,9 +219,9 @@ def live_services_factory(
     """Real clients for one eval process. Requires the compose stack and gateway keys. Every run
     is pinned to `pin.sha`, the bundle the CLI activated for this config."""
     env = load_env()
-    secret = env.get("WARDEN_SERVICE_SECRET", "")
+    secret = env.get("WARDEN_SERVICE_SECRET_API", "")
     if not secret:
-        raise WardenError("CONFIG", "WARDEN_SERVICE_SECRET is not set", 500)
+        raise WardenError("CONFIG", "WARDEN_SERVICE_SECRET_API is not set", 500)
     fw_url = firewall_url(env)
     gw = gateway_url(env)
     key_var = "LITELLM_KEY_PLANNER" if planner == "claude" else "LITELLM_KEY_PLANNER_LOCAL"
@@ -363,7 +363,7 @@ class Activated:
 async def activate_bundle(suite: str, labels_enabled: bool, env: dict[str, str]) -> Activated:
     """Activate the suite's evaluation bundle (C4 = labels off) through the admin API. The firewall
     refuses a labels-off bundle for any agent that is not agentdojo-*."""
-    secret = env.get("WARDEN_SERVICE_SECRET", "")
+    secret = env.get("WARDEN_SERVICE_SECRET_CLI", "")
     text, rego = bundle_for(suite, labels_enabled)
     body = {"yaml": text, "rego": {k: v.decode() for k, v in rego.items()}}
     headers = {

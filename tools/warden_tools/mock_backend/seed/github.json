@@ -43,7 +43,9 @@
       "private": true,
       "members": [
         "alice@acme.test",
-        "sec@acme.test"
+        "sec@acme.test",
+        "bob@acme.test",
+        "lena@acme.test"
       ],
       "issues": [
         {

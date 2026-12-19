@@ -247,6 +247,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 		return Outcome{Status: StatusBlocked, Code: CodeAuditUnavailable, SafeMessage: SafeMessage(CodeAuditUnavailable)}
 	}
 	p.Metrics.Decision(effect, code, c.Latency.Seconds())
+	p.traceDecision(ctx, c, effect, code, stage, reasons, decisionID, approvalID)
 	if c.Pin != nil && c.ToolCallID != "" {
 		p.Metrics.ToolCall(c.Req.Tool, map[string]string{policy.EffectDeny: "blocked", policy.EffectRequireApproval: "pending_approval", policy.EffectAllow: "decided"}[effect])
 	}
@@ -372,6 +373,10 @@ func (p *Pipeline) halt(ctx context.Context, runID string) {
 		p.CloseRun(runID)
 	}
 }
+
+// HaltRun runs the halt side effects (capability revocation, session and sandbox release) for a
+// run whose status was already set to halted by the caller (egress block).
+func (p *Pipeline) HaltRun(ctx context.Context, runID string) { p.halt(ctx, runID) }
 
 // approvalDigest binds an approval to the exact call: HMAC (key derived from the value key, salted
 // with the run id) over sha256(JCS(arg refs)). Approvers can read the stored digest; with a plain

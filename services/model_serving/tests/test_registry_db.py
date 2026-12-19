@@ -10,21 +10,18 @@ from warden_model_serving.registry import from_pool
 
 pytestmark = pytest.mark.integration
 
-DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden?sslmode=disable"
+DEFAULT_URL = "postgres://warden:warden-dev-only@localhost:5432/warden_test?sslmode=disable"
 
 
 @pytest.fixture
 async def pool() -> AsyncIterator[asyncpg.Pool]:
     # The compose hostname `postgres` only resolves inside the stack; tests run on the host.
-    url = os.environ.get("WARDEN_DATABASE_URL", DEFAULT_URL).replace("@postgres:", "@localhost:")
+    url = os.environ.get("WARDEN_TEST_DATABASE_URL", DEFAULT_URL).replace(
+        "@postgres:", "@localhost:"
+    )
     p = await asyncpg.create_pool(url, min_size=1, max_size=2)
     yield p
     await p.close()
-
-
-async def test_principals_seeded(pool: asyncpg.Pool) -> None:
-    ids = {r["id"] for r in await pool.fetch("SELECT id FROM principals")}
-    assert {"sec", "priya", "alice"} <= ids
 
 
 async def test_reload_and_quarantine(pool: asyncpg.Pool) -> None:

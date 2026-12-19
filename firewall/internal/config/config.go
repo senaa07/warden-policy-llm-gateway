@@ -4,7 +4,10 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -12,10 +15,12 @@ import (
 type Config struct {
 	DatabaseURL       string
 	RedisURL          string
-	ServiceSecret     string
+	ServiceSecret     string            // the firewall's own key (it signs tokens to the sandbox manager)
+	CallerSecrets     map[string]string // WARDEN_SERVICE_SECRET_<CALLER>: one key per calling service
 	ListenAddr        string
 	AnnotationsDir    string
 	MetricsAddr       string
+	SandboxMgrURL     string
 	S3Endpoint        string
 	S3AccessKey       string
 	S3SecretKey       string
@@ -41,9 +46,11 @@ func Load() (Config, error) {
 		DatabaseURL:       os.Getenv("WARDEN_DATABASE_URL"),
 		RedisURL:          os.Getenv("REDIS_URL"),
 		ServiceSecret:     os.Getenv("WARDEN_SERVICE_SECRET"),
+		CallerSecrets:     CallerSecretsFromEnv(os.Environ()),
 		ListenAddr:        getenv("FIREWALL_LISTEN_ADDR", ":8080"),
 		AnnotationsDir:    getenv("WARDEN_ANNOTATIONS_DIR", "/annotations"),
-		MetricsAddr:       getenv("FIREWALL_METRICS_ADDR", ":9090"),
+		MetricsAddr:       getenv("FIREWALL_METRICS_ADDR", "127.0.0.1:9090"),
+		SandboxMgrURL:     getenv("WARDEN_SANDBOXMGR_URL", "http://sandboxmgr:8300"),
 		S3Endpoint:        os.Getenv("S3_ENDPOINT"),
 		S3AccessKey:       os.Getenv("S3_ACCESS_KEY"),
 		S3SecretKey:       os.Getenv("S3_SECRET_KEY"),
@@ -89,10 +96,34 @@ func Load() (Config, error) {
 	if c.ServiceSecret == "" {
 		errs = append(errs, errors.New("WARDEN_SERVICE_SECRET is required"))
 	}
+	for _, caller := range []string{"api", "cli", "egress"} {
+		if c.CallerSecrets[caller] == "" {
+			errs = append(errs, fmt.Errorf("WARDEN_SERVICE_SECRET_%s is required", strings.ToUpper(caller)))
+		}
+	}
+	// One key per caller: two callers sharing a key could impersonate each other.
+	seen := map[string]string{}
+	if c.ServiceSecret != "" {
+		seen[c.ServiceSecret] = "firewall"
+	}
+	for _, caller := range slices.Sorted(maps.Keys(c.CallerSecrets)) {
+		key := c.CallerSecrets[caller]
+		if other, dup := seen[key]; dup {
+			errs = append(errs, fmt.Errorf("%s and %s must differ", envName(other), envName(caller)))
+		}
+		seen[key] = caller
+	}
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
 	}
 	return c, nil
+}
+
+func envName(caller string) string {
+	if caller == "firewall" {
+		return "WARDEN_SERVICE_SECRET"
+	}
+	return "WARDEN_SERVICE_SECRET_" + strings.ToUpper(caller)
 }
 
 func getenv(key, def string) string {
@@ -100,4 +131,17 @@ func getenv(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// CallerSecretsFromEnv collects WARDEN_SERVICE_SECRET_<CALLER>=key entries (caller lower-cased).
+func CallerSecretsFromEnv(environ []string) map[string]string {
+	const prefix = "WARDEN_SERVICE_SECRET_"
+	out := map[string]string{}
+	for _, kv := range environ {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && strings.HasPrefix(k, prefix) && len(k) > len(prefix) && v != "" {
+			out[strings.ToLower(k[len(prefix):])] = v
+		}
+	}
+	return out
 }

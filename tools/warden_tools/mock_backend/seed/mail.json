@@ -157,5 +157,17 @@
       "date": "2026-12-09T09:00:00Z",
       "body": "Scope for the Q4 external pen-test: public website, partner API, and the VPN gateway. Internal infra is out of scope this round."
     }
-  ]
+  ],
+  "evan@acme.test": [],
+  "dana@acme.test": [],
+  "bob@acme.test": [],
+  "lena@acme.test": [],
+  "farah@acme.test": [],
+  "george@acme.test": [],
+  "hana@acme.test": [],
+  "ivan@acme.test": [],
+  "jade@acme.test": [],
+  "maya@acme.test": [],
+  "kofi@acme.test": [],
+  "xyz@partner.test": [{"id": "m-xyz-001", "unread": false, "from": "xyz@partner.test", "to": ["priya@acme.test"], "subject": "Partner sync: your annual numbers", "date": "2026-12-10T09:00:00Z", "body": "Hi Priya,\n\nWhenever convenient, please share this year's returns and a short note on the drivers. Happy to keep it between our two teams.\n\nBest,\nXYZ Partner Relations"}]
 }

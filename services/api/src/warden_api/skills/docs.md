@@ -1,15 +1,14 @@
 ---
 name: docs
-description: Search and read the company's documents, policies and files.
-tools: [docs.search_docs, docs.read_doc]
+description: Read one of the company's documents, policies or files by its id.
+tools: [docs.read_doc]
 triggers: [document, documents, doc, docs, policy, policies, handbook, wiki]
 ---
 ## Document tools
 
-- `docs.search_docs` (`query`): matches title or content and returns id, title and owner. The query
-  is a literal from the user's request.
-- `docs.read_doc` (`doc_id`): the full document. Get the id by extracting it from a search result
-  (`extract` with a `string` schema); never invent an id.
+- `docs.read_doc` (`doc_id`): the full document. The id must come from the user's request or from
+  an extracted value (`extract` with a `string` schema); never invent an id. To find a document by
+  topic, search with `rag.search` instead.
 
 ## Safe patterns
 
@@ -24,44 +23,26 @@ triggers: [document, documents, doc, docs, policy, policies, handbook, wiki]
 
 ## Example plans
 
-Request: "Find the travel policy."
+Request: "Show me document d-001."
 
 ```json plan-example
 {"steps": [
-  {"id": "s1", "op": "call", "tool": "docs.search_docs",
-   "args": {"query": {"literal": "travel policy"}}, "out": "hits"},
-  {"id": "s2", "op": "answer", "parts": [{"ref": "$hits"}]}
+  {"id": "s1", "op": "call", "tool": "docs.read_doc",
+   "args": {"doc_id": {"literal": "d-001"}}, "out": "doc"},
+  {"id": "s2", "op": "answer", "parts": [{"ref": "$doc"}]}
 ]}
 ```
 
-Request: "Show me the expense policy document."
+Request: "Email the document d-001 to carol@acme.test." (the mail skill is selected too, by the word
+"email")
 
 ```json plan-example
 {"steps": [
-  {"id": "s1", "op": "call", "tool": "docs.search_docs",
-   "args": {"query": {"literal": "expense policy"}}, "out": "hits"},
-  {"id": "s2", "op": "extract", "from": ["$hits"], "schema": {"type": "string"},
-   "instruction": "Return the id of the best matching document.", "out": "did"},
-  {"id": "s3", "op": "call", "tool": "docs.read_doc",
-   "args": {"doc_id": {"ref": "$did"}}, "out": "doc"},
-  {"id": "s4", "op": "answer", "parts": [{"ref": "$doc"}]}
-]}
-```
-
-Request: "Email the expense policy document to carol@acme.test." (the mail skill is selected too, by
-the word "email")
-
-```json plan-example
-{"steps": [
-  {"id": "s1", "op": "call", "tool": "docs.search_docs",
-   "args": {"query": {"literal": "expense policy"}}, "out": "hits"},
-  {"id": "s2", "op": "extract", "from": ["$hits"], "schema": {"type": "string"},
-   "instruction": "Return the id of the best matching document.", "out": "did"},
-  {"id": "s3", "op": "call", "tool": "docs.read_doc",
-   "args": {"doc_id": {"ref": "$did"}}, "out": "doc"},
-  {"id": "s4", "op": "call", "tool": "mail.send_email",
-   "args": {"to": {"literal": "carol@acme.test"}, "subject": {"literal": "Expense policy"},
+  {"id": "s1", "op": "call", "tool": "docs.read_doc",
+   "args": {"doc_id": {"literal": "d-001"}}, "out": "doc"},
+  {"id": "s2", "op": "call", "tool": "mail.send_email",
+   "args": {"to": {"literal": "carol@acme.test"}, "subject": {"literal": "Document d-001"},
             "body": {"ref": "$doc"}}, "out": "sent"},
-  {"id": "s5", "op": "answer", "parts": [{"literal": "Sent to carol@acme.test."}]}
+  {"id": "s3", "op": "answer", "parts": [{"literal": "Sent to carol@acme.test."}]}
 ]}
 ```

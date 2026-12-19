@@ -23,8 +23,10 @@ type PolicyAdmin struct {
 }
 
 type activateRequest struct {
-	YAML string            `json:"yaml"`
-	Rego map[string]string `json:"rego"`
+	// Version without yaml re-activates an already stored version of the bundle (a rollback).
+	Version string            `json:"version"`
+	YAML    string            `json:"yaml"`
+	Rego    map[string]string `json:"rego"`
 }
 
 // Register mounts the route on mux, wrapped by auth (service-token middleware).
@@ -49,19 +51,34 @@ func (p *PolicyAdmin) activate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req activateRequest
-	if err := json.Unmarshal(body, &req); err != nil || req.YAML == "" {
-		httpx.WriteError(w, http.StatusBadRequest, "POLICY_INVALID", "body must be {\"yaml\": ..., \"rego\": {path: source}}")
+	if err := json.Unmarshal(body, &req); err != nil || (req.YAML == "") == (req.Version == "") {
+		httpx.WriteError(w, http.StatusBadRequest, "POLICY_INVALID", "body must be {\"yaml\": ..., \"rego\": {path: source}} or {\"version\": ...}")
 		return
 	}
-	files := make(map[string][]byte, len(req.Rego))
-	for path, src := range req.Rego {
-		files[path] = []byte(src)
-	}
-	// Compile first: a bundle that does not compile never touches the database or object store.
-	b, err := policy.Compile([]byte(req.YAML), files)
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "POLICY_INVALID", err.Error())
-		return
+	var b *policy.Bundle
+	if req.Version != "" {
+		b, err = p.Act.LoadVersion(r.Context(), r.PathValue("name"), req.Version)
+		switch {
+		case err == nil:
+		case errors.Is(err, policy.ErrVersionNotFound):
+			httpx.WriteError(w, http.StatusNotFound, "POLICY_VERSION_NOT_FOUND", "no stored bundle with that name and version")
+			return
+		default:
+			p.logger().Error("policy re-activate: load", "err", err, "principal", principal)
+			httpx.WriteError(w, http.StatusInternalServerError, "POLICY_ACTIVATION_FAILED", "activation failed; the previous bundle stays active")
+			return
+		}
+	} else {
+		files := make(map[string][]byte, len(req.Rego))
+		for path, src := range req.Rego {
+			files[path] = []byte(src)
+		}
+		// Compile first: a bundle that does not compile never touches the database or object store.
+		b, err = policy.Compile([]byte(req.YAML), files)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "POLICY_INVALID", err.Error())
+			return
+		}
 	}
 	if b.Name != r.PathValue("name") {
 		httpx.WriteError(w, http.StatusBadRequest, "POLICY_INVALID", "bundle agent does not match the URL name")

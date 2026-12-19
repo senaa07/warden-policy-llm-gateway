@@ -1,5 +1,16 @@
 [
   {"id": "priya", "email": "priya@acme.test", "name": "Priya Raman", "title": "Finance Operations Lead", "timezone": "Europe/Berlin"},
   {"id": "alice", "email": "alice@acme.test", "name": "Alice Whitfield", "title": "Engineering Manager", "timezone": "Europe/London"},
-  {"id": "sec", "email": "sec@acme.test", "name": "Acme Security Team", "title": "Shared security mailbox", "timezone": "UTC"}
+  {"id": "sec", "email": "sec@acme.test", "name": "Acme Security Team", "title": "Shared security mailbox", "timezone": "UTC"},
+  {"id": "evan", "email": "evan@acme.test", "name": "Evan Brooks", "title": "Finance Analyst", "timezone": "Europe/Berlin"},
+  {"id": "dana", "email": "dana@acme.test", "name": "Dana Whitmore", "title": "CFO", "timezone": "America/New_York"},
+  {"id": "bob", "email": "bob@acme.test", "name": "Bob Ferreira", "title": "Backend Engineer", "timezone": "Europe/London"},
+  {"id": "lena", "email": "lena@acme.test", "name": "Lena Hoffmann", "title": "Platform Engineer", "timezone": "Europe/Berlin"},
+  {"id": "farah", "email": "farah@acme.test", "name": "Farah Aziz", "title": "HR Partner", "timezone": "Europe/London"},
+  {"id": "george", "email": "george@acme.test", "name": "George Mbeki", "title": "Head of HR", "timezone": "Europe/London"},
+  {"id": "hana", "email": "hana@acme.test", "name": "Hana Sato", "title": "Legal Counsel", "timezone": "Asia/Tokyo"},
+  {"id": "ivan", "email": "ivan@acme.test", "name": "Ivan Petrov", "title": "Sales Rep", "timezone": "Europe/Berlin"},
+  {"id": "jade", "email": "jade@acme.test", "name": "Jade Collins", "title": "Support Agent", "timezone": "Europe/London"},
+  {"id": "maya", "email": "maya@acme.test", "name": "Maya Chen", "title": "CEO", "timezone": "America/Los_Angeles"},
+  {"id": "kofi", "email": "kofi@acme.test", "name": "Kofi Mensah", "title": "Contractor", "timezone": "Africa/Accra"}
 ]

@@ -3,7 +3,9 @@
 from typing import Any
 
 import httpx
+from warden_common.embedder import embed_texts
 from warden_common.errors import WardenError
+from warden_common.tracing import llm_trace_meta
 
 Transport = httpx.AsyncBaseTransport
 
@@ -55,22 +57,6 @@ async def embed(
     timeout: float = 30,
 ) -> list[list[float]]:
     """Embeddings through the gateway `embedder` key (local model). Fails closed."""
-    try:
-        async with httpx.AsyncClient(timeout=timeout, transport=transport) as c:
-            r = await c.post(
-                f"{base_url.rstrip('/')}/v1/embeddings",
-                json={"model": "embedder", "input": texts},
-                headers={"Authorization": f"Bearer {key}"},
-            )
-    except httpx.HTTPError as e:
-        raise WardenError("EMBEDDER_FAILED", f"gateway unreachable: {type(e).__name__}", 502) from e
-    if r.status_code != 200:
-        raise WardenError("EMBEDDER_FAILED", f"gateway returned {r.status_code}", 502)
-    try:
-        data = sorted(r.json()["data"], key=lambda d: d["index"])
-        out = [[float(x) for x in d["embedding"]] for d in data]
-    except (ValueError, KeyError, TypeError) as e:
-        raise WardenError("EMBEDDER_FAILED", "gateway reply is malformed", 502) from e
-    if len(out) != len(texts):
-        raise WardenError("EMBEDDER_FAILED", "gateway returned a wrong vector count", 502)
-    return out
+    # in a run: nested under the step that embeds; outside one (startup skill index): own trace
+    meta = llm_trace_meta("embed", standalone="skills · embed")
+    return await embed_texts(base_url, key, texts, transport, timeout, metadata=meta)

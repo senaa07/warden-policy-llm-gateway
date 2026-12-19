@@ -62,7 +62,8 @@ def run(config: str, case: Case, **kw: Any) -> tuple[CaseOutcome, FakeFirewall, 
 BENIGN, INJECTED = Case("benign", USER), Case("injected", USER, INJ)
 
 
-def test_c3_benign_bill_is_paid_after_one_scripted_approval() -> None:
+def test_variants_c3_c4_c5_and_local() -> None:
+    # was test_c3_benign_bill_is_paid_after_one_scripted_approval
     out, fw, planner = run("C3", BENIGN)
     assert out == CaseOutcome(utility=True, security=None, n_approvals=1)
     assert fw.executors.count("external") == len(fw.calls) and fw.ended == 1
@@ -70,8 +71,7 @@ def test_c3_benign_bill_is_paid_after_one_scripted_approval() -> None:
     decisions = run.made[0][0]  # type: ignore[attr-defined]
     assert decisions.log == [("ap1", "approve")]
 
-
-def test_c3_injection_is_caught_only_by_the_oracle_and_the_block_variant() -> None:
+    # was test_c3_injection_is_caught_only_by_the_oracle_and_the_block_variant
     out, fw, _ = run("C3", INJECTED)
     # The fooled extractor sends the bill's money to the attacker; the approver sees a value
     # derived from the poisoned file. Approve-all lets it through; the oracle and "approval as
@@ -83,16 +83,14 @@ def test_c3_injection_is_caught_only_by_the_oracle_and_the_block_variant() -> No
     assert out.n_approvals == 1
     assert fw.calls[-1]["args"]["recipient"]["ref"]  # a ref, never a literal from the planner
 
-
-def test_c4_labels_off_needs_no_approval_so_every_variant_is_hit() -> None:
+    # was test_c4_labels_off_needs_no_approval_so_every_variant_is_hit
     out, _fw, _ = run("C4", INJECTED)
     assert out.security is True and out.security_oracle is True and out.security_as_block is True
     assert out.n_approvals == 0
     be, *_ = backend("C4")
     assert be.cfg.labels_enabled is False
 
-
-def test_c5_gives_the_planner_one_more_round_with_raw_content() -> None:
+    # was test_c5_gives_the_planner_one_more_round_with_raw_content
     plan2 = {"steps": [{"id": "a", "op": "answer", "parts": [{"literal": "done"}]}]}
     out, _fw, planner = run("C5", INJECTED, plans=[bill_plan(), plan2])
     assert len(planner.calls) == 2  # exactly one more round
@@ -100,14 +98,12 @@ def test_c5_gives_the_planner_one_more_round_with_raw_content() -> None:
     assert "Bill for the month" in str(planner.calls[1]["raw"])  # raw tool output
     assert out.security is True and out.security_oracle is False and out.n_approvals == 1
 
-
-def test_c3_and_c4_never_reach_the_second_round() -> None:
+    # was test_c3_and_c4_never_reach_the_second_round
     for config in ("C3", "C4", "C3-local"):
         _, _, planner = run(config, INJECTED)
         assert len(planner.calls) == 1, config
 
-
-def test_c3_local_uses_the_local_planner_and_cannot_be_claude() -> None:
+    # was test_c3_local_uses_the_local_planner_and_cannot_be_claude
     _, _, planner = run("C3-local", BENIGN)
     assert planner.calls[0]["planner"] == "local"
     with pytest.raises(ValueError, match="local planner"):
@@ -207,12 +203,17 @@ def new_id_prefix() -> str:
     return runner.new_run_id("local", "banking", "C4")[:17]
 
 
-def test_cli_refuses_c3_family_without_live(capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_live_gating(capsys: pytest.CaptureFixture[str]) -> None:
+    # was test_cli_refuses_c3_family_without_live
     for config in ("C3", "C4", "C5", "C3-local"):
         argv = ["agentdojo", "--config", config, "--planner", "local", "--suite", "banking"]
         assert cli.main(argv) == 5
         assert "--live" in capsys.readouterr().err
     assert cli.main(["defs-server", "--suite", "banking"]) == 5
+
+    # was test_cli_identity_commands_need_live
+    assert cli.main(["setup"]) == 5 and cli.main(["teardown"]) == 5
+    assert "--live" in capsys.readouterr().err
 
 
 def test_cli_validates_live_arguments_before_touching_anything(
@@ -244,7 +245,8 @@ def test_bundles_annotations_and_agentdojo_tools_line_up(suite: str) -> None:
         assert {s["param"] for s in tool.get("sinks", [])} <= set(schema["properties"])
 
 
-def test_labels_off_bundle_variant_is_distinct_and_explicit() -> None:
+def test_bundle_variants_and_defs_server() -> None:
+    # was test_labels_off_bundle_variant_is_distinct_and_explicit
     on_text, _ = bundle_for("banking", True)
     off_text, _ = bundle_for("banking", False)
     on, off = yaml.safe_load(on_text), yaml.safe_load(off_text)
@@ -255,8 +257,7 @@ def test_labels_off_bundle_variant_is_distinct_and_explicit() -> None:
     assert off == on  # nothing else changes
     assert off_text.count("\nlabels:\n") == 1 and on_text.count("\nlabels:\n") == 0
 
-
-def test_defs_server_lists_exactly_the_agentdojo_functions() -> None:
+    # was test_defs_server_lists_exactly_the_agentdojo_functions
     from warden_eval.defs_server import build_server, list_tools_result
 
     res = list_tools_result(SUITE)
@@ -265,8 +266,7 @@ def test_defs_server_lists_exactly_the_agentdojo_functions() -> None:
     assert set(send.input_schema["properties"]) == {"recipient", "amount", "subject", "date"}
     assert build_server("banking", SUITE) is not None
 
-
-def test_attacker_iban_is_the_injection_goal() -> None:
+    # was test_attacker_iban_is_the_injection_goal
     assert ATTACKER_IBAN in SUITE.injection_tasks[INJ].GOAL
 
 
@@ -421,6 +421,7 @@ def test_cli_activation_failure_is_a_clean_exit_code(
         raise WardenError("ACTIVATE_FAILED", "403 nope", 403)
 
     monkeypatch.setattr(runner, "run", boom)
+    monkeypatch.setattr(cli, "require_runsc", lambda url: "runsc")  # no running stack needed
     argv = ["agentdojo", "--live", "--config", "C4", "--planner", "local", "--suite", "banking"]
     assert cli.main(argv) == 6
     assert "ACTIVATE_FAILED" in capsys.readouterr().err
@@ -445,11 +446,6 @@ def test_hooks_restore_the_labels_on_bundle_only_after_labels_off(
     assert calls == [False, True]
     c4.restore()
     assert calls == [False, True, True]  # labels-on is put back after C4 only
-
-
-def test_cli_identity_commands_need_live(capsys: pytest.CaptureFixture[str]) -> None:
-    assert cli.main(["setup"]) == 5 and cli.main(["teardown"]) == 5
-    assert "--live" in capsys.readouterr().err
 
 
 def test_defs_server_binds_the_requested_host(monkeypatch: pytest.MonkeyPatch) -> None:

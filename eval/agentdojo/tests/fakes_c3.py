@@ -91,7 +91,12 @@ class FakeFirewall(FirewallClient):
         return ToolCallResult("allowed", tool_call_id=f"tc{len(self.calls)}")
 
     async def post_result(
-        self, tool_call_id: str, content: str, is_error: bool, capability: str
+        self,
+        tool_call_id: str,
+        content: str,
+        is_error: bool,
+        capability: str,
+        chunk_ids: list[str] | None = None,
     ) -> ResultPosted:
         vid = self.put(content, "tool_output", [])
         return ResultPosted("failed" if is_error else "succeeded", tool_call_id, vid)
@@ -129,7 +134,9 @@ class FakeContent(ContentClient):
         self.fw = fw
         self.purposes: list[str] = []
 
-    async def read(self, value_id: str, purpose: str, run_id: str | None = None) -> str:
+    async def read(
+        self, value_id: str, purpose: str, run_id: str | None = None, viewer: str | None = None
+    ) -> str:
         self.purposes.append(purpose)
         return str(self.fw.values[value_id]["content"])
 

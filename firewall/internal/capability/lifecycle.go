@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/senaa07/warden/firewall/internal/approvals"
+	"github.com/senaa07/warden/firewall/internal/audit"
+	"github.com/senaa07/warden/firewall/internal/canon"
 	"github.com/senaa07/warden/firewall/internal/store"
 	"github.com/senaa07/warden/firewall/internal/values"
 )
@@ -23,6 +27,8 @@ var (
 	ErrAgentSuspended  = errors.New("capability: agent is suspended")
 	ErrAlreadyStarted  = errors.New("capability: run already started")
 	ErrRunEnded        = errors.New("capability: run has ended")
+	ErrRunKilled       = errors.New("capability: the agent's kill switch fired after this run started")
+	ErrApprovalExpired = errors.New("capability: the run has no live approval (none pending or approved and unused, or it expired)")
 	ErrBundleChanged   = errors.New("capability: run was created under a policy bundle that is no longer the agent's active bundle")
 	ErrNoPolicy        = errors.New("capability: run's policy bundle has no tools or limits")
 	ErrAgentNotFound   = errors.New("capability: agent not found")
@@ -199,31 +205,189 @@ func (r *Runs) End(ctx context.Context, runID string) error {
 		if _, err := tx.Exec(ctx, `UPDATE runs SET ended_at = COALESCE(ended_at, now()) WHERE id = $1`, runID); err != nil {
 			return fmt.Errorf("capability: mark ended: %w", err)
 		}
-		rows, err := tx.Query(ctx, `SELECT jti, expires_at FROM capability_tokens WHERE revoked_at IS NULL AND run_id = $1`, runID)
-		if err != nil {
-			return fmt.Errorf("capability: list tokens: %w", err)
-		}
-		jtis, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Revoked])
-		if err != nil {
-			return fmt.Errorf("capability: list tokens: %w", err)
-		}
-		// Redis first, inside the tx: a failure rolls back, so the DB never says "revoked"
-		// while Redis still honors the token.
-		if err := r.Revoke(ctx, jtis); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE capability_tokens SET revoked_at = now(), revoked_reason = 'run_end'
-			WHERE run_id = $1 AND revoked_at IS NULL`, runID); err != nil {
-			return fmt.Errorf("capability: mark revoked: %w", err)
-		}
-		return nil
+		_, err := r.revokeRunTokens(ctx, tx, runID, "run_end")
+		return err
 	})
 	if err != nil {
 		return err
 	}
 	r.Sessions.CloseRun(runID)
 	return nil
+}
+
+// revokeRunTokens revokes every unrevoked token of the run inside tx: the Redis revoked-jti keys
+// first (a failure rolls the transaction back, so the DB never says "revoked" while Redis still
+// honors the token), then revoked_at/revoked_reason. Returns the revoked jtis.
+func (r *Runs) revokeRunTokens(ctx context.Context, tx pgx.Tx, runID, reason string) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT jti, expires_at FROM capability_tokens WHERE revoked_at IS NULL AND run_id = $1`, runID)
+	if err != nil {
+		return nil, fmt.Errorf("capability: list tokens: %w", err)
+	}
+	jtis, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Revoked])
+	if err != nil {
+		return nil, fmt.Errorf("capability: list tokens: %w", err)
+	}
+	if err := r.Revoke(ctx, jtis); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE capability_tokens SET revoked_at = now(), revoked_reason = $2
+		WHERE run_id = $1 AND revoked_at IS NULL`, runID, reason); err != nil {
+		return nil, fmt.Errorf("capability: mark revoked: %w", err)
+	}
+	return jtiList(jtis), nil
+}
+
+// Reissue gives a run paused at an approval a new capability after the api lost the old one (an
+// api restart). It takes the same locks as Start (run row FOR UPDATE, agent row FOR SHARE) and
+// refuses (RUN_KILLED) when the agent's kill switch fired after the run started, and unless the run exists and matches agent and user, has started, has not ended, is
+// running or waiting_approval, the agent is not suspended and the run's pinned bundle is still
+// the agent's. It also needs a live approval of the run (pending, or approved and not yet used):
+// a run that is mid-step (no such approval) is RUN_NOT_RUNNING, and one whose approvals all
+// expired is APPROVAL_EXPIRED. The new token expires with the approval window, never later:
+// min(TTL, approval deadline + UseWindow) for a pending approval (it may still be decided at the
+// last moment), the use deadline for an approved one. Every earlier token of the run is revoked (as End does), the
+// new one is minted with the same claims derivation as Start, and a `capability_reissued` record
+// (run, number of revoked tokens, new jti; never the token) is appended to the run's audit chain.
+func (r *Runs) Reissue(ctx context.Context, runID, agentID, userID string) (string, error) {
+	if runID == "" || agentID == "" || userID == "" {
+		return "", fmt.Errorf("%w: run, agent and user are required", ErrInvalidArgument)
+	}
+	var token string
+	err := r.DB.Tx(ctx, func(tx pgx.Tx) error {
+		var dbAgent, dbUser, status string
+		var queryValue *string
+		var sha []byte
+		var endedAt *time.Time
+		err := tx.QueryRow(ctx, `
+			SELECT agent_id, user_id, status::text, query_value_id, policy_bundle_sha, ended_at
+			FROM runs WHERE id = $1 FOR UPDATE`, runID).
+			Scan(&dbAgent, &dbUser, &status, &queryValue, &sha, &endedAt)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return ErrRunNotFound
+		case err != nil:
+			return fmt.Errorf("capability: load run: %w", err)
+		case dbAgent != agentID || dbUser != userID:
+			return ErrRunMismatch
+		}
+		var suspended bool
+		var bundleID string
+		if err := tx.QueryRow(ctx, `SELECT suspended_at IS NOT NULL, policy_bundle_id FROM agents WHERE id = $1 FOR SHARE`,
+			agentID).Scan(&suspended, &bundleID); err != nil {
+			return fmt.Errorf("capability: load agent: %w", err)
+		}
+		// A kill switch that fired after the run started ends its authority for good, even once the
+		// agent is restored (restore lifts the suspension, not the kill of the runs it stopped).
+		// The event is stamped with clock_timestamp() when written (not the transaction's start), so a
+		// revoke that began just before the run was created still counts as after it.
+		var killed bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM security_events
+			  WHERE kind = 'kill_switch' AND details->>'agent_id' = $1
+			    AND created_at >= (SELECT started_at FROM runs WHERE id = $2))`,
+			agentID, runID).Scan(&killed); err != nil {
+			return fmt.Errorf("capability: kill switch check: %w", err)
+		}
+		switch {
+		case endedAt != nil:
+			return ErrRunEnded
+		case suspended:
+			return ErrAgentSuspended
+		case killed:
+			return ErrRunKilled
+		case queryValue == nil || (status != "running" && status != "waiting_approval"):
+			return ErrRunNotRunning
+		}
+		claims, err := r.claimsFromBundle(ctx, tx, bundleID, sha)
+		if err != nil {
+			return err
+		}
+		bound, err := r.approvalBound(ctx, tx, runID, status)
+		if err != nil {
+			return err
+		}
+		claims.RunID, claims.AgentID, claims.UserID = runID, agentID, userID
+		old, err := r.revokeRunTokens(ctx, tx, runID, "reissued")
+		if err != nil {
+			return err
+		}
+		tok, claims, err := r.MintUntil(claims, bound)
+		if err != nil {
+			return err
+		}
+		cj, err := json.Marshal(claims)
+		if err != nil {
+			return fmt.Errorf("capability: marshal claims: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO capability_tokens (jti, run_id, agent_id, claims, issued_at, expires_at)
+			VALUES ($1,$2,$3,$4,$5,$6)`,
+			claims.ID, runID, agentID, cj, claims.IssuedAt.Time, claims.ExpiresAt.Time); err != nil {
+			return fmt.Errorf("capability: insert token: %w", err)
+		}
+		payload := map[string]any{"run_id": runID, "revoked_jtis": len(old), "new_jti": claims.ID}
+		full, err := canon.JCS(payload)
+		if err != nil {
+			return fmt.Errorf("capability: audit payload: %w", err)
+		}
+		red, err := json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("capability: audit payload: %w", err)
+		}
+		if _, err := audit.Append(ctx, tx, audit.Decision{
+			RunID: runID, Stage: "capability", Effect: "allow", Reasons: []string{"capability_reissued"},
+			BundleSHA: sha, InputSHA256: canon.SHA256(full), InputRedacted: red,
+		}); err != nil {
+			return err
+		}
+		token = tok
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// approvalBound is the latest moment a reissued token may still be needed: the run must have a live
+// approval (pending before its deadline, or approved, unused and before its use deadline). A
+// run without one is not paused: RUN_NOT_RUNNING while running (mid-step), APPROVAL_EXPIRED
+// while waiting_approval (every approval has expired).
+func (r *Runs) approvalBound(ctx context.Context, tx pgx.Tx, runID, status string) (time.Time, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT a.status::text, a.expires_at FROM approvals a JOIN tool_calls tc ON tc.id = a.tool_call_id
+		WHERE tc.run_id = $1 AND a.expires_at > now()
+		  AND (a.status = 'pending' OR (a.status = 'approved' AND a.consumed_at IS NULL))`, runID)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("capability: list approvals: %w", err)
+	}
+	type row struct {
+		Status  string
+		Expires time.Time
+	}
+	live, err := pgx.CollectRows(rows, pgx.RowToStructByPos[row])
+	if err != nil {
+		return time.Time{}, fmt.Errorf("capability: list approvals: %w", err)
+	}
+	var bound time.Time
+	for _, a := range live {
+		end := a.Expires
+		if a.Status == "pending" {
+			end = end.Add(approvals.UseWindow) // decided at the last moment, then usable for UseWindow
+		}
+		if end.After(bound) {
+			bound = end
+		}
+	}
+	switch {
+	case len(live) > 0:
+		return bound, nil
+	case status == "waiting_approval":
+		return time.Time{}, ErrApprovalExpired
+	default:
+		return time.Time{}, ErrRunNotRunning
+	}
 }
 
 // RevokeResult summarizes a kill switch activation.
@@ -239,7 +403,7 @@ type RevokeResult struct {
 // regardless of enumeration. If Redis fails the suspension and the event are still committed
 // (tokens stay unmarked in the DB so a retry finds them) and the error is returned for a retry.
 // Afterwards the MCP sessions of all the agent's live runs are closed.
-func (r *Runs) RevokeAgent(ctx context.Context, agentID, principal string) (RevokeResult, error) {
+func (r *Runs) RevokeAgent(ctx context.Context, agentID, principal, reason string) (RevokeResult, error) {
 	var res RevokeResult
 	var redisErr error
 	err := r.DB.Tx(ctx, func(tx pgx.Tx) error {
@@ -284,13 +448,14 @@ func (r *Runs) RevokeAgent(ctx context.Context, agentID, principal string) (Revo
 			}
 		}
 		details, err := json.Marshal(map[string]any{
-			"agent_id": agentID, "revoked_jtis": len(jtis), "runs": runs, "by": principal, "redis_ok": redisErr == nil,
+			"agent_id": agentID, "revoked_jtis": len(jtis), "runs": runs, "by": principal, "reason": reason, "redis_ok": redisErr == nil,
 		})
 		if err != nil {
 			return fmt.Errorf("capability: event details: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO security_events (kind, severity, details) VALUES ('kill_switch', 'critical', $1)`, details); err != nil {
+			INSERT INTO security_events (kind, severity, details, created_at)
+			VALUES ('kill_switch', 'critical', $1, clock_timestamp())`, details); err != nil {
 			return fmt.Errorf("capability: security event: %w", err)
 		}
 		res = RevokeResult{RevokedJTIs: len(jtis), Runs: runs}
@@ -306,6 +471,100 @@ func (r *Runs) RevokeAgent(ctx context.Context, agentID, principal string) (Revo
 		return RevokeResult{}, redisErr
 	}
 	return res, nil
+}
+
+// RestoreAgent undoes the kill switch for the agent: in one transaction it clears suspended_at and
+// writes an agent_restored security event (who, which agent, why); after the commit it removes the
+// agent from the Redis revoked set. Capability tokens revoked by the kill switch stay revoked (their
+// jti keys and rows are untouched).
+//
+// Redis is not transactional, so the order decides what a failure leaves behind, and S1 reads only
+// Redis. Every failure here must leave the agent BLOCKED, never suspended in the DB but allowed:
+//   - The SREM comes after the commit. A crash, a cancelled request or a failed commit before it
+//     leaves the entry set (blocked), and the restore can simply be repeated. (Clearing it before the
+//     commit would leave the agent unblocked in Redis while a rollback leaves it suspended.)
+//   - A RevokeAgent that lands between the commit and the SREM is caught by the re-read: it takes the
+//     agent row lock and writes its SADD before its own commit, so reading suspended_at FOR SHARE
+//     waits for it, sees the suspension and puts the entry back.
+//   - If the re-read fails the entry is put back anyway (unknown state: block).
+//   - The Redis work runs on context.WithoutCancel with a deadline: a client that disconnects after
+//     the commit must not leave the two stores disagreeing.
+//
+// On startup ResyncRevoked re-adds the entry of every suspended agent, which covers a Redis that lost
+// its data.
+func (r *Runs) RestoreAgent(ctx context.Context, agentID, principal, reason string) error {
+	err := r.DB.Tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE agents SET suspended_at = NULL WHERE id = $1`, agentID)
+		if err != nil {
+			return fmt.Errorf("capability: restore agent: %w", err)
+		}
+		if tag.RowsAffected() != 1 {
+			return ErrAgentNotFound
+		}
+		details, err := json.Marshal(map[string]any{"agent_id": agentID, "by": principal, "reason": reason})
+		if err != nil {
+			return fmt.Errorf("capability: event details: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO security_events (kind, severity, details) VALUES ('agent_restored', 'high', $1)`, details); err != nil {
+			return fmt.Errorf("capability: security event: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := r.RestoreAgentKey(bg, agentID); err != nil {
+		return err // still in the set: blocked; repeat the restore
+	}
+	var suspended bool
+	if err := r.DB.Pool.QueryRow(bg, `SELECT suspended_at IS NOT NULL FROM agents WHERE id = $1 FOR SHARE`, agentID).Scan(&suspended); err != nil {
+		return errors.Join(fmt.Errorf("capability: re-read suspension: %w", err), r.RevokeAgentKey(bg, agentID))
+	}
+	if suspended { // a revoke won the race: it must stay blocked
+		return r.RevokeAgentKey(bg, agentID)
+	}
+	return nil
+}
+
+// ResyncRevoked puts every suspended agent into the Redis revoked set (S1 reads only Redis). The
+// firewall runs it at startup: after a crash between a commit and its Redis write, or a Redis that
+// lost its data, the database is the truth and the set must never be smaller than it. It only adds.
+func (r *Runs) ResyncRevoked(ctx context.Context) (int, error) {
+	rows, err := r.DB.Pool.Query(ctx, `SELECT id FROM agents WHERE suspended_at IS NOT NULL`)
+	if err != nil {
+		return 0, fmt.Errorf("capability: list suspended agents: %w", err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, fmt.Errorf("capability: list suspended agents: %w", err)
+	}
+	for _, id := range ids {
+		if err := r.RevokeAgentKey(ctx, id); err != nil {
+			return 0, err
+		}
+	}
+	return len(ids), nil
+}
+
+// WatchRevoked runs ResyncRevoked every interval until ctx ends, so a Redis flush or a revoke whose
+// Redis write failed is repaired while the firewall runs, not only at startup. A failure is logged
+// and retried on the next tick (the next sync is the repair; S1 keeps failing closed meanwhile).
+func (r *Runs) WatchRevoked(ctx context.Context, interval time.Duration, log *slog.Logger) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if _, err := r.ResyncRevoked(ctx); err != nil && ctx.Err() == nil {
+				log.Error("periodic revoked-agent re-sync failed", "err", err)
+			}
+		}
+	}
 }
 
 func jtiList(tokens []Revoked) []string {

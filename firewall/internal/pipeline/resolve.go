@@ -34,7 +34,11 @@ func (p *Pipeline) schemaFor(id string, raw json.RawMessage) (*jsonschema.Resolv
 func (p *Pipeline) stageS3(ctx context.Context, c *Call) *Deny {
 	// The executor is a property of the registered server; a caller may omit it or repeat it, never
 	// choose a different one (that would route a tool around S9).
-	if c.Req.Executor != "" && c.Req.Executor != c.Executor {
+	registered := c.Executor
+	if registered == "pyexec" {
+		registered = "sandbox" // callers know it as a sandboxed tool
+	}
+	if c.Req.Executor != "" && c.Req.Executor != registered {
 		return deny(CodeArgsInvalid, errors.New("executor does not match the registered executor of the tool's server"), CodeArgsInvalid+":executor")
 	}
 	c.Args = make(map[string]*argInfo, len(c.Req.Args))

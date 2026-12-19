@@ -15,6 +15,7 @@ type syncReport struct {
 	Inserted    []string `json:"inserted"`
 	Unchanged   []string `json:"unchanged"`
 	Quarantined []string `json:"quarantined"`
+	Updated     []string `json:"updated"`
 }
 
 type toolDef struct {
@@ -24,7 +25,11 @@ type toolDef struct {
 	Version     int             `json:"version"`
 	Status      string          `json:"status"`
 	Risk        string          `json:"risk"`
+	OutputConf  string          `json:"output_confidentiality"`
+	Sinks       json.RawMessage `json:"sinks"`
+	Annotation  json.RawMessage `json:"annotation"`
 	Hash        string          `json:"definition_sha256"`
+	AnnHash     string          `json:"annotation_sha256"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"input_schema"`
 	ApprovedBy  *string         `json:"approved_by"`
@@ -82,12 +87,15 @@ func (a *app) toolsSync(args []string) error {
 		return fmt.Errorf("unreadable sync response: %w", err)
 	}
 	for _, r := range resp.Reports {
-		a.outf("%s: %d new, %d unchanged, %d quarantined\n", r.Server, len(r.Inserted), len(r.Unchanged), len(r.Quarantined))
+		a.outf("%s: %d new, %d unchanged, %d quarantined, %d updated\n", r.Server, len(r.Inserted), len(r.Unchanged), len(r.Quarantined), len(r.Updated))
 		for _, n := range r.Inserted {
 			a.outf("  new (pending_review): %s\n", n)
 		}
 		for _, n := range r.Quarantined {
-			a.outf("  QUARANTINED (definition changed): %s\n", n)
+			a.outf("  QUARANTINED (definition or security settings changed): %s\n", n)
+		}
+		for _, n := range r.Updated {
+			a.outf("  updated in place (pending_review, security settings changed): %s\n", n)
 		}
 	}
 	return nil
@@ -144,6 +152,10 @@ func (a *app) toolsApprove(args []string) error {
 		return err
 	}
 	var ids []string
+	pins := map[string]toolDef{}
+	for _, d := range defs {
+		pins[d.ID] = d
+	}
 	if *all {
 		for _, d := range defs {
 			if d.Status != "pending_review" || (*server != "" && d.Server != *server) {
@@ -169,7 +181,10 @@ func (a *app) toolsApprove(args []string) error {
 		ids = []string{pos[0]}
 	}
 	for _, id := range ids {
-		if _, err := a.call("POST", "/admin/tools/"+url.PathEscape(id)+"/approve", nil, nil, true); err != nil {
+		// An id the list does not know is sent with no pin: the firewall refuses it.
+		pin := pins[id]
+		body := map[string]string{"definition_sha256": pin.Hash, "annotation_sha256": pin.AnnHash}
+		if _, err := a.call("POST", "/admin/tools/"+url.PathEscape(id)+"/approve", nil, body, true); err != nil {
 			return err
 		}
 		a.outf("approved %s\n", id)
@@ -199,6 +214,26 @@ func (a *app) showChange(d toolDef, all []toolDef) {
 		a.outf("input_schema:\n  - %s\n  + %s\n", compactJSON(prev.InputSchema), compactJSON(d.InputSchema))
 	} else {
 		a.outln("input_schema: unchanged")
+	}
+	if prev.Risk != d.Risk {
+		a.outf("risk: %s -> %s\n", prev.Risk, d.Risk)
+	} else {
+		a.outln("risk: unchanged")
+	}
+	if prev.OutputConf != d.OutputConf {
+		a.outf("output_confidentiality: %s -> %s\n", prev.OutputConf, d.OutputConf)
+	} else {
+		a.outln("output_confidentiality: unchanged")
+	}
+	if string(compactJSON(prev.Sinks)) != string(compactJSON(d.Sinks)) {
+		a.outf("sinks:\n  - %s\n  + %s\n", compactJSON(prev.Sinks), compactJSON(d.Sinks))
+	} else {
+		a.outln("sinks: unchanged")
+	}
+	if string(compactJSON(prev.Annotation)) != string(compactJSON(d.Annotation)) {
+		a.outf("annotation (output labels, fields, sinks, executor, profile, egress):\n  - %s\n  + %s\n", compactJSON(prev.Annotation), compactJSON(d.Annotation))
+	} else {
+		a.outln("annotation: unchanged")
 	}
 	a.outf("definition_sha256: %s -> %s\n", prev.Hash, d.Hash)
 }

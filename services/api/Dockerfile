@@ -9,5 +9,5 @@ RUN uv sync --frozen --package warden-api --no-dev
 RUN useradd --system --no-create-home warden
 USER warden
 ENV PATH="/app/.venv/bin:$PATH"
-EXPOSE 8000
-CMD ["uvicorn", "warden_api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+EXPOSE 8000 8001
+CMD ["python", "-m", "warden_api.serve"]
