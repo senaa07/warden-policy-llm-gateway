@@ -143,10 +143,16 @@ func TestValuesEndpoints(t *testing.T) {
 			t.Fatalf("content purpose %q: %d %s", q, rec.Code, rec.Body)
 		}
 	}
-	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=extract", nil); rec.Code != 403 || code(rec) != "LLM_CONFIDENTIALITY_EXCEEDED" || strings.Contains(rec.Body.String(), "2026-12-20") {
+	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=extract&run_id="+m.RunID, nil); rec.Code != 403 || code(rec) != "LLM_CONFIDENTIALITY_EXCEEDED" || strings.Contains(rec.Body.String(), "2026-12-20") {
 		t.Fatalf("gate refusal: %d %s", rec.Code, rec.Body)
 	}
-	// answer and control reads name the run that owns the value.
+	// extract, answer and control reads name the run that owns the value.
+	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=extract", nil); rec.Code != 400 {
+		t.Fatalf("extract without run: %d", rec.Code)
+	}
+	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=extract&run_id=run_other", nil); rec.Code != 400 || code(rec) != "VALUE_NOT_FOUND" {
+		t.Fatalf("extract with another run: %d", rec.Code)
+	}
 	for _, p := range []string{"answer", "control"} {
 		if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose="+p, nil); rec.Code != 400 || code(rec) != "BAD_REQUEST" {
 			t.Fatalf("%s without run_id: %d %s", p, rec.Code, rec.Body)
@@ -251,7 +257,7 @@ func (g stubGate) CheckViewerRead(_ context.Context, _, viewer string) (string, 
 	return "", nil
 }
 
-func (g stubGate) CheckContentUse(_ context.Context, id, purpose, _ string) (string, error) {
+func (g stubGate) CheckContentUse(_ context.Context, id, purpose, _ string, _ bool) (string, error) {
 	if purpose == "extract" {
 		return "LLM_CONFIDENTIALITY_EXCEEDED", nil
 	}

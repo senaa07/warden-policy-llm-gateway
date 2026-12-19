@@ -763,7 +763,9 @@ func TestReadersGateContentReads(t *testing.T) {
 		mk := func(readers ...string) string {
 			return x.derived("body", values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfInternal, Readers: readers})
 		}
-		check := func(id, purpose, run string) (string, error) { return x.pipe.CheckContentUse(ctx, id, purpose, run) }
+		check := func(id, purpose, run string) (string, error) {
+			return x.pipe.CheckContentUse(ctx, id, purpose, run, false)
+		}
 		for _, purpose := range []string{PurposeAnswer, PurposeControl} {
 			if code, err := check(mk(values.Public), purpose, x.run); err != nil || code != "" {
 				t.Fatalf("%s public: %q %v", purpose, code, err)
@@ -836,7 +838,7 @@ func TestReadersGateContentReads(t *testing.T) {
 		ctx := context.Background()
 		deny := func(id string) string {
 			t.Helper()
-			code, err := x.pipe.CheckContentUse(ctx, id, PurposeExtract, "")
+			code, err := x.pipe.CheckContentUse(ctx, id, PurposeExtract, x.run, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -846,16 +848,17 @@ func TestReadersGateContentReads(t *testing.T) {
 		if deny(out.OutputValueID) != CodeLLMConfidentialityExceeded || deny(x.field("salary")) != CodeLLMConfidentialityExceeded {
 			t.Fatal("restricted value allowed for extract")
 		}
-		// confidential phone is within the local cap; email (internal) too.
-		if deny(x.field("phone")) != "" || deny(x.field("email")) != "" {
-			t.Fatal("within-cap value refused")
+		// phone (confidential) and email (internal) are within the local cap but group:hr only: the
+		// run's user is no reader, so an extract read is refused like an answer read.
+		if deny(x.field("phone")) != CodeReaderDenied || deny(x.field("email")) != CodeReaderDenied {
+			t.Fatal("within-cap value of a non-reader allowed")
 		}
 		// answer is the user-facing render: no confidentiality cap, only the readers check.
 		pubRestricted := x.derived("secret", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfRestricted, Readers: []string{values.Public}})
-		if code, err := x.pipe.CheckContentUse(ctx, pubRestricted, PurposeAnswer, x.run); err != nil || code != "" {
+		if code, err := x.pipe.CheckContentUse(ctx, pubRestricted, PurposeAnswer, x.run, false); err != nil || code != "" {
 			t.Fatalf("answer %q %v", code, err)
 		}
-		if _, err := x.pipe.CheckContentUse(ctx, out.OutputValueID, "render", x.run); err == nil {
+		if _, err := x.pipe.CheckContentUse(ctx, out.OutputValueID, "render", x.run, false); err == nil {
 			t.Fatal("unknown purpose accepted")
 		}
 		// A tag rule that denies the local LLM refuses even a public value.
@@ -870,6 +873,67 @@ func TestReadersGateContentReads(t *testing.T) {
 		}
 		if n := x.q(`SELECT denials_count::text FROM runs WHERE id=$1`, x.run); n != "0" {
 			t.Fatalf("denials counted: %s", n)
+		}
+		verifyChain(t, x.env)
+	})
+	t.Run("extract_needs_reader_and_declared_flag", func(t *testing.T) {
+		x := newGovEnv(t)
+		ctx := context.Background()
+		mk := func(c string, tags []string, readers ...string) string {
+			return x.derived("body", values.Label{Integrity: values.Untrusted, Confidentiality: c, Readers: readers, Tags: tags})
+		}
+		check := func(id string, declared bool) string {
+			t.Helper()
+			code, err := x.pipe.CheckContentUse(ctx, id, PurposeExtract, x.run, declared)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return code
+		}
+		// every extract read needs the run's user as a reader (not only the cap)
+		if check(mk(values.ConfInternal, nil, "someone-else"), false) != CodeReaderDenied || check(mk(values.ConfInternal, nil), false) != CodeReaderDenied {
+			t.Fatal("extract read by a non-reader allowed")
+		}
+		if check(mk(values.ConfInternal, nil, x.user), false) != "" || check(mk(values.ConfInternal, nil, values.Public), false) != "" {
+			t.Fatal("extract read by a reader refused")
+		}
+		// a value of another run is no extract read for this run
+		if _, err := x.pipe.CheckContentUse(ctx, mk(values.ConfInternal, nil, values.Public), PurposeExtract, "run_other", false); err == nil {
+			t.Fatal("extract accepted a value outside the named run")
+		}
+		if _, err := x.pipe.CheckContentUse(ctx, mk(values.ConfInternal, nil, values.Public), PurposeExtract, "", true); err == nil {
+			t.Fatal("extract accepted no run")
+		}
+		// restricted: refused without the declared flag, allowed with it for a reader, audited
+		mine := mk(values.ConfRestricted, nil, x.user)
+		if check(mine, false) != CodeLLMConfidentialityExceeded {
+			t.Fatal("restricted read allowed without the plan declaring it")
+		}
+		if check(mine, true) != "" {
+			t.Fatal("declared restricted read refused for a reader")
+		}
+		if n := x.q(`SELECT count(*)::text FROM policy_decisions WHERE run_id=$1 AND effect='allow' AND reasons[1] = $2`, x.run, CodeRestrictedReadDeclared+":"+mine); n != "1" {
+			t.Fatalf("audited restricted reads = %s", n)
+		}
+		// not a reader: refused even when declared (deny wins, no bypass)
+		if check(mk(values.ConfRestricted, nil, "someone-else"), true) != CodeReaderDenied {
+			t.Fatal("declared restricted read by a non-reader allowed")
+		}
+		// a tag rule still denies, declared or not
+		if check(mk(values.ConfRestricted, []string{"secret"}, x.user), true) != CodeLLMConfidentialityExceeded {
+			t.Fatal("secret-tagged value allowed with the flag")
+		}
+		// the flag changes nothing below the local cap (no audit row)
+		if check(mk(values.ConfInternal, nil, x.user), true) != "" {
+			t.Fatal("declared flag broke a normal read")
+		}
+		if n := x.q(`SELECT count(*)::text FROM policy_decisions WHERE run_id=$1 AND effect='allow' AND reasons[1] LIKE 'RESTRICTED_READ_DECLARED:%'`, x.run); n != "1" {
+			t.Fatalf("restricted audit rows = %s", n)
+		}
+		// the user removed or disabled mid-run loses the read now
+		x.q(`UPDATE principals SET disabled_at = now() WHERE id = $1 RETURNING id`, x.user)
+		if check(mine, true) != CodeReaderDenied {
+			t.Fatal("a disabled user still reads")
 		}
 		verifyChain(t, x.env)
 	})

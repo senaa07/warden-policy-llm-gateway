@@ -41,7 +41,9 @@ value metadata. A separate quarantined model reads the content for you.
 Steps (each has a unique "id"):
 - call: {"id","op":"call","tool":"<server.tool>","args":{"<param>":VALUE},"out":"<name>"}
 - extract: {"id","op":"extract","from":["$name"],"schema":{JSON schema},"instruction":"<text>",\
-"out":"<name>"} (the quarantined model reads the data and returns a value matching the schema)
+"out":"<name>"} (the quarantined model reads the data and returns a value matching the schema; \
+add "restricted":true only when the question is about transactions, the user's own HR record or \
+salary, or limited documents)
 - for_each: {"id","op":"for_each","over":"$name","as":"<name>","body":[steps],"max":<=20}
 - if_enum: {"id","op":"if_enum","value":"$name","cases":{"<enum value>":[steps]}} (only on an \
 extract whose schema is an enum; cases must cover every value)

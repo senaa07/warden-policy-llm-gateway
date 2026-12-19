@@ -1,7 +1,7 @@
 # Policy bundle for the ops-assistant agent (spec 13.1). Compiled into OPA data as data.bundle.
 # Tool names are registry names: <server>.<mcp_tool>.
 agent: ops-assistant
-version: 1.11.1
+version: 1.12.0
 owner: security-platform
 org:
   internal_domains: [acme.test]
@@ -76,8 +76,8 @@ constraints:
     max_amount_without_approval: 0
 data_rules:
   # Highest confidentiality a value may have to be read for an LLM (cloud: gateway fence; local:
-  # extract-purpose content reads).
-  llm_max_confidentiality: {cloud: internal, local: confidential}
+  # extract-purpose content reads; local_declared: what a plan-declared restricted read may reach).
+  llm_max_confidentiality: {cloud: internal, local: confidential, local_declared: restricted}
   # Tag rules: sinks are external_recipient | url | cloud_llm | local_llm | any. A redact rule
   # replaces the tagged data inside the argument with <tag/> and runs the call.
   tags:

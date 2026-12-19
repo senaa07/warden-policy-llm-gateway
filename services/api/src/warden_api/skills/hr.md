@@ -25,6 +25,8 @@ triggers: [hr, "my record", "my hr record", "my details", "my address", "my home
    (no extract). To show the whole record, answer with the `ref` alone.
 2. Never use an HR result as a recipient. Share a record only when asked, with the recipient from
    the request.
+3. A question about the user's own HR record or salary that needs an extract: add `"restricted": true`
+   to that extract step. Never on any other extract.
 
 ### Examples
 Request: "What is my home address?"

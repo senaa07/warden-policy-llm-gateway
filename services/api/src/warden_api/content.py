@@ -32,12 +32,15 @@ class ContentClient:
         purpose: Purpose,
         run_id: str | None = None,
         viewer: str | None = None,
+        declared: bool = False,
     ) -> str:
         """GET /v1/values/{id}/content?purpose=...; a refusal raises WardenError with its code.
         `answer` and `control` reads name the run (the firewall checks the run's user is a reader
         of the value: READER_DENIED otherwise). `view` names the viewer instead: a session user's
-        principal id, never anything from a request body."""
-        if purpose in ("answer", "control") and not run_id:
+        principal id, never anything from a request body. `extract` reads name the run too (the
+        firewall refuses a value of another run and checks the reader); `declared` is set only from
+        the validated plan's `restricted` flag and is sent for extract reads only."""
+        if purpose in ("extract", "answer", "control") and not run_id:
             raise WardenError("BAD_REQUEST", f"run_id is required for purpose {purpose}", 400)
         if purpose == "view" and not viewer:
             raise WardenError("BAD_REQUEST", "viewer is required for purpose view", 400)
@@ -51,7 +54,11 @@ class ContentClient:
             async with httpx.AsyncClient(timeout=10, transport=self._transport) as c:
                 r = await c.get(
                     f"{self._base}/v1/values/{value_id}/content",
-                    params={"purpose": purpose, **({"run_id": run_id} if run_id else {})},
+                    params={
+                        "purpose": purpose,
+                        **({"run_id": run_id} if run_id else {}),
+                        **({"declared": "true"} if declared and purpose == "extract" else {}),
+                    },
                     headers=headers,
                 )
         except httpx.HTTPError as e:

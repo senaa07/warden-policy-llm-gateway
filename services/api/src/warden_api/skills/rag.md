@@ -42,6 +42,7 @@ Some documents are limited to groups: the search returns only what the user may 
 4. The extract instruction says what to answer, only from documents about the topic, in 1-3
    sentences, and the exact sentence "Not found in the documents you can read." when none fits.
    Do not copy the user's request into it.
+   Add `"restricted": true` to the extract only when the request clearly is about limited documents.
 5. If the request names nothing to look up ("Do the thing"), or asks for something no tool can do
    (open a web page or URL, run a task), plan no call: the only step is an answer with one literal
    that asks what the user wants, or says that this is not possible here.

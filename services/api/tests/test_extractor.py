@@ -69,6 +69,12 @@ async def test_derives_from_parents_and_refuses_foreign_parent() -> None:
     assert vid == "val-new"
     reads = [r for r in wire.to("firewall") if r.url.path.endswith("/content")]
     assert [r.url.params["purpose"] for r in reads] == ["extract", "extract"]
+    # every extract read names the run; the restricted declaration is absent unless the plan sets it
+    assert all(r.url.params["run_id"] == "run-1" and "declared" not in r.url.params for r in reads)
+    w2 = Wire([chat('{"email": "bob@acme.test"}')])
+    await make(w2).extract("run-1", ["v1"], SCHEMA, "x", restricted=True)
+    r2 = [r for r in w2.to("firewall") if r.url.path.endswith("/content")]
+    assert [r.url.params["declared"] for r in r2] == ["true"]
     gw = json.loads(wire.to("gateway")[0].content)
     assert gw["model"] == "extractor" and "tools" not in gw
     assert gw["response_format"]["json_schema"]["schema"] == SCHEMA

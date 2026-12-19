@@ -211,10 +211,18 @@ func validateDataRules(v any) []error {
 				continue
 			}
 			for ck, cv := range caps {
-				if ck != "cloud" && ck != "local" {
+				if ck != "cloud" && ck != "local" && ck != "local_declared" {
 					add("data_rules.llm_max_confidentiality: unknown key %q", ck)
 				} else if s, ok := cv.(string); !ok || !contains(confLevels, s) {
 					add("data_rules.llm_max_confidentiality.%s must be one of %v", ck, confLevels)
+				}
+			}
+			// local_declared (optional) is what a plan-declared extract read may reach: never below local.
+			if d, present := caps["local_declared"]; present {
+				ds, _ := d.(string)
+				lo, _ := caps["local"].(string)
+				if contains(confLevels, ds) && contains(confLevels, lo) && !values.WithinCap(lo, ds) {
+					add("data_rules.llm_max_confidentiality.local_declared must not be below local")
 				}
 			}
 			for _, need := range []string{"cloud", "local"} {

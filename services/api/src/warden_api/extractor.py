@@ -87,11 +87,14 @@ class Extractor:
         schema: dict[str, Any],
         instruction: str,
         question: str = "",
+        restricted: bool = False,
     ) -> str:
         """Returns the id of the new (untrusted) value. `question` is the run's own query, passed by
         the code (never the planner) so the model answers what the user asked. It is trusted user
         text, but it is NOT made a parent of the derived value: its only readers are the asker, and
-        the plan instruction (also derived from it) is treated the same way. Never logged."""
+        the plan instruction (also derived from it) is treated the same way. Never logged.
+        `restricted` is the validated plan's declaration for this step (never a model reply or a
+        document): only then may the firewall let the local model read restricted data."""
         if not self._key:
             raise ExtractionFailed(f"{KEY_VAR} is not set (make bootstrap-gateway)")
         if (problem := schema_problem(schema)) is not None:  # same allowlist as plan validation
@@ -115,7 +118,7 @@ class Extractor:
         docs: list[str] = []
         for p in parents:
             try:
-                text = await self._content.read(p, "extract")
+                text = await self._content.read(p, "extract", run_id, declared=restricted)
                 # A rag.search manifest stands for its chunks: each chunk value is read through
                 # the same reader-checked path (purpose=extract), never from the manifest text.
                 items = chunk_values_of(text, metas[p].get("parents"))
@@ -123,7 +126,9 @@ class Extractor:
                     docs.append(text)
                     continue
                 for item in items:
-                    chunk = await self._content.read(item["value_id"], "extract")
+                    chunk = await self._content.read(
+                        item["value_id"], "extract", run_id, declared=restricted
+                    )
                     docs.append(
                         f"Document title: {item['title']} ({item['uri']})\nPassage:\n{chunk}"
                     )
