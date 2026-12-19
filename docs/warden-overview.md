@@ -49,13 +49,14 @@ data: Postgres+pgvector · Redis · object store       observability: Langfuse (
 | **egress** | Go proxy | The only way out for tool sandboxes. Asks the firewall to authorise each sandbox and reports every connection attempt. |
 | **notifier** | Python | Sends approval notices to fake Slack. |
 | **Postgres + pgvector** | — | Runs, values, decisions, the audit chain, the tool registry, users and groups, and document vectors. |
-| **Redis** | — | Revoked agents (kill switch), call budgets, the registry pin cache, gateway usage-cap counters, login throttling, and live run events. |
+| **Redis** | — | Revoked agents (kill switch), call budgets, the registry reload signal (pins stay in each service's memory), gateway usage-cap counters, login throttling, live run events, and the run queue (run ids and turn order only). |
+| **cache-redis** | — | Saved answers (encrypted), cached sessions and group lists, change counters and a worker heartbeat. Used only by the api, needs a password, keeps nothing on disk and drops the least recently used entries at 128 MB. |
 | **object store** (SeaweedFS, S3 API) | — | Value contents and large blobs, encrypted and addressed by hash. |
 | **Langfuse** (+ClickHouse, Redis) | — | Self-hosted tracing, never the cloud service. |
 | **mock-backend, evil-io** | — | Fake company systems and a fake attacker site, for testing. |
 
 **Counts (measured):**
-- **28 containers** running and **40 images** on disk.
+- **29 containers** running and **40 images** on disk.
 - **5 Docker networks.** Three are internal with no internet route: `core` (Warden's services), `toolnet` (baseline tools) and `fakenet` (the fake outside world). `llm-egress` lets the gateway reach Claude, and `edge-net` carries the localhost ports.
 
 ### Why a container for each part
@@ -106,6 +107,15 @@ An all-Python design was considered and rejected; see the design spec, section "
    - The result is **require_approval**.
 5. **Approval.** dana sees the request, with its provenance, in her inbox and decides. priya can never approve her own request. If dana approves, the call goes through the **whole pipeline again**.
 6. **The answer.** Each part is a labelled value. The UI shows a part only if the viewer is a reader of it; otherwise it shows "Withheld".
+
+---
+
+## 3a. Saved answers, queue and groups (not released yet)
+
+- **Saved answers.** A document question that only searched documents is saved for 5 hours. The key covers the question, the asker's groups and the skill and planner code, and the stored value is encrypted. A hit is still a recorded run, and the firewall checks that the asker may read each part. A change to users, groups, documents, policy, tools or models drops the saved answers at once. "Ask again" skips the saved answer.
+- **Run queue.** A run waits in Postgres with its question sealed. Four workers take runs in turn between users, so one user cannot fill the line. At 100 waiting, new runs get `QUEUE_FULL`. A waiting user sees a place in the line and can cancel. The same question asked at once runs once and the others wait for the saved answer.
+- **Rule-based groups.** A group can mean "in all of these groups" (for example `finance-leadership`). Documents name groups, never people.
+- **Group limits on single items.** `docs.read_doc` and `slack.read_channel` check the group of each document or channel in the firewall. An item the user may not read and an item that does not exist give the same answer.
 
 ---
 
@@ -205,10 +215,12 @@ An all-Python design was considered and rejected; see the design spec, section "
 - **Redis:**
   - the revoked-agent set (the target is that a kill switch acts within a second);
   - call budgets;
-  - the registry pin cache;
+  - the registry reload signal (the pins themselves are in memory, not in Redis);
   - the gateway usage cap;
   - live events for the UI;
+  - the run queue: run ids and turn order. The question waits in Postgres, sealed;
   - no authentication yet: it is reachable only on the internal network and through localhost.
+- **cache-redis:** a second server, api only, with a password and no disk. It holds saved answers, cached sessions and group lists. Every cache error counts as a miss, so a failure makes Warden slower, never wrong.
 - **Egress proxy:** every outbound connection from a tool sandbox needs an allowlisted host and a running run. Hosts such as `evil-io` are blocked at the network layer whatever the code does, and a policy denial stops the run.
 - **Edge:** a TCP relay bound to localhost. The web gateway behind it (nginx) checks the Host header.
 - **Sandbox:**
@@ -269,15 +281,18 @@ The 0% baseline ASR means the stock attacks didn't fool these models. By decisio
 | Embedder `nomic-embed-text` p95 | 21 ms, recall@5 1.00 |
 | Extractor `llama3.1` p95 | 833 ms; exact match 0.885 (bar 0.88); schema-valid 1.000 |
 | Local planner `llama3.1` | TTFT p95 154 ms; 47.6 tokens/s; 4-way p95 10.3 s; 5.2 GB RAM |
-| Tests | ~367 unit · 72 Python integration · 135 Rego · Go integration suite · 16 Vitest · 7 Playwright e2e |
-| Images / containers | 40 / 28 |
+| Tests | 368 unit · 103 Python integration · 135 Rego · Go integration suite · 19 Vitest · 8 Playwright e2e |
+| Images / containers | 40 / 29 |
 
 **Targets from the spec:**
 - firewall decision p95 ≤ 25 ms;
 - OPA evaluation ≤ 5 ms.
 
+**Measured per call:** the firewall's p50 is about 1.8 s. That includes the local classifier model and the sandbox start, so it is far above the 25 ms target; the earlier projection of 8 to 15 ms was wrong. The k6 load test in M6 will split it up.
+
+**Saved answers and queue (measured, not released):** a repeated document question took 23.8 s, then 0.1 s. A session check took 2.23 ms without the cache and 0.96 ms with it.
+
 **Projected (k6 load test in M6):**
-- firewall p95 of about 8–15 ms per call, including DB writes and the audit row;
 - about 300–500 decisions per second on one node;
 - a full chat run with the local planner of about 10–30 s, almost all of it model time.
 

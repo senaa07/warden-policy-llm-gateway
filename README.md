@@ -116,6 +116,8 @@ To change a policy, edit the bundle, raise its `version`, run `make opa-test`, t
 | Tracing | Langfuse, self-hosted |
 | Runtime | Docker Compose on Colima with gVisor |
 
+Repeated document questions are answered from saved answers, kept for 5 hours and checked against the asker's access each time. When many runs start at once, they wait in a fair queue and the person sees their place.
+
 The firewall is in Go because it sits on every tool call. OPA is a Go library, so policy runs inside the process with no extra network hop, and the service ships as one static binary. A policy evaluation takes about 0.22 ms on an M4 Pro.
 
 ## Run it for the first time
