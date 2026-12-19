@@ -48,8 +48,10 @@ The firewall decision and the tool call stay one step: the firewall runs the too
 
 - **Message content:** run id, sequence number, stage. Never a question, plan, argument, value, answer, user name or
   capability.
-- **Front door:** the existing queue (turn per user, limits, cancel, position, expiry, parked runs) stays and decides which run
-  enters. It lets a run in while fewer runs are in flight than the stages can use, so the streams stay short and fairness holds.
+- **The old run queue is removed** (user decision, 2026-12-19): `run_queue.py`, its Redis keys `warden:q:*` and the whole-run workers go away. A new question
+  is a `queued` row in Postgres, as today, and the broker lets it in. The next run is chosen from Postgres: the user with the fewest runs in
+  work first, then that user's oldest question, so one user cannot block the others. A run enters while fewer runs are in flight than the stages can use.
+  Cancel, place in line, at most 10 waiting per user and 100 in total, and the one hour expiry stay, all decided in Postgres.
 - **Running one step:** the LangGraph graph stays the only state machine. A consumer runs exactly one node
   (`interrupt_after`), the checkpoint is saved in Postgres, then the next message is published. The next stage is always derived from the
   checkpoint, never from the message.
@@ -98,6 +100,6 @@ Not built (user decision, 2026-12-19): Claude's own caching in the Agent SDK is 
 
 - **15** Dropped (prompt caching, see above).
 - **16a** Broker core: streams, groups, claim interface, recovery, dead letters, limits. New files only. Starts now.
-- **16b** Wiring: `run_steps` migration, graph one step at a time, approvals, notices, reissue, removal of the whole-run workers. After Tasks 11 and 12.
+- **16b** Wiring: `run_steps` migration, graph one step at a time, approvals, notices, reissue, removal of the old run queue and the whole-run workers. After Tasks 11 and 12.
 - **16c** Capacity measurement, settings, admin page. After 16b.
 - **17** Crash tests (stop a consumer in each stage, restart Redis, Postgres and the api), load check, independent security review.
