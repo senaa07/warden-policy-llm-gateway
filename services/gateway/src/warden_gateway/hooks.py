@@ -1,6 +1,7 @@
 """LiteLLM policy hooks: no tools for extractor/embedder/classifier, confidential data never to Claude,
 Claude usage cap, and `llm_calls` accounting. Fail closed."""
 
+import asyncio
 import contextlib
 import os
 import re
@@ -98,12 +99,14 @@ _LABELS = {  # what a call is, by the key that made it (the generation's default
 # only the trace-linking ones (existing_trace_id, parent_observation_id, generation_name,
 # trace_name); everything else here is dropped before the call is logged.
 _LANGFUSE_KEYS = (
-    "trace_id", "trace_user_id", "session_id", "tags", "update_trace_keys", "generation_id",
+    "trace_id", "trace_user_id", "trace_session_id", "session_id", "tags", "update_trace_keys", "generation_id",
     "trace_release", "trace_version", "trace_metadata", "version", "release", "debug_langfuse",
     "langfuse_prompt", "prompt", "trace_input", "trace_output", "mask_input", "mask_output",
     "langfuse_public_key", "langfuse_secret", "langfuse_secret_key", "langfuse_host",
 )  # fmt: skip
 _NAME = re.compile(r"[A-Za-z0-9 _.·→$:-]{1,60}")
+_RUN_ID = re.compile(r"run_[0-9a-f]{8,32}")
+_USER_ID = re.compile(r"[A-Za-z0-9_.:@-]{1,64}")
 SERVED_MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,100}")
 
 
@@ -159,11 +162,12 @@ def nest_in_trace(data: dict[str, Any], alias: str | None, claude: bool) -> None
 
 
 def display_model(model: str, role: str, served: str | None, claude: bool = False) -> str:
-    """The model as shown on a generation: the real served model with its role for a local call,
-    "<model> (Claude Max)" for a Claude call. Empty when nothing better than `model` is known."""
+    """The model as shown on a generation: `local/<served model> (<role>)` for a local call,
+    `claude-max/<model> (Claude Max)` for a Claude call (the slash makes LiteLLM's Langfuse logger
+    use it). Empty when nothing better than `model` is known."""
     if claude:
-        return f"{model.removeprefix('claude-max/')} (Claude Max)"
-    return f"{served} ({role})" if served else ""
+        return f"claude-max/{model.removeprefix('claude-max/')} (Claude Max)"
+    return f"local/{served} ({role})" if served else ""
 
 
 def served_model(result: Any) -> str | None:
@@ -181,6 +185,7 @@ class WardenHooks(CustomLogger):
         super().__init__()
         self.cap: UsageCap | None = None
         self.pool: asyncpg.Pool | None = None
+        self._users: dict[str, str] = {}  # run id -> user, for trace attribution
 
     def cap_or_default(self) -> UsageCap:
         return self._cap()
@@ -213,17 +218,44 @@ class WardenHooks(CustomLogger):
                 getattr(user_api_key_dict, "key_alias", None),
                 is_claude_route(data.get("model")),
             )
+        with contextlib.suppress(Exception):
+            await self._attribute(data)
         return data
+
+    async def _attribute(self, data: dict[str, Any]) -> None:
+        """Attribute the call's generation to the run's user: read from Warden's own run record
+        (never from the caller), so a caller cannot name a user. Only for calls already nested in
+        a trace; the gateway sets LiteLLM's update_trace_keys itself."""
+        meta = data.get("metadata")
+        if not isinstance(meta, dict) or "existing_trace_id" not in meta:
+            return
+        run_id = meta.get("run_id")
+        if not (isinstance(run_id, str) and _RUN_ID.fullmatch(run_id)):
+            return
+        user = self._users.get(run_id)
+        if user is None:
+            async with asyncio.timeout(1):
+                user = await (await self._pool()).fetchval(
+                    "SELECT user_id FROM runs WHERE id = $1", run_id
+                )
+            if not (isinstance(user, str) and _USER_ID.fullmatch(user)):
+                return
+            if len(self._users) > 1000:
+                self._users.clear()
+            self._users[run_id] = user
+        meta["trace_user_id"], meta["trace_session_id"] = user, run_id
+        meta["update_trace_keys"] = ["trace_user_id", "trace_session_id"]
 
     async def async_logging_hook(
         self, kwargs: dict[str, Any], result: Any, call_type: str
     ) -> tuple[dict[str, Any], Any]:
-        """Show the real model on the logged generation. Only the logged `model` changes: routing,
-        the answer and the llm_calls row (which keeps the route model) do not."""
+        """Show the real model on the logged Langfuse generation only: LiteLLM's Langfuse logger
+        reads `metadata.deployment` ahead of `model`, so `kwargs["model"]` (read by every other
+        callback: spend log, cost) and the llm_calls row keep the route model."""
         with contextlib.suppress(Exception):  # logging only
             model = str(kwargs.get("model") or "")
             meta = (kwargs.get("litellm_params") or {}).get("metadata")
-            if isinstance(meta, dict) and "warden_route_model" not in kwargs:
+            if isinstance(meta, dict):
                 role = model.rsplit("/", 1)[-1]
                 group = str(meta.get("model_group") or "")
                 claude = (
@@ -233,10 +265,7 @@ class WardenHooks(CustomLogger):
                 )
                 shown = display_model(model, role, served_model(result), claude)
                 if shown:
-                    kwargs["warden_route_model"] = model  # top level: a caller cannot write it
-                    kwargs["model"] = shown
-                    if "deployment" in meta:  # the Langfuse logger prefers a "provider/name" here
-                        meta["deployment"] = shown
+                    meta["deployment"] = shown
         return kwargs, result
 
     async def _enforce(self, key: Any, data: dict[str, Any]) -> None:
@@ -273,7 +302,7 @@ class WardenHooks(CustomLogger):
             if ge is not None and not ge.dispatched:
                 return
         meta = (kwargs.get("litellm_params") or {}).get("metadata") or {}
-        model = str(kwargs.get("warden_route_model") or kwargs.get("model") or "")
+        model = str(kwargs.get("model") or "")
         group = str(meta.get("model_group") or "")
         claude = is_claude_route(model) or is_claude_route(group)
         usage = getattr(resp, "usage", None)

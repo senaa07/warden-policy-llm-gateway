@@ -243,6 +243,27 @@ async def test_traces_nest_and_show_real_models() -> None:
     await run(h, "planner", d)
     assert "extra_headers" not in d
 
+    # user and session come from Warden's own run record, never from the caller
+    class Pool:
+        async def fetchval(self, q: str, run_id: str) -> str | None:
+            return {"run_aaaaaaaa": "priya"}.get(run_id)
+
+    h.pool = Pool()  # type: ignore[assignment]
+    d = {
+        "model": "extractor",
+        "metadata": {
+            "existing_trace_id": t, "run_id": "run_aaaaaaaa", "trace_user_id": "mallory",
+            "update_trace_keys": ["trace_input"],
+        },
+    }  # fmt: skip
+    await run(h, "extractor", d)
+    m = d["metadata"]
+    assert (m["trace_user_id"], m["trace_session_id"]) == ("priya", "run_aaaaaaaa")
+    assert m["update_trace_keys"] == ["trace_user_id", "trace_session_id"]
+    d = {"model": "extractor", "metadata": {"existing_trace_id": t, "run_id": "run_bbbbbbbb"}}
+    await run(h, "extractor", d)  # unknown run: no user is named
+    assert "trace_user_id" not in d["metadata"]
+
     local = SimpleNamespace(
         _hidden_params={
             "additional_headers": {"llm_provider-x-warden-served-model": "llama3.1:latest"}
@@ -253,16 +274,19 @@ async def test_traces_nest_and_show_real_models() -> None:
         "litellm_params": {"metadata": {"deployment": "openai/extractor"}},
     }
     kw, _ = await h.async_logging_hook(kw, local, "acompletion")
-    assert kw["model"] == "llama3.1:latest (extractor)"
-    assert kw["litellm_params"]["metadata"]["deployment"] == "llama3.1:latest (extractor)"
-    assert kw["warden_route_model"] == "openai/extractor"
+    # only the Langfuse-facing deployment name changes; model (spend log, llm_calls) is untouched
+    assert kw["model"] == "openai/extractor"
+    assert kw["litellm_params"]["metadata"]["deployment"] == "local/llama3.1:latest (extractor)"
     bad = SimpleNamespace(_hidden_params={"additional_headers": {"x-warden-served-model": "a\nb"}})
     kw = {"model": "openai/extractor", "litellm_params": {"metadata": {}}}
     kw, _ = await h.async_logging_hook(kw, bad, "acompletion")
-    assert kw["model"] == "openai/extractor"  # bad served-model header: the route alias stays
+    assert "deployment" not in kw["litellm_params"]["metadata"]  # bad header: the alias stays
     kw = {"model": "claude-max/claude-sonnet-5-5", "litellm_params": {"metadata": {}}}
     kw, _ = await h.async_logging_hook(kw, SimpleNamespace(), "acompletion")
-    assert kw["model"] == "claude-sonnet-5-5 (Claude Max)"
+    assert kw["model"] == "claude-max/claude-sonnet-5-5"
+    assert kw["litellm_params"]["metadata"]["deployment"] == (
+        "claude-max/claude-sonnet-5-5 (Claude Max)"
+    )
     kw = {"model": "openai/extractor", "litellm_params": {"metadata": {}}}
     kw, _ = await h.async_logging_hook(kw, SimpleNamespace(), "acompletion")
-    assert kw["model"] == "openai/extractor"  # served model unknown: unchanged
+    assert "deployment" not in kw["litellm_params"]["metadata"]  # served model unknown
