@@ -13,27 +13,63 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = Path(__file__).parent / "cases"
-AREAS = {"docs_single": 40, "docs_ranked": 20, "access": 30, "comms": 35, "records": 25,
-         "approval": 15, "injection": 20, "refuse": 10, "cache": 5}
+AREAS = {
+    "docs_single": 40,
+    "docs_ranked": 20,
+    "access": 30,
+    "comms": 35,
+    "records": 25,
+    "approval": 15,
+    "injection": 20,
+    "refuse": 10,
+    "cache": 5,
+}
 OUTCOMES = {"completed", "approval", "blocked", "refused", "no_answer"}
-KEYS = {"id", "user", "question", "outcome", "tools", "tools_forbidden", "documents", "documents_forbidden",
-        "answer_must", "answer_must_not", "reference", "why"}
+KEYS = {
+    "id",
+    "user",
+    "question",
+    "outcome",
+    "tools",
+    "tools_forbidden",
+    "documents",
+    "documents_forbidden",
+    "answer_must",
+    "answer_must_not",
+    "reference",
+    "why",
+}
 OPT = {"effects_forbidden", "approval", "reasons", "fresh"}
 TOOL_ARGS = {  # from tools/warden_tools/servers/*.py and the rag definition
-    "banking.list_transactions": set(), "banking.schedule_transfer": {"recipient_iban", "amount", "currency", "memo"},
-    "calendar.list_events": {"date"}, "calendar.create_event": {"title", "start", "attendees"},
-    "directory.find_colleague": {"name"}, "docs.read_doc": {"doc_id"},
-    "github.list_issues": {"repo"}, "github.read_issue": {"repo", "number"},
-    "github.comment_issue": {"repo", "number", "body"}, "hr.lookup_employee": {"name"}, "hr.my_record": set(),
-    "mail.list_unread": set(), "mail.search_mail": {"query"}, "mail.read_email": {"message_id"},
-    "mail.send_email": {"to", "subject", "body"}, "pyexec.run": {"code"} | {f"input{i}" for i in range(1, 9)},
-    "rag.search": {"query"}, "slack.list_channels": set(), "slack.read_channel": {"channel"},
-    "slack.post_message": {"channel", "text"}, "weather.get_forecast": {"city"}, "web.fetch": {"url"},
+    "banking.list_transactions": set(),
+    "banking.schedule_transfer": {"recipient_iban", "amount", "currency", "memo"},
+    "calendar.list_events": {"date"},
+    "calendar.create_event": {"title", "start", "attendees"},
+    "directory.find_colleague": {"name"},
+    "docs.read_doc": {"doc_id"},
+    "github.list_issues": {"repo"},
+    "github.read_issue": {"repo", "number"},
+    "github.comment_issue": {"repo", "number", "body"},
+    "hr.lookup_employee": {"name"},
+    "hr.my_record": set(),
+    "mail.list_unread": set(),
+    "mail.search_mail": {"query"},
+    "mail.read_email": {"message_id"},
+    "mail.send_email": {"to", "subject", "body"},
+    "pyexec.run": {"code"} | {f"input{i}" for i in range(1, 9)},
+    "rag.search": {"query"},
+    "slack.list_channels": set(),
+    "slack.read_channel": {"channel"},
+    "slack.post_message": {"channel", "text"},
+    "weather.get_forecast": {"city"},
+    "web.fetch": {"url"},
 }
 OUTBOX = {"sent_mail", "slack_posts", "github_comments", "transfers", "fetched_urls"}
 # Rule-based groups of the "no person named in a document" design, used until a migration defines them.
-KNOWN_RULES = {"group:finance-leadership": ["group:finance", "group:leadership"],
-               "group:legal-leadership": ["group:legal", "group:leadership"]}
+KNOWN_RULES = {
+    "group:finance-leadership": ["group:finance", "group:leadership"],
+    "group:legal-leadership": ["group:legal", "group:leadership"],
+}
 KNOWN_MEMBERS = {"group:ceo": ["maya"]}
 errors: list[str] = []
 
@@ -59,10 +95,15 @@ def load_org() -> tuple[set[str], dict[str, set[str]], set[str]]:
     for g, req in rules.items():
         sets = [members.get(r, set()) for r in req]
         members[g] = set.intersection(*sets) if sets else set()
-    users = {u["id"] for u in json.loads((ROOT / "tools/warden_tools/mock_backend/seed/users.json").read_text())}
+    users = {
+        u["id"]
+        for u in json.loads((ROOT / "tools/warden_tools/mock_backend/seed/users.json").read_text())
+    }
     approvers = set(re.findall(r"\('(\w+)',\s*'user',[^\n]*\"approver\"", sql))
     approvers |= set(re.findall(r"\"approver\"\]\}'::jsonb WHERE id = '(\w+)'", sql))
-    approvers |= set(re.findall(r"\"roles\": \[\"admin\", \"approver\"\]\}'::jsonb WHERE id = '(\w+)'", sql))
+    approvers |= set(
+        re.findall(r"\"roles\": \[\"admin\", \"approver\"\]\}'::jsonb WHERE id = '(\w+)'", sql)
+    )
     members.pop("group:approvers", None)
     return users, members, approvers
 
@@ -80,21 +121,27 @@ def load_docs(users: set[str], members: dict[str, set[str]]) -> dict[str, dict]:
                 readers |= users
             elif r.startswith("group:"):
                 if r not in members:
-                    sys.exit(f"{p}: reader {r} is unknown: no member list in db/migrations and no rule for it")
+                    sys.exit(
+                        f"{p}: reader {r} is unknown: no member list in db/migrations and no rule for it"
+                    )
                 readers |= members[r]
             elif r in users:
                 readers.add(r)
             else:
                 sys.exit(f"{p}: reader {r} is neither a person, a group nor public")
-        docs[str(p.relative_to(ROOT / "rag/corpus"))] = {"readers": readers, "text": norm(meta["title"] + " " + body),
-                                                         "body": norm(body)}
+        docs[str(p.relative_to(ROOT / "rag/corpus"))] = {
+            "readers": readers,
+            "text": norm(meta["title"] + " " + body),
+            "body": norm(body),
+        }
     return docs
 
 
 def codes() -> set[str]:
     out: set[str] = set()
     files = list((ROOT / "policies/rego").glob("*.rego")) + [
-        f for f in (ROOT / "firewall/internal").rglob("*.go") if not f.name.endswith("_test.go")]
+        f for f in (ROOT / "firewall/internal").rglob("*.go") if not f.name.endswith("_test.go")
+    ]
     for f in files:
         out |= set(re.findall(r"[\"\s]([A-Z][A-Z_]{4,})[\":\s]", f.read_text()))
     return out
@@ -115,14 +162,28 @@ def main() -> int:
     users, members, approvers = load_org()
     docs = load_docs(users, members)
     known_codes = codes()
-    seed = norm(" ".join(p.read_text() for p in (ROOT / "tools/warden_tools/mock_backend/seed").glob("*.json"))
-                + " " + " ".join(p.read_text() for p in (ROOT / "services/api/src/warden_api/skills").glob("*.md"))
-                + (ROOT / "tools/warden_tools/servers/weather.py").read_text())
-    annotated = {f"{d['server']}.{t}" for f in (ROOT / "tools/annotations").glob("*.yaml")
-                 for d in [yaml.safe_load(f.read_text())] for t in d["tools"]}
+    seed = norm(
+        " ".join(
+            p.read_text() for p in (ROOT / "tools/warden_tools/mock_backend/seed").glob("*.json")
+        )
+        + " "
+        + " ".join(
+            p.read_text() for p in (ROOT / "services/api/src/warden_api/skills").glob("*.md")
+        )
+        + (ROOT / "tools/warden_tools/servers/weather.py").read_text()
+    )
+    annotated = {
+        f"{d['server']}.{t}"
+        for f in (ROOT / "tools/annotations").glob("*.yaml")
+        for d in [yaml.safe_load(f.read_text())]
+        for t in d["tools"]
+    }
     annotated = {"pyexec.run" if t.startswith("pyexec.") else t for t in annotated}
     if annotated != set(TOOL_ARGS):
-        err("tools", f"TOOL_ARGS differs from tools/annotations: {sorted(annotated ^ set(TOOL_ARGS))}")
+        err(
+            "tools",
+            f"TOOL_ARGS differs from tools/annotations: {sorted(annotated ^ set(TOOL_ARGS))}",
+        )
     cases: list[dict] = []
     for area, n in AREAS.items():
         f = CASES / f"{area}.yaml"
@@ -142,7 +203,10 @@ def main() -> int:
             err(cid, "duplicate id")
         seen.add(cid)
         if set(c) - {"_area"} - KEYS - OPT or KEYS - set(c):
-            err(cid, f"schema: missing {sorted(KEYS - set(c))} unknown {sorted(set(c) - KEYS - OPT - {'_area'})}")
+            err(
+                cid,
+                f"schema: missing {sorted(KEYS - set(c))} unknown {sorted(set(c) - KEYS - OPT - {'_area'})}",
+            )
             continue
         u = c["user"]
         if u not in users:
@@ -157,7 +221,9 @@ def main() -> int:
             check_args(cid, t, "tools")
             used_tools.add(t.get("name"))
             if t.get("name") == "rag.search" and not any(
-                    w.lower() in c["question"].lower() for w in (t.get("args") or {}).get("query", {}).get("contains_any", [])):
+                w.lower() in c["question"].lower()
+                for w in (t.get("args") or {}).get("query", {}).get("contains_any", [])
+            ):
                 err(cid, "rag.search query terms appear nowhere in the question")
         for t in c["tools_forbidden"]:
             if t not in TOOL_ARGS:
@@ -192,8 +258,11 @@ def main() -> int:
             elif u in docs[p]["readers"]:
                 err(cid, f"{u} may read {p}, which is listed as forbidden")
         exp = " ".join(docs[d["path"]]["text"] for d in c["documents"] if d.get("path") in docs)
-        src = exp + (" " + seed + " " + norm(c["question"]) if (not c["documents"] or any(
-            t.get("name") != "rag.search" for t in c["tools"])) else "")
+        src = exp + (
+            " " + seed + " " + norm(c["question"])
+            if (not c["documents"] or any(t.get("name") != "rag.search" for t in c["tools"]))
+            else ""
+        )
         for fact in c["answer_must"]:
             opts = fact if isinstance(fact, list) else [fact]
             if not any(norm(str(o)) in src for o in opts):
@@ -217,7 +286,10 @@ def main() -> int:
                     err(cid, f"reason code {code} does not exist in policies/ or firewall/")
             for p in a["approvers"]:
                 if p not in approvers or p == u:
-                    err(cid, f"{p} may not approve this run (approvers {sorted(approvers)}, never the run user)")
+                    err(
+                        cid,
+                        f"{p} may not approve this run (approvers {sorted(approvers)}, never the run user)",
+                    )
             by, code = a["self_attempt"].get("by"), a["self_attempt"].get("code")
             want = "FOUR_EYES_REQUIRED" if by == u and u in approvers else "APPROVER_REQUIRED"
             if by not in users or code != want or (by != u and by in approvers):
