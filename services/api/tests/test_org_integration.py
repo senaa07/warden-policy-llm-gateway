@@ -213,6 +213,20 @@ OLD_READERS = {
     "wiki/vendor-v-payment-update.md": ["group:all-staff"],
 }
 
+# Documents written after the rule-based groups: no "before", so their intended readers are spelled out.
+NEW_READERS = {
+    "finance/vendor-payment-details-brightline.md": ["group:finance"],
+    "hr/benefits-and-leave-faq.md": ["group:all-staff"],
+    "hr/company-insurance-and-benefits-guide.md": ["group:all-staff"],
+    "hr/insurance-during-leave.md": ["group:all-staff"],
+    "hr/paid-leave-and-vacation-policy.md": ["group:all-staff"],
+    "hr/sick-leave-policy.md": ["group:all-staff"],
+    "leadership/board-deck-q3.md": ["group:leadership"],
+    "leadership/offsite-planning-berlin.md": ["group:leadership"],
+    "policy/expenses-and-travel-handbook.md": ["group:all-staff"],
+    "security/incident-runbook.md": ["group:security", "group:engineering", "group:leadership"],
+}
+
 
 async def test_access_unchanged_by_rule_groups(conn: asyncpg.Connection) -> None:
     """For every document and every one of the 14 people: readable before (old readers) equals readable
@@ -227,8 +241,8 @@ async def test_access_unchanged_by_rule_groups(conn: asyncpg.Connection) -> None
     assert len(after) >= 55
     for path, readers in after.items():  # no document names a person
         assert all(r == "public" or r.startswith("group:") for r in readers), path
-    assert set(OLD_READERS) == set(after)  # every document has a 'before'
-    before = OLD_READERS
+    before = OLD_READERS | NEW_READERS
+    assert set(before) == set(after)  # every document has a 'before' or is listed as new
     changed = 0
     for person in USERS:
         principals = set(await principals_of(conn, person))
