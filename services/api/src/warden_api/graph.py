@@ -56,7 +56,7 @@ from warden_api.executor import (
     render_answer,
     without_sources,
 )
-from warden_api.extractor import Extractor
+from warden_api.extractor import Extractor, ModelBusy
 from warden_api.firewall_client import FirewallClient, ValueMeta
 from warden_api.my_access import HELP_TEXT, is_greeting, is_my_access, my_access_text
 from warden_api.plan.validate import Catalog, validate
@@ -349,6 +349,10 @@ def _guard(name: str, fn: Node) -> Node:
             return await fn(state)
         except GraphBubbleUp:  # interrupt / control flow
             raise
+        except ModelBusy:
+            if FENCE.get() is not None:  # in the broker: the step goes back, the limit is halved
+                raise Busy() from None
+            return _fail("EXTRACTION_FAILED")
         except StepRetry as e:
             if FENCE.get() is not None:  # in the broker: the step is tried again
                 raise

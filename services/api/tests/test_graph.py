@@ -699,6 +699,27 @@ async def test_extraction_and_planner_failures(monkeypatch: pytest.MonkeyPatch) 
     out = await run_graph(g, deps, inputs("run_3"))
     assert out["error_code"] == "EXTRACTION_FAILED" and "SECRET" not in json.dumps(pool.sql)
 
+    # a busy model server is no extraction error: the run page never sees it in process, and in the
+    # broker (a fence is set) the step goes back (Busy) instead of ending the run
+    from warden_api.extractor import ModelBusy
+    from warden_api.graph import FENCE
+    from warden_api.stages import Busy
+
+    busy = ModelBusy("gateway busy (503)")
+    g, deps, _, pool, _, _ = make([plan], [allowed("v1")], extractor=FakeExtractor(error=busy))
+    assert (await run_graph(g, deps, inputs("run_4")))["error_code"] == "EXTRACTION_FAILED"
+    g, deps, _, pool, _, _ = make([plan], [allowed("v1")], extractor=FakeExtractor(error=busy))
+
+    async def mine() -> bool:
+        return True
+
+    token = FENCE.set(mine)
+    try:
+        with pytest.raises(Busy):
+            await g.ainvoke(inputs("run_5"), {"configurable": {"thread_id": "run_5"}})
+    finally:
+        FENCE.reset(token)
+
     # test_extract_gets_the_run_query_and_a_not_found_answer_is_not_saved
     ext = {
         **plan["steps"][1],

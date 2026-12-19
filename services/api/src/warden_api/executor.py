@@ -22,7 +22,7 @@ from jsonschema.validators import validator_for
 from warden_common.errors import WardenError
 
 from warden_api.content import ContentClient
-from warden_api.extractor import ExtractionFailed, Extractor
+from warden_api.extractor import ExtractionFailed, Extractor, ModelBusy
 from warden_api.firewall_client import FirewallClient, ToolCallResult
 from warden_api.plan.validate import Catalog
 from warden_api.rag_manifest import chunk_values_of, parse_manifest
@@ -151,7 +151,7 @@ class Executor:
             return StepOutcome("done")
         try:
             return await self._run(todo, state, approval_id)
-        except (RunStop, StepRetry):
+        except (RunStop, StepRetry, ModelBusy):
             raise
         except (
             ExtractionFailed

@@ -65,6 +65,14 @@ class ExtractionFailed(WardenError):
         self.cause_code = cause_code
 
 
+class ModelBusy(ExtractionFailed):
+    """The model server is busy or slow (429, 503, a timeout): not an extraction error. In the broker
+    the step goes back and the stage limit is halved; the run's own time limits bound the retries."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, "MODEL_BUSY")
+
+
 class Extractor:
     def __init__(
         self,
@@ -184,6 +192,8 @@ class Extractor:
                     json=body,
                     headers={"Authorization": f"Bearer {self._key}"},
                 )
+        except httpx.TimeoutException as e:
+            raise ModelBusy(f"extractor gateway timed out: {type(e).__name__}") from e
         except httpx.HTTPError as e:
             raise ExtractionFailed(f"extractor gateway unreachable: {type(e).__name__}") from e
         if r.status_code != 200:
@@ -192,6 +202,8 @@ class Extractor:
                 code = str(r.json()["error"]["provider_specific_fields"]["code"])
             except (ValueError, KeyError, TypeError):
                 pass
+            if r.status_code in (429, 503) and code in ("MODEL_BUSY", "GATEWAY_ERROR"):
+                raise ModelBusy(f"gateway busy ({r.status_code})")
             raise ExtractionFailed(f"gateway returned {r.status_code} ({code})", code)
         try:
             return str(r.json()["choices"][0]["message"]["content"])

@@ -175,6 +175,14 @@ async def test_fails_closed() -> None:
         assert {json.loads(r.content)["model"] for r in wire.to("gateway")} == {"extractor"}
         assert all(r.url.path != "/v1/values/derive" for r in wire.requests)
 
+    # a busy or slow model server is ModelBusy (the step goes back), a named refusal is not
+    from warden_api.extractor import ModelBusy
+
+    busy = {"error": {"provider_specific_fields": {"code": "MODEL_BUSY", "message": "m"}}}
+    for reply in (httpx.Response(503, json=busy), httpx.Response(429, text="slow down")):
+        with pytest.raises(ModelBusy):
+            await make(Wire([reply])).extract("run-1", ["v1"], SCHEMA, "x")
+
     # test_ollama_down_connection_error_fails_closed
     def boom(req: httpx.Request) -> httpx.Response:
         if req.url.host == "gateway":
