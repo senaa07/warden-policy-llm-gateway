@@ -206,7 +206,10 @@ async def test_reveal_field_python_and_comment(env: Env) -> None:
         rid,
         json.dumps(plan),
     )
-    ref = lambda v: {"value_id": v, "label": "answer", "integrity": "trusted"}
+
+    def ref(v: str) -> dict[str, str]:
+        return {"value_id": v, "label": "answer", "integrity": "trusted"}
+
     await env.emit(rid, "answer", refs=[ref(hr), ref(hr), ref(py)])
     manifest = {
         "exit_code": 1,

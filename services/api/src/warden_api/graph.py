@@ -31,7 +31,7 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol, TypedDict
+from typing import Any, Literal, Protocol, TypedDict, cast
 
 import asyncpg
 import psycopg
@@ -428,7 +428,9 @@ async def _start_or_continue(deps: Deps, s: RunState) -> Any:
     except WardenError as e:
         if e.code != "RUN_ALREADY_STARTED":
             raise
-        qvid = await deps.pool.fetchval("SELECT query_value_id FROM runs WHERE id = $1", s["run_id"])
+        qvid = await deps.pool.fetchval(
+            "SELECT query_value_id FROM runs WHERE id = $1", s["run_id"]
+        )
         if not qvid:
             raise
         cap = await deps.firewall.reissue_capability(s["run_id"], s["agent_id"], s["user_id"])
@@ -1067,7 +1069,9 @@ async def resume_graph(
             try:
                 await launch(run_id)
             except WardenError as e:
-                if e.code != "RUN_BUSY":  # busy: another resume owns the run, leave its status alone
+                if (
+                    e.code != "RUN_BUSY"
+                ):  # busy: another resume owns the run, leave its status alone
                     await _cas_status(deps, run_id, ("running",), "waiting_approval")
                 raise
             except Exception:
@@ -1117,7 +1121,7 @@ class FencedSaver(AsyncPostgresSaver):
                 return await getattr(super(), op)(*args)
             raise LostClaim()
         run_id, seq, owner = claim
-        async with self.conn.connection() as conn, conn.transaction():  # type: ignore[union-attr]
+        async with cast(Any, self.conn).connection() as conn, conn.transaction():
             cur = await conn.execute(
                 "SELECT 1 FROM run_steps WHERE run_id = %s AND seq = %s AND owner = %s"
                 " AND status = 'working' FOR UPDATE",

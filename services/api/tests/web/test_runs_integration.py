@@ -1329,15 +1329,18 @@ async def test_same_question_shares_one_run(
         await pool.execute("DELETE FROM principals WHERE id LIKE 'group:zz-g%'")
 
 
-async def test_undecided_approval_at_a_repeated_step_stays_paused(
-    h: Harness, pw_hash: str
-) -> None:
+async def test_undecided_approval_at_a_repeated_step_stays_paused(h: Harness, pw_hash: str) -> None:
     """The process stopped after the approval checkpoint and before the step finished: the step is
     claimed again, finds the approval undecided and ends without error; the watcher stays armed and
     the later decision still resumes the run."""
     pool, wr = h.pool, h.web.state.web_runs
     h.plans[:] = [
-        {"steps": [call("mail.send", {"to": {"literal": "a@b.co"}}, "m"), answer({"literal": "ok"})]}
+        {
+            "steps": [
+                call("mail.send", {"to": {"literal": "a@b.co"}}, "m"),
+                answer({"literal": "ok"}),
+            ]
+        }
     ]
     ap = f"ap_zz_{uuid.uuid4().hex[:10]}"
     h.fw.results = [ToolCallResult("pending_approval", approval_id=ap), allowed("v9")]
@@ -1355,7 +1358,7 @@ async def test_undecided_approval_at_a_repeated_step_stays_paused(
         await wr.runner.broker.publish("control", run_id, seq + 1)
         await h.idle()
         row = await pool.fetchrow("SELECT status::text AS s, error FROM runs WHERE id=$1", run_id)
-        assert (row["s"], row["error"]) == ("waiting_approval", None)
+        assert row is not None and (row["s"], row["error"]) == ("waiting_approval", None)
         assert not await pool.fetchval(
             "SELECT count(*) FROM run_steps WHERE run_id=$1 AND status='dead'", run_id
         )

@@ -1446,7 +1446,7 @@ async def test_a_repeated_call_reuses_the_ids_of_its_pending_call() -> None:
             derived.append("d")
             return "v_new"
 
-        async def value_meta(self, vid: str, *a: Any, **k: Any) -> Any:
+        async def value_meta(self, value_id: str, *a: Any, **k: Any) -> Any:
             return SimpleNamespace(value_type="text")
 
     class Content:

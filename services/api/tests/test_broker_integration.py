@@ -160,7 +160,9 @@ async def test_broker_bad_message_and_flushed_keys(rds: tuple[Any, str]) -> None
     await r.xadd(prefix + "plan", {"run": "x" * 101, "seq": "1"})
     await r.xadd(prefix + "plan", {"run": "ok", "seq": "0"})
     await r.xadd(prefix + "plan", {"run": "ok", "seq": "1", "extra": "secret"})
-    await r.xadd(prefix + "plan", {"run": "ok", "seq": "9" * 5000})  # one huge number poisons nothing
+    await r.xadd(
+        prefix + "plan", {"run": "ok", "seq": "9" * 5000}
+    )  # one huge number poisons nothing
     await r.xadd(prefix + "plan", {"run": "a\nb", "seq": "1"})  # no newline into a log line
     await bk.publish("plan", "good", 3)
     got = await bk.read("plan", 10, block_ms=100)
@@ -612,8 +614,14 @@ async def test_checkpoint_write_is_fenced_in_the_saver(pool: asyncpg.Pool, steps
     a = await steps.claim("rf", 1)
     assert a is not None
     cfg: Any = {"configurable": {"thread_id": "rf", "checkpoint_ns": ""}}
-    ckpt: Any = {"v": 4, "id": "1", "ts": "t", "channel_values": {}, "channel_versions": {},
-                 "versions_seen": {}}
+    ckpt: Any = {
+        "v": 4,
+        "id": "1",
+        "ts": "t",
+        "channel_values": {},
+        "channel_versions": {},
+        "versions_seen": {},
+    }
     async with postgres_checkpointer(f"{db_url()}&options=-csearch_path%3D{schema}") as saver:
         with pytest.raises(LostClaim):  # no claim and not said to be unfenced
             await saver.aput(cfg, ckpt, {}, {})
@@ -626,7 +634,8 @@ async def test_checkpoint_write_is_fenced_in_the_saver(pool: asyncpg.Pool, steps
             with pytest.raises(LostClaim):
                 await saver.aput_writes(cfg, [("c", 1)], "t1")
             with pytest.raises(LostClaim):
-                await saver.aput({**cfg}, {**ckpt, "id": "2"}, {}, {})
+                second: Any = {**ckpt, "id": "2"}
+                await saver.aput(cfg, second, {}, {})
         finally:
             CLAIM.reset(tok)
         u = UNFENCED.set(True)

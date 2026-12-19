@@ -92,13 +92,17 @@ class Admission:
             running = await conn.fetchval(IN_FLIGHT)
             if running >= self._capacity():
                 return None
-            if self.in_flight_per_user and (
-                await conn.fetchval(
-                    f"SELECT {_USER_FLIGHT} FROM runs r WHERE r.id = $1 AND r.status = 'queued'",
-                    run_id,
+            if (
+                self.in_flight_per_user
+                and (
+                    await conn.fetchval(
+                        f"SELECT {_USER_FLIGHT} FROM runs r WHERE r.id = $1 AND r.status = 'queued'",
+                        run_id,
+                    )
+                    or 0
                 )
-                or 0
-            ) >= self.in_flight_per_user:
+                >= self.in_flight_per_user
+            ):
                 return None  # this user has enough runs going: the run waits
             row = await conn.fetchrow(
                 "WITH old AS (SELECT id, coalesce(queued_at < now() - make_interval(secs => $2),"

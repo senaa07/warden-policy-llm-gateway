@@ -269,7 +269,9 @@ class StageRunner:
         except Busy:
             self._retries[stage] += 1
             self.limits[stage].busy()
-            if await self.steps.retry(claim, give_back=True):  # `ready` again; the new message comes after a wait
+            if await self.steps.retry(
+                claim, give_back=True
+            ):  # `ready` again; the new message comes after a wait
                 self._publish_later(msg.stage, claim.run_id, claim.seq)
             await self.broker.ack(msg)
             return

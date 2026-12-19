@@ -191,7 +191,9 @@ class Executor:
                     output={"fields": len((step["schema"] or {}).get("properties") or {})},
                 )
                 inputs = [env[r[1:]] for r in step["from"]]
-                if await self._all_empty(inputs):  # nothing to read: no model call, no new information
+                if await self._all_empty(
+                    inputs
+                ):  # nothing to read: no model call, no new information
                     vid = await self._fw.derive(
                         inputs, "Nothing found.", "text", "composed", state["run_id"]
                     )
