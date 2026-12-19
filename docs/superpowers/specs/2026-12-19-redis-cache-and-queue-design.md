@@ -116,8 +116,10 @@ miss and a normal run follows. No label or firewall rule changes.
 the user, judged with their *current* Postgres groups; literals are stored again with `derive` from this run's question (so this
 user may read them); `answer` and `run_ended` events; `end_run`. No skills, planner, extractor or
 tool. Any failure before the answer event (or a timeout of the lookup and hit, 30 s) continues the same
-run as a normal run: the `RunStart` already obtained is given to the graph, `cached_from` is cleared, nothing of
-the saved answer was shown. If the firewall start itself succeeded but its reply was lost, that run cannot
+run as a normal run: the `RunStart` already obtained is given to the graph, `cached_from` is cleared (also
+when the timeout fires inside the firewall's start), nothing of the saved answer was shown. The 30 s timeout
+is switched off just before the answer event, which has its own bound (10 s): a run is never run again after
+its answer event may be stored, so there is no second answer event. If the firewall start itself succeeded but its reply was lost, that run cannot
 be recovered (a start is single-use) and ends failed. Failure after the answer event ends the run failed. Opening an answer still goes through the firewall's reader check.
 
 **Ask again:** `POST /api/v1/runs {query, fresh: true}` skips the lookup, deletes the old entry when the run
@@ -132,12 +134,16 @@ and is set to NULL on claim and on any end. `runs.queued_at timestamptz`.
 **Order.** Redis: a list of users with waiting runs and one list of run ids per user. Lua `enqueue`
 checks the total and pushes; Lua `dequeue` takes the next user, pops one id and puts the user at the
 back if more remain. 100 waiting by default (`WARDEN_QUEUE_MAX`); above it 503 `QUEUE_FULL`, and no
-run row is left open. Redis down: 503 `QUEUE_UNAVAILABLE`.
+run row is left open. One user may have 10 waiting (`WARDEN_QUEUE_MAX_PER_USER`, parked runs count),
+decided in the same Lua script; above it 429 `QUEUE_USER_LIMIT`. Reconcile and a parked run rejoining are
+never refused by it (a lowered limit loses no run). Redis down: 503 `QUEUE_UNAVAILABLE`.
 
 **Claim.** `UPDATE runs SET status='running' ... WHERE id=$1 AND status='queued' RETURNING` is the
 only way to start, so a duplicate id in Redis is harmless and a run starts at most once. The claim
 re-reads the user (enabled?), the active bundle and the capability tools: access is judged when the
-run starts. Workers: `WARDEN_RUN_WORKERS` (4).
+run starts. Workers: `WARDEN_RUN_WORKERS` (4). A run that waited longer than `WARDEN_QUEUE_MAX_WAIT_S`
+(3600, database clock against `queued_at`, judged in the same statement) is not started: it ends failed
+`RUN_EXPIRED`, the question is wiped and `run_ended` is emitted. A parked run follows the same rule.
 
 **Restart.** Queued rows missing from Redis are pushed back in `queued_at` order at startup and every 10 s.
 Runs that were `running` still end `RUN_INTERRUPTED`: never repeated. Paused runs are unchanged.
@@ -153,7 +159,12 @@ A restart turns parked runs into ordinary queued runs.
 while queued and only to those who may see the run.
 
 A waiting user may cancel: `POST /api/v1/runs/{id}/cancel`, owner only, `queued` only, ends it
-`RUN_CANCELLED`.
+`RUN_CANCELLED`. The same end (question wiped, off the queue and the parked set) comes, in the same
+transaction, to every waiting run of a user whose password is reset by an admin or changed by the user
+(both revoke the sessions) and of a user who is disabled. The text for the code is neutral.
+
+**Restore.** `make db-restore` ends every `queued` run of the restored database (failed `RUN_INTERRUPTED`,
+question wiped) when the dump has the column; a failure there exits non-zero and says not to run `make up`.
 
 ## 7. Sessions and groups (60 s)
 - `sess:<session hash>` -> principal, roles, absolute expiry. Topics `sessions`, `org`. TTL is the smaller
@@ -172,13 +183,17 @@ A waiting user may cancel: `POST /api/v1/runs/{id}/cancel`, owner only, `queued`
   route, any write and any route that reads `user.roles` is strict by default.
 
 ## 8. API and UI
-- `POST /runs` accepts `fresh`; errors `QUEUE_FULL`, `QUEUE_UNAVAILABLE`.
+- `POST /runs` accepts `fresh`; errors `QUEUE_FULL`, `QUEUE_USER_LIMIT` (429), `QUEUE_UNAVAILABLE`.
+  Policy activation answers 422 `POLICY_UNKNOWN_GROUP` for a bundle naming a group that does not exist.
 - `GET /runs/{id}`: adds `queue_position`, `cached` (bool) and `cached_at`. The origin run id is never
   returned: it belongs to another user. The list adds `cached`.
 - `GET /admin/cache`: enabled, worker healthy, outbox rows, entries, memory, hits and misses,
   running, waiting, parked, limits. `POST /admin/cache/clear` (admin, CSRF, audited) bumps all topics.
 - UI: "You are number N in the queue" with Cancel; a "Saved answer, 12 minutes ago" badge with "Ask
   again"; a fixed busy message; `queued` in My Runs; a cache and queue card on the admin Platform page.
+
+Main Redis clients have a 3 s connect and 10 s read timeout (`main_redis`): the queue's BLPOP (2 s) and the
+event stream's `get_message(timeout=...)` wait on purpose and are shorter or give their own timeout.
 
 ## 9. Security rules
 - No question, answer, argument or password in logs, traces, Redis key names or admin output.

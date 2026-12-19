@@ -84,6 +84,10 @@ class WebSettings:
     run_window_s: int = 600  # WARDEN_UI_RUN_WINDOW_S
     run_concurrency: int = 4  # WARDEN_RUN_WORKERS: runs executing at once in this process
     queue_max: int = 100  # WARDEN_QUEUE_MAX: runs waiting for a worker
+    queue_max_per_user: int = (
+        10  # WARDEN_QUEUE_MAX_PER_USER: waiting runs of one user (parked count)
+    )
+    queue_max_wait_s: int = 3600  # WARDEN_QUEUE_MAX_WAIT_S: a run that waited longer is not started
     answer_ttl_s: int = 18000  # WARDEN_ANSWER_TTL_S: how long a saved answer lives
     langfuse_public_url: str = ""  # WARDEN_LANGFUSE_PUBLIC_URL: browser-reachable Langfuse base
     # admin health and usage: what the status page probes, and the gateway's Claude Max caps it shows
@@ -104,6 +108,8 @@ class WebSettings:
                 self.run_window_s,
                 self.run_concurrency,
                 self.queue_max,
+                self.queue_max_per_user,
+                self.queue_max_wait_s,
                 self.answer_ttl_s,
             )
             < 1
@@ -137,10 +143,13 @@ def create_browser_app(
         WebRuns(
             run_service,
             RunWorker(settings.run_concurrency),
-            RunQueue(redis, settings.queue_max, settings.run_concurrency),
+            RunQueue(
+                redis, settings.queue_max, settings.run_concurrency, settings.queue_max_per_user
+            ),
             sealer,  # type: ignore[arg-type]  # checked above
             cache,
             settings.answer_ttl_s,
+            settings.queue_max_wait_s,
         )
         if run_service
         else None

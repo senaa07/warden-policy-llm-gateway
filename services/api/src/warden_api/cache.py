@@ -33,6 +33,22 @@ CHANNEL = "warden_cache"
 BATCH = 1000
 TIMEOUT_S = 0.25  # a hung cache must not slow a request
 
+MAIN_CONNECT_TIMEOUT_S = 3.0
+MAIN_READ_TIMEOUT_S = (
+    10.0  # above every wait done on purpose: BLPOP of 2 s; the event stream passes its own
+)
+
+
+def main_redis(url: str, read_timeout_s: float = MAIN_READ_TIMEOUT_S) -> Any:
+    """A client of the MAIN Redis (queue, run window, sessions' throttle, run events). A hung server
+    must end a call with an error instead of holding a request or a worker forever. Waits done on
+    purpose are shorter than the read timeout (the queue's BLPOP) or give their own (the event
+    stream's `get_message(timeout=...)`, which overrides it)."""
+    return aioredis.from_url(
+        url, socket_connect_timeout=MAIN_CONNECT_TIMEOUT_S, socket_timeout=read_timeout_s
+    )
+
+
 # KEYS: entry, live, gen:<topic>...   ARGV: ttl, payload, expected generation...
 # Writes only when the heartbeat exists and every generation is still the one the run captured.
 _PUT = """

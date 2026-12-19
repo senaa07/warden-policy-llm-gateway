@@ -5,7 +5,7 @@ A `queued` run is a `runs` row with its question sealed in `queued_query`. Redis
 with waiting runs, in turn order), `warden:q:u:<user>` (that user's run ids) and `warden:q:wake`
 (one token per enqueue, so idle workers block instead of polling). Every change is one Lua script,
 so the count cannot drift, an id is never in the queue twice, and a user is in `users` exactly while
-the user has waiting runs. Turn order: each dequeue takes the first user, pops one of the user's ids
+the user has waiting runs. One user may hold `max_per_user` waiting ids (parked runs count), decided in the enqueue script. Turn order: each dequeue takes the first user, pops one of the user's ids
 and puts the user at the back when more remain, so one user's burst never starves the others.
 
 Redis is only a hint of who is waiting. The claim in `worker.py` (`UPDATE ... WHERE status='queued'`)
@@ -26,16 +26,19 @@ OWNER = "warden:q:owner"
 USERS = "warden:q:users"
 WAKE = "warden:q:wake"
 DEFAULT_MAX = 100
+DEFAULT_USER_MAX = 10  # waiting runs of one user (WARDEN_QUEUE_MAX_PER_USER)
 
 
 def user_key(user: str) -> str:
     return f"warden:q:u:{user}"
 
 
-# KEYS: owner, users, wake. ARGV: user, run id, max, user key.
-# 1 = queued (or already queued), 0 = full.
+# KEYS: owner, users, wake. ARGV: user, run id, max, user key, workers, per-user max (0 = no check),
+# the user's parked runs (not in Redis, but they wait). 1 = queued (or already queued), 0 = full,
+# 2 = the user already has the per-user maximum waiting. Decided here, so parallel posts cannot pass it.
 _ENQUEUE = """
 if redis.call('HEXISTS', KEYS[1], ARGV[2]) == 1 then return 1 end
+if tonumber(ARGV[6]) > 0 and redis.call('LLEN', ARGV[4]) + tonumber(ARGV[7]) >= tonumber(ARGV[6]) then return 2 end
 if redis.call('HLEN', KEYS[1]) >= tonumber(ARGV[3]) then return 0 end
 redis.call('HSET', KEYS[1], ARGV[2], ARGV[1])
 if redis.call('RPUSH', ARGV[4], ARGV[2]) == 1 then redis.call('RPUSH', KEYS[2], ARGV[1]) end
@@ -84,21 +87,44 @@ return ahead + before + 1
 """
 
 
+async def cancel_waiting(conn: Any, user_id: str) -> list[str]:
+    """In the caller's transaction: end every waiting run of the user (RUN_CANCELLED, question wiped).
+    Returns their ids; `WebRuns.end_cancelled` then takes them out of Redis and the parked set. Used when
+    the user's sessions are revoked by a password change or the account is disabled: what the user
+    asked before must not run on."""
+    rows = await conn.fetch(
+        "UPDATE runs SET status = 'failed', error = 'RUN_CANCELLED', ended_at = now(),"
+        " queued_query = NULL WHERE user_id = $1 AND status = 'queued' RETURNING id",
+        user_id,
+    )
+    return [r["id"] for r in rows]
+
+
 def _unavailable(e: Exception) -> WardenError:
     return WardenError("QUEUE_UNAVAILABLE", "the run queue is not available", 503)
 
 
 class RunQueue:
-    def __init__(self, redis: Any, max_waiting: int = DEFAULT_MAX, workers: int = 4) -> None:
+    def __init__(
+        self,
+        redis: Any,
+        max_waiting: int = DEFAULT_MAX,
+        workers: int = 4,
+        max_per_user: int = DEFAULT_USER_MAX,
+    ) -> None:
         self._r = redis
         self.max_waiting = max_waiting
+        self.max_per_user = max_per_user
         self.workers = workers  # wake tokens beyond one per worker are never useful
         # runs parked behind a lead (worker.py): still `queued` in Postgres, out of Redis, but they
-        # count toward the limit like any waiting run
-        self.parked: set[str] = set()
+        # count toward both limits like any waiting run: run id -> user
+        self.parked: dict[str, str] = {}
 
-    async def enqueue(self, user: str, run_id: str) -> None:
-        """QUEUE_FULL (503) at the limit, QUEUE_UNAVAILABLE (503) when Redis fails. Idempotent."""
+    async def enqueue(self, user: str, run_id: str, per_user: bool = True) -> None:
+        """QUEUE_FULL (503) at the limit, QUEUE_USER_LIMIT (429) when the user already has the
+        maximum waiting, QUEUE_UNAVAILABLE (503) when Redis fails. Idempotent. `per_user=False` for
+        a run that was admitted before (reconcile, a parked run rejoining): it is never lost to a limit
+        that was lowered meanwhile."""
         try:
             ok = await self._r.eval(
                 _ENQUEUE,
@@ -108,12 +134,16 @@ class RunQueue:
                 WAKE,
                 user,
                 run_id,
-                max(0, self.max_waiting - len(self.parked - {run_id})),
+                max(0, self.max_waiting - len(self.parked.keys() - {run_id})),
                 user_key(user),
                 self.workers,
+                self.max_per_user if per_user else 0,
+                sum(1 for r, u in self.parked.items() if u == user and r != run_id),
             )
         except Exception as e:
             raise _unavailable(e) from e
+        if int(ok) == 2:
+            raise WardenError("QUEUE_USER_LIMIT", "you already have several runs waiting", 429)
         if int(ok) != 1:
             raise WardenError("QUEUE_FULL", "too many runs are waiting, try again shortly", 503)
 
@@ -185,7 +215,7 @@ class RunQueue:
             try:
                 if await self._r.hexists(OWNER, r["id"]):
                     continue
-                await self.enqueue(r["user_id"], r["id"])
+                await self.enqueue(r["user_id"], r["id"], per_user=False)
                 pushed += 1
             except WardenError as e:
                 if e.code == "QUEUE_FULL":

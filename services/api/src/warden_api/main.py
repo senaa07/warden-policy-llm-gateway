@@ -7,7 +7,6 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import asyncpg
-import redis.asyncio as aioredis
 from fastapi import FastAPI
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from opentelemetry import propagate
@@ -17,7 +16,7 @@ from warden_common.tracing import get_langfuse
 
 from warden_api.approval_watch import ApprovalWatcher, fail_orphans, poll_seconds
 from warden_api.baseline import build_agent
-from warden_api.cache import Cache, OutboxWorker, Sealer
+from warden_api.cache import Cache, OutboxWorker, Sealer, main_redis
 from warden_api.catalog import load_catalog
 from warden_api.content import ContentClient, ContentViewer
 from warden_api.firewall_client import FirewallClient
@@ -96,7 +95,7 @@ def create_app(
             await conn.close()
 
     async def redis_check() -> None:
-        client = aioredis.from_url(settings.redis_url)
+        client = main_redis(settings.redis_url)
         try:
             await client.ping()
         finally:
@@ -183,7 +182,7 @@ def create_app(
     async def get_events() -> RunEvents:
         """The web run trace writer: the app's pool plus a Redis client of its own."""
         if not events_box:
-            events_box.append(RunEvents(await get_pool(), aioredis.from_url(settings.redis_url)))
+            events_box.append(RunEvents(await get_pool(), main_redis(settings.redis_url)))
         return events_box[0]
 
     async def get_runtime() -> Runtime:

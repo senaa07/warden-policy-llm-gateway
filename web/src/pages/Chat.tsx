@@ -13,6 +13,7 @@ const QUERY_MAX = 2000; // runs_routes.py QUERY_MAX
 const MESSAGES: Record<string, string> = {
   RUN_LIMIT: "You started too many runs recently. Try again later.",
   QUEUE_FULL: "Too many runs are waiting right now. Try again in a minute.",
+  QUEUE_USER_LIMIT: "You already have several questions waiting. Let one finish or cancel one.",
   QUEUE_UNAVAILABLE: "The waiting line is not available right now. Try again shortly.",
   STARTING: "The service is starting. Try again shortly.",
 };

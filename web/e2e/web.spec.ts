@@ -231,7 +231,7 @@ test("queued run shows its place and can be cancelled; saved answer is marked", 
   state = { ...base, status: "queued", queue_position: null };
   await expect(page.getByText("Your run is waiting to start.")).toBeVisible({ timeout: 10_000 });
   await page.getByRole("button", { name: "Cancel" }).click();
-  await expect(page.getByText("You cancelled this run before it started.")).toBeVisible();
+  await expect(page.getByText("This run was cancelled before it started.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Cancel" })).toHaveCount(0);
   state = { ...base, status: "completed", cached: true, cached_at: new Date(Date.now() - 12 * 60_000).toISOString() };
   await page.goto("/runs/run-mock");

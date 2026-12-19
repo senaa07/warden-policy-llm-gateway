@@ -39,7 +39,7 @@ from test_sessions_integration import (
     redis,
 )
 from warden_api.approval_watch import fail_orphans
-from warden_api.cache import Cache, OutboxWorker
+from warden_api.cache import Cache, OutboxWorker, main_redis
 from warden_api.content import ContentViewer
 from warden_api.firewall_client import ToolCallResult
 from warden_api.graph import Deps, build_graph
@@ -48,12 +48,14 @@ from warden_api.runtime import Runtime
 from warden_api.web.app import WebSettings, create_browser_app
 from warden_api.web.notices import ApprovalNotices
 from warden_api.web.run_events import RunEvents
+from warden_api.web.run_queue import RunQueue
 from warden_common.errors import WardenError
 
 pytestmark = pytest.mark.integration
 AGENT = "agent:zz-web-test-2"
 BUNDLE = "bundle:zz-web-test-2"
 CANARY = "SECRET-CANARY-7731"
+NEW_PW = "another long password"
 
 
 @pytest.fixture
@@ -533,6 +535,38 @@ async def test_queue_order_limit_and_reconcile(
         listed = {x["run_id"]: x["cancelled"] for x in (await a.get("/api/v1/runs")).json()["runs"]}
         assert listed[a2] is True and listed[a1] is False  # My Runs shows it as cancelled
 
+        # one user cannot fill the waiting room: at the per-user limit (parked runs count) the post is
+        # refused 429 with no open row; another user is not affected; a run that reconcile pushes
+        # back is never refused for it (the limit may have been lowered meanwhile)
+        q.max_waiting, q.max_per_user = 100, 2
+        full_a = await h.post(a)  # a1 and a3 wait
+        assert (full_a.status_code, full_a.json()["code"]) == (429, "QUEUE_USER_LIMIT")
+        refused_a = await pool.fetchrow(
+            "SELECT id, status::text s, queued_query FROM runs WHERE user_id = 'zz-run-a'"
+            " AND error = 'QUEUE_USER_LIMIT'"
+        )
+        assert refused_a is not None and (refused_a["s"], refused_a["queued_query"]) == (
+            "failed",
+            None,
+        )
+        assert await h.kinds(refused_a["id"]) == ["run_ended"]
+        q.parked["parked-x"] = "zz-run-b"  # b: b1 and a parked run
+        assert (await h.post(b)).json()["code"] == "QUEUE_USER_LIMIT"
+        del q.parked["parked-x"]
+        assert (await h.post(b)).status_code == 202
+        await redis.flushdb()
+        await pool.execute("UPDATE runs SET queued_at = queued_at - interval '10 s'")
+        q.max_per_user = 1
+        waiting_rows = await pool.fetchval("SELECT count(*) FROM runs WHERE status = 'queued'")
+        assert await q.reconcile(pool) == waiting_rows and waiting_rows >= 4
+        await pool.execute(
+            "UPDATE runs SET status = 'failed', error = 'TEST_CLEANUP', ended_at = now(),"
+            " queued_query = NULL WHERE status = 'queued' AND id <> ALL($1)",
+            [b1],
+        )
+        await redis.flushdb()
+        q.max_per_user = 10
+
         # Redis down: 503 QUEUE_UNAVAILABLE, the row is ended, nothing is left to be started
         good = q._r
         q._r = aioredis.from_url("redis://127.0.0.1:1/0")
@@ -560,8 +594,8 @@ async def test_claims_start_once_and_are_judged_at_start(
     wr = web.state.web_runs
     h.plans[:] = [{"steps": [answer({"literal": "ok"})]}]
     async with logged_in(h, pool, pw_hash, "zz-run-a") as c:
-        ok, off, susp, bad, moved, held, stuck = [
-            (await h.post(c, f"question {i}")).json()["run_id"] for i in range(7)
+        ok, off, susp, bad, moved, held, stuck, late = [
+            (await h.post(c, f"question {i}")).json()["run_id"] for i in range(8)
         ]
         assert (await row_of(pool, ok))["queued_query"] is not None  # sealed, never plain
         assert b"question" not in bytes((await row_of(pool, ok))["queued_query"])
@@ -592,6 +626,15 @@ async def test_claims_start_once_and_are_judged_at_start(
             assert (r["s"], r["error"], r["queued_query"]) == ("failed", code, None)
             assert h.fw.ended.count(rid) == 1
             assert await h.kinds(rid) == ["run_ended"]
+        # a run that waited longer than the limit is never started: judged in the claim by the
+        # database clock, ended RUN_EXPIRED, question wiped, run_ended emitted, no firewall run
+        await pool.execute(
+            "UPDATE runs SET queued_at = now() - interval '2 hours' WHERE id = $1", late
+        )
+        await wr.run_one(late)
+        r = await row_of(pool, late)
+        assert (r["s"], r["error"], r["queued_query"]) == ("failed", "RUN_EXPIRED", None)
+        assert late not in h.fw.started and await h.kinds(late) == ["run_ended"]
         # the bundle changed while the run waited: it starts under the one in force now
         await pool.execute("UPDATE policy_bundles SET sha256 = '\\x07' WHERE id = $1", BUNDLE)
         try:
@@ -664,9 +707,96 @@ async def test_cancel_is_for_the_owner_while_queued(
         again = await a.post(url, headers=await csrf(a))
         assert (again.status_code, again.json()["code"]) == (409, "NOT_QUEUED")
         assert (await a.get(f"/api/v1/runs/{rid}")).json()["queue_position"] is None
+
+        # a password reset, a disabled user and the user's own password change end that user's waiting
+        # runs in the same transaction (cancelled, question wiped, off the queue and the parked set)
+        wr = h.web.state.web_runs
+        adm = h.client()
+        await login(adm, "zz-run-b")
+        ah = await csrf(adm)
+        waiting = [(await h.post(a)).json()["run_id"] for _ in range(2)]
+        wr._parked[waiting[1]] = ("zz-run-a", "k", 1e12)  # one of them is parked behind a lead
+        wr.queue.parked[waiting[1]] = "zz-run-a"
+        other = (await h.post(b)).json()["run_id"]
+        users = "/api/v1/admin/users/zz-run-a"
+        assert (
+            await adm.post(users + "/password", json={"password": NEW_PW}, headers=ah)
+        ).status_code == 204
+        for rid_ in waiting:
+            r = await row_of(pool, rid_)
+            assert (r["s"], r["error"], r["queued_query"]) == ("failed", "RUN_CANCELLED", None)
+            assert await h.kinds(rid_) == ["run_ended"]
+        assert not wr._parked and not wr.queue.parked and (await wr.queue.counts())["waiting"] == 1
+        assert (await row_of(pool, other))["s"] == "queued"  # nobody else's
+        await make_user(pool, pw_hash, "zz-run-a")  # the old password again
+        async with h.client() as a2:
+            await login(a2, "zz-run-a")
+            via_disable = (await h.post(a2)).json()["run_id"]
+            patched = await adm.patch(users, json={"disabled": True}, headers=ah)
+            assert patched.status_code == 200
+            await pool.execute("UPDATE principals SET disabled_at = NULL WHERE id = 'zz-run-a'")
+        async with h.client() as a3:
+            await login(a3, "zz-run-a")
+            own = (await h.post(a3)).json()["run_id"]
+            changed = await a3.post(
+                "/api/v1/password",
+                json={"current_password": PW, "new_password": NEW_PW},
+                headers=await csrf(a3),
+            )
+            assert changed.status_code == 204
+        for rid_ in (via_disable, own):
+            r = await row_of(pool, rid_)
+            assert (r["s"], r["error"], r["queued_query"]) == ("failed", "RUN_CANCELLED", None)
+            assert await h.kinds(rid_) == ["run_ended"]
+        await adm.aclose()
+        await make_user(pool, pw_hash, "zz-run-a")
     await pool.execute(
         "UPDATE principals SET attributes = '{\"roles\": [\"employee\"]}' WHERE id = 'zz-run-b'"
     )
+
+
+async def test_main_redis_timeouts() -> None:
+    """A hung main Redis ends a call with an error; the waits done on purpose still work under the
+    read timeout: the worker's idle wait wakes on an enqueue, and the event stream stays open
+    (quiet longer than the read timeout, no error)."""
+
+    async def hang(_: Any, w: Any) -> None:  # accepts, never answers
+        await asyncio.sleep(30)
+
+    server = await asyncio.start_server(hang, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    stuck = main_redis(f"redis://127.0.0.1:{port}/0", read_timeout_s=0.5)
+    try:
+        t0 = asyncio.get_running_loop().time()
+        with pytest.raises(aioredis.TimeoutError):
+            await stuck.ping()
+        assert asyncio.get_running_loop().time() - t0 < 3
+    finally:
+        await stuck.aclose()
+        server.close()
+
+    r = main_redis(REDIS_URL, read_timeout_s=1.5)
+    try:
+        q = RunQueue(r)
+        await r.delete("warden:q:wake")
+        woke = asyncio.create_task(q.wait(timeout_s=1))
+        for _ in range(2):  # idle for 2 s in all: longer than the read timeout
+            await q.wait(timeout_s=1)
+        await r.rpush("warden:q:wake", "1")
+        await asyncio.wait_for(woke, 3)  # the idle wait wakes and ends without an error
+        ps = r.pubsub()
+        await ps.subscribe("warden:test:quiet")
+        t0 = asyncio.get_running_loop().time()
+        while (
+            asyncio.get_running_loop().time() - t0 < 2.5
+        ):  # quiet for longer than the read timeout
+            assert await ps.get_message(ignore_subscribe_messages=True, timeout=2.5) is None
+        await r.publish("warden:test:quiet", "x")
+        assert (await ps.get_message(ignore_subscribe_messages=True, timeout=1)) is not None
+        await ps.aclose()
+    finally:
+        await r.delete("warden:q:wake")
+        await r.aclose()
 
 
 async def test_worker_survives_failures_and_idles() -> None:
@@ -770,7 +900,9 @@ async def row(pool: asyncpg.Pool, run_id: str) -> Any:
     )
 
 
-async def test_saved_answers(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:
+async def test_saved_answers(
+    h: Harness, pool: asyncpg.Pool, pw_hash: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Same group scope shares, authorised on every hit by the firewall's live readers; an asker-only
     answer, a my-access answer, a change during the run, a removed member and `fresh` never serve."""
     users = ["zz-sa", "zz-sb", "zz-sc", "zz-sd"]
@@ -868,6 +1000,40 @@ async def test_saved_answers(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> No
             h.gate.set()
             await h.idle()
             assert (await row(pool, await ask(h, b, "late change")))["cached_from"] is None
+            # a hit that times out inside the firewall's start goes on as a normal run and is never
+            # shown as a saved answer; one that times out while its answer event is written is not
+            # run again (a second answer event)
+            await h.redis.delete("warden:runs:zz-sa", "warden:runs:zz-sb")  # the run window
+            await ask(h, a, "slow start")
+            await ask(h, a, "slow emit")
+            real_start, real_emit = h.fw.start_run, h.events.emit
+            slow = [1]
+
+            async def slow_start(*a: Any, **k: Any) -> Any:
+                if slow:
+                    slow.pop()
+                    await asyncio.sleep(2)
+                return await real_start(*a, **k)
+
+            async def slow_emit(run_id: str, kind: str, **k: Any) -> Any:
+                out = await real_emit(run_id, kind, **k)
+                if kind == "answer" and slow:
+                    slow.pop()
+                    await asyncio.sleep(2)  # a publish that hangs after the event is stored
+                return out
+
+            with monkeypatch.context() as m:
+                m.setattr("warden_api.web.worker.HIT_TIMEOUT_S", 0.5)
+                m.setattr(h.fw, "start_run", slow_start)
+                t1 = await ask(h, b, "slow start")
+                m.setattr(h.fw, "start_run", real_start)
+                m.setattr(h.events, "emit", slow_emit)
+                slow.append(1)
+                t2 = await ask(h, b, "slow emit")
+            r1, r2 = await row(pool, t1), await row(pool, t2)
+            assert (r1["s"], r1["cached_from"]) == ("completed", None) and t1 in h.planners
+            assert (r2["s"], r2["cached_from"] is not None) == ("completed", True)
+            assert t2 not in h.planners and (await h.kinds(t2)).count("answer") == 1
             # a rule-based group is part of the scope: leaving ONE required group ends the hit at once
             for u in ("zz-se", "zz-sf"):
                 await make_user(pool, pw_hash, u)
@@ -949,11 +1115,29 @@ async def test_same_question_shares_one_run(h: Harness, pool: asyncpg.Pool, pw_h
             assert (await row(pool, parked["run_id"]))["s"] == "queued"
             body = (await b.get(f"/api/v1/runs/{parked['run_id']}")).json()
             assert body["status"] == "queued" and body["queue_position"] is None
-            assert wr.queue.parked == set(wr._parked)  # they count toward the limit
+            assert set(wr.queue.parked) == set(wr._parked)  # they count toward the limit
             # a parked run can be cancelled and is never started later
             assert (
                 await c.post(f"/api/v1/runs/{gone['run_id']}/cancel", headers=await csrf(c))
             ).status_code == 200
+            # a parked run follows the waiting limit too: past it, it leaves parking and ends RUN_EXPIRED
+            aged = (await a.post("/api/v1/runs", json={"query": Q}, headers=await csrf(a))).json()
+            for _ in range(100):
+                if aged["run_id"] in wr._parked:
+                    break
+                await asyncio.sleep(0.05)
+            assert aged["run_id"] in wr._parked
+            await pool.execute(
+                "UPDATE runs SET queued_at = now() - interval '2 hours' WHERE id = $1",
+                aged["run_id"],
+            )
+            for _ in range(100):
+                if (await row(pool, aged["run_id"]))["s"] == "failed":
+                    break
+                await asyncio.sleep(0.05)
+            assert (await row(pool, aged["run_id"]))["error"] == "RUN_EXPIRED"
+            assert aged["run_id"] not in wr._parked and aged["run_id"] not in h.planners
+            assert await h.kinds(aged["run_id"]) == ["run_ended"]
             h.gate.set()
             await h.idle()
             for _ in range(100):

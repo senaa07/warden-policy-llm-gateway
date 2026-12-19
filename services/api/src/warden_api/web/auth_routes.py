@@ -14,6 +14,7 @@ from warden_api.web.app_state import pool_of
 from warden_api.web.auth_events import record_auth_event
 from warden_api.web.deps import cached_user, check_same_origin, csrf_checked
 from warden_api.web.passwords import DUMMY_HASH, MIN_PASSWORD_LEN, hash_password, verify_password
+from warden_api.web.run_queue import cancel_waiting
 from warden_api.web.session_cache import bump, display_groups
 from warden_api.web.sessions import (
     ABSOLUTE_SECONDS,
@@ -233,6 +234,7 @@ async def change_password(
             new_hash,
         )
         revoked = await revoke_sessions(conn, user.principal_id)  # including this one
+        cancelled = await cancel_waiting(conn, user.principal_id)  # the same as an admin's reset
         await record_auth_event(
             conn,
             ev.PASSWORD_CHANGED,
@@ -241,6 +243,9 @@ async def change_password(
             ip,
             {"sessions_revoked": revoked},
         )
+    wr = request.app.state.web_runs
+    if wr is not None and cancelled:
+        await wr.end_cancelled(user.principal_id, cancelled)
     await bump(request, "sessions")
     await throttle.succeeded(user.principal_id, ip)
     out = Response(status_code=204)

@@ -192,4 +192,23 @@ func TestPolicyActivate(t *testing.T) {
 			t.Fatalf("a refused bundle was stored: %d %v", n, err)
 		}
 	})
+
+	t.Run("unknown resource group is 422 with its own code", func(t *testing.T) {
+		db := testenv.DB(t)
+		yamlB, _ := os.ReadFile("../../../policies/bundles/ops-assistant.yaml")
+		rego, _ := os.ReadFile("../../../policies/rego/toolcall.rego")
+		pa := &PolicyAdmin{Admin: &ToolsAdmin{Reg: registry.New(db, testenv.Redis(t), nil, nil, nil), DB: db},
+			Act: &policy.Activator{DB: db, Objects: testenv.S3(t)}, Live: &policy.Holder{}, LiveName: "x"}
+		mux := http.NewServeMux()
+		pa.Register(mux, asCaller)
+		y := strings.Replace(string(yamlB), "d-001: [group:leadership]", "d-001: [group:no-such-group]", 1)
+		body, _ := json.Marshal(map[string]any{"yaml": y, "rego": map[string]string{"toolcall.rego": string(rego)}})
+		req := httptest.NewRequest(http.MethodPost, "/admin/policy/ops-assistant/activate", strings.NewReader(string(body)))
+		req.Header.Set(PrincipalHeader, "sec")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "POLICY_UNKNOWN_GROUP") {
+			t.Fatalf("unknown group: %d %s", rec.Code, rec.Body)
+		}
+	})
 }

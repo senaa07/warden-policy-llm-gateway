@@ -123,6 +123,27 @@ ls "$bk"/warden-prerestore-*.dump >/dev/null
 [ "$(psql -c "SELECT to_regclass('run_events') IS NULL")" = t ] || { echo "db-restore left the table the migration added" >&2; exit 1; }
 ./scripts/migrate.sh >/dev/null
 dbmate status --exit-code >/dev/null
+# A dump taken while the api runs can hold waiting runs with their sealed questions. After a restore they
+# must not start again (they may have run already): they end failed, the question is wiped, an ended or
+# running row is left alone. A dump from before the column existed (the one restored above) has nothing to do.
+psql <<'SQL'
+INSERT INTO principals (id, kind, name) VALUES ('mig-u', 'user', 'u'), ('mig-a', 'agent', 'a');
+INSERT INTO policy_bundles (id, name, version, rego_uri, data_json, sha256, created_by) VALUES ('mig-b', 'mig', '1', 'x', '{}', '\x00', 'mig-u');
+INSERT INTO agents (id, owner_id, purpose, policy_bundle_id, gateway_key_alias) VALUES ('mig-a', 'mig-u', 'p', 'mig-b', 'k');
+INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, status, queued_query, queued_at)
+VALUES ('mig-q1', 'mig-a', 'mig-u', '\x00', 'queued', '\x0102', now()), ('mig-q2', 'mig-a', 'mig-u', '\x00', 'queued', '\x03', now());
+INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, status, ended_at)
+VALUES ('mig-done', 'mig-a', 'mig-u', '\x00', 'completed', now());
+SQL
+docker exec -i "$pg" pg_dump -U postgres -Fc warden >"$bk/with-queued.dump"
+psql -c "DELETE FROM runs WHERE id LIKE 'mig-%'" -c "DELETE FROM agents WHERE id = 'mig-a'" -c "DELETE FROM policy_bundles WHERE id = 'mig-b'" -c "DELETE FROM principals WHERE id LIKE 'mig-%'"
+export MIGRATE_PSQL="docker exec -i $pg psql -U postgres -d warden"
+./scripts/db_restore.sh "$bk/with-queued.dump" >/dev/null
+[ "$(psql -c "SELECT string_agg(id || ':' || status::text || ':' || coalesce(error, '-') || ':' || (queued_query IS NULL)::text || ':' || (ended_at IS NOT NULL)::text, ',' ORDER BY id) FROM runs WHERE id LIKE 'mig-%'")" = "mig-done:completed:-:true:true,mig-q1:failed:RUN_INTERRUPTED:true:true,mig-q2:failed:RUN_INTERRUPTED:true:true" ] \
+	|| { echo "db-restore must end waiting runs as RUN_INTERRUPTED and wipe their questions" >&2; exit 1; }
+# a failure of that step is loud and says what to do (never leave waiting runs behind silently)
+rc=0; out=$(MIGRATE_PSQL="docker exec -i $pg psql -U postgres -d no_such_db" ./scripts/db_restore.sh "$bk/with-queued.dump" 2>&1) || rc=$?
+[ "$rc" != 0 ] && echo "$out" | grep -q "do NOT run make up" || { echo "a failed end of waiting runs must exit non-zero and say not to run make up: rc=$rc $out" >&2; exit 1; }
 rm -rf "$bk"
 echo "safe migrate ok: refuses a concurrent run, dumps once, no dump when nothing is pending, restore rolls back into a recreated database"
 ./scripts/check_migrations_immutable.sh --self-test

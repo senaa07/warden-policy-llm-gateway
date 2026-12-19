@@ -62,7 +62,9 @@ export function classifyRevealed(content: string): Revealed {
 const CODE_TEXT: Record<string, string> = {
   QUEUE_FULL: "Too many runs are waiting right now. Try again in a minute.",
   QUEUE_UNAVAILABLE: "The waiting line is not available right now. Try again shortly.",
-  RUN_CANCELLED: "You cancelled this run before it started.",
+  QUEUE_USER_LIMIT: "You already have several questions waiting. Let one finish or cancel one.",
+  RUN_CANCELLED: "This run was cancelled before it started.",
+  RUN_EXPIRED: "This question waited too long, so it was not run. Ask it again.",
   RUN_LIMIT: "You started too many runs recently. Try again later.",
   USER_DISABLED: "Your account is switched off, so this run did not start.",
   QUESTION_UNREADABLE: "The saved question could not be read. Ask it again.",

@@ -22,6 +22,7 @@ from warden_api.web.app_state import pool_of
 from warden_api.web.auth_events import Db, record_auth_event
 from warden_api.web.deps import require_role
 from warden_api.web.passwords import MIN_PASSWORD_LEN, hash_password
+from warden_api.web.run_queue import cancel_waiting
 from warden_api.web.session_cache import bump
 from warden_api.web.sessions import SessionUser, parse_roles, revoke_sessions
 
@@ -186,6 +187,13 @@ async def _set_groups(conn: Db, uid: str, groups: list[str]) -> None:
         )
 
 
+async def _drop_waiting(request: Request, user_id: str, run_ids: list[str]) -> None:
+    """After the commit: the ended runs leave Redis and the parked set, their streams end."""
+    wr = request.app.state.web_runs
+    if wr is not None and run_ids:
+        await wr.end_cancelled(user_id, run_ids)
+
+
 @router.get("")
 async def list_users(request: Request, _: Admin) -> dict[str, Any]:
     pool = await pool_of(request)
@@ -251,6 +259,7 @@ async def patch_user(
     ip = _ip(request)
     pool = await pool_of(request)
     changed = False
+    cancelled: list[str] = []
     async with pool.acquire() as conn, conn.transaction():
         await conn.execute(_LOCK)
         # NO KEY UPDATE: a membership insert made elsewhere (its foreign key check takes KEY SHARE on this
@@ -336,9 +345,12 @@ async def patch_user(
             await record_auth_event(conn, kind, user_id, admin.principal_id, ip)
             changed = True
             revoke = revoke or now_disabled
+            if now_disabled:  # what a disabled user asked before must not run on
+                cancelled = await cancel_waiting(conn, user_id)
         if revoke:
             await revoke_sessions(conn, user_id)
         out = await _one(conn, user_id)
+    await _drop_waiting(request, user_id, cancelled)
     if changed:  # roles, groups, disabled: the next request sees it, not when the worker runs
         await bump(request, "org", "sessions")
         await _publish_labels(request)
@@ -352,6 +364,7 @@ async def reset_password(
 ) -> None:
     pw_hash = await asyncio.to_thread(hash_password, body.password)
     pool = await pool_of(request)
+    cancelled: list[str] = []
     async with pool.acquire() as conn, conn.transaction():
         if not await conn.fetchval(
             "SELECT 1 FROM principals WHERE id = $1 AND kind = 'user'", user_id
@@ -365,5 +378,7 @@ async def reset_password(
             pw_hash,
         )
         await revoke_sessions(conn, user_id)
+        cancelled = await cancel_waiting(conn, user_id)  # an attacker's queued runs must not start
         await record_auth_event(conn, ev.PASSWORD_RESET, user_id, admin.principal_id, _ip(request))
+    await _drop_waiting(request, user_id, cancelled)
     await bump(request, "sessions")

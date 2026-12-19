@@ -22,6 +22,7 @@ from warden_api.web import auth_events as ev
 from warden_api.web.app_state import cache_of, pool_of, settings_of
 from warden_api.web.auth_events import record_auth_event
 from warden_api.web.deps import require_role
+from warden_api.web.session_cache import bump
 from warden_api.web.sessions import SessionUser
 
 router = APIRouter(prefix="/api/v1/admin")
@@ -113,6 +114,7 @@ async def approve_tool(request: Request, tool_id: ToolId, body: ApproveBody, adm
         body.model_dump(),
     )
     await _event(request, ev.TOOL_APPROVED, admin, {"tool_id": tool_id})
+    await bump(request, "tools")  # at once; the outbox row of the same change is the backstop
     return out
 
 
@@ -152,6 +154,7 @@ async def activate_policy(
         {"version": body.version},
     )
     await _event(request, ev.POLICY_ACTIVATED, admin, {"name": name, "version": body.version})
+    await bump(request, "policy")
     return out
 
 

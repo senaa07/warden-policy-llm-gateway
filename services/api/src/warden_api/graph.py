@@ -735,7 +735,7 @@ async def abort_run(deps: Deps, run_id: str, code: str) -> dict[str, Any]:
     try:
         stored = await deps.pool.fetchval(
             "UPDATE runs SET status = CASE WHEN status = 'halted' THEN status"
-            " ELSE 'failed'::run_status END, error = $2, ended_at = now()"
+            " ELSE 'failed'::run_status END, error = $2, ended_at = now(), queued_query = NULL"
             " WHERE id = $1 AND (ended_at IS NULL OR status IN ('queued', 'running',"
             " 'waiting_approval')) RETURNING status::text",
             run_id,

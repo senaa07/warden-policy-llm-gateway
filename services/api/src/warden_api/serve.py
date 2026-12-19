@@ -15,11 +15,11 @@ import sys
 from collections.abc import Generator
 from typing import Any
 
-import redis.asyncio as aioredis
 import uvicorn
 from fastapi import FastAPI
 from pydantic import SecretStr
 
+from warden_api.cache import main_redis
 from warden_api.web.app import WebSettings, create_browser_app, parse_origins
 
 log = logging.getLogger(__name__)
@@ -66,6 +66,8 @@ def build_browser_app(main_app: FastAPI) -> FastAPI:
         run_window_s=_int_env("WARDEN_UI_RUN_WINDOW_S", 600),
         run_concurrency=_int_env("WARDEN_RUN_WORKERS", 4),
         queue_max=_int_env("WARDEN_QUEUE_MAX", 100),
+        queue_max_per_user=_int_env("WARDEN_QUEUE_MAX_PER_USER", 10),
+        queue_max_wait_s=_int_env("WARDEN_QUEUE_MAX_WAIT_S", 3600),
         answer_ttl_s=_int_env("WARDEN_ANSWER_TTL_S", 18000),
         langfuse_public_url=os.environ.get("WARDEN_LANGFUSE_PUBLIC_URL", "").rstrip("/"),
         firewall_url=os.environ.get("FIREWALL_URL", "http://firewall:8080").rstrip("/"),
@@ -83,7 +85,7 @@ def build_browser_app(main_app: FastAPI) -> FastAPI:
     common = main_app.state.settings
     return create_browser_app(
         main_app.state.get_pool,
-        aioredis.from_url(common.redis_url),
+        main_redis(common.redis_url),
         main_app.state.firewall,
         settings,
         main_app.state.run_service,

@@ -44,6 +44,7 @@ log = logging.getLogger(__name__)
 DEFAULT_CONCURRENCY = 4
 RECONCILE_S = 10.0
 HIT_TIMEOUT_S = 30.0  # lookup and the part of a hit before its answer event
+EMIT_TIMEOUT_S = 10.0  # the answer event itself, after HIT_TIMEOUT_S is switched off
 BACKOFF_MAX_S = 5.0
 SEAL = "queue"  # Sealer purpose of the stored question
 
@@ -160,7 +161,9 @@ class WebRuns:
         sealer: Sealer,
         cache: Cache | None = None,
         answer_ttl_s: int = 18000,
+        max_wait_s: int = 3600,
     ) -> None:
+        self.max_wait_s = max_wait_s  # a run that waited longer is not started (RUN_EXPIRED)
         self.answers = (
             AnswerCache(cache, sealer, answer_ttl_s)
             if cache is not None and cache.enabled
@@ -290,10 +293,16 @@ class WebRuns:
         await asyncio.shield(self._after_cancel(user.principal_id, run_id))
         return True
 
+    async def end_cancelled(self, user: str, run_ids: list[str]) -> None:
+        """The rest of `run_queue.cancel_waiting` (rows already ended in the caller's transaction):
+        off the parked set and the queue, `run_ended` emitted. Safe to repeat."""
+        for run_id in run_ids:
+            await asyncio.shield(self._after_cancel(user, run_id))
+
     async def _after_cancel(self, user: str, run_id: str) -> None:
         self._parked.pop(run_id, None)
         self._nopark.discard(run_id)
-        self.queue.parked.discard(run_id)
+        self.queue.parked.pop(run_id, None)
         try:
             await self.queue.remove(user, run_id)
         except WardenError:
@@ -314,6 +323,9 @@ class WebRuns:
                 return  # still queued, holding no worker, until the lead ends (at most the lead TTL)
             row = await self._claim(await svc.pool(), run_id)
             if row is None:
+                return
+            if row["expired"]:
+                await self._emit_ended(run_id, "RUN_EXPIRED")  # never started: no firewall run
                 return
             claimed = True
             await self._start(rt, run_id, row)
@@ -362,7 +374,7 @@ class WebRuns:
             log.warning("park check failed: %s", type(e).__name__)
             return False
         self._parked[run_id] = (row["user_id"], key, time.monotonic() + LEAD_TTL_S)
-        self.queue.parked.add(run_id)
+        self.queue.parked[run_id] = row["user_id"]
         return True
 
     async def _lead_live(self, pool: Any, key: str) -> bool:
@@ -394,32 +406,53 @@ class WebRuns:
             self._unpark.clear()
             for run_id, (user, key, deadline) in list(self._parked.items()):
                 try:
-                    if time.monotonic() < deadline and await self._lead_live(
-                        await self.service.pool(), key
+                    pool = await self.service.pool()
+                    if (
+                        time.monotonic() < deadline
+                        and await self._lead_live(pool, key)
+                        and not await self._expired(pool, run_id)
                     ):
                         continue
                     del self._parked[run_id]
-                    self.queue.parked.discard(run_id)
+                    self.queue.parked.pop(run_id, None)
                     self._nopark.add(run_id)
-                    await self.queue.enqueue(user, run_id)
+                    # admitted before: never refused for a per-user limit; its claim ends it if expired
+                    await self.queue.enqueue(user, run_id, per_user=False)
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:  # noqa: BLE001 - reconcile pushes it back within 10 s
                     log.warning("unpark failed: %s", type(e).__name__)
 
-    @staticmethod
-    async def _claim(pool: Any, run_id: str) -> Any:
+    async def _expired(self, pool: Any, run_id: str) -> bool:
+        """The run waited longer than the limit (database clock; False when it is not queued)."""
+        return bool(
+            await pool.fetchval(
+                "SELECT queued_at < now() - make_interval(secs => $2) FROM runs WHERE id = $1"
+                " AND status = 'queued'",
+                run_id,
+                float(self.max_wait_s),
+            )
+        )
+
+    async def _claim(self, pool: Any, run_id: str) -> Any:
         # FOR UPDATE: a concurrent claim waits, then no longer matches status = 'queued'.
         # started_at is the real start: durations, the list order and the kill-switch comparison
         # (a kill while the run waited is not "after it started") follow the execution, not the wait;
-        # queued_at keeps the time the question was asked.
+        # queued_at keeps the time the question was asked. A run that waited longer than the limit
+        # (database clock, the same statement) is not started: it ends failed RUN_EXPIRED, question wiped.
         return await pool.fetchrow(
-            "WITH old AS (SELECT id, queued_query FROM runs WHERE id = $1 AND status = 'queued'"
+            "WITH old AS (SELECT id, queued_query, coalesce(queued_at < now() - make_interval("
+            "secs => $2), false) AS expired FROM runs WHERE id = $1 AND status = 'queued'"
             " AND ended_at IS NULL FOR UPDATE)"
-            " UPDATE runs r SET status = 'running', queued_query = NULL, started_at = now()"
+            " UPDATE runs r SET queued_query = NULL,"
+            " status = CASE WHEN old.expired THEN 'failed'::run_status ELSE 'running'::run_status END,"
+            " error = CASE WHEN old.expired THEN 'RUN_EXPIRED' END,"
+            " ended_at = CASE WHEN old.expired THEN now() END,"
+            " started_at = CASE WHEN old.expired THEN r.started_at ELSE now() END"
             " FROM old WHERE r.id = old.id"
-            " RETURNING r.user_id, r.agent_id, old.queued_query AS sealed",
+            " RETURNING r.user_id, r.agent_id, old.queued_query AS sealed, old.expired AS expired",
             run_id,
+            float(self.max_wait_s),
         )
 
     async def _start(self, rt: Any, run_id: str, row: Any) -> None:
@@ -485,13 +518,20 @@ class WebRuns:
                 return False
             finish = None
             try:
-                async with asyncio.timeout(HIT_TIMEOUT_S):
+                async with asyncio.timeout(HIT_TIMEOUT_S) as limit:
                     entry = await self.answers.get(ctx.key)
                     if entry is not None and await refs_allowed(rt.deps, entry, user, ctx.groups):
-                        finish = await self._serve(rt, state, entry)
+                        finish = await self._serve(rt, state, entry, limit)
             except TimeoutError:
                 log.warning("saved answer timed out: the run goes on normally")
                 finish = None
+                # the timeout may have fired inside the firewall's start (no handler of _serve runs
+                # for it): a run that goes on normally is never shown as a saved answer
+                await asyncio.shield(
+                    (await self.service.pool()).execute(
+                        "UPDATE runs SET cached_from = NULL WHERE id = $1", run_id
+                    )
+                )
             # a refused reader check or a failed hit is a miss
             if finish is not None:
                 self.answers.cache.answer_hits += 1
@@ -508,13 +548,18 @@ class WebRuns:
             log.warning("saved answer unavailable: %s", type(e).__name__)
         return False
 
-    async def _serve(self, rt: Any, state: RunState, entry: Any) -> Any:
+    async def _serve(
+        self, rt: Any, state: RunState, entry: Any, limit: asyncio.Timeout | None = None
+    ) -> Any:
         """A hit, up to its answer event: the firewall's start (agent, bundle, question), the literal
         parts derived again from THIS run's question, the answer event. Returns the function that
         ends the run, or None to run normally. Any failure before the answer event leaves the same
         run to continue as a normal run: the RunStart already obtained is handed to the graph (a
         second start is refused by the firewall) and `cached_from` is cleared; nothing of the saved
-        answer was shown. A start whose reply was lost cannot be recovered: that run fails."""
+        answer was shown. A start whose reply was lost cannot be recovered: that run fails.
+        `limit` (the hit's timeout) is switched off just before the answer event, which has a short
+        bound of its own: a timeout that cut the event off after it was stored would let the same run
+        write a second answer as a normal run."""
         deps, svc = rt.deps, self.service
         run_id, user, agent = state["run_id"], state["user_id"], state["agent_id"]
         pool = await svc.pool()
@@ -545,7 +590,10 @@ class WebRuns:
             refs = await label_refs(deps.firewall, [("answer", v) for v in ids])
             if len(refs) != len(ids) or deps.events is None:
                 raise RuntimeError("answer labels incomplete")  # never a partial answer
-            await deps.events.emit(run_id, "answer", refs=refs)
+            if limit is not None:
+                limit.reschedule(None)
+            async with asyncio.timeout(EMIT_TIMEOUT_S):
+                await deps.events.emit(run_id, "answer", refs=refs)
         except asyncio.CancelledError:
             await asyncio.shield(
                 pool.execute("UPDATE runs SET cached_from = NULL WHERE id = $1", run_id)
