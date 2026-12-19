@@ -99,12 +99,23 @@ a value id, or the planner's literal text. No document text.
 **Topics:** `org`, `documents`, `policy`, `tools`, `models`.
 
 **Saved only if all hold:** web run; `completed`; non-empty answer; no approval; every executed tool
-is `rag.search` (or the run is "my access", which has none); for a shared entry, the effective readers
-of every referenced value include `public` or a group in the scope. Anything unclear: not saved.
+is `rag.search` (or the run is "my access", which has none); the asker is an effective reader of every
+referenced value. Anything unclear: not saved.
+
+**Which scope it is saved under** (amended 2026-12-19). The firewall expands groups to user ids when an
+answer joins chunks with different readers, so effective readers are often `{dana, evan, priya}` and
+name no group. The save therefore does not require a group in the label:
+- any referenced value readable by the asker alone: saved under the asker's user id;
+- otherwise: saved under the group scope.
+
+A lookup tries the group scope, then the user id. This grants nothing by itself: the key decides only
+where an entry is found. Whether it may be served is decided on each hit by the firewall's live effective
+readers of every referenced value, which must contain the viewer (by id, current group or public). If
+one does not, the lookup is a miss and a normal run follows. No label or firewall rule changes.
 
 **Hit:** still a recorded run. New `runs` row with `cached_from = <origin run>`; `firewall.start_run`
-(checks agent, bundle, stores the question); each referenced value's readers are checked against the user's
-*current* Postgres groups; literals are stored again with `derive` from this run's question (so this
+(checks agent, bundle, stores the question); each referenced value's live effective readers must contain
+the user, judged with their *current* Postgres groups; literals are stored again with `derive` from this run's question (so this
 user may read them); `answer` and `run_ended` events; `end_run`. No skills, planner, extractor or
 tool. Any failure before the answer event falls back to a normal run using a new run id, never a
 partial answer. Opening an answer still goes through the firewall's reader check.
