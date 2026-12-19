@@ -32,9 +32,7 @@ class UsageCap:
                 429, "BUDGET_EXCEEDED", "Claude Max usage cap reached", dispatched=False
             )
 
-    async def record(self, tokens: int, cache_write: int = 0, cache_read: int = 0) -> None:
-        """tokens = fresh input + output. Cache writes count in full, reads at 1/10 (rounded up)."""
-        tokens += max(cache_write, 0) + -(-max(cache_read, 0) // 10)
+    async def record(self, tokens: int) -> None:
         await self.redis.zadd(CALLS_KEY, {uuid.uuid4().hex: time.time()})
         await self.redis.expire(CALLS_KEY, WINDOW_S)
         key = _tokens_key()

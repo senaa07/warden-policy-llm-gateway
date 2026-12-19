@@ -54,12 +54,6 @@ def _text(content: Any) -> str:
     return "" if content is None else str(content)
 
 
-def _n(u: dict[str, Any], key: str) -> int:
-    """Token count from the SDK usage dict; missing or malformed counts as 0."""
-    v = u.get(key)
-    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
-
-
 def _render(messages: Sequence[Any]) -> tuple[str, str]:
     system: list[str] = []
     convo: list[str] = []
@@ -90,10 +84,9 @@ def _options(model: str, system_prompt: str, cwd: str) -> ClaudeAgentOptions:
     )
 
 
-async def _run_once(prompt: str, options: ClaudeAgentOptions) -> tuple[str, list[int]]:
-    """Returns the text and [input, output, cache write, cache read] tokens."""
+async def _run_once(prompt: str, options: ClaudeAgentOptions) -> tuple[str, int, int]:
     text: list[str] = []
-    tok = [0, 0, 0, 0]
+    inp = out = 0
     try:
         async with asyncio.timeout(TIMEOUT_S):
             async for msg in query(prompt=prompt, options=options):
@@ -110,13 +103,9 @@ async def _run_once(prompt: str, options: ClaudeAgentOptions) -> tuple[str, list
                 elif isinstance(msg, UserMessage):  # tool results flowing back => tools ran
                     raise GatewayError(502, "CLAUDE_TOOL_USE_FORBIDDEN")
                 elif isinstance(msg, ResultMessage):
-                    u = msg.usage if isinstance(msg.usage, dict) else {}
-                    tok = [
-                        _n(u, "input_tokens"),
-                        _n(u, "output_tokens"),
-                        _n(u, "cache_creation_input_tokens"),
-                        _n(u, "cache_read_input_tokens"),
-                    ]
+                    u = msg.usage or {}
+                    inp = int(u.get("input_tokens", 0))
+                    out = int(u.get("output_tokens", 0))
                     if msg.is_error:
                         blob = (msg.result or "").lower()
                         if any(h in blob for h in _RATE_HINTS) or msg.api_error_status == 429:
@@ -126,7 +115,7 @@ async def _run_once(prompt: str, options: ClaudeAgentOptions) -> tuple[str, list
         raise GatewayError(502, "CLAUDE_UPSTREAM_ERROR", "timeout") from e
     except ClaudeSDKError as e:  # CLIConnectionError, ProcessError, CLINotFoundError, ...
         raise GatewayError(502, "CLAUDE_UPSTREAM_ERROR", type(e).__name__) from e
-    return "".join(text), tok
+    return "".join(text), inp, out
 
 
 class ClaudeMaxLLM(CustomLLM):
@@ -166,14 +155,14 @@ class ClaudeMaxLLM(CustomLLM):
         if tools:
             system += render_tools_prompt(tools)
         t0 = time.monotonic()
-        tok = [0, 0, 0, 0]
+        inp = out = 0
         parsed: ParsedReply | None = None
         text = ""
         with tempfile.TemporaryDirectory(prefix="warden-claude-") as cwd:
             opts = _options(model_id, system, cwd)
             for _attempt in range(2 if tools else 1):
-                text, t = await _run_once(prompt, opts)
-                tok = [a + b for a, b in zip(tok, t, strict=True)]
+                text, i, o = await _run_once(prompt, opts)
+                inp, out = inp + i, out + o
                 if not tools:
                     break
                 try:
@@ -208,14 +197,8 @@ class ClaudeMaxLLM(CustomLLM):
             finish = "stop"
         model_response.choices = [Choices(index=0, message=msg, finish_reason=finish)]
         model_response.model = model_id
-        inp, out, cw, cr = tok
-        # LiteLLM convention (as for Anthropic): prompt_tokens includes cache writes and reads
         model_response.usage = Usage(
-            prompt_tokens=inp + cw + cr,
-            completion_tokens=out,
-            total_tokens=inp + cw + cr + out,
-            cache_creation_input_tokens=cw,
-            cache_read_input_tokens=cr,
+            prompt_tokens=inp, completion_tokens=out, total_tokens=inp + out
         )
         model_response._hidden_params["latency_ms"] = int((time.monotonic() - t0) * 1000)
         return model_response

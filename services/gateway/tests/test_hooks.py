@@ -115,16 +115,6 @@ async def test_success_event_records_and_inserts(monkeypatch: pytest.MonkeyPatch
     assert inserted[0]["run_id"] == "r1" and inserted[0]["role"] == "planner"
     assert await r.zcard("warden:claude:calls") == 1
 
-    # cache tokens: prompt_tokens includes them; input is stored fresh, cap counts reads at 1/10
-    usage = SimpleNamespace(
-        prompt_tokens=2000, completion_tokens=3,
-        cache_creation_input_tokens=1500, cache_read_input_tokens="bad",
-    )  # fmt: skip
-    await h.async_log_success_event(kwargs, SimpleNamespace(usage=usage), 0.0, 0.5)
-    assert inserted[1]["input_tokens"] == 500
-    [key] = [k async for k in r.scan_iter("warden:claude:tokens:*")]
-    assert int(await r.get(key)) == (7 + 3) + (500 + 3 + 1500)
-
 
 async def test_failure_hook_reshapes() -> None:
     from warden_gateway.errors import GatewayError

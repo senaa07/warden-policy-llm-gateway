@@ -1,4 +1,4 @@
-# Message broker for asynchronous work, and Claude prompt caching
+# Message broker for asynchronous work
 
 Date 2026-12-19. Branch `feature/redis-cache-queue`. Extends `2026-12-19-redis-cache-and-queue-design.md`.
 
@@ -9,7 +9,7 @@ Date 2026-12-19. Branch `feature/redis-cache-queue`. Extends `2026-12-19-redis-c
 - Steps of different runs go in parallel. Find by measurement how many each step can serve at once; run at 85-90 % of
   that; the rest waits.
 - Recovery must be safe when something crashes.
-- Prompt caching for the paid model (Claude).
+- Prompt caching: use what Claude does by itself, build nothing.
 
 ## What we have today (measured, last 3 days)
 
@@ -86,14 +86,7 @@ The total time limit counts working time, not waiting; each stage has its own li
 
 ### Prompt caching
 
-Warden reaches Claude through the Agent SDK (Max subscription), which places the cache markers itself. Warden neither records cache
-tokens nor arranges the prompt for it. One recorded planner call shows 2 input tokens for a prompt of roughly 2,000, so the rest was
-in the cache fields that Warden ignores, and the daily token cap counts too little.
-
-- Record cache writes and cache reads. The cap counts fresh input and writes in full and reads at one tenth. The cap itself is never raised.
-- Order the prompt by how often it changes: system rules and plan schema first (identical bytes every time), then skills and tool catalog in a fixed
-  order, then date, values and question. This helps the local model's prefix cache too.
-- Nothing above `internal` goes to Claude, as today. Caching changes no confidentiality rule.
+Not built (user decision, 2026-12-19): Claude's own caching in the Agent SDK is used as it is.
 
 ## Security rules
 
@@ -103,7 +96,7 @@ in the cache fields that Warden ignores, and the daily token cap counts too litt
 
 ## Tasks
 
-- **15** Claude cache accounting (gateway). Starts now. Prompt order follows after Task 11.
+- **15** Dropped (prompt caching, see above).
 - **16a** Broker core: streams, groups, claim interface, recovery, dead letters, limits. New files only. Starts now.
 - **16b** Wiring: `run_steps` migration, graph one step at a time, approvals, notices, reissue, removal of the whole-run workers. After Tasks 11 and 12.
 - **16c** Capacity measurement, settings, admin page. After 16b.

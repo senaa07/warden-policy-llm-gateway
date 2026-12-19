@@ -188,11 +188,6 @@ def served_model(result: Any) -> str | None:
     return None
 
 
-def _count(usage: Any, name: str) -> int:
-    v = getattr(usage, name, 0)
-    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
-
-
 class WardenHooks(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -295,10 +290,7 @@ class WardenHooks(CustomLogger):
         inp = int(getattr(usage, "prompt_tokens", 0) or 0)
         out = int(getattr(usage, "completion_tokens", 0) or 0)
         if claude:
-            cw = _count(usage, "cache_creation_input_tokens")
-            cr = _count(usage, "cache_read_input_tokens")
-            inp = max(inp - cw - cr, 0)  # prompt_tokens includes the cache tokens
-            await self._cap().record(inp + out, cache_write=cw, cache_read=cr)
+            await self._cap().record(inp + out)
         await llm_calls.insert(
             await self._pool(),
             run_id=meta.get("run_id"),
