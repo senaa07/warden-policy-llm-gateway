@@ -123,6 +123,9 @@ class Deps:
     # run id -> AnswerCtx (web runs of this process that may use the saved-answer cache); never
     # checkpointed: a resumed run has none and so saves nothing
     answers: dict[str, Any] = field(default_factory=dict, repr=False)
+    # run id -> the RunStart of a run whose firewall start was already done by a saved-answer hit that
+    # then fell back: the graph must not start it again (start is single-use)
+    prestarted: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
 class RunState(TypedDict, total=False):
@@ -296,7 +299,9 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         if deps.second_round is not None and not is_eval_agent(s["agent_id"]):
             return _fail("SECOND_ROUND_FORBIDDEN")  # before anything reaches the firewall
         try:
-            rs = await deps.firewall.start_run(s["run_id"], s["agent_id"], s["user_id"], s["query"])
+            rs = deps.prestarted.pop(s["run_id"], None) or await deps.firewall.start_run(
+                s["run_id"], s["agent_id"], s["user_id"], s["query"]
+            )
         except WardenError as e:
             return _fail(e.code)
         deps.capabilities[s["run_id"]] = rs.capability
@@ -706,7 +711,7 @@ async def _save_answer(deps: Deps, ctx: Any, s: RunState) -> None:
 
     try:
         if s.get("source") == "web" and deps.second_round is None and s.get("round", 1) == 1:
-            await maybe_save(deps, ctx, s["answer"])
+            await maybe_save(deps, ctx, s["answer"], s.get("plan"))
     except Exception as e:  # noqa: BLE001 - only the class is logged
         log.warning("answer not saved: %s", type(e).__name__)
 
@@ -718,6 +723,7 @@ async def abort_run(deps: Deps, run_id: str, code: str) -> dict[str, Any]:
     deps.capabilities.pop(run_id, None)
     deps.rendered.pop(run_id, None)
     deps.locks.pop(run_id, None)
+    deps.prestarted.pop(run_id, None)
     await _drop_answer_ctx(deps, run_id)
     try:
         await deps.firewall.end_run(run_id)

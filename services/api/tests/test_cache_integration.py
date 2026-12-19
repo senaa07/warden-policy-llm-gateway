@@ -272,7 +272,7 @@ def test_sealer_tampered_or_misused_blob_opens_as_none() -> None:
 
 
 async def test_answer_entry_is_strict_and_a_poisoned_one_is_deleted(
-    cache: Cache, worker: OutboxWorker
+    cache: Cache, worker: OutboxWorker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import json
 
@@ -281,9 +281,19 @@ async def test_answer_entry_is_strict_and_a_poisoned_one_is_deleted(
     sealer = Sealer("k")
     ac = AnswerCache(cache, sealer, 60)
     key = answer_key(sealer, " What  IS this? ", "agent|g:public", "local", "d")
-    assert key == answer_key(sealer, "what is this?", "agent|g:public", "local", "d")
-    assert key != answer_key(sealer, "what is this?", "agent|g:public", "claude", "d")
-    assert key != answer_key(sealer, "what is this?", "agent|g:group:x,public", "local", "d")
+    assert key == answer_key(sealer, "What IS   this?", "agent|g:public", "local", "d")
+    assert key != answer_key(sealer, "what is this?", "agent|g:public", "local", "d")  # case counts
+    assert key != answer_key(sealer, "What IS this?", "agent|g:public", "claude", "d")
+    assert key != answer_key(sealer, "What IS this?", "agent|g:group:x,public", "local", "d")
+    from warden_api.web.answer_cache import _branches, skills_digest
+
+    before = skills_digest([])
+    monkeypatch.setenv("RAG_MAX_DISTANCE", "0.3")
+    assert skills_digest([]) != before  # a retrieval setting is part of the key
+    plain = {"steps": [{"op": "call"}, {"op": "answer", "parts": []}]}
+    assert not _branches(plain) and _branches(None)
+    assert _branches({"steps": [{"op": "if_enum", "cases": {"a": [{"op": "answer"}]}}]})
+    assert _branches({"steps": [{"op": "for_each", "body": [{"op": "call"}]}]})
     good = [{"ref": "v_1"}, {"literal": "text"}]
     run = "run_0123456789abcdef"
     entry = decode(sealer, key, encode(sealer, key, run, good))
@@ -319,6 +329,6 @@ async def test_answer_entry_is_strict_and_a_poisoned_one_is_deleted(
     # the lead: only the holder releases it
     assert await ac.take_lead(key, "run_a") and not await ac.take_lead(key, "run_b")
     await ac.release_lead(key, "run_b")
-    assert await ac.lead_held(key)
+    assert await ac.lead_holder(key) == "run_a"
     await ac.release_lead(key, "run_a")
-    assert not await ac.lead_held(key)
+    assert await ac.lead_holder(key) is None

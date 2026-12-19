@@ -722,6 +722,7 @@ async def test_worker_survives_failures_and_idles() -> None:
 
 # --- saved answers ---------------------------------------------------------------------------
 Q = "What is the refund limit?"
+MANIFEST = json.dumps([{"value_id": "c1", "title": "Refunds", "uri": "wiki/refunds"}])
 RAG_PLAN = {
     "steps": [
         call("rag.search", {"query": {"literal": "refund"}}, "r"),
@@ -776,6 +777,7 @@ async def test_saved_answers(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> No
     await grp(pool, "group:zz-g1", ["zz-sa", "zz-sb", "zz-sc"])
     await grp(pool, "group:zz-g2", ["zz-sd"])
     h.content.default = "text"
+    h.content.data["v1"] = MANIFEST
     await h.fw.seed_audit("rag.search")
     await settle(pool)
     h.fw.audited = {"rag.search"}
@@ -793,7 +795,7 @@ async def test_saved_answers(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> No
             assert (await row(pool, origin))["s"] == "completed"
             planned = len(h.planners)
             # a listed user of the same groups is served: no planner, recorded, traced as a run
-            hit = await ask(h, b, "  what IS the   refund limit? ")
+            hit = await ask(h, b, "  What is   the refund limit? ")
             assert len(h.planners) == planned and hit not in h.planners
             r = await row(pool, hit)
             assert (r["s"], r["cached_from"]) == ("completed", origin)
@@ -817,6 +819,27 @@ async def test_saved_answers(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> No
             # another group scope never finds it
             other = await ask(h, d)
             assert other in h.planners and (await row(pool, other))["cached_from"] is None
+            # upper and lower case stay distinct in the key
+            assert (await ask(h, b, "what is the refund limit?")) in h.planners
+            # a value whose content expired is a miss; a hit that fails after its start continues
+            # the same run as a normal run (started once, nothing of the saved answer shown)
+            await ask(h, a, "expiry")
+            h.content.expired.add("v1")
+            exp = await ask(h, b, "expiry")
+            assert exp in h.planners and (await row(pool, exp))["cached_from"] is None
+            h.content.expired.clear()
+            await ask(h, a, "derive fails")
+            h.fw.derive_fails = 1
+            fell = await ask(h, b, "derive fails")
+            assert fell in h.planners and h.fw.started.count(fell) == 1
+            rf = await row(pool, fell)
+            assert (rf["s"], rf["cached_from"]) == ("completed", None)
+            assert (await h.kinds(fell))[0] == "plan" and "answer" in await h.kinds(fell)
+            # a search that found nothing is never saved
+            h.content.data["v1"] = "[]"
+            await ask(h, a, "nothing found")
+            assert (await ask(h, b, "nothing found")) in h.planners
+            h.content.data["v1"] = MANIFEST
             # fresh skips the lookup
             fresh = await ask(h, b, fresh=True)
             assert fresh in h.planners and (await row(pool, fresh))["cached_from"] is None
@@ -834,10 +857,11 @@ async def test_saved_answers(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> No
             h.gate.clear()
             r = await a.post("/api/v1/runs", json={"query": "late change"}, headers=await csrf(a))
             late = r.json()["run_id"]
-            for _ in range(100):
-                if late in h.planners or (await row(pool, late))["s"] == "running":
+            for _ in range(100):  # the snapshot precedes the planner: wait for the planner itself
+                if late in h.planners:
                     break
                 await asyncio.sleep(0.05)
+            assert late in h.planners
             await h.cache.bump("documents")
             h.gate.set()
             await h.idle()
@@ -862,6 +886,7 @@ async def test_same_question_shares_one_run(h: Harness, pool: asyncpg.Pool, pw_h
         await make_user(pool, pw_hash, u)
     await grp(pool, "group:zz-g1", ["zz-pa", "zz-pb", "zz-pc"])
     h.content.default = "text"
+    h.content.data["v1"] = MANIFEST
     await h.fw.seed_audit("rag.search", "mail.send")
     await settle(pool)
     h.fw.audited = {"rag.search"}
@@ -946,6 +971,30 @@ async def test_same_question_shares_one_run(h: Harness, pool: asyncpg.Pool, pw_h
             assert (r2["s"], r2["cached_from"]) == ("completed", None)
             assert (await row(pool, lead2["run_id"]))["s"] == "waiting_approval"
             assert not wr._parked and not wr.queue.parked
+
+            # a lead left by a dead process (its run is no longer running) parks nobody
+            q3 = "a third question"
+            h.plans[:] = [{"steps": [answer({"literal": "x"})]}]
+            await settle(pool)
+            h.gate.clear()
+            dead = (await a.post("/api/v1/runs", json={"query": q3}, headers=await csrf(a))).json()
+            for _ in range(100):
+                if dead["run_id"] in h.planners:
+                    break
+                await asyncio.sleep(0.05)
+            await pool.execute(  # what the restart sweep does to a run of the dead process
+                "UPDATE runs SET status = 'failed', error = 'RUN_INTERRUPTED', ended_at = now()"
+                " WHERE id = $1",
+                dead["run_id"],
+            )
+            third = (await b.post("/api/v1/runs", json={"query": q3}, headers=await csrf(b))).json()
+            for _ in range(100):
+                if third["run_id"] in h.planners:
+                    break
+                await asyncio.sleep(0.05)
+            assert third["run_id"] in h.planners and third["run_id"] not in wr._parked
+            h.gate.set()
+            await h.idle()
     finally:
         await pool.execute("DELETE FROM group_members WHERE group_id LIKE 'group:zz-g%'")
         await pool.execute("DELETE FROM principals WHERE id LIKE 'group:zz-g%'")

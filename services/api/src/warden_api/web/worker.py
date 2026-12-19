@@ -43,6 +43,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_CONCURRENCY = 4
 RECONCILE_S = 10.0
+HIT_TIMEOUT_S = 30.0  # lookup and the part of a hit before its answer event
 BACKOFF_MAX_S = 5.0
 SEAL = "queue"  # Sealer purpose of the stored question
 
@@ -291,6 +292,7 @@ class WebRuns:
 
     async def _after_cancel(self, user: str, run_id: str) -> None:
         self._parked.pop(run_id, None)
+        self._nopark.discard(run_id)
         self.queue.parked.discard(run_id)
         try:
             await self.queue.remove(user, run_id)
@@ -305,8 +307,10 @@ class WebRuns:
         svc = self.service
         rt = await svc.runtime()  # before the claim: a setup failure leaves the run queued
         claimed = False
+        parked = False
         try:
             if await self._parked_behind_lead(await svc.pool(), run_id):
+                parked = True
                 return  # still queued, holding no worker, until the lead ends (at most the lead TTL)
             row = await self._claim(await svc.pool(), run_id)
             if row is None:
@@ -319,6 +323,9 @@ class WebRuns:
         except Exception as e:  # noqa: BLE001 - only the class is logged
             log.error("web run %s failed outside the graph: %s", run_id, type(e).__name__)
             await self._settle(rt, run_id, "INTERNAL_ERROR", unstarted=not claimed)
+        finally:
+            if not parked:
+                self._nopark.discard(run_id)  # whichever way the run left: never kept
 
     def _question(self, run_id: str, sealed: Any) -> tuple[str, bool] | None:
         """(question, fresh) from the sealed row value, or None when it cannot be opened."""
@@ -349,7 +356,7 @@ class WebRuns:
                 self.sealer, q[0], f"{row['agent_id']}|{scope[0]}",
                 await read_chat_planner(pool), skills_digest(rt.deps.skills.values()),
             )  # fmt: skip
-            if not await self.answers.lead_held(key):
+            if not await self._lead_live(pool, key):
                 return False
         except Exception as e:  # noqa: BLE001 - doubt: do not park
             log.warning("park check failed: %s", type(e).__name__)
@@ -357,6 +364,20 @@ class WebRuns:
         self._parked[run_id] = (row["user_id"], key, time.monotonic() + LEAD_TTL_S)
         self.queue.parked.add(run_id)
         return True
+
+    async def _lead_live(self, pool: Any, key: str) -> bool:
+        """The lead exists and its run is `running` in Postgres. A lead left by a dead process (its
+        run failed by the sweep, or gone) is released by compare-and-delete and is no lead. The
+        leader's status is set by the claim, before it can take the lead, so a live leader is
+        never judged dead; a doubt (Redis, Postgres) means no park."""
+        assert self.answers is not None
+        holder = await self.answers.lead_holder(key)
+        if holder is None:
+            return False
+        if await pool.fetchval("SELECT status = 'running' FROM runs WHERE id = $1", holder):
+            return True
+        await self.answers.release_lead(key, holder)
+        return False
 
     def _unpark_now(self) -> None:
         self._unpark.set()
@@ -373,7 +394,9 @@ class WebRuns:
             self._unpark.clear()
             for run_id, (user, key, deadline) in list(self._parked.items()):
                 try:
-                    if time.monotonic() < deadline and await self.answers.lead_held(key):
+                    if time.monotonic() < deadline and await self._lead_live(
+                        await self.service.pool(), key
+                    ):
                         continue
                     del self._parked[run_id]
                     self.queue.parked.discard(run_id)
@@ -440,11 +463,12 @@ class WebRuns:
             await svc.execute(run_id, state, rt)
         finally:
             await _drop_answer_ctx(rt.deps, run_id)  # a lead is never kept past the run
-            self._nopark.discard(run_id)
+            rt.deps.prestarted.pop(run_id, None)
 
     async def _cached_run(self, rt: Any, state: RunState, snap: Any, fresh: bool) -> bool:
         """Set up the run's cache context; serve a saved answer when there is one. True when the
-        run was served (and ended); False to run normally (a miss, or any doubt)."""
+        run was served (and ended); False to run normally (a miss, a timeout, any doubt). The lookup
+        and the part of a hit before its answer event are under one timeout."""
         assert self.answers is not None
         run_id, user = state["run_id"], state["user_id"]
         try:
@@ -457,13 +481,19 @@ class WebRuns:
             ctx.on_release = self._unpark_now
             rt.deps.answers[run_id] = ctx
             if fresh:
-                return False  # skips the lookup and the lead; the save replaces the entry
-            entry = await self.answers.get(ctx.key)
-            if (
-                entry is not None
-                and await refs_allowed(rt.deps, entry, user, ctx.groups)
-                and await self._serve(rt, state, entry)
-            ):
+                await self.answers.delete(ctx.key)  # a fresh run replaces the entry, or removes it
+                return False
+            finish = None
+            try:
+                async with asyncio.timeout(HIT_TIMEOUT_S):
+                    entry = await self.answers.get(ctx.key)
+                    if entry is not None and await refs_allowed(rt.deps, entry, user, ctx.groups):
+                        finish = await self._serve(rt, state, entry)
+            except TimeoutError:
+                log.warning("saved answer timed out: the run goes on normally")
+                finish = None
+            if finish is not None:
+                await finish()
                 return True
             if run_id not in self._nopark:
                 ctx.led = await self.answers.take_lead(ctx.key, run_id)
@@ -473,12 +503,13 @@ class WebRuns:
             log.warning("saved answer unavailable: %s", type(e).__name__)
         return False
 
-    async def _serve(self, rt: Any, state: RunState, entry: Any) -> bool:
-        """A hit: a recorded run with the firewall's start (agent, bundle, question), the literal
-        parts derived again from THIS run's question, the answer event, end. Everything that can
-        refuse runs before the firewall run starts, so a refusal leaves nothing to undo and the run
-        goes on normally under the same id; after the start only an infrastructure failure can
-        happen, and that ends the run (never a partial answer)."""
+    async def _serve(self, rt: Any, state: RunState, entry: Any) -> Any:
+        """A hit, up to its answer event: the firewall's start (agent, bundle, question), the literal
+        parts derived again from THIS run's question, the answer event. Returns the function that
+        ends the run, or None to run normally. Any failure before the answer event leaves the same
+        run to continue as a normal run: the RunStart already obtained is handed to the graph (a
+        second start is refused by the firewall) and `cached_from` is cleared; nothing of the saved
+        answer was shown. A start whose reply was lost cannot be recovered: that run fails."""
         deps, svc = rt.deps, self.service
         run_id, user, agent = state["run_id"], state["user_id"], state["agent_id"]
         pool = await svc.pool()
@@ -486,47 +517,69 @@ class WebRuns:
             await pool.execute(
                 "UPDATE runs SET cached_from = $2 WHERE id = $1", run_id, entry.origin_run
             )
+        except Exception as e:  # noqa: BLE001 - the origin run is gone: a miss
+            log.info("saved answer not served: %s", type(e).__name__)
+            return None
+        try:
             rs = await deps.firewall.start_run(run_id, agent, user, state["query"])
-        except Exception as e:  # noqa: BLE001 - a miss (origin run gone, firewall refused)
+        except Exception as e:  # noqa: BLE001 - refused, or the reply was lost
             log.info("saved answer not served: %s", type(e).__name__)
             await pool.execute("UPDATE runs SET cached_from = NULL WHERE id = $1", run_id)
-            return False
-
-        async def work() -> dict[str, Any]:
-            try:
-                ids: list[str] = []
-                for p in entry.parts:
-                    ids.append(
-                        p["ref"]
-                        if "ref" in p
-                        else await deps.firewall.derive(
-                            [rs.query_value_id], p["literal"], "text", "composed", run_id
-                        )
+            return None
+        deps.prestarted[run_id] = rs  # until the answer event is written
+        try:
+            ids: list[str] = []
+            for p in entry.parts:
+                ids.append(
+                    p["ref"]
+                    if "ref" in p
+                    else await deps.firewall.derive(
+                        [rs.query_value_id], p["literal"], "text", "composed", run_id
                     )
-                refs = await label_refs(deps.firewall, [("answer", v) for v in ids])
-                if len(refs) != len(ids) or deps.events is None:
-                    raise RuntimeError("answer labels incomplete")  # never a partial answer
-                await deps.events.emit(run_id, "answer", refs=refs)
-                try:
-                    await deps.firewall.end_run(run_id)
-                except WardenError as e:
-                    if e.code != "RUN_ENDED":
-                        raise
-                done = await pool.fetchval(
-                    "UPDATE runs SET status = 'completed', error = NULL, ended_at = now()"
-                    " WHERE id = $1 AND status = 'running' RETURNING id",
-                    run_id,
                 )
-                if done is None:
-                    raise RuntimeError("run no longer running")
-                await deps.events.emit(run_id, "run_ended", decision="completed")
-                return {"run_id": run_id, "status": "completed", "parts": []}
-            except Exception as e:  # noqa: BLE001 - class only; the run ends failed
-                log.error("saved answer of %s failed after start: %s", run_id, type(e).__name__)
-                return await abort_run(deps, run_id, "INTERNAL_ERROR")
+            refs = await label_refs(deps.firewall, [("answer", v) for v in ids])
+            if len(refs) != len(ids) or deps.events is None:
+                raise RuntimeError("answer labels incomplete")  # never a partial answer
+            await deps.events.emit(run_id, "answer", refs=refs)
+        except asyncio.CancelledError:
+            await asyncio.shield(
+                pool.execute("UPDATE runs SET cached_from = NULL WHERE id = $1", run_id)
+            )
+            raise
+        except Exception as e:  # noqa: BLE001 - class only
+            log.warning("saved answer not shown: %s", type(e).__name__)
+            await pool.execute("UPDATE runs SET cached_from = NULL WHERE id = $1", run_id)
+            return None
+        deps.prestarted.pop(run_id, None)  # the answer event is out: this run is served
 
-        await svc.serve_cached(run_id, work, user, state["planner"])
-        return True
+        async def finish() -> None:
+            async def work() -> dict[str, Any]:
+                try:
+                    try:
+                        await deps.firewall.end_run(run_id)
+                    except WardenError as e:
+                        if e.code != "RUN_ENDED":
+                            raise
+                    done = await pool.fetchval(
+                        "UPDATE runs SET status = 'completed', error = NULL, ended_at = now()"
+                        " WHERE id = $1 AND status = 'running' RETURNING id",
+                        run_id,
+                    )
+                    if done is None:
+                        raise RuntimeError("run no longer running")
+                    await deps.events.emit(run_id, "run_ended", decision="completed")
+                    return {"run_id": run_id, "status": "completed", "parts": []}
+                except Exception as e:  # noqa: BLE001 - class only; the run ends failed
+                    log.error("saved answer of %s failed to end: %s", run_id, type(e).__name__)
+                    return await abort_run(deps, run_id, "INTERNAL_ERROR")
+
+            try:
+                await svc.serve_cached(run_id, work, user, state["planner"])
+            except Exception as e:  # noqa: BLE001 - the answer event is out: end, never run again
+                log.error("saved answer of %s: trace failed: %s", run_id, type(e).__name__)
+                await abort_run(deps, run_id, "INTERNAL_ERROR")
+
+        return finish
 
     async def _settle(self, rt: Any, run_id: str, code: str, unstarted: bool = False) -> None:
         if not await self._end_open(rt, run_id, code, unstarted):

@@ -8,15 +8,19 @@ the firewall's live effective readers of each referenced value (`readers_allow`)
 import hashlib
 import json
 import logging
+import os
 import re
+import sys
 import time
 import unicodedata
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from warden_api.cache import Cache, Sealer, Snapshot
 from warden_api.my_access import is_my_access
+from warden_api.rag_manifest import parse_manifest
 from warden_api.rag_search import principals_of
 
 log = logging.getLogger(__name__)
@@ -32,13 +36,25 @@ _RUN = re.compile(r"run_[0-9a-f]{16}")
 
 
 def normalise(query: str) -> str:
-    """NFC, casefold, whitespace collapsed."""
-    return " ".join(unicodedata.normalize("NFC", query).casefold().split())
+    """NFKC and whitespace collapsed. Case is kept: the planner saw the first asker's text, and "US"
+    and "us" can mean different things."""
+    return " ".join(unicodedata.normalize("NFKC", query).split())
 
 
 def skills_digest(skills: Iterable[Any]) -> str:
+    """The skill files, the planner and extractor prompts and RAG_MAX_DISTANCE: whatever decides the
+    answer to a question besides the data. cache-redis outlives an api deploy, so a change of any
+    of these must not keep serving old answers."""
     rows = sorted((s.name, s.description, list(s.tools), list(s.triggers), s.body) for s in skills)
-    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+    # the planner and extractor modules hold their prompts: any change to them is a new version (read
+    # as files: the extractor module may not be imported here)
+    code = [
+        hashlib.sha256(Path(sys.modules[m].__file__ or "").read_bytes()).hexdigest()
+        for m in ("warden_api.planner", "warden_api.extractor", "warden_api.rag_search")
+        if m in sys.modules and sys.modules[m].__file__
+    ]
+    extra = [code, os.environ.get("RAG_MAX_DISTANCE", "")]
+    return hashlib.sha256(json.dumps([rows, extra]).encode()).hexdigest()
 
 
 def scope_key(scope: Collection[str]) -> str:
@@ -159,14 +175,19 @@ class AnswerCache:
         except Exception:  # noqa: BLE001
             return False
 
-    async def lead_held(self, key: str) -> bool:
+    async def lead_holder(self, key: str) -> str | None:
+        """The run id holding the lead; None when there is none or on any doubt (do not park)."""
         r = self.cache._r
         if r is None:
-            return False
+            return None
         try:
-            return bool(await r.exists(lead_key(key)))
-        except Exception:  # noqa: BLE001 - unknown: do not park
-            return False
+            got = await r.get(lead_key(key))
+        except Exception:  # noqa: BLE001
+            return None
+        return got.decode() if isinstance(got, bytes) else None
+
+    async def delete(self, key: str) -> None:
+        await self._delete(key)
 
     async def release_lead(self, key: str, run_id: str) -> None:
         r = self.cache._r
@@ -243,14 +264,32 @@ async def build_ctx(
     return AnswerCtx(ac, snap, run_id, user, key, groups)
 
 
-async def maybe_save(deps: Any, ctx: AnswerCtx, answer: list[dict[str, Any]]) -> bool:
+def _branches(plan: Any) -> bool:
+    """True when the plan that ran has an if_enum or for_each anywhere in it (or cannot be read)."""
+    todo: list[Any] = [plan]
+    if plan is None:
+        return True
+    while todo:
+        x = todo.pop()
+        if isinstance(x, dict):
+            if x.get("op") in ("if_enum", "for_each"):
+                return True
+            todo.extend(x.values())
+        elif isinstance(x, list):
+            todo.extend(x)
+    return False
+
+
+async def maybe_save(
+    deps: Any, ctx: AnswerCtx, answer: list[dict[str, Any]], plan: Any = None
+) -> bool:
     """Save a completed web run's answer. Decided from what executed (the audit rows), not the plan:
     at least one rag.search and no other tool, no approval, a non-empty answer with a value part, and
     every referenced value readable by the asker and not by the asker alone. Anything unclear: no."""
     parts = parts_of(answer)
     refs = [p["ref"] for p in parts if "ref" in p]
-    if not parts or not refs or len(parts) > MAX_PARTS:
-        return False
+    if not parts or not refs or len(parts) > MAX_PARTS or _branches(plan):
+        return False  # a branch (if_enum, for_each) makes literals depend on content the entry never names
     tools = await deps.pool.fetchval(
         "SELECT array_agg(DISTINCT td.tool_name) FROM tool_calls tc"
         " JOIN tool_definitions td ON td.id = tc.tool_definition_id WHERE tc.run_id = $1",
@@ -264,6 +303,18 @@ async def maybe_save(deps: Any, ctx: AnswerCtx, answer: list[dict[str, Any]]) ->
         ctx.run_id,
     ):
         return False
+    # a search that found nothing is not "nothing" for everyone: the asker's own readable set decided it
+    outs = await deps.pool.fetch(
+        "SELECT tc.output_value_id FROM tool_calls tc JOIN tool_definitions td"
+        " ON td.id = tc.tool_definition_id WHERE tc.run_id = $1 AND td.tool_name = 'rag.search'",
+        ctx.run_id,
+    )
+    for o in outs:
+        if o["output_value_id"] is None:
+            return False
+        text = await deps.content.read(o["output_value_id"], "control", ctx.run_id)
+        if parse_manifest(text) is None:
+            return False
     for vid in refs:
         readers = set((await deps.firewall.value_meta(vid)).readers)
         if readers == {ctx.user} or not readers_allow(readers, ctx.user, ctx.groups):

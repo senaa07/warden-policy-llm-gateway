@@ -69,6 +69,7 @@ class FakeFW(FirewallClient):
         self.rag_out = "v1"  # the manifest value a rag.search result is stored as
         self.readers: dict[str, tuple[str, ...]] = {}  # value id -> effective readers
         self.started: list[str] = []
+        self.derive_fails = 0  # the next derive calls raise (a hit failing after its start)
 
     async def ready(self) -> bool:
         return self.up
@@ -94,6 +95,9 @@ class FakeFW(FirewallClient):
         producer_kind: str,
         run_id: str | None = None,
     ) -> str:
+        if self.derive_fails:
+            self.derive_fails -= 1
+            raise WardenError("FIREWALL_UNAVAILABLE", "down", 503)
         self.derived.append((parents, content, value_type, producer_kind, run_id))
         return f"v_lit{len(self.derived)}"
 
@@ -117,13 +121,23 @@ class FakeFW(FirewallClient):
     async def toolcall(self, *a: Any, **k: Any) -> ToolCallResult:
         if self.pool is not None and a[2] in self.audited:  # (run_id, step, tool, ...)
             name = a[2]
+            await self.pool.execute(  # the value the audit row points at (first run keeps it)
+                'INSERT INTO "values" (id, run_id, producer_kind, integrity, confidentiality,'
+                " readers, value_type, content_sha256, expires_at, inline_content, content_len)"
+                " VALUES ($1, $2, 'tool_output', 'trusted', 'internal', '{public}', 'json',"
+                " '\\x00', now() + interval '1 day', '\\x00', 1)"
+                " ON CONFLICT DO NOTHING",
+                self.rag_out,
+                a[0],
+            )
             await self.pool.execute(
                 "INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs,"
-                " status) VALUES ($1, $2, $3, $4, '{}', 'succeeded')",
+                " status, output_value_id) VALUES ($1, $2, $3, $4, '{}', 'succeeded', $5)",
                 f"tc_{a[0]}_{a[1]}",
                 a[0],
                 a[1],
                 f"zz-def-{name}",
+                self.rag_out,
             )
         return self.results.pop(0)
 
@@ -157,6 +171,7 @@ class FakeContent(ContentClient):
     def __init__(self, data: dict[str, str]) -> None:
         super().__init__("http://fw", "s")
         self.data = data
+        self.expired: set[str] = set()  # values whose content retention removed
         self.default: str | None = None  # text of any value not in `data` (derived literals)
 
     async def read(
@@ -166,6 +181,8 @@ class FakeContent(ContentClient):
         run_id: str | None = None,
         viewer: str | None = None,
     ) -> str:
+        if purpose == "view" and value_id in self.expired:
+            raise WardenError("VALUE_EXPIRED", "content expired", 410)
         return (
             self.data[value_id] if self.default is None else self.data.get(value_id, self.default)
         )

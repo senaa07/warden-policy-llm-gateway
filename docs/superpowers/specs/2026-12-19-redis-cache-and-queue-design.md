@@ -87,8 +87,8 @@ topic right after commit (best effort). The outbox row remains the guarantee.
 
 ## 5. Saved answers (5 h)
 
-**Key:** `ans:` + HMAC-SHA256 over: normalised query (NFC, casefold, whitespace collapsed), scope,
-planner setting, digest of the skill files, schema version. The HMAC key and the AES key come from the api's
+**Key:** `ans:` + HMAC-SHA256 over: normalised query (NFKC, whitespace collapsed, case kept), scope,
+planner setting, digest of the skill files, the planner and extractor code and `RAG_MAX_DISTANCE`, schema version. The HMAC key and the AES key come from the api's
 service secret by HKDF with distinct labels. No readable question in Redis.
 
 **Scope:** sorted enabled group ids plus `public`. Always groups, never a person (user decision
@@ -100,7 +100,8 @@ a value id, or the planner's literal text. No document text.
 **Topics:** `org`, `documents`, `policy`, `tools`, `models`.
 
 **Saved only if all hold:** web run; `completed`; non-empty answer; no approval; at least one
-`rag.search` ran and no other tool did; no referenced value is readable by the asker alone. Anything
+`rag.search` ran and no other tool did, each found at least one document, and the plan that ran has no
+`if_enum` or `for_each`; no referenced value is readable by the asker alone. Anything
 unclear: not saved. "My access" answers are personal and need no model (about 20 ms), so they are
 never saved.
 
@@ -114,10 +115,13 @@ miss and a normal run follows. No label or firewall rule changes.
 (checks agent, bundle, stores the question); each referenced value's live effective readers must contain
 the user, judged with their *current* Postgres groups; literals are stored again with `derive` from this run's question (so this
 user may read them); `answer` and `run_ended` events; `end_run`. No skills, planner, extractor or
-tool. Any failure before the answer event falls back to a normal run using a new run id, never a
-partial answer. Opening an answer still goes through the firewall's reader check.
+tool. Any failure before the answer event (or a timeout of the lookup and hit, 30 s) continues the same
+run as a normal run: the `RunStart` already obtained is given to the graph, `cached_from` is cleared, nothing of
+the saved answer was shown. If the firewall start itself succeeded but its reply was lost, that run cannot
+be recovered (a start is single-use) and ends failed. Failure after the answer event ends the run failed. Opening an answer still goes through the firewall's reader check.
 
-**Ask again:** `POST /api/v1/runs {query, fresh: true}` skips the lookup and replaces the entry.
+**Ask again:** `POST /api/v1/runs {query, fresh: true}` skips the lookup, deletes the old entry when the run
+starts and saves the new answer if it qualifies.
 
 ## 6. Run queue
 
@@ -139,7 +143,8 @@ run starts. Workers: `WARDEN_RUN_WORKERS` (4).
 Runs that were `running` still end `RUN_INTERRUPTED`: never repeated. Paused runs are unchanged.
 
 **Same question at the same time.** The first run takes `lead:<answer key>` (SET NX, 330 s, value = run id).
-Others with the same key are parked: still `queued`, holding no worker, counted in the limit. When the
+Others with the same key are parked only while the run named in the lead is `running` in Postgres (a lead
+of a dead process is released, not obeyed): still `queued`, holding no worker, counted in the limit. When the
 leader ends, or its plan contains a tool other than `rag.search`, the lead is released (compare and
 delete): parked runs look in the cache, and are served or join the queue. A `fresh` run never parks.
 A restart turns parked runs into ordinary queued runs.

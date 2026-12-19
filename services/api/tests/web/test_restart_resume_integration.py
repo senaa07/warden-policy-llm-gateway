@@ -156,7 +156,13 @@ async def test_paused_runs_survive_an_api_restart(
         assert await wait_status(pool, run_id, "completed") == "completed"
         assert await wait_status(pool, svc_run, "completed") == "completed"
     assert sorted(fw2.reissued) == sorted([(run_id, AGENT, "zz-run-a"), (svc_run, AGENT, "sec")])
-    rows = await pool.fetch("SELECT seq, kind FROM run_events WHERE run_id=$1 ORDER BY seq", run_id)
+    for _ in range(100):  # the row is completed a moment before its last event is written
+        rows = await pool.fetch(
+            "SELECT seq, kind FROM run_events WHERE run_id=$1 ORDER BY seq", run_id
+        )
+        if len(rows) >= 7:
+            break
+        await asyncio.sleep(0.05)
     assert [r["seq"] for r in rows] == list(range(1, 8))
     assert [r["kind"] for r in rows] == [
         "plan",
