@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/jackc/pgx/v5"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/senaa07/warden/firewall/internal/audit"
 	"github.com/senaa07/warden/firewall/internal/governance"
 	"github.com/senaa07/warden/firewall/internal/registry"
+	"github.com/senaa07/warden/firewall/internal/telemetry"
 	"github.com/senaa07/warden/firewall/internal/values"
 )
 
@@ -161,6 +164,10 @@ func (x *ToolExecutor) putOutput(ctx context.Context, tx pgx.Tx, oc outCtx, l va
 		}); err != nil {
 			return "", err
 		}
+		// the output was stripped of forbidden fields: say so on the execute span (a count only)
+		sp := trace.SpanFromContext(ctx)
+		sp.SetAttributes(telemetry.Meta("fields_removed", strconv.Itoa(len(res.Forbidden)+res.ForbiddenMore)))
+		telemetry.Flag(sp, "WARNING", "redactions applied: forbidden output fields removed")
 	}
 	return id, nil
 }
