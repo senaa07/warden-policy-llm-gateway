@@ -866,6 +866,33 @@ async def test_saved_answers(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> No
             h.gate.set()
             await h.idle()
             assert (await row(pool, await ask(h, b, "late change")))["cached_from"] is None
+            # a rule-based group is part of the scope: leaving ONE required group ends the hit at once
+            for u in ("zz-se", "zz-sf"):
+                await make_user(pool, pw_hash, u)
+            await grp(pool, "group:zz-g3", ["zz-se", "zz-sf"])
+            await grp(pool, "group:zz-g4", ["zz-se", "zz-sf"])
+            await pool.execute(
+                "INSERT INTO principals (id, kind, name) VALUES ('group:zz-g5', 'group', 'g5')"
+            )
+            await pool.execute(
+                "INSERT INTO group_rules VALUES ('group:zz-g5', '{group:zz-g3,group:zz-g4}')"
+            )
+            h.fw.readers["v1"] = ("zz-se", "zz-sf")
+            await settle(pool)
+            async with (
+                logged_in(h, pool, pw_hash, "zz-se") as e,
+                logged_in(h, pool, pw_hash, "zz-sf") as f,
+            ):
+                assert (await row(pool, await ask(h, e, "rule q")))["s"] == "completed"
+                assert (await row(pool, await ask(h, f, "rule q")))["cached_from"] is not None
+                await pool.execute(
+                    "DELETE FROM group_members WHERE group_id = 'group:zz-g4' AND member_id = 'zz-sf'"
+                )
+                await settle(pool)
+                gone_rule = await ask(h, f, "rule q")
+                assert gone_rule in h.planners
+                assert (await row(pool, gone_rule))["cached_from"] is None
+            h.fw.readers["v1"] = ("zz-sa", "zz-sb")
             # a user removed from the group after the save gets no hit
             assert (await row(pool, await ask(h, a, "removal")))["s"] == "completed"
             assert (await row(pool, await ask(h, b, "removal")))["cached_from"] is not None
@@ -874,6 +901,7 @@ async def test_saved_answers(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> No
             gone = await ask(h, b, "removal")
             assert gone in h.planners and (await row(pool, gone))["cached_from"] is None
     finally:
+        await pool.execute("DELETE FROM group_rules WHERE group_id LIKE 'group:zz-g%'")
         await pool.execute("DELETE FROM group_members WHERE group_id LIKE 'group:zz-g%'")
         await pool.execute("DELETE FROM principals WHERE id LIKE 'group:zz-g%'")
 

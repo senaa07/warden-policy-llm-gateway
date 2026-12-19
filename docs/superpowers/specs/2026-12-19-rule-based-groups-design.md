@@ -45,3 +45,10 @@ Four documents name people. Everything else uses groups.
 For every document and every one of the 14 people: access before equals access after. Add someone to
 finance and leadership: they can read the payroll totals at once. Remove either: access is gone at once, and
 a saved answer is no longer served.
+
+## Known limit
+Values the firewall stored before the migration (a retrieved chunk of one of the four documents) still
+carry the person names in their labels. They are old results of that person's own runs and expire within
+30 days; they are not relabelled. A person who leaves a required group after the migration can therefore still
+open such an old stored value until it expires. Runs after the migration keep the group label, which is
+expanded again on every read.

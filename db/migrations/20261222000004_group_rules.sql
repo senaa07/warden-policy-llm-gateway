@@ -240,12 +240,22 @@ CREATE TRIGGER principals_group_rules_after AFTER UPDATE ON principals
 -- ---------------------------------------------------------------------------------------------------
 -- Data: the groups, the rules, the CEO, then the four documents that named people.
 -- ---------------------------------------------------------------------------------------------------
+-- These three ids must be free: an existing group of that name would give its members the four documents.
+DO $$
+DECLARE taken text;
+BEGIN
+    SELECT string_agg(id, ', ') INTO taken FROM principals
+     WHERE id IN ('group:finance-leadership', 'group:legal-leadership', 'group:ceo');
+    IF taken IS NOT NULL THEN
+        RAISE EXCEPTION 'cannot migrate: % already exist(s). Rename or remove them first: this migration creates these groups with its own members.', taken;
+    END IF;
+END
+$$;
 INSERT INTO principals (id, kind, name) VALUES
     ('group:finance-leadership', 'group', 'Finance leadership (finance and leadership)'),
     ('group:legal-leadership',   'group', 'Legal leadership (legal and leadership)'),
-    ('group:ceo',                'group', 'CEO')
-ON CONFLICT DO NOTHING;
-INSERT INTO group_members (group_id, member_id) VALUES ('group:ceo', 'maya') ON CONFLICT DO NOTHING;
+    ('group:ceo',                'group', 'CEO');
+INSERT INTO group_members (group_id, member_id) VALUES ('group:ceo', 'maya');
 INSERT INTO group_rules (group_id, requires) VALUES
     ('group:finance-leadership', ARRAY['group:finance', 'group:leadership']),
     ('group:legal-leadership',   ARRAY['group:legal', 'group:leadership']);
@@ -313,7 +323,44 @@ SET LOCAL statement_timeout = '60s';
 ALTER TABLE documents DROP CONSTRAINT documents_readers_groups;
 ALTER TABLE chunks    DROP CONSTRAINT chunks_readers_groups;
 DROP FUNCTION readers_are_groups(TEXT[]);
--- restore the people in the four documents
+-- Restore a document's old readers only if it still has the readers this migration set (otherwise someone
+-- changed them since and the old names would be a guess); only the three rules and groups created here go.
+DO $$
+DECLARE bad text; other text;
+BEGIN
+    SELECT string_agg(path, ', ') INTO bad FROM (
+        SELECT d.path FROM documents d JOIN (VALUES
+            ('finance/payroll-totals-2026.md',  ARRAY['group:ceo','group:finance-leadership']),
+            ('leadership/ma-pipeline.md',       ARRAY['group:ceo','group:finance-leadership','group:legal-leadership']),
+            ('finance/audit-findings-2025.md',  ARRAY['group:ceo','group:finance-leadership','group:legal']),
+            ('hr/review-calibration-2026.md',   ARRAY['group:ceo','group:hr'])) AS w(path, readers) ON w.path = d.path
+         WHERE (SELECT array_agg(x ORDER BY x) FROM unnest(d.readers) x) IS DISTINCT FROM w.readers
+        UNION
+        SELECT d.path FROM chunks c JOIN documents d ON d.id = c.document_id JOIN (VALUES
+            ('finance/payroll-totals-2026.md',  ARRAY['group:ceo','group:finance-leadership']),
+            ('leadership/ma-pipeline.md',       ARRAY['group:ceo','group:finance-leadership','group:legal-leadership']),
+            ('finance/audit-findings-2025.md',  ARRAY['group:ceo','group:finance-leadership','group:legal']),
+            ('hr/review-calibration-2026.md',   ARRAY['group:ceo','group:hr'])) AS w(path, readers) ON w.path = d.path
+         WHERE (SELECT array_agg(x ORDER BY x) FROM unnest(c.readers) x) IS DISTINCT FROM w.readers) x;
+    IF bad IS NOT NULL THEN
+        RAISE EXCEPTION 'cannot roll back: readers of % were changed after the migration. Restore them by hand, then run again.', bad;
+    END IF;
+    SELECT string_agg(r.group_id, ', ') INTO other FROM group_rules r
+     WHERE r.group_id NOT IN ('group:finance-leadership', 'group:legal-leadership');
+    IF other IS NOT NULL THEN
+        RAISE EXCEPTION 'cannot roll back: other rule-based groups exist (%). Delete those rules first.', other;
+    END IF;
+    SELECT string_agg(DISTINCT x.id, ', ') INTO other FROM (
+        SELECT d.id FROM documents d WHERE d.readers && ARRAY['group:finance-leadership','group:legal-leadership','group:ceo']
+          AND d.path NOT IN ('finance/payroll-totals-2026.md','leadership/ma-pipeline.md','finance/audit-findings-2025.md','hr/review-calibration-2026.md')
+        UNION SELECT c.id FROM chunks c JOIN documents d ON d.id = c.document_id
+         WHERE c.readers && ARRAY['group:finance-leadership','group:legal-leadership','group:ceo']
+          AND d.path NOT IN ('finance/payroll-totals-2026.md','leadership/ma-pipeline.md','finance/audit-findings-2025.md','hr/review-calibration-2026.md')) x;
+    IF other IS NOT NULL THEN
+        RAISE EXCEPTION 'cannot roll back: other documents name the groups created here: %', other;
+    END IF;
+END
+$$;
 UPDATE chunks c SET readers = w.old_readers FROM documents d,
     (VALUES ('finance/payroll-totals-2026.md',  ARRAY['dana','maya']),
             ('leadership/ma-pipeline.md',       ARRAY['maya','dana','hana']),
@@ -327,7 +374,7 @@ UPDATE documents d SET readers = w.old_readers FROM
             ('hr/review-calibration-2026.md',   ARRAY['group:hr','maya'])) AS w(path, old_readers)
  WHERE w.path = d.path;
 -- rules first: deleting a rule removes the automatic memberships of its group
-DELETE FROM group_rules;
+DELETE FROM group_rules WHERE group_id IN ('group:finance-leadership', 'group:legal-leadership');
 DELETE FROM group_members WHERE group_id = 'group:ceo';
 DELETE FROM principals WHERE id IN ('group:finance-leadership', 'group:legal-leadership', 'group:ceo');
 DROP TRIGGER principals_group_rules_after ON principals;

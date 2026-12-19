@@ -227,6 +227,24 @@ async def test_admin_api(pool: asyncpg.Pool, redis: Any, world: dict[str, Any]) 
         )
         assert d_gained["automatic_gained"] == ["group:finance-leadership"]
 
+        # a group nobody is in (a position between two holders) is still offered and can be given:
+        # untick it on the only holder, save, then give it to someone else
+        pos = f"group:zz-pos-{emp[-6:]}"
+        await pool.execute("INSERT INTO principals (id, kind, name) VALUES ($1, 'group', $1)", pos)
+        try:
+            r = await ca.patch(f"{A}/users/{emp}", json={"groups": [pos]}, headers=ah)
+            assert r.status_code == 200 and r.json()["groups"] == [pos]
+            r = await ca.patch(f"{A}/users/{emp}", json={"groups": []}, headers=ah)
+            offered = (await ca.get(f"{A}/users")).json()["groups"]
+            assert (
+                pos in offered and "group:finance-leadership" not in offered
+            )  # no member, still listed
+            r = await ca.patch(f"{A}/users/{admin}", json={"groups": [pos]}, headers=ah)
+            assert r.status_code == 200 and r.json()["groups"] == [pos]
+        finally:
+            await pool.execute("DELETE FROM group_members WHERE group_id = $1", pos)
+            await pool.execute("DELETE FROM principals WHERE id = $1", pos)
+
         # a publish that keeps failing after the commit is a 503 with a clear code, not a bare 500
         real_publish = redis.publish
 

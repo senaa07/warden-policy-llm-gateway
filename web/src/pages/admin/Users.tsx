@@ -278,8 +278,8 @@ export function Users() {
   });
   if (q.isError) return <ErrorState error={q.error} />;
   const users = q.data?.users ?? [];
-  // R15: no groups route, so the options are the union of the users' groups
-  const groups = [...new Set(users.flatMap((u) => u.groups))].sort();
+  // all settable groups come from the server, so a group nobody is in yet (the CEO between two holders) can still be given
+  const groups = q.data?.groups ?? [];
   return (
     <div className="flex flex-col gap-4">
       <h1 className="text-xl font-semibold">Users</h1>

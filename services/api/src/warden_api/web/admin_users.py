@@ -190,7 +190,12 @@ async def list_users(request: Request, _: Admin) -> dict[str, Any]:
     pool = await pool_of(request)
     rows = await pool.fetch(_SELECT.replace("__WHERE__", ""))
     rules = await _rules(pool)
-    return {"users": [_view(r, rules) for r in rows]}
+    # every group an admin may set, also one nobody is in yet (a position group between two holders)
+    options = await pool.fetch("SELECT id FROM principals WHERE kind = 'group' ORDER BY id")
+    return {
+        "users": [_view(r, rules) for r in rows],
+        "groups": [o["id"] for o in options if o["id"] not in rules],
+    }
 
 
 @router.post("", status_code=201)
@@ -246,9 +251,11 @@ async def patch_user(
     changed = False
     async with pool.acquire() as conn, conn.transaction():
         await conn.execute(_LOCK)
+        # NO KEY UPDATE: a membership insert made elsewhere (its foreign key check takes KEY SHARE on this
+        # row) must not wait on us while we wait for the group lock it holds: that was a deadlock
         row = await conn.fetchrow(
             "SELECT attributes, disabled_at FROM principals WHERE id = $1 AND kind = 'user'"
-            " FOR UPDATE",
+            " FOR NO KEY UPDATE",
             user_id,
         )
         if row is None:

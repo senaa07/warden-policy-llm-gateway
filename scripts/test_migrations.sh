@@ -38,7 +38,7 @@ SQL
 # Rule-based groups: roll the migration back, put the four documents back with the people they named
 # (and a chunk), then migrate. A person as reader of any other document stops it with a clear message;
 # without it the four are rewritten to groups, down restores the people, and up again.
-dbmate down
+dbmate down; dbmate down # group_rules_hardening, group_rules
 psql <<'SQL'
 INSERT INTO documents (id, source, uri, title, confidentiality, readers, integrity, sha256, path) VALUES
  ('mig-d1', 'wiki', 'rag://d1', 't', 'internal', '{dana,maya}', 'trusted', '\x00', 'finance/payroll-totals-2026.md'),
@@ -49,6 +49,11 @@ INSERT INTO documents (id, source, uri, title, confidentiality, readers, integri
 INSERT INTO chunks (id, document_id, ordinal, content, embedding, confidentiality, readers, integrity)
  VALUES ('mig-c1', 'mig-d1', 0, 't', array_fill(0::real, ARRAY[768])::vector, 'internal', '{dana,maya}', 'trusted');
 SQL
+# an existing group of one of the new ids stops the migration (its members would gain the documents)
+psql -c "INSERT INTO principals (id, kind, name) VALUES ('group:ceo', 'group', 'old ceo')"
+out=$(dbmate up 2>&1) && { echo "an existing group:ceo must stop the migration" >&2; exit 1; }
+echo "$out" | grep -q "cannot migrate: group:ceo already exist" || { echo "the refusal must name the group: $out" >&2; exit 1; }
+psql -c "DELETE FROM principals WHERE id = 'group:ceo'"
 out=$(dbmate up 2>&1) && { echo "a person reader on another document must stop the migration" >&2; exit 1; }
 echo "$out" | grep -q "cannot migrate" || { echo "the refusal must say why: $out" >&2; exit 1; }
 [ "$(psql -c "SELECT to_regclass('group_rules') IS NULL")" = t ] || { echo "a refused migration left group_rules" >&2; exit 1; }
@@ -58,14 +63,27 @@ dbmate up
 [ "$(psql -c "SELECT readers FROM chunks WHERE id = 'mig-c1'")" = "{group:finance-leadership,group:ceo}" ] || { echo "chunk not rewritten" >&2; exit 1; }
 [ "$(psql -c "SELECT string_agg(member_id, ',' ORDER BY group_id) FROM group_members WHERE group_id IN ('group:ceo','group:finance-leadership','group:legal-leadership')")" = "maya,dana,hana" ] || { echo "rule-based memberships wrong" >&2; exit 1; }
 if psql -c "UPDATE documents SET readers = '{dana}' WHERE id = 'mig-d1'" >/dev/null 2>&1; then echo "a person reader must be refused" >&2; exit 1; fi
+# hardening (new CHECK: public alone) is part of the round trip
+dbmate up
+if psql -c "UPDATE documents SET readers = '{public,group:hr}' WHERE id = 'mig-d4'" >/dev/null 2>&1; then echo "public mixed with others must be refused" >&2; exit 1; fi
+# down is refused when a document's readers changed after the up (no guessing), and when other rules exist
+psql -c "UPDATE documents SET readers = '{group:ceo}' WHERE id = 'mig-d2'"
+dbmate down # hardening
+out=$(dbmate down 2>&1) && { echo "down must refuse changed readers" >&2; exit 1; }
+echo "$out" | grep -q "cannot roll back: readers of leadership/ma-pipeline.md" || { echo "down must say why: $out" >&2; exit 1; }
+psql -c "UPDATE documents SET readers = '{group:finance-leadership,group:legal-leadership,group:ceo}' WHERE id = 'mig-d2'"
+psql -c "INSERT INTO principals (id, kind, name) VALUES ('group:mig-x', 'group', 'x')" -c "INSERT INTO group_rules VALUES ('group:mig-x', '{group:hr,group:legal}')"
+out=$(dbmate down 2>&1) && { echo "down must refuse other rules" >&2; exit 1; }
+echo "$out" | grep -q "other rule-based groups" || { echo "down must say why: $out" >&2; exit 1; }
+psql -c "DELETE FROM group_rules WHERE group_id = 'group:mig-x'" -c "DELETE FROM principals WHERE id = 'group:mig-x'"
 dbmate down
 [ "$(psql -c "SELECT readers FROM documents WHERE id = 'mig-d2'")" = "{maya,dana,hana}" ] || { echo "down must restore the people" >&2; exit 1; }
 [ "$(psql -c "SELECT count(*) FROM principals WHERE id IN ('group:ceo','group:finance-leadership','group:legal-leadership')")" = 0 ] || { echo "down left the new groups" >&2; exit 1; }
-dbmate up
+dbmate up; dbmate up
 psql -c "DELETE FROM chunks WHERE id = 'mig-c1'; DELETE FROM documents WHERE id LIKE 'mig-d%'"
 echo "rule-based groups: refuses an unknown person reader, rewrites the four documents, down restores them: ok"
 
-for m in group_rules runs_cached_from run_queue cache_outbox settings drop_group_approvers run_events m5_auth rag m5_org annotation_hash egress_event_reason m4_sandboxes; do dbmate down; done
+for m in group_rules_hardening group_rules runs_cached_from run_queue cache_outbox settings drop_group_approvers run_events m5_auth rag m5_org annotation_hash egress_event_reason m4_sandboxes; do dbmate down; done
 left=$(psql -c "SELECT (SELECT count(*) FROM egress_events) || ',' || (SELECT count(*) FROM sandbox_executions) || ',' || (SELECT count(*) FROM pg_roles WHERE rolname = 'warden_sandboxmgr')")
 [ "$left" = "0,0,0" ] || { echo "after the down migrations: egress_events,sandbox_executions,role = $left, want 0,0,0" >&2; exit 1; }
 echo "rolled back M4 with egress rows present: ok"
@@ -81,7 +99,7 @@ export MIGRATE_DUMP="docker exec -i $pg pg_dump -U postgres -Fc warden"
 export MIGRATE_DBMATE="docker run --rm --network $net -v $PWD/db:/db:ro -e DATABASE_URL=$url ghcr.io/amacneil/dbmate:2.39.0 --no-dump-schema"
 bk=$(mktemp -d)
 export MIGRATE_BACKUP_DIR="$bk"
-for _ in 1 2 3 4 5 6 7; do dbmate down; done # seven pending: group_rules, runs_cached_from, run_queue, cache_outbox, settings, drop_group_approvers and run_events (which adds a table)
+for _ in 1 2 3 4 5 6 7 8; do dbmate down; done # eight pending: group_rules_hardening, group_rules, runs_cached_from, run_queue, cache_outbox, settings, drop_group_approvers and run_events (which adds a table)
 # a held lock must refuse a second runner (held from a sleeping session: a one-shot psql releases at exit)
 docker exec -d "$pg" psql -U postgres -d warden -Atq -c "SELECT pg_advisory_lock(7264301)" -c "SELECT pg_sleep(60)"
 sleep 1
@@ -93,7 +111,7 @@ sleep 1
 [ "$(ls "$bk" | wc -l | tr -d ' ')" = 1 ] || { echo "make migrate must leave exactly one dump" >&2; exit 1; }
 ./scripts/migrate.sh | grep -q "no pending migrations"
 [ "$(ls "$bk" | wc -l | tr -d ' ')" = 1 ] || { echo "no pending migrations must not dump" >&2; exit 1; }
-# make db-restore: back to the dump (taken with 7 migrations pending) in a recreated database, so what the
+# make db-restore: back to the dump (taken with 8 migrations pending) in a recreated database, so what the
 # migration added is gone; then migrate forward again. A safety dump of the current database is kept.
 export MIGRATE_ADMIN_PSQL="docker exec -i $pg psql -U postgres -d postgres -v ON_ERROR_STOP=1"
 export MIGRATE_RESTORE="docker exec -i $pg pg_restore -U postgres -d warden --single-transaction --exit-on-error"
@@ -101,7 +119,7 @@ export MIGRATE_DB_OWNER=postgres
 dump=$(ls "$bk"/warden-2*.dump)
 ./scripts/db_restore.sh "$dump" >/dev/null
 ls "$bk"/warden-prerestore-*.dump >/dev/null
-[ "$(dbmate status | sed -n 's/^Pending: *//p')" = 7 ] || { echo "after db-restore the dump's migration must be pending again" >&2; exit 1; }
+[ "$(dbmate status | sed -n 's/^Pending: *//p')" = 8 ] || { echo "after db-restore the dump's migration must be pending again" >&2; exit 1; }
 [ "$(psql -c "SELECT to_regclass('run_events') IS NULL")" = t ] || { echo "db-restore left the table the migration added" >&2; exit 1; }
 ./scripts/migrate.sh >/dev/null
 dbmate status --exit-code >/dev/null

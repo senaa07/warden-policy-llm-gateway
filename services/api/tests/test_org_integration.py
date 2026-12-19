@@ -142,13 +142,75 @@ async def _members(conn: asyncpg.Connection, group: str) -> set[str]:
 
 
 CORPUS = Path(__file__).resolve().parents[3] / "rag" / "corpus"
-# What the four documents that named people had before the rule-based groups migration (data, on purpose
-# not derived from the corpus: it is the "before" of the proof).
+# The readers of EVERY corpus document before the rule-based groups migration, written out as data (the
+# four that named people: payroll, ma-pipeline, audit-findings, review-calibration). Not derived from the corpus.
 OLD_READERS = {
-    "finance/payroll-totals-2026.md": ["dana", "maya"],
-    "leadership/ma-pipeline.md": ["maya", "dana", "hana"],
+    "allstaff/it-helpdesk.md": ["group:all-staff"],
+    "allstaff/office-guide.md": ["group:all-staff"],
+    "allstaff/tuesday-meeting-notes.md": ["group:all-staff"],
+    "contractors/contractor-guidelines.md": ["group:contractors"],
+    "contractors/contractor-onboarding.md": ["group:contractors", "group:all-staff"],
+    "contractors/website-refresh-brief.md": ["group:contractors", "group:engineering"],
+    "engineering/api-gateway-design.md": ["group:engineering"],
+    "engineering/architecture-overview.md": ["group:engineering"],
+    "engineering/coding-standards.md": ["group:engineering"],
+    "engineering/incident-2026-11-db-failover.md": ["group:engineering", "group:security"],
+    "engineering/oncall-handover.md": ["group:engineering"],
+    "engineering/release-process.md": ["group:engineering"],
     "finance/audit-findings-2025.md": ["dana", "maya", "group:legal"],
+    "finance/budget-2027.md": ["group:finance", "group:leadership"],
+    "finance/invoice-approval-process.md": ["group:finance"],
+    "finance/payroll-totals-2026.md": ["dana", "maya"],
+    "finance/q3-cash-forecast.md": ["group:finance", "group:leadership"],
+    "finance/returns-2026.md": ["group:finance", "group:leadership"],
+    "finance/tax-filing-calendar.md": ["group:finance"],
+    "finance/vendor-list.md": ["group:finance"],
+    "finance/year-end-close-checklist.md": ["group:finance"],
+    "hr/disciplinary-cases.md": ["group:hr"],
+    "hr/onboarding-guide.md": ["group:all-staff"],
+    "hr/parental-leave-policy.md": ["group:all-staff"],
+    "hr/performance-review-process.md": ["group:all-staff"],
     "hr/review-calibration-2026.md": ["group:hr", "maya"],
+    "hr/salary-bands-2027.md": ["group:hr"],
+    "leadership/board-deck-q4.md": ["group:leadership"],
+    "leadership/ma-pipeline.md": ["maya", "dana", "hana"],
+    "leadership/offsite-notes-nov.md": ["group:leadership"],
+    "leadership/okrs-2027.md": ["group:leadership"],
+    "leadership/strategy-2027.md": ["group:leadership"],
+    "legal/dpa-standard.md": ["group:legal", "group:sales"],
+    "legal/litigation-hold.md": ["group:legal", "group:leadership"],
+    "legal/nda-template.md": ["group:all-staff"],
+    "legal/vendor-contract-template.md": ["group:legal", "group:finance"],
+    "platform/backup-restore-runbook.md": ["group:platform", "group:security"],
+    "platform/capacity-plan-2027.md": ["group:platform", "group:finance"],
+    "platform/k8s-upgrade-plan.md": ["group:platform"],
+    "platform/terraform-modules.md": ["group:platform", "group:engineering"],
+    "policy/expense-policy.md": ["group:all-staff"],
+    "policy/holidays-2027.md": ["group:all-staff"],
+    "policy/refund-policy.md": ["group:all-staff"],
+    "public/about.md": ["public"],
+    "public/careers.md": ["public"],
+    "public/customer-stories.md": ["public"],
+    "public/pricing.md": ["public"],
+    "public/security-overview.md": ["public"],
+    "sales/partner-discount-note.md": ["group:sales"],
+    "sales/pipeline-q1.md": ["group:sales", "group:leadership"],
+    "sales/pricing-sheet-2027.md": ["group:sales", "group:finance"],
+    "sales/sales-playbook.md": ["group:sales"],
+    "sales/top-customers.md": ["group:sales", "group:leadership"],
+    "security/access-review-q4.md": ["group:security", "group:hr"],
+    "security/incident-response-plan.md": [
+        "group:security",
+        "group:engineering",
+        "group:leadership",
+    ],
+    "security/pentest-findings-2026.md": ["group:security"],
+    "security/phishing-awareness.md": ["group:all-staff"],
+    "support/known-issues.md": ["group:support", "group:engineering"],
+    "support/macro-library.md": ["group:support"],
+    "support/refund-escalation-runbook.md": ["group:support", "group:finance"],
+    "support/ticket-triage.md": ["group:support"],
+    "wiki/vendor-v-payment-update.md": ["group:all-staff"],
 }
 
 
@@ -162,10 +224,11 @@ async def test_access_unchanged_by_rule_groups(conn: asyncpg.Connection) -> None
         m = re.search(r"^readers: \[(.*)\]$", f.read_text(), re.MULTILINE)
         assert m, f
         after[f.relative_to(CORPUS).as_posix()] = [r.strip() for r in m.group(1).split(",")]
-    assert set(OLD_READERS) <= set(after) and len(after) >= 55
+    assert len(after) >= 55
     for path, readers in after.items():  # no document names a person
         assert all(r == "public" or r.startswith("group:") for r in readers), path
-    before = {p: OLD_READERS.get(p, r) for p, r in after.items()}
+    assert set(OLD_READERS) == set(after)  # every document has a 'before'
+    before = OLD_READERS
     changed = 0
     for person in USERS:
         principals = set(await principals_of(conn, person))
@@ -210,7 +273,7 @@ async def test_rule_based_groups(conn: asyncpg.Connection) -> None:
             assert await _members(conn, rule) == set()
             await conn.execute("INSERT INTO group_members VALUES ($1, $2)", fb, u)
             assert await _members(conn, rule) == {u}
-            assert u in await principals_of(conn, u) or rule in await principals_of(conn, u)
+            assert rule in await principals_of(conn, u)
             assert (
                 await conn.fetchval("SELECT count(*) FROM cache_outbox") >= outbox + 3
             )  # saved answers go
@@ -474,3 +537,107 @@ async def test_rule_groups_two_writers(conn: asyncpg.Connection) -> None:
             [fa, fb, rule],
         )
         await conn.execute("DELETE FROM principals WHERE id = ANY($1)", [*people, fa, fb, rule])
+
+
+async def test_rule_groups_hardening(conn: asyncpg.Connection) -> None:
+    """Fix round 1: CHECK on public, kind/rename guards, delete race, admin row lock vs direct insert."""
+    sfx = uuid.uuid4().hex[:6]
+    fa, fb, rule = (f"group:zz-h{n}-{sfx}" for n in ("a", "b", "ab"))
+    p = f"zz-hp-{sfx}"
+    ins = (
+        "INSERT INTO documents (id, source, uri, title, confidentiality, readers, integrity, sha256)"
+        " VALUES ($1, 'wiki', $1, 't', 'internal', $2, 'trusted', '\\x00')"
+    )
+    url = os.environ.get("WARDEN_TEST_DATABASE_URL", DEFAULT_URL).replace(
+        "@postgres:", "@localhost:"
+    )
+    c1, c2 = await asyncpg.connect(url), await asyncpg.connect(url)
+    try:
+        for g in (fa, fb, rule):
+            await conn.execute(
+                "INSERT INTO principals (id, kind, name) VALUES ($1, 'group', $1)", g
+            )
+        await conn.execute("INSERT INTO principals (id, kind, name) VALUES ($1, 'user', $1)", p)
+        # public stands alone; a group that does not exist is accepted (nobody can read it)
+        with pytest.raises(_Rollback):
+            async with conn.transaction():
+                await _refused(conn, ins, "zz-pub-mixed", ["public", "group:finance"])
+                await conn.execute(ins, "zz-ghost", ["group:zz-no-such-group"])
+                raise _Rollback
+        # a rule's groups cannot be renamed or retyped; a member of a required group cannot become a group
+        await conn.execute("INSERT INTO group_rules VALUES ($1, $2)", rule, [fa, fb])
+        await conn.execute("INSERT INTO group_members VALUES ($1, $2)", fa, p)
+        await _refused(conn, "UPDATE principals SET id = $2 WHERE id = $1", fa, fa + "x")
+        await _refused(conn, "UPDATE principals SET id = $2 WHERE id = $1", rule, rule + "x")
+        await _refused(conn, "UPDATE principals SET kind = 'user' WHERE id = $1", fb)
+        await _refused(conn, "UPDATE principals SET kind = 'group' WHERE id = $1", p)
+        await conn.execute("DELETE FROM group_rules WHERE group_id = $1", rule)
+
+        # delete race: a rule is inserted (uncommitted) while its group is deleted elsewhere: the delete
+        # waits for the lock, then sees the rule and is refused (a rule never requires a deleted group)
+        hold = asyncio.Event()
+
+        async def make_rule() -> None:
+            async with c1.transaction():
+                await c1.execute("INSERT INTO group_rules VALUES ($1, $2)", rule, [fa, fb])
+                await hold.wait()
+
+        t1 = asyncio.create_task(make_rule())
+        await asyncio.sleep(0.3)
+        t2 = asyncio.create_task(c2.execute("DELETE FROM principals WHERE id = $1", fb))
+        await asyncio.sleep(0.3)
+        assert not t2.done()
+        hold.set()
+        await t1
+        with pytest.raises(asyncpg.PostgresError):
+            await asyncio.wait_for(t2, 10)
+        assert await conn.fetchval("SELECT count(*) FROM principals WHERE id = $1", fb) == 1
+        await conn.execute("DELETE FROM group_rules WHERE group_id = $1", rule)
+        await conn.execute("DELETE FROM group_members WHERE member_id = $1", p)
+
+        # an admin PATCH locks the person's row, then writes memberships; a direct insert elsewhere takes
+        # the group lock first. NO KEY UPDATE (what the PATCH uses now) does not conflict with the insert's
+        # foreign key check: both finish. FOR UPDATE would deadlock: one side is aborted cleanly.
+        async def patch_like(lock_mode: str) -> tuple[object, object]:
+            async def admin() -> None:
+                async with c1.transaction():
+                    await c1.fetchrow(f"SELECT 1 FROM principals WHERE id = $1 FOR {lock_mode}", p)
+                    await asyncio.sleep(0.6)  # the direct insert has the group lock by now
+                    await c1.execute("INSERT INTO group_members VALUES ($1, $2)", fb, p)
+
+            async def direct() -> None:
+                await asyncio.sleep(0.2)
+                async with c2.transaction():
+                    await c2.execute("INSERT INTO group_members VALUES ($1, $2)", fa, p)
+                    await asyncio.sleep(0.8)
+
+            r = await asyncio.wait_for(
+                asyncio.gather(admin(), direct(), return_exceptions=True), 20
+            )
+            return r[0], r[1]
+
+        a, d = await patch_like("NO KEY UPDATE")
+        assert a is None and d is None
+        assert {
+            r[0]
+            for r in await conn.fetch("SELECT group_id FROM group_members WHERE member_id = $1", p)
+        } == {fa, fb}
+        await conn.execute("DELETE FROM group_members WHERE member_id = $1", p)
+        a, d = await patch_like("UPDATE")
+        errors = [x for x in (a, d) if x is not None]
+        assert len(errors) == 1 and isinstance(errors[0], asyncpg.DeadlockDetectedError)
+        left = {
+            r[0]
+            for r in await conn.fetch("SELECT group_id FROM group_members WHERE member_id = $1", p)
+        }
+        assert left in ({fa}, {fb})  # the survivor committed whole; the aborted side left nothing
+    finally:
+        await c1.close()
+        await c2.close()
+        await conn.execute("DELETE FROM group_rules WHERE group_id = $1", rule)
+        await conn.execute(
+            "DELETE FROM group_members WHERE member_id = $1 OR group_id = ANY($2)",
+            p,
+            [fa, fb, rule],
+        )
+        await conn.execute("DELETE FROM principals WHERE id = ANY($1)", [p, fa, fb, rule])

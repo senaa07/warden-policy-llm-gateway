@@ -158,6 +158,7 @@ export interface AdminUser {
 }
 export interface AdminUserList {
   users: AdminUser[];
+  groups: string[]; // every group an admin may set (not the automatic ones), also those without members
 }
 export interface AdminAgent {
   id: string;
