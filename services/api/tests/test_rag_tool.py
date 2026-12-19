@@ -10,7 +10,7 @@ from mcp.client import Client
 from test_graph import CAP, FakeContent, FakeExtractor, FakeFW, FakePool, Scripted
 from warden_api import rag_defs
 from warden_api.content import ContentClient
-from warden_api.executor import NOT_FOUND, render_answer
+from warden_api.executor import NOT_FOUND, render_answer, without_sources
 from warden_api.extractor import Extractor
 from warden_api.firewall_client import FirewallClient, FirewallValues, ResultPosted, ToolCallResult
 from warden_api.graph import Deps, RunState, build_graph, run_graph
@@ -271,9 +271,11 @@ async def test_citations_and_unreadable_manifest_withheld() -> None:
         {"ref": "v_a", "field": "answer", "from_retrieved_content": True},
         {"ref": "v_manifest", "field": None, "from_retrieved_content": True},
     ]
-    assert await render_answer(content, "run_1", parts, fw) == [
-        {"text": NOT_FOUND, "from_retrieved_content": True}
-    ]
+    shown = await render_answer(content, "run_1", parts, fw)
+    assert len(shown) == 2 and "citations" in shown[1]
+    nf, shown, kept = without_sources(shown, parts)
+    assert nf and shown == [{"text": NOT_FOUND, "from_retrieved_content": True}]
+    assert kept == parts[:1]
 
     # test_answer_of_an_unreadable_manifest_is_withheld
     content = FakeContent({"v_manifest": json.dumps(MANIFEST)})

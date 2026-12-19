@@ -579,6 +579,16 @@ async def render_answer(
             )
             continue
         out.append({"text": text, "from_retrieved_content": flag})
-    if any(o.get("text") == NOT_FOUND for o in out):  # exact constant; nothing hangs on the text
-        out = [o for o in out if "citations" not in o]  # no sources for "not found"
     return out
+
+
+def without_sources(
+    rendered: list[dict[str, Any]], parts: list[dict[str, Any]]
+) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]]]:
+    """(not_found, rendered, descriptors). The extractor says "not found" with an exact constant,
+    compared here at render time only (nothing security-relevant hangs on it): then the sources
+    are dropped from both lists, which are index-aligned."""
+    if not any(o.get("text") == NOT_FOUND for o in rendered):
+        return False, rendered, parts
+    keep = [i for i, o in enumerate(rendered) if "citations" not in o]
+    return True, [rendered[i] for i in keep], [parts[i] for i in keep]

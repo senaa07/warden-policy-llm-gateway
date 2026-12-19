@@ -46,13 +46,13 @@ from warden_common.tracing import tracing_enabled
 from warden_api.cache import Cache, Sealer
 from warden_api.content import ContentClient
 from warden_api.executor import (
-    NOT_FOUND,
     Executor,
     ExternalTools,
     RagSearcher,
     RunStop,
     initial_tasks,
     render_answer,
+    without_sources,
 )
 from warden_api.extractor import Extractor
 from warden_api.firewall_client import FirewallClient, ValueMeta
@@ -594,10 +594,10 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         try:
             if status == "completed" and s.get("answer"):
                 try:  # content is read for the response only; it never enters graph state
-                    deps.rendered[run_id] = await render_answer(
-                        deps.content, run_id, s["answer"], deps.firewall
-                    )
-                    not_found = any(p.get("text") == NOT_FOUND for p in deps.rendered[run_id])
+                    rendered = await render_answer(deps.content, run_id, s["answer"], deps.firewall)
+                    not_found, rendered, kept = without_sources(rendered, s["answer"])
+                    deps.rendered[run_id] = rendered
+                    s = {**s, "answer": kept}  # only the answer's own parts: no sources
                 except (RunStop, WardenError) as e:
                     status, code = "failed", e.code
                 except Exception as e:  # noqa: BLE001 - still end the run below
