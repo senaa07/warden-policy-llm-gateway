@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
-import type { AuditVerify, ChatPlanner, HealthMap, Usage } from "@/api/types";
+import type { AuditVerify, CacheStats, ChatPlanner, HealthMap, Usage } from "@/api/types";
 import { ErrorState } from "@/app/ErrorState";
 import { JsonText } from "@/components/JsonText";
 import { Badge } from "@/components/ui/badge";
@@ -129,6 +129,90 @@ function PlannerCard() {
   );
 }
 
+function mb(bytes: number): string {
+  return `${(bytes / 1_048_576).toFixed(1)} MB`;
+}
+
+function CacheCard() {
+  const qc = useQueryClient();
+  const q = useQuery({
+    queryKey: ["admin", "cache"],
+    queryFn: ({ signal }) => api<CacheStats>("/api/v1/admin/cache", { signal }),
+    refetchInterval: REFRESH_MS,
+  });
+  const [asking, setAsking] = useState(false);
+  const clear = useMutation({
+    mutationFn: () => api<unknown>("/api/v1/admin/cache/clear", { method: "POST" }),
+    onSuccess: () => setAsking(false),
+    onSettled: () => void qc.invalidateQueries({ queryKey: ["admin", "cache"] }),
+  });
+  const d = q.data;
+  const asked = d ? d.hits + d.misses : 0;
+  const redisDown = d?.enabled === true && d.worker_healthy === null;
+  const line = (label: string, value: string) => (
+    <p>
+      {label}: <span className="font-medium">{value}</span>
+    </p>
+  );
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Cache and queue</CardTitle>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-2 text-sm">
+        {q.isPending && <p className="text-muted-foreground">Loading...</p>}
+        {q.isError && <ErrorState error={q.error} />}
+        {d && !d.enabled && <p>The cache is switched off. Every question runs in full.</p>}
+        {d && redisDown && (
+          <p role="alert" className="text-destructive">
+            The cache server does not answer. Every question runs in full until it is back.
+          </p>
+        )}
+        {d && d.enabled && !redisDown && (
+          <>
+            {line("Cache", d.worker_healthy ? "working" : "not working (answers are not reused)")}
+            {line("Saved answers", String(d.entries ?? 0))}
+            {line("Memory used", d.memory_bytes === null ? "unknown" : mb(d.memory_bytes))}
+            {line(
+              "Answers reused since the api started",
+              asked === 0 ? "no questions yet" : `${Math.round((d.hits / asked) * 100)}% (${d.hits} of ${asked})`,
+            )}
+          </>
+        )}
+        {d && (
+          <>
+            {line("Runs working now", d.running === null ? "unknown" : String(d.running))}
+            {line("Runs waiting", d.waiting === null ? "unknown" : `${d.waiting}${d.parked ? `, ${d.parked} of them held behind the same question` : ""}`)}
+            <p className="text-muted-foreground">
+              Limits: {d.limits.run_concurrency} runs at once, {d.limits.queue_max} waiting, {d.limits.run_limit} new runs per
+              user every {Math.round(d.limits.run_window_s / 60)} min, answers kept {Math.round(d.limits.answer_ttl_s / 3600)} h.
+            </p>
+          </>
+        )}
+        {d?.enabled && !asking && (
+          <Button variant="outline" size="sm" className="self-start" onClick={() => setAsking(true)}>
+            Clear cache
+          </Button>
+        )}
+        {asking && (
+          <ConfirmPanel
+            title="Clear the cache? Saved answers are dropped and questions run in full again. Nobody is signed out."
+            confirmLabel="Clear cache"
+            pending={clear.isPending}
+            error={clear.error}
+            onConfirm={() => clear.mutate()}
+            onCancel={() => {
+              clear.reset();
+              setAsking(false);
+            }}
+          />
+        )}
+        {clear.isSuccess && !asking && <p role="status">Cache cleared.</p>}
+      </CardContent>
+    </Card>
+  );
+}
+
 function AuditCard() {
   const [runId, setRunId] = useState("");
   const [day, setDay] = useState("");
@@ -172,6 +256,7 @@ export function Platform() {
         <UsageCard />
         <HealthCard />
         <PlannerCard />
+        <CacheCard />
         <AuditCard />
       </div>
     </div>

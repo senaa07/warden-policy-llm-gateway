@@ -4,6 +4,7 @@ import { api } from "@/api/client";
 import type { RunList } from "@/api/types";
 import { useSession } from "@/auth/session";
 import { ErrorState } from "@/app/ErrorState";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
@@ -57,7 +58,12 @@ export function MyRuns() {
                   {r.run_id}
                 </Link>
               </TableCell>
-              <TableCell>{r.status}</TableCell>
+              <TableCell>
+                <span className="flex flex-wrap items-center gap-1">
+                  {r.status === "queued" ? <Badge variant="outline">queued</Badge> : r.status}
+                  {r.cached && <Badge variant="secondary">saved answer</Badge>}
+                </span>
+              </TableCell>
               <TableCell>{r.started_at ?? ""}</TableCell>
               <TableCell>{r.ended_at ?? ""}</TableCell>
               {hasRole("admin") && (

@@ -1,25 +1,38 @@
 import { useEffect } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams } from "react-router-dom";
-import { api } from "@/api/client";
+import { ApiError, api } from "@/api/client";
 import type { RunView as RunViewData } from "@/api/types";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Answer } from "@/runs/Answer";
+import { agoText, codeText, queueText } from "@/runs/format";
 import { RunTimeline } from "@/runs/RunTimeline";
 import { useRunEvents } from "@/runs/useRunEvents";
 
+const QUEUE_POLL_MS = 4000; // calm: a position, not a live feed
 const REFETCH_ON = new Set(["plan", "approval_decided", "answer", "run_ended"]);
 
-export function RunView({ runId }: { runId: string }) {
+// `onAskAgain` is given only where the question text is still known (the Chat page); the API does
+// not return the question, so a reloaded run has no "Ask again".
+export function RunView({ runId, onAskAgain }: { runId: string; onAskAgain?: () => void }) {
   const qc = useQueryClient();
   const { events, ended, error } = useRunEvents(runId);
   const run = useQuery({
     queryKey: ["run", runId],
     queryFn: ({ signal }) =>
       api<RunViewData>(`/api/v1/runs/${encodeURIComponent(runId)}`, { signal }),
+    // poll only while queued: a started or ended run is driven by the event stream
+    refetchInterval: (q) => (q.state.data?.status === "queued" ? QUEUE_POLL_MS : false),
   });
+  const cancel = useMutation({
+    mutationFn: () =>
+      api<unknown>(`/api/v1/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
+    onSettled: () => void qc.invalidateQueries({ queryKey: ["run", runId], exact: true }),
+  });
+  const alreadyStarted = cancel.error instanceof ApiError && cancel.error.code === "NOT_QUEUED";
 
   const triggers = events.filter((e) => REFETCH_ON.has(e.kind)).length + (ended ? 1 : 0);
   useEffect(() => {
@@ -27,6 +40,10 @@ export function RunView({ runId }: { runId: string }) {
   }, [triggers, qc, runId]);
 
   const r = run.data;
+  const cancelled = r?.error_code === "RUN_CANCELLED";
+  const queued = r?.status === "queued";
+  const statusText = cancelled ? "cancelled" : r?.status;
+  const errText = codeText(r?.error_code);
   return (
     <div className="flex flex-col gap-4">
       {error && (
@@ -38,12 +55,46 @@ export function RunView({ runId }: { runId: string }) {
         <CardHeader>
           <CardTitle className="flex flex-wrap items-center gap-2">
             Run
-            {r && <Badge variant="secondary">{r.status}</Badge>}
+            {r && (
+              <span role="status">
+                <Badge variant={queued ? "outline" : "secondary"}>{statusText}</Badge>
+              </span>
+            )}
+            {r?.cached && (
+              <Badge variant="outline">Saved answer, {agoText(r.cached_at)}</Badge>
+            )}
           </CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3 text-sm">
           {run.isError && <p className="text-destructive">The run could not be loaded.</p>}
-          {r && (
+          {queued && r && (
+            <div className="flex flex-col gap-2">
+              <p role="status">{queueText(r.queue_position)}</p>
+              <Button
+                variant="outline"
+                size="sm"
+                className="self-start"
+                disabled={cancel.isPending}
+                onClick={() => cancel.mutate()}
+              >
+                Cancel
+              </Button>
+              {alreadyStarted && (
+                <p role="alert">This run has already started, so it could not be cancelled.</p>
+              )}
+              {cancel.isError && !alreadyStarted && (
+                <p role="alert" className="text-destructive">
+                  The run could not be cancelled. Try again.
+                </p>
+              )}
+            </div>
+          )}
+          {r && r.cached && onAskAgain && (
+            <Button variant="outline" size="sm" className="self-start" onClick={onAskAgain}>
+              Ask again
+            </Button>
+          )}
+          {r && !queued && (
             <>
               <p>
                 Planner model:{" "}
@@ -63,7 +114,13 @@ export function RunView({ runId }: { runId: string }) {
                   </ol>
                 )}
               </div>
-              {r.error_code && <p className="text-destructive">Ended with {r.error_code}</p>}
+              {r.error_code && cancelled && <p>{errText}</p>}
+              {r.error_code && !cancelled && (
+                <p className="text-destructive">
+                  {errText ? `${errText} ` : "Ended with "}
+                  <span className="font-mono text-xs">{errText ? `(${r.error_code})` : r.error_code}</span>
+                </p>
+              )}
               {r.approvals.length > 0 && (
                 <div>
                   <p className="font-medium">Approvals</p>

@@ -197,9 +197,47 @@ test("admin pages", async ({ browser }) => {
     await expect(page.getByText("Loading...")).toHaveCount(0);
     await expect(page.getByRole("alert")).toHaveCount(0);
   }
+  await expect(page.getByText("Cache and queue", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Clear cache" })).toBeVisible();
   await page.goto(`/admin/runs/${approvalRunId}/trace`);
   await expect(page.getByText("audit chain intact")).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
+  await ctx.close();
+});
+
+// A waiting run cannot be made on demand (the stack has free workers), so the run routes are
+// answered by the test; the page, the session and the CSP check are real.
+test("queued run shows its place and can be cancelled; saved answer is marked", async ({
+  browser,
+}) => {
+  const { ctx, page } = await loggedIn(browser, "priya");
+  const base = {
+    run_id: "run-mock", user_id: "priya", source: "web", planner_model: null, plan_tools: [],
+    started_at: "2026-12-19T10:00:00Z", ended_at: null, error_code: null, answer_parts: [],
+    approvals: [], cached: false, cached_at: null,
+  };
+  let state: object = { ...base, status: "queued", queue_position: 2 };
+  await page.route("**/api/v1/runs/run-mock/events", (r) =>
+    r.fulfill({ status: 200, contentType: "text/event-stream", body: ": ok\n\n" }),
+  );
+  await page.route("**/api/v1/runs/run-mock/cancel", (r) => {
+    state = { ...base, status: "failed", queue_position: null, error_code: "RUN_CANCELLED",
+      ended_at: "2026-12-19T10:01:00Z" };
+    return r.fulfill({ json: { run_id: "run-mock", status: "failed", error_code: "RUN_CANCELLED" } });
+  });
+  await page.route("**/api/v1/runs/run-mock", (r) => r.fulfill({ json: state }));
+  await page.goto("/runs/run-mock");
+  await expect(page.getByText("You are number 2 in the queue.")).toBeVisible();
+  state = { ...base, status: "queued", queue_position: null };
+  await expect(page.getByText("Your run is waiting to start.")).toBeVisible({ timeout: 10_000 });
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByText("You cancelled this run before it started.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Cancel" })).toHaveCount(0);
+  state = { ...base, status: "completed", cached: true, cached_at: new Date(Date.now() - 12 * 60_000).toISOString() };
+  await page.goto("/runs/run-mock");
+  await expect(page.getByText("Saved answer, 12 minutes ago")).toBeVisible();
+  // after a reload the question is unknown, so there is no Ask again
+  await expect(page.getByRole("button", { name: "Ask again" })).toHaveCount(0);
   await ctx.close();
 });
 

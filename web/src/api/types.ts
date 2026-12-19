@@ -25,6 +25,7 @@ export interface RunSummary {
   source: string;
   started_at: string | null;
   ended_at: string | null;
+  cached?: boolean;
 }
 export interface RunList {
   runs: RunSummary[];
@@ -44,6 +45,29 @@ export interface RunView extends RunSummary {
   error_code: string | null;
   answer_parts: Ref[];
   approvals: RunApproval[];
+  queue_position: number | null;
+  cached: boolean;
+  cached_at: string | null;
+}
+
+export interface CacheStats {
+  enabled: boolean;
+  worker_healthy: boolean | null;
+  outbox_rows: number;
+  entries: number | null;
+  memory_bytes: number | null;
+  hits: number;
+  misses: number;
+  running: number | null;
+  waiting: number | null;
+  parked: number | null;
+  limits: {
+    run_limit: number;
+    run_window_s: number;
+    run_concurrency: number;
+    queue_max: number;
+    answer_ttl_s: number;
+  };
 }
 
 export type ValueReveal =

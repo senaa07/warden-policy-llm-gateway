@@ -12,24 +12,29 @@ const QUERY_MAX = 2000; // runs_routes.py QUERY_MAX
 // Fixed texts: the server message is never shown.
 const MESSAGES: Record<string, string> = {
   RUN_LIMIT: "You started too many runs recently. Try again later.",
+  QUEUE_FULL: "Too many runs are waiting right now. Try again in a minute.",
+  QUEUE_UNAVAILABLE: "The waiting line is not available right now. Try again shortly.",
   STARTING: "The service is starting. Try again shortly.",
 };
 
 export function Chat() {
   const [query, setQuery] = useState("");
   const [runId, setRunId] = useState<string | null>(null);
+  const [asked, setAsked] = useState(""); // memory only, never browser storage
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
-  async function start(e: FormEvent) {
-    e.preventDefault();
+  async function start(e: FormEvent | null, fresh = false) {
+    e?.preventDefault();
     setBusy(true);
     setError(null);
+    const q = fresh ? asked : query;
     try {
       const r = await api<{ run_id: string }>("/api/v1/runs", {
         method: "POST",
-        body: { query },
+        body: fresh ? { query: q, fresh: true } : { query: q },
       });
+      setAsked(q);
       setRunId(r.run_id);
     } catch (err) {
       setError(err);
@@ -68,7 +73,9 @@ export function Chat() {
         ) : (
           <ErrorState error={error} />
         ))}
-      {runId && <RunView key={runId} runId={runId} />}
+      {runId && (
+        <RunView key={runId} runId={runId} onAskAgain={busy ? undefined : () => void start(null, true)} />
+      )}
     </div>
   );
 }

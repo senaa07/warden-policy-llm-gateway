@@ -4,7 +4,7 @@ import { badgeFor, mergeEvents } from "./events";
 import type { RunEvent } from "./events";
 import { RunTimeline } from "./RunTimeline";
 import { labelLines, schemaRows } from "@/pages/admin/toolView";
-import { classifyRevealed, parseSources, sourceLabel } from "./format";
+import { agoText, classifyRevealed, codeText, parseSources, queueText, sourceLabel } from "./format";
 
 function ev(seq: number, over: Partial<RunEvent> = {}): RunEvent {
   return {
@@ -117,5 +117,28 @@ describe("tool definition view helpers", () => {
     expect(lines).toContain("Field national_id: blocked, never stored");
     expect(lines).toContain("Sinks: to (recipient)");
     expect(labelLines({ server: null, tool: null })).toBeNull();
+  });
+});
+
+describe("queue and saved answer texts", () => {
+  it("queue line, with and without a number", () => {
+    expect(queueText(3)).toBe("You are number 3 in the queue.");
+    expect(queueText(null)).not.toMatch(/\d/);
+    expect(queueText(0)).not.toMatch(/\d/);
+  });
+
+  it("age of a saved answer, also with a clock that is off", () => {
+    const now = Date.parse("2026-12-19T12:00:00Z");
+    expect(agoText("2026-12-19T11:48:00Z", now)).toBe("12 minutes ago");
+    expect(agoText("2026-12-19T11:00:00Z", now)).toBe("1 hour ago");
+    expect(agoText("2026-12-19T12:00:30Z", now)).toBe("just now"); // the clock is behind the server
+    expect(agoText(null, now)).toBe("earlier");
+  });
+
+  it("plain words for the codes, suffix ignored", () => {
+    for (const c of ["QUEUE_FULL", "QUEUE_UNAVAILABLE", "RUN_CANCELLED", "RUN_LIMIT", "USER_DISABLED", "QUESTION_UNREADABLE"])
+      expect(codeText(c)).toBeTruthy();
+    expect(codeText("RESOURCE_GROUP_REQUIRED:slack.read_channel")).toContain("can't read");
+    expect(codeText("SOMETHING_ELSE")).toBeUndefined();
   });
 });
