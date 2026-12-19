@@ -205,6 +205,7 @@ def create_app(
                     extractor=extractor,
                     rag=PoolRagSearch(await get_pool(), embed_fn),
                 )
+                deps.broker_only = True
                 deps.events = await get_events()
                 deps.cache = cache
                 deps.sealer = sealer

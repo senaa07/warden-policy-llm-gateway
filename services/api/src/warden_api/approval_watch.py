@@ -130,6 +130,10 @@ class ApprovalWatcher:
                 WardenError
             ) as e:  # refused before anything ran: someone else resumed or ended it
                 log.info("watch %s: %s", run_id, e.code)
+                if (
+                    e.code == "SERVICE_STARTING"
+                ):  # the broker is not ready yet: look again next tick
+                    continue
                 if self._done(run_id, approval_id):
                     return
                 continue  # the run moved on to another approval: watch that one

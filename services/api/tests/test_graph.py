@@ -363,7 +363,8 @@ async def test_happy_path_with_events_and_no_content_in_checkpoint() -> None:
     assert canary not in json.dumps(ev.rows, default=str)
     refs = [x for r in ev.rows for x in r.get("refs", [])]
     assert refs and all(
-        set(x) == {"value_id", "label", "integrity", "confidentiality", "readers"} for x in refs
+        set(x) - {"field"} == {"value_id", "label", "integrity", "confidentiality", "readers"}
+        for x in refs
     )
 
 
@@ -1559,3 +1560,13 @@ async def test_an_extract_over_nothing_fits_its_schema_and_never_feeds_a_call() 
     with pytest.raises(RunStop) as e:  # the words are not an argument of a call
         await ex._call(step, [], {"e": "v_e"}, state, None)
     assert e.value.code == "NOTHING_FOUND"
+
+
+async def test_a_web_run_is_never_resumed_in_process_by_the_service() -> None:
+    pend = ToolCallResult("pending_approval", approval_id="ap_1")
+    g, deps, fw, _, _, _ = make([pending_plan()], [pend, allowed("v9")])
+    await run_graph(g, deps, inputs())
+    deps.broker_only = True  # the service: the broker is not ready yet, no launch function
+    with pytest.raises(WardenError) as e:
+        await resume_graph(g, deps, "run_1", "ap_1", "approved")
+    assert e.value.code == "SERVICE_STARTING" and len(fw.calls) == 1  # nothing ran, nothing changed

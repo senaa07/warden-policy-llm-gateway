@@ -174,6 +174,8 @@ class Deps:
     select_fn: SelectFn
     skills: Mapping[str, Skill] = field(default_factory=dict)  # name -> skill (guide bodies)
     capabilities: dict[str, str] = field(default_factory=dict, repr=False)  # run_id -> token
+    # set by the service: a web run is executed by the broker only, never in process (fail closed)
+    broker_only: bool = False
     capability_at: dict[str, float] = field(default_factory=dict, repr=False)  # when it was issued
     locks: dict[str, asyncio.Lock] = field(default_factory=dict, repr=False)  # per-run resume
     rendered: dict[str, list[dict[str, Any]]] = field(default_factory=dict, repr=False)
@@ -1005,6 +1007,13 @@ async def run_graph(
     return await _execute(deps, run_id, graph.ainvoke(inputs, _cfg(run_id)), timeout)
 
 
+def _not_a_web_run(source: object) -> None:
+    """A web run goes through the broker only: the in-process path writes checkpoints unfenced, and
+    a second execution of one run must stay impossible. Fail closed."""
+    if source == "web":
+        raise WardenError("SERVICE_STARTING", "the service is starting; try again shortly", 503)
+
+
 async def resume_graph(
     graph: Any,
     deps: Deps,
@@ -1032,6 +1041,8 @@ async def resume_graph(
         if not snap.next:
             raise WardenError("RUN_ENDED", "the run is not waiting for an approval", 409)
         waiting = [i.value for t in snap.tasks for i in t.interrupts]
+        if launch is None and deps.broker_only:  # a decided approval can come before the broker
+            _not_a_web_run(snap.values.get("source"))
         if tuple(snap.next) != ("approve",) or len(waiting) != 1:
             raise WardenError("RUN_NOT_AWAITING_APPROVAL", "the run is not awaiting approval", 409)
         if waiting[0].get("approval_id") != approval_id:
@@ -1116,10 +1127,22 @@ class FencedSaver(AsyncPostgresSaver):
     ) -> None:
         await self._fenced("aput_writes", config, writes, task_id, task_path)
 
+    async def _not_web(self, config: Any) -> bool:
+        """An unfenced write is allowed for a run that is known and is not a web run (service runs,
+        the eval); a web run, or one whose row is not there, is refused."""
+        try:
+            run_id = config["configurable"]["thread_id"]
+            async with cast(Any, self.conn).connection() as conn:
+                cur = await conn.execute("SELECT source FROM runs WHERE id = %s", (run_id,))
+                row = await cur.fetchone()
+        except Exception:  # noqa: BLE001 - unreadable: fail closed
+            return False
+        return row is not None and row["source"] != "web"
+
     async def _fenced(self, op: str, *args: Any) -> Any:
         claim = CLAIM.get()
         if claim is None:
-            if UNFENCED.get():
+            if UNFENCED.get() and await self._not_web(args[0]):
                 return await getattr(super(), op)(*args)
             raise LostClaim()
         run_id, seq, owner = claim

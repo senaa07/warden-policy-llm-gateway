@@ -641,6 +641,12 @@ async def test_checkpoint_write_is_fenced_in_the_saver(pool: asyncpg.Pool, steps
             CLAIM.reset(tok)
         u = UNFENCED.set(True)
         try:
+            with pytest.raises(LostClaim):  # no run row: not known, not allowed
+                await saver.aput_writes(cfg, [("c", 1)], "t1")
+            await pool.execute("INSERT INTO runs (id, source) VALUES ('rf', 'web')")
+            with pytest.raises(LostClaim):  # a web run is never written unfenced
+                await saver.aput_writes(cfg, [("c", 1)], "t1")
+            await pool.execute("UPDATE runs SET source = 'service' WHERE id = 'rf'")
             await saver.aput_writes(cfg, [("c", 1)], "t1")  # service runs and the eval say so
         finally:
             UNFENCED.reset(u)
