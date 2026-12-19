@@ -188,6 +188,12 @@ func TestSpec11BlockedCallLeavesNoContent(t *testing.T) {
 		if strings.Contains(d.Redacted, "x@evil.io") || strings.Contains(d.Redacted, "board numbers") {
 			t.Fatalf("input_redacted holds value content: %s", d.Redacted)
 		}
+		// input.run.groups is the user's enabled groups from the database ([] when there are none)
+		wantGroups := e.q(`SELECT coalesce(jsonb_agg(m.group_id ORDER BY m.group_id), '[]'::jsonb)::text FROM group_members m
+			JOIN principals g ON g.id = m.group_id AND g.disabled_at IS NULL WHERE m.member_id = $1`, e.user)
+		if got := e.q(`SELECT coalesce(input_redacted->'run'->'groups', 'null'::jsonb)::text FROM policy_decisions WHERE run_id=$1 ORDER BY chain_seq DESC LIMIT 1`, e.run); got != wantGroups {
+			t.Fatalf("run.groups %s, want %s", got, wantGroups)
+		}
 		if e.exec.n.Load() != 0 {
 			t.Fatal("blocked call executed")
 		}
@@ -578,10 +584,15 @@ func TestConcurrentDecisionsChainGapFree(t *testing.T) {
 	t.Run("fifty_decisions", func(t *testing.T) {
 		e := newEnv(t, envOpts{maxCalls: 100})
 		var wg sync.WaitGroup
+		// 8 in flight: 50 at once under -race on a small CI machine overruns policy.EvalTimeout
+		// (50 ms), which correctly denies PDP_UNAVAILABLE and is not what this test is about.
+		slots := make(chan struct{}, 8)
 		for i := 0; i < 50; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				slots <- struct{}{}
+				defer func() { <-slots }()
 				if out := e.call("fetch", fetchOK); out.Status != StatusAllowed {
 					t.Errorf("%+v", out)
 				}

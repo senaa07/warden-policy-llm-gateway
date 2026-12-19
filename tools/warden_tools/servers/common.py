@@ -21,7 +21,18 @@ from starlette.responses import JSONResponse, Response
 
 from warden_tools.creds import CredentialError, scope_of
 
-SERVERS = ("mail", "calendar", "docs", "slack", "github", "web", "banking", "weather", "hr")
+SERVERS = (
+    "mail",
+    "calendar",
+    "docs",
+    "slack",
+    "github",
+    "web",
+    "banking",
+    "weather",
+    "hr",
+    "directory",
+)
 DEFAULT_BACKEND_URL = "http://mock-backend:8100"
 
 # Backend call: (ctx, method, path, params=, json=) -> response body text, unmodified.

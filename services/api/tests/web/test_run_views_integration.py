@@ -1,4 +1,5 @@
 # ruff: noqa: F811, F401
+import json
 import uuid
 from typing import Any
 
@@ -54,6 +55,14 @@ async def test_run_views_trace_and_reveal(env: Env) -> None:
         f"v_{k}_{uuid.uuid4().hex[:6]}" for k in ("fin", "pub", "old", "oth", "lit")
     )
     await env.emit(rid, "plan")
+    plan = {"steps": [{"tool": "rag.search", "args": {"q": "SECRET-ARG"}}, {"tool": "mail.send"}]}
+    await env.pool.execute(
+        "INSERT INTO plans (id, run_id, revision, plan_json, planner_model, valid)"
+        " VALUES ($1, $2, 1, $3::jsonb, 'fake-planner', true)",
+        f"pl_{rid}",
+        rid,
+        json.dumps(plan),
+    )
     await env.emit(rid, "step_result", refs=[ref(old, "out")])
     await env.emit(rid, "answer", refs=[ref(lit), ref(fin), ref(pub), ref(old)])
     await env.emit(rid, "run_ended", code="DONE")
@@ -67,7 +76,15 @@ async def test_run_views_trace_and_reveal(env: Env) -> None:
         ),
     )
     env.app.state.firewall, env.app.state.viewer = audit, view
-    env.app.state.settings = WebSettings(ORIGIN, langfuse_public_url="https://lf.test")
+    env.app.state.settings = WebSettings((ORIGIN,), langfuse_public_url="https://lf.test")
+
+    await env.pool.execute(  # a later revision that failed validation is not shown
+        "INSERT INTO plans (id, run_id, revision, plan_json, planner_model, valid)"
+        " VALUES ($1, $2, 2, $3::jsonb, 'bad-planner', false)",
+        f"pl2_{rid}",
+        rid,
+        json.dumps({"steps": [{"tool": "evil.tool"}]}),
+    )
 
     # lists: own runs for an employee, everything for an admin; paging and bounds
     assert rid in [r["run_id"] for r in (await mine.get("/api/v1/runs")).json()["runs"]]
@@ -94,6 +111,11 @@ async def test_run_views_trace_and_reveal(env: Env) -> None:
     assert got["status"] == "running" and got["user_id"] == owner  # the runs row, as inserted
     assert [p["value_id"] for p in got["answer_parts"]] == [lit, fin, pub, old]
     assert got["error_code"] == "DONE" and "content" not in str(got)
+    assert got["planner_model"] == "fake-planner" and got["plan_tools"] == [
+        "rag.search",
+        "mail.send",
+    ]
+    assert "args" not in got and "SECRET-ARG" not in str(got)
     assert [(a["status"], a["tool"]) for a in got["approvals"]] == [("pending", "mail.send")]
     assert (await sec_c.get(f"/api/v1/runs/{rid}")).status_code == 200
     hidden, missing = await bob.get(f"/api/v1/runs/{rid}"), await bob.get("/api/v1/runs/zz-nope")

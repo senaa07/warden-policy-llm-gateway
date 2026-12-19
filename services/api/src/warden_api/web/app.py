@@ -1,14 +1,16 @@
 """The browser app (`/api/v1/*`, :8001): factory with the hardening middleware installed."""
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
 import asyncpg
 from fastapi import FastAPI
+from pydantic import SecretStr
 
 from warden_api.runs import WardenRuns
 from warden_api.web.admin_ops import router as admin_ops_router
@@ -27,12 +29,55 @@ from warden_api.web.worker import RunWorker, WebRuns
 GetPool = Callable[[], Awaitable[asyncpg.Pool]]
 
 
+_HOST = re.compile(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?|\[[0-9a-f:.]+\]")
+
+
+def _port_ok(u: Any) -> bool:
+    try:
+        port = u.port  # raises ValueError when out of range or not a number
+    except ValueError:
+        return False
+    return port is None or port > 0
+
+
+def parse_origins(raw: str) -> tuple[str, ...]:
+    """WARDEN_UI_ORIGIN: comma-separated exact origins (scheme://host[:port]). Fails closed: an
+    empty list, an empty entry, a malformed entry or a duplicate raises ValueError."""
+    origins = tuple(part.strip() for part in raw.split(","))
+    if not raw.strip():
+        raise ValueError("WARDEN_UI_ORIGIN is empty: set the site origin(s) of the browser app")
+    for origin in origins:
+        u = urlsplit(origin)
+        # exactly scheme://host[:port]: the CSRF check compares the Origin header to the string
+        if (
+            u.scheme not in ("http", "https")
+            or not u.hostname
+            or u.path
+            or u.query
+            or u.fragment
+            or u.username is not None
+            or "@" in u.netloc
+            or origin.endswith(":")
+            or origin != origin.lower()
+            or not _HOST.fullmatch(u.hostname)
+            or not _port_ok(u)
+            or origin != f"{u.scheme}://{u.netloc}"
+        ):
+            raise ValueError(
+                "WARDEN_UI_ORIGIN entries must be scheme://host[:port] (http or https, no path "
+                f"or trailing slash), got {origin!r}"
+            )
+    if len(set(origins)) != len(origins):
+        raise ValueError(f"WARDEN_UI_ORIGIN has a duplicate entry: {raw!r}")
+    return origins
+
+
 @dataclass(frozen=True)
 class WebSettings:
-    """`ui_origin` is the one site origin the browser app serves (CSRF Origin check); it has no
-    default: an app without it refuses to start."""
+    """`ui_origins` are the exact site origins the browser app serves (CSRF Origin check); there
+    is no default: an app without them refuses to start."""
 
-    ui_origin: str
+    ui_origins: tuple[str, ...]
     run_limit: int = 10  # WARDEN_UI_RUN_LIMIT: runs per user per window
     run_window_s: int = 600  # WARDEN_UI_RUN_WINDOW_S
     run_concurrency: int = 4  # runs executing at once in this process
@@ -41,29 +86,21 @@ class WebSettings:
     firewall_url: str = "http://firewall:8080"
     gateway_url: str = "http://gateway:4000"
     model_serving_url: str = "http://model-serving:8090"
+    mock_backend_url: str = "http://mock-backend:8100"  # WARDEN_MOCK_BACKEND_URL (demo reset)
+    # DEMO_RESET_SIGNING_KEY; empty: the reset is disabled. A SecretStr, so the settings repr
+    # never prints it.
+    demo_reset_signing_key: SecretStr = field(default_factory=lambda: SecretStr(""))
     claude_max_calls_5h: int = 50  # WARDEN_CLAUDE_MAX_CALLS_PER_5H (the gateway's own setting)
     claude_max_tokens_day: int = 500000  # WARDEN_CLAUDE_MAX_TOKENS_PER_DAY
 
     def __post_init__(self) -> None:
         if min(self.run_limit, self.run_window_s, self.run_concurrency) < 1:
             raise ValueError("run limit, window and concurrency must be positive")
-        if not self.ui_origin.strip():
-            raise ValueError("WARDEN_UI_ORIGIN is empty: set the site origin of the browser app")
-        u = urlsplit(self.ui_origin)
-        # exactly scheme://host[:port]: the CSRF check compares the Origin header to this string
-        if (
-            u.scheme not in ("http", "https")
-            or not u.hostname
-            or u.path
-            or u.query
-            or u.fragment
-            or u.username
-            or self.ui_origin != f"{u.scheme}://{u.netloc}"
+        # re-validate so a hand-built tuple (or a bare string) cannot weaken the check
+        if not isinstance(self.ui_origins, tuple) or parse_origins(",".join(self.ui_origins)) != (
+            self.ui_origins
         ):
-            raise ValueError(
-                "WARDEN_UI_ORIGIN must be scheme://host[:port] (http or https, no path or "
-                f"trailing slash), got {self.ui_origin!r}"
-            )
+            raise ValueError("WARDEN_UI_ORIGIN must be a non-empty tuple of exact origins")
 
 
 def create_browser_app(

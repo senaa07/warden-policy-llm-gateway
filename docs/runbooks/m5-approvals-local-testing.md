@@ -7,7 +7,7 @@ Your checklist for branch 2 (secured browser API on `:8001`). Run every command 
 ## 1. Set up
 
 1. Put `WARDEN_UI_PASSWORD=<12+ characters>` in `.env` (one shared demo password for all 14 users; never committed,
-   `env.example` only lists the name). `WARDEN_UI_ORIGIN` defaults to `http://127.0.0.1:18443` until branch 3.
+   `env.example` only lists the name). `WARDEN_UI_ORIGIN` defaults to `http://localhost:18000,http://127.0.0.1:18000` (a comma-separated list of exact origins).
 2. `make up` (applies migrations through `scripts/migrate.sh`, seeds credentials, activates the bundle), or only
    `make ui-users` to seed credentials. A shorter password fails; seeding never overwrites an existing credential.
 3. After **changing the core subnet** (the api has a fixed address on it), run

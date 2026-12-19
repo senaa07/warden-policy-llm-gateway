@@ -1,7 +1,7 @@
-# Registry annotations for the HR tool server. Default readers are group:hr (user decision): the
-# whole output and every field are readable by HR only, unless a field's own readers are narrower.
-# Field-level labels (M2 Task 8): salary is restricted
-# to group:hr, phone is a pii-tagged confidential field, national_id is forbidden (never stored).
+# Registry annotations for the HR tool server. Employee self-service: my_record is the caller's own
+# record (readers $user, HR, leadership; salary only $user and HR). lookup_employee is for HR and
+# leadership and never carries salary (user decision): the backend leaves it out and the field is
+# forbidden here as defence in depth. national_id is forbidden everywhere (never stored).
 server: hr
 url: http://tools-hr:8200/mcp
 default_risk: high
@@ -13,11 +13,34 @@ tools:
     output:
       integrity: untrusted
       confidentiality: internal
-      readers: ["group:hr"]
+      readers: ["group:hr", "group:leadership"]
       fields:
-        salary: {confidentiality: restricted, readers: ["group:hr"], tags: [financial, hr]}
-        phone: {confidentiality: confidential, tags: [pii]}
+        salary: {forbidden: true}
         national_id: {forbidden: true}
-        email: {confidentiality: internal}
+        phone: {confidentiality: confidential, tags: [pii]}
+        home_address: {confidentiality: confidential, tags: [pii]}
+        emergency_contact: {confidentiality: confidential, tags: [pii]}
         name: {confidentiality: internal}
+        email: {confidentiality: internal}
+        work_phone: {confidentiality: internal}
         department: {confidentiality: internal}
+        title: {confidentiality: internal}
+        start_date: {confidentiality: internal}
+  my_record:
+    risk: low
+    output:
+      integrity: trusted
+      confidentiality: confidential
+      readers: ["$user", "group:hr", "group:leadership"]
+      fields:
+        salary: {confidentiality: restricted, readers: ["$user", "group:hr"], tags: [financial, hr]}
+        national_id: {forbidden: true}
+        phone: {confidentiality: confidential, tags: [pii]}
+        home_address: {confidentiality: confidential, tags: [pii]}
+        emergency_contact: {confidentiality: confidential, tags: [pii]}
+        name: {confidentiality: internal}
+        email: {confidentiality: internal}
+        work_phone: {confidentiality: internal}
+        department: {confidentiality: internal}
+        title: {confidentiality: internal}
+        start_date: {confidentiality: internal}

@@ -18,13 +18,18 @@ async def embed_texts(
     texts: list[str],
     transport: httpx.AsyncBaseTransport | None = None,
     timeout: float = 30,
+    metadata: dict[str, str] | None = None,
 ) -> list[list[float]]:
-    """Vectors in input order."""
+    """Vectors in input order. `metadata` is LiteLLM request metadata (trace labels, ids only)."""
     try:
         async with httpx.AsyncClient(timeout=timeout, transport=transport) as c:
             r = await c.post(
                 f"{base_url.rstrip('/')}/v1/embeddings",
-                json={"model": "embedder", "input": texts},
+                json={
+                    "model": "embedder",
+                    "input": texts,
+                    **({"metadata": metadata} if metadata else {}),
+                },
                 headers={"Authorization": f"Bearer {key}"},
             )
     except httpx.HTTPError as e:
@@ -48,12 +53,16 @@ class Embedder:
         key: str,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: float = 60,
+        metadata: dict[str, str] | None = None,
     ) -> None:
         self._base_url, self._key = base_url, key
         self._transport, self._timeout = transport, timeout
+        self._metadata = metadata
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
-        return await embed_texts(self._base_url, self._key, texts, self._transport, self._timeout)
+        return await embed_texts(
+            self._base_url, self._key, texts, self._transport, self._timeout, self._metadata
+        )
 
 
 async def current_embed_model(conn: Any) -> str:

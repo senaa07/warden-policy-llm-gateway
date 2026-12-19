@@ -130,7 +130,8 @@ async def test_soft_deleted_and_model_mismatch(conn: asyncpg.Connection) -> None
 async def test_ranking_and_limits(
     conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # test_top5_limit
+    # test_top_k_limit (default 3)
+    assert len(await search(conn, FakeEmbedder(), "budget", "dana")) == 3
     hits = await search(conn, FakeEmbedder(), "budget", "dana", 5)
     assert len(hits) == 5
     assert all(h.uri.startswith("rag://") and h.score > 0 for h in hits)
@@ -164,16 +165,37 @@ class QueryEmbedder:
     anything else = orthogonal (distance 1)."""
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
-        return [[0.5] * 768 if t.startswith("close") else [0.5] * 384 + [-0.5] * 384 for t in texts]
+        def vec(t: str) -> list[float]:
+            if t.startswith("close"):
+                return [0.5] * 768
+            return [0.5] * 384 + [-0.5] * 384
+
+        return [vec(t) for t in texts]
+
+
+class MidEmbedder:
+    """Distance ~0.55 from every document: past the 0.50 vector bound, inside the 0.60 text bound."""
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        return [[1.0] * 156 + [0.0] * 612 for _ in texts]
 
 
 async def test_close_and_keyword_hits(conn: asyncpg.Connection) -> None:
     # test_close_query_returns_hits
     assert await search(conn, QueryEmbedder(), "close zzqx", "dana") != []
 
-    # test_keyword_only_match_is_a_hit
-    hits = await search(conn, QueryEmbedder(), "payroll", "priya")
+    # test_keyword_only_match_needs_a_vector_bound: far (distance 1) -> no hit; 0.55 -> hit
+    assert await search(conn, QueryEmbedder(), "payroll", "priya") == []
+    hits = await search(conn, MidEmbedder(), "payroll", "priya")
     assert {h.title for h in hits} == {"Payroll"}
+
+    # test_relative_cut_drops_hits_much_worse_than_the_best
+    await conn.execute(  # distance ~0.19 to a `close` query; the all-ones chunks are at 0
+        "UPDATE chunks SET embedding = $1::vector WHERE document_id = "
+        "(SELECT id FROM documents WHERE path = 'ctr1.md')",
+        "[" + ",".join(["1"] * 500 + ["0"] * 268) + "]",
+    )
+    assert await titles(conn, "kofi", "close budget") == {"Public FAQ"}
 
     # test_corpus_public_docs_retrievable
     await ingest(conn, Path(__file__).parents[3] / "rag" / "corpus", FakeEmbedder())

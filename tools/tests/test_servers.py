@@ -22,7 +22,8 @@ EXPECTED = {
     "web": {"fetch"},
     "banking": {"list_transactions", "schedule_transfer"},
     "weather": {"get_forecast"},
-    "hr": {"lookup_employee"},
+    "hr": {"lookup_employee", "my_record"},
+    "directory": {"find_colleague"},
 }
 
 
@@ -161,11 +162,24 @@ async def test_per_user_data_and_passthrough(server: Callable[[str], Any]) -> No
             "lookup_employee", {"name": "nobody"}, meta=meta("hr.lookup_employee")
         )
         wrong = await c.call_tool("lookup_employee", {"name": "priya"}, meta=meta("hr.other"))
+        mine = await c.call_tool("my_record", {}, meta=meta("hr.my_record"))
     emp = json.loads(r.content[0].text)  # type: ignore[union-attr]
-    assert set(emp) == {"name", "email", "phone", "department", "salary", "national_id"}
+    assert set(emp) == {
+        "name",
+        "email",
+        "work_phone",
+        "phone",
+        "home_address",
+        "department",
+        "title",
+        "start_date",
+        "emergency_contact",
+        "national_id",
+    }
     assert emp["email"] == "priya@acme.test"
     assert missing.is_error
     assert wrong.is_error  # the credential scope must be exactly hr.lookup_employee
+    assert json.loads(mine.content[0].text)["email"] == PRIYA  # type: ignore[union-attr]
 
     # was test_path_values_are_encoded
     async with Client(server("mail")) as c:
@@ -254,6 +268,7 @@ async def test_every_server_name_is_accepted_as_scope(server: Callable[[str], An
         "web": ("fetch", {"url": "https://evil.io/"}),
         "banking": ("list_transactions", {}),
         "hr": ("lookup_employee", {"name": "alice"}),
+        "directory": ("find_colleague", {"name": "alice"}),
     }
     assert set(probes) | {"weather"} == set(SERVERS)
     for name, (tool, args) in probes.items():

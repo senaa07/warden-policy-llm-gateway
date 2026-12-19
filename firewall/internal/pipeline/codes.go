@@ -44,6 +44,9 @@ const (
 	CodeSandboxUnavailable = "SANDBOX_UNAVAILABLE"
 	CodeToolError          = "TOOL_ERROR"
 	CodeExecutionFailed    = "EXECUTION_FAILED"
+	// CodeOutputShapeMismatch: a field-labelled tool's wrapped output could not be read as the
+	// annotated JSON shape, so nothing was stored.
+	CodeOutputShapeMismatch = "OUTPUT_SHAPE_MISMATCH"
 	// Recovery codes: a call found executing after a restart, and an external call whose result
 	// never arrived.
 	// CodeNotExecutable: the call is no longer decided (already failed by a sweep, say).
@@ -104,6 +107,7 @@ var safeMessages = map[string]string{
 	CodeLLMConfidentialityExceeded:    "This value is too confidential to be read by a language model.",
 	"CAPABILITY_CONSTRAINT":           "The call violates a limit of this run's capability.",
 	"TOOL_NOT_IN_CAPABILITY":          "This run is not allowed to use that tool.",
+	"GROUP_REQUIRED":                  "This tool is limited to certain groups, and you are not a member.",
 	"UNANNOTATED_HIGH_RISK_TOOL":      "The tool is high risk and has no safety annotation.",
 	"TOOL_RISK_UNKNOWN":               "The tool's risk tier is unknown.",
 	"INPUT_INCOMPLETE":                "The policy input was incomplete, so the call is refused.",
@@ -111,6 +115,7 @@ var safeMessages = map[string]string{
 	CodeSandboxTimeout:                "The tool did not finish in time; whether it ran is unknown, and the call was not retried.",
 	CodeToolError:                     "The tool reported an error; its message is stored as an untrusted value.",
 	CodeExecutionFailed:               "The call was allowed but could not be executed; it was not retried.",
+	CodeOutputShapeMismatch:           "The tool's output did not have the shape its data labels describe, so it was not stored.",
 	CodeNotExecutable:                 "The call is no longer in a state that can be executed.",
 	CodeExecInterrupted:               "The firewall restarted while the call was running; whether it ran is unknown, and it was not retried.",
 	CodeExternalResultTimeout:         "No result was posted for this externally executed call in time.",
@@ -134,7 +139,7 @@ func SafeMessage(code string) string {
 // codePriority orders reason codes: the first present one becomes the response code.
 var codePriority = []string{
 	"SINK_INTEGRITY", "CONFIDENTIALITY_EXCEEDS_READERS", "URL_CONTAINS_NONPUBLIC_DATA", "TAG_DENIED",
-	"CAPABILITY_CONSTRAINT", "TOOL_NOT_IN_CAPABILITY", "UNANNOTATED_HIGH_RISK_TOOL",
+	"CAPABILITY_CONSTRAINT", "TOOL_NOT_IN_CAPABILITY", "GROUP_REQUIRED", "UNANNOTATED_HIGH_RISK_TOOL",
 	"TOOL_RISK_UNKNOWN", "INPUT_INCOMPLETE",
 }
 

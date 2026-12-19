@@ -189,3 +189,104 @@ async def test_failure_recording(monkeypatch: pytest.MonkeyPatch) -> None:
     assert r.detail["code"] == "UPSTREAM_ERROR"  # type: ignore[index]
     calls, ins = await _failure(exc, monkeypatch, model="ollama/qwen")
     assert calls == 0 and len(ins) == 1 and ins[0]["provider"] == "ollama"
+
+
+async def test_traces_nest_and_show_real_models() -> None:
+    """Gateway calls join the run trace under their step (ids from metadata or a traceparent),
+    and the logged model is the served one; the route model is kept for llm_calls."""
+    t, p = "ab" * 16, "cd" * 8
+    h = hooks()
+    # api call: ids in metadata -> existing trace + parent, a generation id for model-serving
+    d: dict[str, Any] = {
+        "model": "extractor",
+        "metadata": {
+            "existing_trace_id": t,
+            "parent_observation_id": p,
+            "generation_name": "extract",
+        },
+    }
+    await run(h, "extractor", d)
+    assert d["metadata"]["existing_trace_id"] == t and "trace_name" not in d["metadata"]
+    gen = d["metadata"]["generation_id"]
+    assert d["extra_headers"]["traceparent"] == f"00-{t}-{gen}-01"
+    # firewall call: a traceparent header only
+    d = {
+        "model": "classifier",
+        "metadata": {},
+        "proxy_server_request": {"headers": {"traceparent": f"00-{t}-{p}-01"}},
+    }
+    await run(h, "classifier", d)
+    assert d["metadata"]["parent_observation_id"] == p
+    assert d["metadata"]["generation_name"] == "firewall · classify"
+    # outside a run (or bad ids): its own trace with a clear name, no content, no nesting
+    d = {"model": "embedder", "metadata": {"existing_trace_id": "junk"}}
+    await run(h, "embedder", d)
+    assert d["metadata"]["trace_name"] == "gateway · embed"
+    assert "existing_trace_id" not in d["metadata"] and "extra_headers" not in d
+    # trust boundary: caller-set warden_model and Langfuse control keys never survive
+    d = {
+        "model": "extractor",
+        "metadata": {
+            "warden_model": "evil",
+            "tags": ["x"],
+            "trace_id": "t",
+            "session_id": "s",
+            "generation_name": "x\nbad" * 20,
+            "run_id": "r1",
+        },
+    }
+    await run(h, "extractor", d)
+    assert not {"warden_model", "tags", "trace_id", "session_id"} & set(d["metadata"])
+    assert d["metadata"]["generation_name"] == "extract" and d["metadata"]["run_id"] == "r1"
+    # Claude: no model-serving hop, so no traceparent is forwarded
+    d = {"model": "planner", "metadata": {"max_conf": "public", "existing_trace_id": t}}
+    await run(h, "planner", d)
+    assert "extra_headers" not in d
+
+    # langfuse_* request headers (any case) never reach LiteLLM's own header merge: run the real one
+    from litellm.integrations.langfuse.langfuse import LangFuseLogger
+
+    hdr = {
+        "langfuse_existing_trace_id": "ff" * 16, "Langfuse_Trace_User_Id": "alice",
+        "langfuse_update_trace_keys": "trace_user_id", "user-agent": "x",
+    }  # fmt: skip
+    d = {
+        "model": "extractor",
+        "metadata": {"existing_trace_id": t, "headers": dict(hdr)},
+        "proxy_server_request": {"headers": dict(hdr)},
+    }
+    await run(h, "extractor", d)
+    merged = LangFuseLogger.add_metadata_from_header(
+        {"proxy_server_request": d["proxy_server_request"]}, dict(d["metadata"])
+    )
+    assert not {"trace_user_id", "Trace_User_Id", "update_trace_keys"} & set(merged)
+    assert merged["existing_trace_id"] == t  # the api's own value, not the header's
+    assert d["proxy_server_request"]["headers"] == {"user-agent": "x"}
+    assert d["metadata"]["headers"] == {"user-agent": "x"}
+
+    local = SimpleNamespace(
+        _hidden_params={
+            "additional_headers": {"llm_provider-x-warden-served-model": "llama3.1:latest"}
+        }
+    )
+    kw: dict[str, Any] = {
+        "model": "openai/extractor",
+        "litellm_params": {"metadata": {"deployment": "openai/extractor"}},
+    }
+    kw, _ = await h.async_logging_hook(kw, local, "acompletion")
+    # only the Langfuse-facing deployment name changes; model (spend log, llm_calls) is untouched
+    assert kw["model"] == "openai/extractor"
+    assert kw["litellm_params"]["metadata"]["deployment"] == "local/llama3.1:latest (extractor)"
+    bad = SimpleNamespace(_hidden_params={"additional_headers": {"x-warden-served-model": "a\nb"}})
+    kw = {"model": "openai/extractor", "litellm_params": {"metadata": {}}}
+    kw, _ = await h.async_logging_hook(kw, bad, "acompletion")
+    assert "deployment" not in kw["litellm_params"]["metadata"]  # bad header: the alias stays
+    kw = {"model": "claude-max/claude-sonnet-5-5", "litellm_params": {"metadata": {}}}
+    kw, _ = await h.async_logging_hook(kw, SimpleNamespace(), "acompletion")
+    assert kw["model"] == "claude-max/claude-sonnet-5-5"
+    assert kw["litellm_params"]["metadata"]["deployment"] == (
+        "claude-max/claude-sonnet-5-5 (Claude Max)"
+    )
+    kw = {"model": "openai/extractor", "litellm_params": {"metadata": {}}}
+    kw, _ = await h.async_logging_hook(kw, SimpleNamespace(), "acompletion")
+    assert "deployment" not in kw["litellm_params"]["metadata"]  # served model unknown

@@ -134,16 +134,55 @@ func TestMetricsAndSpans(t *testing.T) {
 	if out.Status != StatusAllowed {
 		t.Fatalf("%+v", out)
 	}
-	wantBlocked(t, x.pipe.Decide(parent, Request{RunID: x.run, Step: 2, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), lit(1)), Executor: "sandbox"}, x.token), CodeArgsInvalid)
+	// canaries made of characters the span cleaners keep: a leak cannot hide behind a stripped "@"
+	deniedArgs := mailArgs(lit("leakcanary-7731@acme.test"), lit(1))
+	deniedArgs["canary-name-4471"] = lit("leakcanary-9902")
+	wantBlocked(t, x.pipe.Decide(parent, Request{RunID: x.run, Step: 2, Tool: x.tool("send_email"), Args: deniedArgs, Executor: "sandbox"}, x.token), CodeArgsInvalid)
+	// a call that fails S1 (bad capability) must not put the claimed run's user on its span
+	wantBlocked(t, x.pipe.Decide(parent, Request{RunID: x.run, Step: 3, Tool: x.tool("send_email"), Args: mailArgs(lit("a"), lit("b")), Executor: "sandbox"}, "bogus"), CodeCapabilityInvalid)
 	names := map[string]bool{}
 	for _, s := range exp.GetSpans() {
 		names[s.Name] = true
+		for _, kv := range s.Attributes {
+			if kv.Key == "langfuse.observation.metadata.code" && kv.Value.Emit() == CodeCapabilityInvalid {
+				for _, k2 := range s.Attributes {
+					if k2.Key == "user.id" || k2.Key == "session.id" {
+						t.Errorf("unauthenticated call attributed to a user: %s", k2.Key)
+					}
+				}
+			}
+		}
 		if s.SpanContext.TraceID() != tid {
 			t.Fatalf("span %s left the incoming trace", s.Name)
 		}
 	}
 	if !names["policy.decision"] || !names["tool.execute"] {
 		t.Fatalf("spans %v", names)
+	}
+	// the denied call is flagged ERROR with its code and the run's user, and no argument value or
+	// recipient reaches any attribute of any span
+	var flagged bool
+	for _, s := range exp.GetSpans() {
+		attrs := map[string]string{}
+		for _, kv := range s.Attributes {
+			attrs[string(kv.Key)] = kv.Value.Emit()
+			for _, canary := range []string{"leakcanary-7731", "canary-name-4471", "leakcanary-9902"} {
+				if strings.Contains(kv.Value.Emit(), canary) {
+					t.Errorf("span %s attribute %s carries %s", s.Name, kv.Key, canary)
+				}
+			}
+		}
+		if s.Name == "policy.decision" && attrs["langfuse.observation.metadata.code"] == CodeArgsInvalid {
+			flagged = true
+			if !strings.HasPrefix(attrs["langfuse.observation.status_message"], CodeArgsInvalid+": ") ||
+				attrs["langfuse.observation.metadata.code"] != CodeArgsInvalid || attrs["user.id"] == "" ||
+				attrs["langfuse.observation.metadata.stage"] == "" || attrs["session.id"] != x.run {
+				t.Errorf("denied span attributes %v", attrs)
+			}
+		}
+	}
+	if !flagged {
+		t.Fatal("no policy.decision span was flagged ERROR")
 	}
 	d := x.m.Decisions
 	if testutil.ToFloat64(d.WithLabelValues("allow", "none")) != 1 || testutil.ToFloat64(d.WithLabelValues("deny", CodeArgsInvalid)) != 1 {

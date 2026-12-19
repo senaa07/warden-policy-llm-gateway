@@ -58,6 +58,8 @@ type transferIn struct {
 }
 
 // hrJSON is what the synthetic hr tool returns (synthetic data only).
+type structBox struct{ v any }
+
 const hrJSON = `{"name":"Priya Raman","email":"priya@acme.test","phone":"+49 151 5550 0102","department":"Finance","salary":87000,"national_id":"65 120886 R 044"}`
 
 type countingExec struct{ n atomic.Int32 }
@@ -68,30 +70,32 @@ func (e *countingExec) Execute(_ context.Context, c *Call, id int64) (Outcome, e
 }
 
 type env struct {
-	t      testing.TB
-	db     *store.DB
-	vals   *values.Store
-	srv    *mcp.Server
-	srvDsc atomic.Value
-	hrOut  atomic.Value // overrides hrJSON
-	hrFail atomic.Bool  // lookup_employee returns an error that echoes its record
-	name   string
-	run    string
-	user   string
-	token  string
-	pipe   *Pipeline
-	holder *policy.Holder
-	bundle *policy.Bundle
-	exec   *countingExec
-	caps   *capability.Service
-	yaml   string
-	rego   string
-	log    *syncBuf
-	mgr    *mcpclient.Manager
-	anns   map[string]*registry.ServerAnnotation
-	reg    *registry.Registry
-	onSend func(context.Context, *mcp.CallToolRequest, sendIn) (*mcp.CallToolResult, any, error)
-	lit    *litGateway
+	t        testing.TB
+	db       *store.DB
+	vals     *values.Store
+	srv      *mcp.Server
+	srvDsc   atomic.Value
+	hrOut    atomic.Value // overrides hrJSON
+	hrWrap   atomic.Bool  // return it as the FastMCP {"result": "<text>"} structured wrapper
+	hrStruct atomic.Value // a structBox: structuredContent sent beside hrOut as a different text
+	hrFail   atomic.Bool  // lookup_employee returns an error that echoes its record
+	name     string
+	run      string
+	user     string
+	token    string
+	pipe     *Pipeline
+	holder   *policy.Holder
+	bundle   *policy.Bundle
+	exec     *countingExec
+	caps     *capability.Service
+	yaml     string
+	rego     string
+	log      *syncBuf
+	mgr      *mcpclient.Manager
+	anns     map[string]*registry.ServerAnnotation
+	reg      *registry.Registry
+	onSend   func(context.Context, *mcp.CallToolRequest, sendIn) (*mcp.CallToolResult, any, error)
+	lit      *litGateway
 }
 
 type syncBuf struct {
@@ -342,6 +346,12 @@ func (e *env) addTools() {
 			}
 			if e.hrFail.Load() {
 				return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "validation failed for record " + out}}}, nil, nil
+			}
+			if b, ok := e.hrStruct.Load().(structBox); ok {
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: out}}, StructuredContent: b.v}, nil, nil
+			}
+			if e.hrWrap.Load() {
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: out}}, StructuredContent: map[string]any{"result": out}}, nil, nil
 			}
 			return text(out)
 		})

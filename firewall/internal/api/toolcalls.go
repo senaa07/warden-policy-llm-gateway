@@ -16,6 +16,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/auth"
 	"github.com/senaa07/warden/firewall/internal/httpx"
 	"github.com/senaa07/warden/firewall/internal/pipeline"
+	"github.com/senaa07/warden/firewall/internal/telemetry"
 )
 
 const (
@@ -74,6 +75,15 @@ func (t *ToolCalls) decide(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "body must be {run_id, step, tool, args, executor}")
 		return
 	}
+	// names the span "firewall · decide <tool>", but only for a tool the registry knows: a made-up
+	// name would be a new span name per call
+	detail := "unknown"
+	if t.Pipe.Pins != nil {
+		if _, ok := t.Pipe.Pins.Pinned(req.Tool); ok {
+			detail = req.Tool
+		}
+	}
+	telemetry.SetOperationDetail(r.Context(), detail)
 	// The capability token is consumed here and never forwarded: it is not part of the request
 	// the pipeline stores, logs or hands to tool servers (FR-02).
 	token := strings.TrimPrefix(r.Header.Get(CapabilityHeader), "Capability ")

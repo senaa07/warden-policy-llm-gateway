@@ -1,6 +1,7 @@
 import base64
 import os
 
+import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from warden_tools.creds import mint
@@ -54,6 +55,41 @@ def test_per_user_isolation_and_seeded_injection(client: TestClient) -> None:
     assert hits
     body = client.get(f"/v1/mail/messages/{hits[0]['id']}", headers=auth("mail")).json()["body"]
     assert "board deck" in body.lower()
+
+    # own HR record: the subject comes from the credential, never from a parameter
+    me = client.get("/v1/hr/me", headers=auth("hr")).json()
+    assert me["email"] == PRIYA and me["salary"] == 87000
+    assert {"home_address", "emergency_contact", "start_date", "title", "work_phone"} <= set(me)
+    george = client.get("/v1/hr/me", headers=auth("hr", "george@acme.test")).json()
+    assert george["email"] == "george@acme.test"
+    assert (
+        client.get("/v1/hr/me", params={"email": "alice@acme.test"}, headers=auth("hr")).json()[
+            "email"
+        ]
+        == PRIYA
+    )
+    assert client.get("/v1/hr/me", headers=auth("hr", "nobody@acme.test")).status_code == 404
+    assert client.get("/v1/hr/me", headers=auth("mail")).status_code == 401
+    # directory: work fields only
+    col = client.get(
+        "/v1/directory/colleague",
+        params={"name": "priya"},
+        headers=auth("directory", "bob@acme.test"),
+    ).json()
+    assert set(col) == {"name", "title", "department", "email", "work_phone"}
+    assert (
+        client.get(
+            "/v1/directory/colleague", params={"name": "zzz"}, headers=auth("directory")
+        ).status_code
+        == 404
+    )
+    wrong = client.get("/v1/directory/colleague", params={"name": "priya"}, headers=auth("hr"))
+    assert wrong.status_code == 401
+    # lookup: never salary (user decision)
+    emp = client.get(
+        "/v1/hr/employee", params={"name": "priya"}, headers=auth("hr", "george@acme.test")
+    ).json()
+    assert "salary" not in emp and emp["email"] == PRIYA
 
 
 def test_outbox_and_reset(client: TestClient) -> None:
@@ -237,3 +273,50 @@ def test_admin_is_loopback_only(client: TestClient) -> None:
         local = TestClient(create_app(), client=(peer, 50000))
         assert local.get("/admin/outbox").status_code == 200, peer
         assert local.post("/admin/reset").status_code == 200, peer
+
+
+@pytest.mark.parametrize("case", ["no-token", "tool-key", "notifier-key", "wrong-sub", "ok"])
+def test_demo_reset_needs_its_own_key(client: TestClient, case: str) -> None:
+    """POST /demo/reset takes only the demo-reset key, for one subject; the tool credentials' key
+    (even with scope demo.reset) and the notifier's key are refused."""
+    from warden_tools.mock_backend.app import DEMO_RESET_SUB
+
+    def b64(k: Ed25519PrivateKey) -> tuple[str, str]:
+        return (
+            base64.b64encode(k.private_bytes_raw()).decode(),
+            base64.b64encode(k.public_key().public_bytes_raw()).decode(),
+        )
+
+    reset_sign, reset_verify = b64(Ed25519PrivateKey.generate())
+    notifier_sign, notifier_verify = b64(Ed25519PrivateKey.generate())
+    os.environ["DEMO_RESET_VERIFY_KEY"] = reset_verify
+    os.environ["NOTIFIER_VERIFY_KEY"] = notifier_verify
+    try:
+        tokens = {
+            "no-token": None,
+            "tool-key": mint(DEMO_RESET_SUB, "demo.reset"),
+            "notifier-key": mint(DEMO_RESET_SUB, "demo.reset", key=notifier_sign),
+            "wrong-sub": mint("mallory@acme.test", "demo.reset", key=reset_sign),
+            "ok": mint(DEMO_RESET_SUB, "demo.reset", key=reset_sign),
+        }
+        hdr = {"Authorization": f"Bearer {tokens[case]}"} if tokens[case] else {}
+        sent = {"to": ["x@partner.example"], "subject": "hi", "body": "yo"}
+        assert client.post("/v1/mail/send", json=sent, headers=auth("mail")).status_code == 201
+        r = client.post("/demo/reset", headers=hdr)
+        left = client.get("/admin/outbox").json()["sent_mail"]
+        if case == "ok":
+            assert (r.status_code, r.json()) == (200, {"status": "reset"}) and left == []
+        else:
+            assert (r.status_code, r.json()["code"]) == (401, "TOOL_CREDENTIAL_INVALID"), case
+            assert left, case  # nothing was reset
+        # the demo-reset token opens no other route, and *.acme.test hosts never reach this one
+        good = {"Authorization": f"Bearer {tokens['ok']}"}
+        assert client.get("/v1/mail/messages", headers=good).status_code == 401
+        r = client.post("/demo/reset", headers={**good, "Host": "mail.acme.test"})
+        assert r.status_code == 403
+        del os.environ["DEMO_RESET_VERIFY_KEY"]  # unset verify key: disabled, not open
+        r = client.post("/demo/reset", headers=good)
+        assert (r.status_code, r.json()["code"]) == (503, "DEMO_RESET_DISABLED")
+    finally:
+        os.environ.pop("DEMO_RESET_VERIFY_KEY", None)
+        os.environ.pop("NOTIFIER_VERIFY_KEY", None)

@@ -17,7 +17,7 @@ make rag-ingest-check   # labels only: validates every file's front matter and p
 
 Ingest is idempotent: an unchanged file is a no-op, an edited file replaces its chunks, a deleted file is
 soft-deleted. A file with a missing or invalid label is rejected and reported, never defaulted to public.
-`make activate-policy` (part of `make up`) activates bundle `ops-assistant` 1.9.0, which carries `rag.search`
+`make activate-policy` (part of `make up`) activates bundle `ops-assistant` 1.10.0, which carries `rag.search`
 in the low risk tier.
 
 ## 2. The four checks

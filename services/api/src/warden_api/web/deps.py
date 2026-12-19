@@ -28,8 +28,9 @@ def csrf_failed(why: str) -> WardenError:
 
 
 def check_same_origin(request: Request) -> None:
-    """Origin must equal the configured site origin; Sec-Fetch-Site, when sent, same-origin."""
-    if request.headers.get("origin") != settings_of(request).ui_origin:
+    """Origin must equal one configured site origin exactly; Sec-Fetch-Site, when sent,
+    same-origin."""
+    if request.headers.get("origin") not in settings_of(request).ui_origins:
         raise csrf_failed("origin not allowed")
     site = request.headers.get("sec-fetch-site")
     if site is not None and site != "same-origin":

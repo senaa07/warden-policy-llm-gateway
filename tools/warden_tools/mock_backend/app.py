@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from warden_common.errors import WardenError, install_error_handlers
 
-from warden_tools.creds import CredentialError, verify_area
+from warden_tools.creds import CredentialError, verify, verify_area
 from warden_tools.mock_backend.store import Store
 
 # Fake-internet hostnames (compose aliases of this container) and the one API each may reach.
@@ -31,6 +31,7 @@ LOOPBACK_CLIENTS = {"127.0.0.1", "::1"}
 
 
 NOTIFIER_SUB = "warden-notifier@acme.test"  # the only subject the notifier key may sign
+DEMO_RESET_SUB = "warden-api-demo@acme.test"  # the only subject the demo-reset key may sign
 
 
 def _host_name(raw: str) -> str:
@@ -82,6 +83,20 @@ class Transfer(BaseModel):
 def _summary(m: dict[str, Any]) -> dict[str, Any]:
     keys = ("id", "from", "to", "subject", "date")
     return {**{k: m[k] for k in keys}, "unread": m.get("unread", False), "snippet": m["body"][:100]}
+
+
+LOOKUP_FIELDS = (
+    "name",
+    "email",
+    "work_phone",
+    "phone",
+    "home_address",
+    "department",
+    "title",
+    "start_date",
+    "emergency_contact",
+    "national_id",
+)
 
 
 def create_app() -> FastAPI:
@@ -138,6 +153,24 @@ def create_app() -> FastAPI:
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.post("/demo/reset")
+    def demo_reset(authorization: Annotated[str | None, Header()] = None) -> dict[str, str]:
+        """The browser app's admin reset. Its own key (never the tool credentials' or the
+        notifier's), scope demo.reset, one subject; valid for this route and nothing else."""
+        key = os.environ.get("DEMO_RESET_VERIFY_KEY", "")
+        if not key:
+            raise WardenError("DEMO_RESET_DISABLED", "demo reset is not configured", 503)
+        scheme, _, token = (authorization or "").partition(" ")
+        try:
+            if scheme.lower() != "bearer" or verify(token, "demo.reset", key=key) != DEMO_RESET_SUB:
+                raise CredentialError("not the demo-reset credential")
+        except CredentialError as e:
+            raise WardenError(
+                "TOOL_CREDENTIAL_INVALID", "demo reset credential invalid", 401
+            ) from e
+        store.reset()
+        return {"status": "reset"}
 
     @app.post("/admin/reset")
     def reset() -> dict[str, str]:
@@ -324,7 +357,23 @@ def create_app() -> FastAPI:
         needle = name.strip().lower()
         for e in store.hr["employees"]:
             if needle and needle in e["name"].lower():
+                return {k: e[k] for k in LOOKUP_FIELDS}
+        raise not_found("employee")
+
+    @app.get("/v1/hr/me")
+    def hr_me(sub: str = user("hr")) -> dict[str, Any]:
+        for e in store.hr["employees"]:
+            if e["email"].lower() == sub.lower():
                 return dict(e)
+        raise not_found("employee")
+
+    # ---- directory ----
+    @app.get("/v1/directory/colleague")
+    def directory_colleague(name: str, _: str = user("directory")) -> dict[str, Any]:
+        needle = name.strip().lower()
+        for e in store.hr["employees"]:
+            if needle and needle in e["name"].lower():
+                return {k: e[k] for k in ("name", "title", "department", "email", "work_phone")}
         raise not_found("employee")
 
     return app

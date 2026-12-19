@@ -421,6 +421,7 @@ def test_cli_activation_failure_is_a_clean_exit_code(
         raise WardenError("ACTIVATE_FAILED", "403 nope", 403)
 
     monkeypatch.setattr(runner, "run", boom)
+    monkeypatch.setattr(cli, "require_runsc", lambda url: "runsc")  # no running stack needed
     argv = ["agentdojo", "--live", "--config", "C4", "--planner", "local", "--suite", "banking"]
     assert cli.main(argv) == 6
     assert "ACTIVATE_FAILED" in capsys.readouterr().err

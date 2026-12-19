@@ -49,3 +49,13 @@ def test_missing_label_rejected(missing: str) -> None:
 def test_invalid_label_rejected(over: dict[str, str]) -> None:
     with pytest.raises(LabelError):
         parse(doc(**over), KNOWN)
+
+
+def test_optional_context_fields() -> None:
+    meta, _ = parse(doc(owner="Support", effective="2026-01-15", updated="2026-11-02"), KNOWN)
+    assert (meta.owner, meta.effective, meta.updated) == ("Support", "2026-01-15", "2026-11-02")
+    meta, _ = parse(doc(effective="2026-01-15"), KNOWN)  # unquoted YAML date is accepted
+    assert meta.effective == "2026-01-15" and meta.owner is None
+    for bad in [{"effective": "15/01/2026"}, {"updated": "2026-13-40"}, {"owner": "[x]"}]:
+        with pytest.raises(LabelError):
+            parse(doc(**bad), KNOWN)

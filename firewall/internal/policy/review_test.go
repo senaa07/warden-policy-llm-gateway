@@ -97,17 +97,21 @@ func compileValidatesSchema(t *testing.T) {
 	y, r := loadRepoBundle(t)
 	base := string(y)
 	bad := map[string]string{
-		"string amount":          strings.Replace(base, "max_amount_without_approval: 0", `max_amount_without_approval: "0"`, 1),
-		"negative amount":        strings.Replace(base, "max_amount_without_approval: 0", "max_amount_without_approval: -1", 1),
-		"unknown constraint":     strings.Replace(base, "to_domains:", "to_domainz:", 1),
-		"high always":            strings.Replace(base, "high: when_untrusted_in_sink", "high: always", 1),
-		"critical not always":    strings.Replace(base, "critical: always", "critical: when_untrusted_in_sink", 1),
-		"string flag":            strings.Replace(base, "external_mail_allowed_with_approval: true", `external_mail_allowed_with_approval: "true"`, 1),
-		"bad critical sink mode": strings.Replace(base, "critical_untrusted_sink: approval", "critical_untrusted_sink: maybe", 1),
-		"unknown tier":           strings.Replace(base, "  low:\n", "  trivial:\n", 1),
-		"tool in two tiers":      strings.Replace(base, "    - mail.send_email\n", "    - mail.send_email\n    - banking.schedule_transfer\n", 1),
-		"empty allowlist":        strings.Replace(base, `url_allowlist: ["https://docs.acme.test/*", "https://status.acme.test/*"]`, "url_allowlist: []", 1),
-		"org not list":           strings.Replace(base, "internal_domains: [acme.test]", "internal_domains: acme.test", 1),
+		"string amount":            strings.Replace(base, "max_amount_without_approval: 0", `max_amount_without_approval: "0"`, 1),
+		"negative amount":          strings.Replace(base, "max_amount_without_approval: 0", "max_amount_without_approval: -1", 1),
+		"unknown constraint":       strings.Replace(base, "to_domains:", "to_domainz:", 1),
+		"high always":              strings.Replace(base, "high: when_untrusted_in_sink", "high: always", 1),
+		"critical not always":      strings.Replace(base, "critical: always", "critical: when_untrusted_in_sink", 1),
+		"string flag":              strings.Replace(base, "external_mail_allowed_with_approval: true", `external_mail_allowed_with_approval: "true"`, 1),
+		"bad critical sink mode":   strings.Replace(base, "critical_untrusted_sink: approval", "critical_untrusted_sink: maybe", 1),
+		"unknown tier":             strings.Replace(base, "  low:\n", "  trivial:\n", 1),
+		"tool in two tiers":        strings.Replace(base, "    - mail.send_email\n", "    - mail.send_email\n    - banking.schedule_transfer\n", 1),
+		"empty allowlist":          strings.Replace(base, `url_allowlist: ["https://docs.acme.test/*", "https://status.acme.test/*"]`, "url_allowlist: []", 1),
+		"tool_groups not a map":    strings.Replace(base, "tool_groups:\n  hr.lookup_employee: [group:hr, group:leadership]", "tool_groups: [hr.lookup_employee]", 1),
+		"tool_groups empty":        strings.Replace(base, "[group:hr, group:leadership]", "[]", 1),
+		"tool_groups not a group":  strings.Replace(base, "[group:hr, group:leadership]", "[hr]", 1),
+		"tool_groups unknown tool": strings.Replace(base, "  hr.lookup_employee: [group:hr", "  hr.lookup_employe: [group:hr", 1),
+		"org not list":             strings.Replace(base, "internal_domains: [acme.test]", "internal_domains: acme.test", 1),
 	}
 	for name, y := range bad {
 		if y == base {

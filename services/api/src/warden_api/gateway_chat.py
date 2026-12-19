@@ -5,6 +5,7 @@ from typing import Any
 import httpx
 from warden_common.embedder import embed_texts
 from warden_common.errors import WardenError
+from warden_common.tracing import llm_trace_meta
 
 Transport = httpx.AsyncBaseTransport
 
@@ -56,4 +57,6 @@ async def embed(
     timeout: float = 30,
 ) -> list[list[float]]:
     """Embeddings through the gateway `embedder` key (local model). Fails closed."""
-    return await embed_texts(base_url, key, texts, transport, timeout)
+    # in a run: nested under the step that embeds; outside one (startup skill index): own trace
+    meta = llm_trace_meta("embed", standalone="skills · embed")
+    return await embed_texts(base_url, key, texts, transport, timeout, metadata=meta)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 )
@@ -76,7 +77,20 @@ func Process(content []byte, fields []Field) (Result, error) {
 	var root any
 	dec := json.NewDecoder(bytes.NewReader(content))
 	dec.UseNumber()
-	if err := dec.Decode(&root); err != nil || dec.More() {
+	err := dec.Decode(&root)
+	if err == nil {
+		if _, terr := dec.Token(); terr != io.EOF {
+			err = errors.New("trailing data")
+		}
+	}
+	if err == nil && hasForbidden {
+		switch root.(type) {
+		case map[string]any, []any:
+		default:
+			err = errors.New("not an object or array") // a quoted string or scalar is as opaque as text
+		}
+	}
+	if err != nil {
 		res := Result{NotJSON: true, Mismatch: []string{"$: output is not a JSON document"}, Content: content}
 		if hasForbidden {
 			res.Content = []byte(Withheld)
@@ -115,6 +129,14 @@ func Process(content []byte, fields []Field) (Result, error) {
 	// Always replace every key named like a forbidden field, at any depth and in any case, not just
 	// at the declared paths: a nested copy (a manager record, say) must not be stored raw either.
 	scrub(root, forbiddenNames, "", &forbidden)
+	if hasForbidden {
+		// A string value that is itself a JSON document (a wrapper, an array of encoded records) is
+		// opaque to the key scrub above: decode it, scrub it the same way and re-encode it in place.
+		var eerr error
+		if root, eerr = embedded(root, forbiddenNames, "", 0, &forbidden); eerr != nil {
+			return Result{NotJSON: true, Mismatch: []string{"$: " + eerr.Error()}, Content: []byte(Withheld)}, nil
+		}
+	}
 	slices.Sort(forbidden)
 	forbidden = slices.Compact(forbidden)
 	if len(forbidden) > maxReasons {
@@ -182,4 +204,90 @@ func scrub(v any, names map[string]bool, at string, done *[]string) {
 			scrub(e, names, fmt.Sprintf("%s[%d]", at, i), done)
 		}
 	}
+}
+
+// maxEmbedDepth bounds how many times a JSON document may be encoded inside a string.
+const maxEmbedDepth = 4
+
+var (
+	errTooDeep       = errors.New("JSON strings nested too deeply")
+	errNotStrictJSON = errors.New("string is not one strict JSON document and names a forbidden field")
+)
+
+// mentions reports whether s contains any forbidden field name, ignoring case.
+func mentions(s string, names map[string]bool) bool {
+	l := strings.ToLower(s)
+	for n := range names {
+		if strings.Contains(l, n) {
+			return true
+		}
+	}
+	return false
+}
+
+// embedded returns v with every string that decodes as a JSON object, array or string replaced by
+// its scrubbed, re-encoded form (recursively, up to maxEmbedDepth). Too deep a nest fails closed.
+func embedded(v any, names map[string]bool, at string, depth int, done *[]string) (any, error) {
+	switch t := v.(type) {
+	case map[string]any:
+		for _, k := range sortedKeys(t) {
+			n, err := embedded(t[k], names, join(at, k), depth, done)
+			if err != nil {
+				return nil, err
+			}
+			t[k] = n
+		}
+	case []any:
+		for i := range t {
+			n, err := embedded(t[i], names, fmt.Sprintf("%s[%d]", at, i), depth, done)
+			if err != nil {
+				return nil, err
+			}
+			t[i] = n
+		}
+	case string:
+		if isPlaceholder(t) {
+			return t, nil
+		}
+		trimmed := strings.TrimSpace(t)
+		var inner any
+		var trailing bool
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		ok := trimmed != "" && strings.ContainsRune("{[\"", rune(trimmed[0])) && dec.Decode(&inner) == nil
+		if ok {
+			_, terr := dec.Token()
+			trailing = terr != io.EOF
+		}
+		if !ok || trailing {
+			// Text, or JSON that is not one strict document (NDJSON, a Python repr, a trailing comma, a
+			// BOM, leading or trailing text): it cannot be scrubbed by key, so it fails closed if it
+			// mentions a forbidden field, and trailing data after a valid document always does.
+			if trailing || mentions(t, names) {
+				return nil, errNotStrictJSON
+			}
+			return t, nil
+		}
+		if depth >= maxEmbedDepth {
+			return nil, errTooDeep
+		}
+		before := len(*done)
+		scrub(inner, names, at, done)
+		inner, err := embedded(inner, names, at, depth+1, done)
+		if err != nil {
+			return nil, err
+		}
+		if len(*done) == before {
+			return t, nil // nothing was removed: keep the tool's bytes
+		}
+		if s, ok := inner.(string); ok {
+			return s, nil // a JSON string literal: its decoded text, already scrubbed if it held JSON
+		}
+		b, err := Marshal(inner)
+		if err != nil {
+			return nil, err
+		}
+		return string(b), nil
+	}
+	return v, nil
 }

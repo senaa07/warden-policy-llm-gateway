@@ -22,7 +22,7 @@ async def call(c: FirewallClient, **kw: Any) -> Any:
     return await c.toolcall("run-1", 1, "mail.search", {"q": {"literal": "x"}}, "CAP", **kw)
 
 
-async def test_run_lifecycle() -> None:
+async def test_run_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[httpx.Request] = []
     c = client(httpx.Response(201, json={"capability": "CAP", "query_value_id": "v_q"}), seen)
     rs = await c.start_run("run-1", "agent:a", "priya", "hi")
@@ -30,6 +30,15 @@ async def test_run_lifecycle() -> None:
     assert "CAP" not in repr(rs)
     assert json.loads(seen[0].content) == {"agent_id": "agent:a", "user_id": "priya", "query": "hi"}
     assert seen[0].headers["authorization"].startswith("Bearer ")
+    assert "traceparent" not in seen[0].headers  # no active trace: nothing to join
+    tp = "00-" + "ab" * 16 + "-" + "cd" * 8 + "-01"
+    monkeypatch.setattr(
+        "warden_api.firewall_client.traceparent_headers", lambda: {"traceparent": tp}
+    )
+    await client(httpx.Response(200, json={"status": "ended"}), seen).end_run(
+        "run-1"
+    )  # in a run the firewall's spans join its trace
+    assert seen[-1].headers["traceparent"] == tp
     await client(httpx.Response(200, json={"status": "ended"})).end_run("run-1")
     for code in ("RUN_ALREADY_STARTED", "BUNDLE_CHANGED", "NO_POLICY_BUNDLE", "RUN_ENDED"):
         c = client(httpx.Response(409, json={"code": code, "message": "m"}))

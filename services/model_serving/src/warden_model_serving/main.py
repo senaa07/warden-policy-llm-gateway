@@ -12,7 +12,7 @@ from fastapi import Body, Depends, FastAPI, Header, Request, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from starlette.responses import JSONResponse
 from warden_common.errors import Unauthenticated, WardenError, install_error_handlers
-from warden_common.tracing import LangfuseSettings, observation
+from warden_common.tracing import LangfuseSettings, observation, parse_traceparent
 
 from warden_model_serving.limiter import ModelBusy, ModelLimiter
 from warden_model_serving.metrics import Metrics
@@ -21,15 +21,19 @@ from warden_model_serving.refresh import ReadyState, refresh_safely, run_refresh
 from warden_model_serving.registry import Registry, ServedModel, from_url
 
 log = logging.getLogger(__name__)
+SERVED_MODEL_HEADER = "x-warden-served-model"  # the approved model tag that answered
 
 
 @contextlib.contextmanager
-def _span(name: str) -> Iterator[Any]:
-    """Langfuse span, or None when LANGFUSE_* env is empty (tracing off)."""
+def _span(name: str, traceparent: str | None = None) -> Iterator[Any]:
+    """Langfuse span, or None when LANGFUSE_* env is empty (tracing off). With a valid W3C
+    traceparent (the gateway's generation) it joins that trace as a child instead of starting one."""
     if not LangfuseSettings().configured:
         yield None
         return
-    with observation(name) as span:  # exports only the exception class
+    ids = parse_traceparent(traceparent)
+    trace_id, parent = ids if ids else (None, None)
+    with observation(name, trace_id=trace_id, parent_span_id=parent) as span:  # class-only errors
         yield span
 
 
@@ -129,6 +133,7 @@ def create_app(
         endpoint: str,
         body: dict[str, Any],
         call: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
+        response: Response,
     ) -> dict[str, Any]:
         model, role, upstream = _gate(
             endpoint, body
@@ -137,7 +142,11 @@ def create_app(
         usage: dict[str, Any] = {}
         queue_s = 0.0
         t0 = time.monotonic()
-        with _span(f"model-serving:{endpoint}") as span:
+        # the gateway logs the generation under the real model name from this header
+        response.headers[SERVED_MODEL_HEADER] = model.model_tag
+        with _span(
+            f"model-serving · {endpoint} ({role})", request.headers.get("traceparent")
+        ) as span:
             try:
                 async with limiter.slot(model) as queue_s:
                     metrics.queue_wait.labels(model.id).observe(queue_s)
@@ -213,16 +222,18 @@ def create_app(
         return {"status": "ready", "loaded": sorted(state.loaded)}
 
     @app.post("/v1/chat/completions", dependencies=[Depends(require_token)])
-    async def chat(request: Request, body: Annotated[dict[str, Any], Body()]) -> dict[str, Any]:
+    async def chat(
+        request: Request, response: Response, body: Annotated[dict[str, Any], Body()]
+    ) -> dict[str, Any]:
         if body.get("stream"):
             raise WardenError("STREAMING_NOT_SUPPORTED", "streaming is not supported in M0", 400)
-        return await _serve(request, "chat", body, ollama.chat)
+        return await _serve(request, "chat", body, ollama.chat, response)
 
     @app.post("/v1/embeddings", dependencies=[Depends(require_token)])
     async def embeddings(
-        request: Request, body: Annotated[dict[str, Any], Body()]
+        request: Request, response: Response, body: Annotated[dict[str, Any], Body()]
     ) -> dict[str, Any]:
-        return await _serve(request, "embeddings", body, ollama.embeddings)
+        return await _serve(request, "embeddings", body, ollama.embeddings, response)
 
     return app
 

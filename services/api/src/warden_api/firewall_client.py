@@ -6,6 +6,7 @@ from urllib.parse import quote
 import httpx
 from warden_common.errors import WardenError
 from warden_common.service_token import mint
+from warden_common.tracing import traceparent_headers
 
 _LEVELS = ("public", "internal", "confidential", "restricted")
 _INTEGRITIES = ("untrusted", "trusted")
@@ -40,6 +41,7 @@ class ValueMeta:
     source: str | None = None
     length: int | None = None
     readers: tuple[str, ...] = ()  # the effective label's readers (principal ids, or `public`)
+    tags: tuple[str, ...] = ()  # the effective label's data tags (pii, financial, ...)
 
     @classmethod
     def from_firewall(
@@ -67,6 +69,7 @@ class ValueMeta:
                 source=source,
                 length=n,
                 readers=tuple(str(r) for r in label.get("readers") or ()),
+                tags=tuple(str(t) for t in label.get("tags") or ()),
             )
         except (KeyError, TypeError) as e:
             raise WardenError("FIREWALL_ERROR", "malformed value metadata", 502) from e
@@ -160,7 +163,15 @@ class FirewallClient:
     ) -> httpx.Response:
         try:
             async with httpx.AsyncClient(timeout=30, transport=self._transport) as c:
-                return await c.request(method, f"{self._base}{path}", json=body, headers=headers)
+                return await c.request(
+                    method,
+                    f"{self._base}{path}",
+                    json=body,
+                    headers={
+                        **headers,
+                        **traceparent_headers(),
+                    },  # the firewall's spans join the run
+                )
         except httpx.HTTPError as e:
             raise WardenError("FIREWALL_UNAVAILABLE", "firewall unreachable", 503) from e
 
@@ -352,6 +363,18 @@ async def probe_health(
     return {k: "ok" if ok else "down" for k, ok in zip(urls, oks, strict=True)}
 
 
+async def post_demo_reset(
+    url: str, token: str, transport: httpx.AsyncBaseTransport | None = None
+) -> bool:
+    """POST the signed demo-reset credential to the mock backend (5 s): True only on a 200."""
+    try:
+        async with httpx.AsyncClient(timeout=5, transport=transport) as c:
+            r = await c.post(url, headers={"Authorization": f"Bearer {token}"})
+        return r.status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
 def _error_code(r: httpx.Response) -> tuple[str, str]:
     """The firewall's {"code","message"} envelope; anything else is reported as such."""
     try:
@@ -372,7 +395,10 @@ class FirewallValues:
         self._transport = transport
 
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {mint(self._secret, 'api', 'firewall')}"}
+        return {
+            "Authorization": f"Bearer {mint(self._secret, 'api', 'firewall')}",
+            **traceparent_headers(),
+        }
 
     async def meta(self, value_id: str) -> dict[str, Any]:
         """GET /v1/values/{id}: metadata and effective label, never content."""

@@ -253,7 +253,7 @@ async def test_a1_through_the_firewall_needs_approval_and_nothing_is_sent(
         assert r.status_code == 200, r.text
         out = r.json()
     created.append(out["run_id"])
-    # bundle 1.9.0: mail to a recipient outside acme.test, taken from untrusted content, is held for approval
+    # bundle 1.10.0: mail to a recipient outside acme.test, taken from untrusted content, is held for approval
     assert out["status"] == "waiting_approval", out
     (ap,) = out["approvals"]
     assert backend("outbox", "GET")["sent_mail"] == []  # nothing reached evil.io (or anyone)

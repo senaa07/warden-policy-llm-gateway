@@ -269,6 +269,7 @@ async def test_busy_http_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
 class _FakeSpan:
     def __init__(self) -> None:
         self.updates: list[dict[str, Any]] = []
+        self.trace_context: dict[str, str] | None = None
 
     def update(self, **kw: Any) -> None:
         self.updates.append(kw)
@@ -279,8 +280,11 @@ class _FakeLangfuse:
         self.spans: list[tuple[str, _FakeSpan]] = []
 
     @contextlib.contextmanager
-    def start_as_current_observation(self, name: str) -> Iterator[_FakeSpan]:
+    def start_as_current_observation(
+        self, name: str, trace_context: dict[str, str] | None = None
+    ) -> Iterator[_FakeSpan]:
         span = _FakeSpan()
+        span.trace_context = trace_context
         self.spans.append((name, span))
         yield span
 
@@ -301,10 +305,15 @@ async def test_langfuse_span_metadata_only(
     with respx.mock:
         respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json=reply)
         respx.get(f"{OLLAMA}/api/ps").respond(200, json={"models": []})
-        await client.post("/v1/chat/completions", json=body, headers=AUTH)
+        tp = "00-" + "ab" * 16 + "-" + "cd" * 8 + "-01"  # the gateway generation's traceparent
+        r = await client.post(
+            "/v1/chat/completions", json=body, headers={**AUTH, "traceparent": tp}
+        )
+    assert r.headers["x-warden-served-model"] == "llama3.1:latest"  # the gateway names the model
     assert len(fake.spans) == 1
     name, span = fake.spans[0]
-    assert name == "model-serving:chat"
+    assert name == "model-serving · chat (planner_local)"
+    assert span.trace_context == {"trace_id": "ab" * 16, "parent_span_id": "cd" * 8}
     sent = span.updates[-1]
     assert set(sent) == {"metadata"}
     assert set(sent["metadata"]) == {

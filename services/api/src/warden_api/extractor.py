@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 import jsonschema
 from warden_common.errors import WardenError
+from warden_common.tracing import llm_trace_meta
 
 from warden_api.content import ContentClient
 from warden_api.firewall_client import FirewallValues
@@ -115,7 +116,9 @@ class Extractor:
                     continue
                 for item in items:
                     chunk = await self._content.read(item["value_id"], "extract")
-                    docs.append(f"Source: {item['title']} ({item['uri']})\n{chunk}")
+                    docs.append(
+                        f"Document title: {item['title']} ({item['uri']})\nPassage:\n{chunk}"
+                    )
             except WardenError as e:
                 raise ExtractionFailed(f"{e.code}: {e.message}", e.code) from e
         nonce = secrets.token_hex(8)  # unguessable delimiter: a document cannot close its block
@@ -150,7 +153,7 @@ class Extractor:
                 "type": "json_schema",
                 "json_schema": {"name": "extraction", "schema": schema},
             },
-            "metadata": {"run_id": run_id},
+            "metadata": {"run_id": run_id, **llm_trace_meta("extract")},
         }
         try:
             async with httpx.AsyncClient(timeout=120, transport=self._transport) as c:

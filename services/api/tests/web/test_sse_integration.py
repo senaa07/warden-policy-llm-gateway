@@ -35,7 +35,7 @@ class Env:
         async def get_pool() -> asyncpg.Pool:
             return pool
 
-        self.app = create_browser_app(get_pool, Noclose(redis), object(), WebSettings(ORIGIN))
+        self.app = create_browser_app(get_pool, Noclose(redis), object(), WebSettings((ORIGIN,)))
 
     def client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(

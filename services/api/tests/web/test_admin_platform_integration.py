@@ -1,14 +1,19 @@
 # ruff: noqa: F811, F401
+import base64
 import json
+from dataclasses import replace
 from typing import Any
 
 import asyncpg
 import httpx
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from pydantic import SecretStr
 from test_admin_users_integration import new_client, world
 from test_sessions_integration import csrf, login, pool, pw_hash, redis
 from warden_common.errors import WardenError
 from warden_gateway.usage_cap import UsageCap
+from warden_tools.creds import verify
 
 pytestmark = pytest.mark.integration
 A = "/api/v1/admin"
@@ -152,6 +157,43 @@ async def test_admin_platform(pool: asyncpg.Pool, redis: Any, world: dict[str, A
                 "UPDATE settings SET value = '\"local\"', updated_by = NULL WHERE key = 'chat_planner'"
             )
 
+        # demo reset: admin only; the backend gets a 60 s token that verifies with the verify key
+        # and only for scope demo.reset; a failing backend is 502 and records nothing
+        seen: list[httpx.Request] = []
+        answer = {"code": 200}
+
+        def backend(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(answer["code"], json={"status": "reset"})
+
+        sk = Ed25519PrivateKey.generate()
+        state = ca._transport.app.state  # type: ignore[attr-defined]
+        state.health_transport = httpx.MockTransport(backend)
+        state.settings = replace(
+            state.settings,
+            demo_reset_signing_key=SecretStr(base64.b64encode(sk.private_bytes_raw()).decode()),
+        )
+        vk = base64.b64encode(sk.public_key().public_bytes_raw()).decode()
+        assert "demo_reset_signing_key=SecretStr('**********')" in repr(state.settings)
+        assert (await ce.post(f"{A}/demo/reset", headers=eh)).json()["code"] == "ROLE_REQUIRED"
+        r = await ca.post(f"{A}/demo/reset")
+        assert (r.status_code, r.json()["code"]) == (403, "CSRF_FAILED") and not seen
+        assert (await ca.post(f"{A}/demo/reset", headers=ah)).json() == {"status": "reset"}
+        assert seen[0].url.path == "/demo/reset"
+        token = seen[0].headers["authorization"].removeprefix("Bearer ")
+        assert verify(token, "demo.reset", key=vk) == "warden-api-demo@acme.test"
+        n = "SELECT count(*) FROM auth_events WHERE kind = 'demo_reset' AND actor_id = $1"
+        assert await pool.fetchval(n, admin) == 1
+        good = state.settings
+        state.settings = replace(good, demo_reset_signing_key=SecretStr("not-a-key"))
+        r = await ca.post(f"{A}/demo/reset", headers=ah)
+        assert (r.status_code, r.json()["code"]) == (503, "DEMO_RESET_DISABLED")
+        state.settings = good
+        answer["code"] = 500
+        r = await ca.post(f"{A}/demo/reset", headers=ah)
+        assert (r.status_code, r.json()["code"]) == (502, "DEMO_RESET_FAILED")
+        assert await pool.fetchval(n, admin) == 1
+
         # every change is in auth_events, with the session admin as actor
         kinds = {
             e["kind"]
@@ -159,3 +201,4 @@ async def test_admin_platform(pool: asyncpg.Pool, redis: Any, world: dict[str, A
             if e["actor_id"] == admin
         }
         assert {"tools_synced", "tool_approved", "policy_activated", "setting_changed"} <= kinds
+        assert "demo_reset" in kinds

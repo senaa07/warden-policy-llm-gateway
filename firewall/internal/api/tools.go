@@ -171,6 +171,11 @@ func (a *ToolsAdmin) diff(w http.ResponseWriter, r *http.Request) {
 	}
 	changes := []fieldChange{}
 	var previous any
+	// current is the full definition the hashes below pin, so the admin reads what they approve.
+	current := map[string]any{
+		"description": cur.Description, "input_schema": canonJSON(cur.InputSchema), "risk": cur.Risk,
+		"output_confidentiality": cur.Confidential, "sinks": canonJSON(cur.Sinks), "annotation": canonJSON(cur.Annotation),
+	}
 	if prev != nil {
 		previous = map[string]any{"id": prev.ID, "version": prev.Version, "status": prev.Status}
 		for _, f := range []struct {
@@ -194,7 +199,7 @@ func (a *ToolsAdmin) diff(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"id": cur.ID, "tool_name": cur.ToolName, "version": cur.Version, "status": cur.Status,
 		"definition_sha256": cur.HashHex, "annotation_sha256": cur.AnnotationHashHex,
-		"previous": previous, "changes": changes,
+		"previous": previous, "changes": changes, "current": current,
 	})
 }
 

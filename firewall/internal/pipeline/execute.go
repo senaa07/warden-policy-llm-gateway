@@ -2,9 +2,11 @@ package pipeline
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"time"
@@ -15,7 +17,9 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/senaa07/warden/firewall/internal/audit"
 	"github.com/senaa07/warden/firewall/internal/capability"
+	"github.com/senaa07/warden/firewall/internal/governance"
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
 	"github.com/senaa07/warden/firewall/internal/registry"
 	"github.com/senaa07/warden/firewall/internal/sandboxclient"
@@ -122,9 +126,41 @@ func (x *ToolExecutor) failed(ctx context.Context, c *Call, code string, cause e
 			x.logger().Error("tool execution failed", append(attrs, "err", cause)...)
 		}
 	}
-	if tag, err := x.DB.Pool.Exec(ctx, `UPDATE tool_calls SET status='failed', error_code=$2, finished_at=now()
-		WHERE id=$1 AND status IN ('decided','executing')`, c.ToolCallID, code); err != nil || tag.RowsAffected() != 1 {
+	err := x.DB.Tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE tool_calls SET status='failed', error_code=$2, finished_at=now()
+			WHERE id=$1 AND status IN ('decided','executing')`, c.ToolCallID, code)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errors.New("tool call is not open")
+		}
+		if code != CodeOutputShapeMismatch {
+			return nil
+		}
+		// A governance fail-closed: leave a row in the chain (the tool name only, never content).
+		red, err := json.Marshal(map[string]any{"tool": c.Req.Tool})
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(red)
+		_, err = audit.Append(ctx, tx, audit.Decision{
+			RunID: c.Req.RunID, ToolCallID: c.ToolCallID, Stage: "S10", Effect: "deny", Reasons: []string{code},
+			BundleSHA: c.Run.BundleSHA, InputSHA256: sum[:], InputRedacted: red,
+		})
+		return err
+	})
+	if err != nil {
 		x.logger().Error("tool_calls update after failure", "tool_call", c.ToolCallID, "err", err)
+		if code == CodeOutputShapeMismatch {
+			// The audit row could not be written, so the status update rolled back with it. Never leave
+			// the call executing: close it on its own as AUDIT_UNAVAILABLE (the output is never stored).
+			code = CodeAuditUnavailable
+			if _, uerr := x.DB.Pool.Exec(ctx, `UPDATE tool_calls SET status='failed', error_code=$2, finished_at=now()
+				WHERE id=$1 AND status IN ('decided','executing')`, c.ToolCallID, code); uerr != nil {
+				x.logger().Error("tool_calls fallback update", "tool_call", c.ToolCallID, "err", uerr)
+			}
+		}
 	}
 	x.Metrics.ToolCall(c.Req.Tool, "failed")
 	return Outcome{Status: StatusFailed, Code: code, SafeMessage: SafeMessage(code), ToolCallID: c.ToolCallID}
@@ -141,8 +177,17 @@ func (x *ToolExecutor) Execute(ctx context.Context, c *Call, decisionID int64) (
 	out := x.execute(ctx, c, server, name)
 	out.DecisionID = decisionID
 	span.SetAttributes(attribute.String("warden.status", out.Status), attribute.String("warden.code", out.Code))
+	if c.Authenticated {
+		span.SetAttributes(telemetry.RunAttrs(c.Run.User, c.Req.RunID)...)
+	}
+	span.SetAttributes(telemetry.Meta("tool", toolOf(c)), telemetry.Meta("decision", out.Status),
+		telemetry.Meta("code", out.Code), telemetry.Meta("stage", "S9"))
+	if c.OutputLabel != nil {
+		span.SetAttributes(telemetry.Output(`{"output":` + labelSummary(*c.OutputLabel) + `}`))
+	}
 	if out.Status == StatusFailed {
 		span.SetStatus(codes.Error, out.Code)
+		telemetry.Flag(span, "ERROR", out.Code+": "+out.SafeMessage)
 	}
 	return out, nil
 }
@@ -156,6 +201,7 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 	if err != nil {
 		return x.failed(ctx, c, CodeExecutionFailed, err)
 	}
+	c.OutputLabel = &label
 	var email string
 	if err := x.DB.Pool.QueryRow(ctx, `SELECT COALESCE(attributes->>'email','') FROM principals WHERE id = $1`, c.Run.User).Scan(&email); err != nil || email == "" {
 		return x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("mailbox of %s: %w", c.Run.User, errors.Join(err, errors.New("empty email"))))
@@ -219,6 +265,9 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 		return x.failed(ctx, c, CodeExecutionFailed, errors.New("result has only non-text content, which is not carried"))
 	}
 	content, vtype, cerr := contentOf(res, x.hasFields(c.Req.Tool))
+	if errors.Is(cerr, errShapeMismatch) {
+		return x.failed(ctx, c, CodeOutputShapeMismatch, cerr)
+	}
 	if cerr != nil {
 		return x.failed(ctx, c, CodeExecutionFailed, cerr)
 	}
@@ -242,11 +291,54 @@ func contentOf(res *mcpclient.CallResult, fields bool) ([]byte, string, error) {
 	if (res.Text != "" || res.Structured == nil) && (!fields || res.Structured == nil) {
 		return []byte(res.Text), "text", nil
 	}
+	if fields {
+		// FastMCP wraps a tool that returns a JSON string as {"result": "<json text>"}: the field
+		// paths apply to the document inside the string, never to the wrapper.
+		if m, ok := res.Structured.(map[string]any); ok && len(m) == 1 {
+			if s, isStr := m["result"].(string); isStr {
+				doc, err := parseWrapped(s)
+				if err != nil {
+					return nil, "", err
+				}
+				return doc, "json", nil
+			}
+		}
+	}
 	b, err := json.Marshal(res.Structured)
 	if err != nil {
 		return nil, "", fmt.Errorf("structured result: %w", err)
 	}
 	return b, "json", nil
+}
+
+// errShapeMismatch: a field-labelled tool returned a wrapped string that is not a JSON object or
+// an array of objects. The raw text is never stored (it could carry a forbidden field).
+var errShapeMismatch = errors.New("wrapped output is not a JSON object or array of objects")
+
+// parseWrapped parses the string inside a {"result": ...} wrapper into a JSON object or array of
+// objects, re-encoded without HTML escaping. Anything else fails closed.
+func parseWrapped(s string) ([]byte, error) {
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, errShapeMismatch
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errShapeMismatch
+	}
+	switch t := v.(type) {
+	case map[string]any:
+	case []any:
+		for _, e := range t {
+			if _, ok := e.(map[string]any); !ok {
+				return nil, errShapeMismatch
+			}
+		}
+	default:
+		return nil, errShapeMismatch
+	}
+	return governance.Marshal(v)
 }
 
 // finish is S10 for one call: it stores the output value (lineage parents = the call's argument

@@ -5,6 +5,7 @@ never a body field); the firewall checks the role again and answers with its own
 through unchanged. Every change is also written to `auth_events`.
 """
 
+import logging
 import time
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -12,8 +13,10 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
+from warden_common.errors import WardenError
+from warden_tools import creds
 
-from warden_api.firewall_client import probe_health
+from warden_api.firewall_client import post_demo_reset, probe_health
 from warden_api.web import auth_events as ev
 from warden_api.web.app_state import pool_of, settings_of
 from warden_api.web.auth_events import record_auth_event
@@ -191,6 +194,34 @@ async def health(request: Request, _: Admin) -> dict[str, str]:
         },
         request.app.state.health_transport,
     )
+
+
+# --- demo reset ----------------------------------------------------------------------------------
+
+log = logging.getLogger(__name__)
+DEMO_RESET_SUB = "warden-api-demo@acme.test"
+
+
+@router.post("/demo/reset")
+async def demo_reset(request: Request, admin: Admin) -> dict[str, str]:
+    """Empties the mock backend's outbox and restores its seed, with a 60 s credential signed by a
+    key only this route holds (the backend accepts it for POST /demo/reset and nothing else)."""
+    s = settings_of(request)
+    key = s.demo_reset_signing_key.get_secret_value()
+    if not key:
+        raise WardenError("DEMO_RESET_DISABLED", "demo reset is not configured", 503)
+    try:
+        token = creds.mint(DEMO_RESET_SUB, "demo.reset", ttl_s=60, key=key)
+    except ValueError as e:  # a malformed key (not base64 / not an Ed25519 seed) disables the reset
+        log.error("demo reset key is not usable: %s: %s", type(e).__name__, e)
+        raise WardenError("DEMO_RESET_DISABLED", "demo reset key is not usable", 503) from e
+    ok = await post_demo_reset(
+        f"{s.mock_backend_url}/demo/reset", token, request.app.state.health_transport
+    )
+    if not ok:
+        raise WardenError("DEMO_RESET_FAILED", "the mock backend did not reset", 502)
+    await _event(request, ev.DEMO_RESET, admin, {})
+    return {"status": "reset"}
 
 
 # --- settings ------------------------------------------------------------------------------------

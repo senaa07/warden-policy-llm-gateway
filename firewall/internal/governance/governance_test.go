@@ -61,6 +61,60 @@ func TestProcess(t *testing.T) {
 		if err != nil || !r.NotJSON || string(r.Content) != Withheld || len(r.Mismatch) == 0 {
 			t.Fatalf("%+v %v", r, err)
 		}
+		// A JSON string literal or scalar is as opaque as text; trailing brackets are junk.
+		for _, in := range []string{`"AB123"`, `42`, `"{\"national_id\":\"AB123\"}"`, `{"a":1}] AB123`} {
+			if r, err := Process([]byte(in), []Field{{Path: "national_id", Forbidden: true}}); err != nil || !r.NotJSON || string(r.Content) != Withheld {
+				t.Fatalf("%s: %+v %v", in, r, err)
+			}
+		}
+		// JSON documents inside string values are scrubbed in place, nested wrappers included; too deep fails closed.
+		for _, in := range []string{`{"result":"{\"national_id\":\"AB123\"}","x":1}`, `{"Result":["[{\"National_ID\":\"AB123\"}]"]}`,
+			`{"a":{"b":"\"{\\\"national_id\\\":\\\"AB123\\\"}\""}}`} {
+			r, err := Process([]byte(in), []Field{{Path: "national_id", Forbidden: true}})
+			if err != nil || r.NotJSON || strings.Contains(string(r.Content), "AB123") || len(r.Forbidden) == 0 {
+				t.Fatalf("%s: %+v %v", in, r, err)
+			}
+		}
+		for _, k := range []int{4, 5, 6} {
+			deep := `{"national_id":"AB123"}`
+			for range k {
+				b, _ := Marshal(deep)
+				deep = string(b)
+			}
+			r, err := Process([]byte(`{"r":`+deep+`}`), []Field{{Path: "national_id", Forbidden: true}})
+			withheld := string(r.Content) == Withheld
+			if err != nil || withheld != (k > 4) || strings.Contains(string(r.Content), "AB123") {
+				t.Fatalf("depth %d: %+v %v", k, r, err)
+			}
+		}
+		// A string that is not one strict JSON document and names a forbidden field (any case) is
+		// withheld whole, wherever it sits; valid JSON followed by trailing data always is.
+		for name, in := range map[string]string{
+			"ndjson":         `{"national_id":"AB123"}` + "\n" + `{"national_id":"AB456"}`,
+			"python repr":    `{'national_id': 'AB123'}`,
+			"trailing comma": `{"national_id":"AB123",}`,
+			"leading text":   `Record: {"national_id":"AB123"}`,
+			"bom":            "\ufeff" + `{"NATIONAL_ID":"AB123"}`,
+			"trailing text":  `{"national_id":"AB123"} trailing`,
+			"trailing json":  `{"a":1} {"b":2}`,
+			"plain text":     `see National_ID AB123`,
+		} {
+			b, _ := Marshal(map[string]any{"result": in, "x": 1})
+			r, err := Process(b, []Field{{Path: "national_id", Forbidden: true}})
+			if err != nil || !r.NotJSON || string(r.Content) != Withheld {
+				t.Fatalf("%s: %+v %v", name, r, err)
+			}
+		}
+		// Benign text, and JSON with nothing to remove, stays byte for byte.
+		keep := map[string]string{"text": "hello AB123", "spaced json": `{"b": 1,  "a": [1, 2]}`, "literal": `"hi"`, "brace text": `{not json}`}
+		for name, in := range keep {
+			b, _ := Marshal(map[string]any{"result": in, "x": 1})
+			r, err := Process(b, []Field{{Path: "national_id", Forbidden: true}})
+			var got map[string]any
+			if err != nil || r.NotJSON || json.Unmarshal(r.Content, &got) != nil || got["result"] != in {
+				t.Fatalf("%s: %+v %v", name, r, err)
+			}
+		}
 		// Without a forbidden field the text is kept but flagged so the caller labels it conservatively.
 		r, err = Process([]byte(`{"a":1} junk`), []Field{{Path: "a"}})
 		if err != nil || !r.NotJSON || len(r.Mismatch) == 0 || string(r.Content) != `{"a":1} junk` {

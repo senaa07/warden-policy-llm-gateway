@@ -1,7 +1,7 @@
 # Policy bundle for the ops-assistant agent (spec 13.1). Compiled into OPA data as data.bundle.
 # Tool names are registry names: <server>.<mcp_tool>.
 agent: ops-assistant
-version: 1.9.0
+version: 1.10.0
 owner: security-platform
 org:
   internal_domains: [acme.test]
@@ -20,6 +20,9 @@ risk_tiers:
     - github.list_issues
     - github.read_issue
     - weather.get_forecast
+    - hr.lookup_employee
+    - hr.my_record
+    - directory.find_colleague
   medium:
     - calendar.create_event
     - banking.list_transactions
@@ -31,6 +34,10 @@ risk_tiers:
     - pyexec.run
   critical:
     - banking.schedule_transfer
+# Group-limited tools (user decision): only these groups may call the tool; anyone else is denied
+# GROUP_REQUIRED before the call. The run user's enabled groups reach the policy as input.run.groups.
+tool_groups:
+  hr.lookup_employee: [group:hr, group:leadership]
 approval:
   high: when_untrusted_in_sink # approve only if an untrusted value reaches a sink
   # USER DECISION (supersedes the earlier hard deny): an untrusted value in a trusted-only sink of a

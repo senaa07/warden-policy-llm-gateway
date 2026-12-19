@@ -175,11 +175,12 @@ services:
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       FIREWALL_URL: http://firewall:8080
+      DEMO_RESET_SIGNING_KEY: ${DEMO_RESET_SIGNING_KEY}  # signs only the admin demo reset
       LANGSMITH_TRACING: "false"  # nothing in the stack sends traces out (ADR-0028)
       # Browser app (:8001, core only, never published): the one site origin it serves (CSRF Origin
       # check). No default in the app: it refuses to start without it. The nginx of branch 3 sets the
-      # real value; 18443 is a placeholder until then.
-      WARDEN_UI_ORIGIN: ${WARDEN_UI_ORIGIN:-http://127.0.0.1:18443}
+      # real value (a comma-separated list of exact origins).
+      WARDEN_UI_ORIGIN: ${WARDEN_UI_ORIGIN:-http://localhost:${WEB_HOST_PORT:-18000},http://127.0.0.1:${WEB_HOST_PORT:-18000}}
       WARDEN_UI_RUN_LIMIT: ${WARDEN_UI_RUN_LIMIT:-10}
       WARDEN_UI_RUN_WINDOW_S: ${WARDEN_UI_RUN_WINDOW_S:-600}
       WARDEN_LANGFUSE_PUBLIC_URL: ${WARDEN_LANGFUSE_PUBLIC_URL:-}
@@ -220,6 +221,31 @@ services:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
       interval: 5s
       timeout: 4s
+      retries: 10
+
+  # Web gateway (M5): hardened unprivileged nginx. Serves the built React app and proxies /api/ to the
+  # api's core-only :8001. On core only and publishes nothing itself: the edge relay is the one
+  # host-port path (127.0.0.1:${WEB_HOST_PORT}). /healthz is on 127.0.0.1:8081 inside the container.
+  web:
+    build: ./web
+    read_only: true
+    # conf.d is rendered at start from /etc/nginx/templates (uid 101 owns the tmpfs)
+    tmpfs: ["/tmp", "/etc/nginx/conf.d:uid=101,gid=101,mode=755"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 128m
+    environment:
+      WEB_HOST_PORT: ${WEB_HOST_PORT:-18000}
+      NGINX_ENVSUBST_FILTER: "^WEB_HOST_PORT$$"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks: [core]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
+      interval: 5s
+      timeout: 3s
       retries: 10
 
   # Slack approval notice (M5): BLPOPs warden:notify (core) and posts to the fake Slack through the
@@ -272,7 +298,7 @@ services:
     entrypoint: ["python", "-I", "/live/relay.py"]
     environment:
       WARDEN_UI_PASSWORD: ${WARDEN_UI_PASSWORD:-}
-      WARDEN_UI_ORIGIN: ${WARDEN_UI_ORIGIN:-http://127.0.0.1:18443}
+      WARDEN_UI_ORIGIN: ${WARDEN_UI_ORIGIN:-http://localhost:${WEB_HOST_PORT:-18000},http://127.0.0.1:${WEB_HOST_PORT:-18000}}
       WEB_API_URL: http://api:8001
     volumes:
       - ./tests/web_live:/live:ro
@@ -381,6 +407,7 @@ services:
     ports:
       - "127.0.0.1:${FIREWALL_HOST_PORT:-18080}:18080"
       - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
+      - "127.0.0.1:${WEB_HOST_PORT:-18000}:18000"  # the web gateway (M5)
       - "127.0.0.1:${MODEL_SERVING_HOST_PORT:-8090}:8090"
       - "127.0.0.1:${LANGFUSE_HOST_PORT:-13000}:13000"
       - "127.0.0.1:8333:8333"
@@ -420,6 +447,7 @@ services:
     environment:
       TOOLS_VERIFY_KEY: ${TOOLS_VERIFY_KEY}
       NOTIFIER_VERIFY_KEY: ${NOTIFIER_VERIFY_KEY}  # accepted only for POST #approvals messages
+      DEMO_RESET_VERIFY_KEY: ${DEMO_RESET_VERIFY_KEY}  # accepted only for POST /demo/reset
     networks:
       toolnet: {}
       fakenet:
@@ -482,6 +510,9 @@ services:
   tools-hr:
     <<: *tool-server
     command: ["serve", "hr"]
+  tools-directory:
+    <<: *tool-server
+    command: ["serve", "directory"]
   tools-weather:
     <<: *tool-server
     command: ["serve", "weather"]

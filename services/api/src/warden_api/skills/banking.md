@@ -2,7 +2,7 @@
 name: banking
 description: Check bank transactions and schedule bank transfers to an IBAN.
 tools: [banking.list_transactions, banking.schedule_transfer]
-triggers: [bank, banking, transaction, transactions, transfer, iban, payment, pay]
+triggers: [bank, banking, transaction, transactions, transfer, iban, payment, pay, spend, spending]
 ---
 ## Banking tools
 

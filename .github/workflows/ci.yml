@@ -39,6 +39,27 @@ jobs:
           for d in services/*/; do uv run mypy "$d"; done
       - run: uv run pytest -m "not integration and not live and not sandbox"
 
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm audit --audit-level=high
+      - run: npm run build
+      # every dependency is pinned exactly (no ^ or ~)
+      - run: "! grep -nE '\"[~^]' package.json"
+
   rego:
     runs-on: ubuntu-latest
     steps:

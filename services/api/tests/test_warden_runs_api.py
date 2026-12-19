@@ -55,6 +55,8 @@ class Pool(FakePool):
             return 1 if args[0] == "priya" else None
         if "SELECT langfuse_trace_id" in query:  # a resume's stored trace: none here
             return None
+        if "SELECT user_id FROM runs" in query:  # a resume's run user, for its trace
+            return "priya"
         if "UPDATE runs SET status = CASE" in query and "$2" in query and len(args) == 2:
             self.sql.append((query, args))  # abort_run
             self.status[args[0]] = "failed"

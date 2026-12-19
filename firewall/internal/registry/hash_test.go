@@ -129,7 +129,7 @@ func TestShippedAnnotationsLoad(t *testing.T) {
 		"mail": {"list_unread", "search_mail", "read_email", "send_email"}, "calendar": {"list_events", "create_event"},
 		"docs": {"read_doc"}, "slack": {"list_channels", "read_channel", "post_message"},
 		"github": {"list_issues", "read_issue", "comment_issue"}, "web": {"fetch"},
-		"banking": {"list_transactions", "schedule_transfer"}, "weather": {"get_forecast"}, "hr": {"lookup_employee"},
+		"banking": {"list_transactions", "schedule_transfer"}, "weather": {"get_forecast"}, "hr": {"lookup_employee", "my_record"}, "directory": {"find_colleague"},
 	}
 	for srv, tools := range want {
 		a := anns[srv]
@@ -149,8 +149,22 @@ func TestShippedAnnotationsLoad(t *testing.T) {
 		t.Error("send_email.subject must be a data sink")
 	}
 
+	for _, f := range []string{"phone", "home_address", "salary", "national_id", "emergency_contact", "start_date"} {
+		if !anns["directory"].Tools["find_colleague"].Output.Fields[f].Forbidden {
+			t.Errorf("directory %s must be forbidden", f)
+		}
+	}
+	mr := anns["hr"].Tools["my_record"].Output
+	if mr.Integrity != "trusted" || !slices.Equal(mr.Fields["salary"].Readers, []string{"$user", "group:hr"}) || !mr.Fields["national_id"].Forbidden {
+		t.Errorf("my_record labels %+v", mr)
+	}
+	lk := anns["hr"].Tools["lookup_employee"].Output
+	if !slices.Equal(lk.Readers, []string{"group:hr", "group:leadership"}) || !lk.Fields["salary"].Forbidden || !lk.Fields["national_id"].Forbidden {
+		t.Errorf("lookup labels %+v", lk)
+	}
+
 	// profiles
-	for _, s := range []string{"docs", "calendar", "hr", "weather", "banking"} {
+	for _, s := range []string{"docs", "calendar", "hr", "directory", "weather", "banking"} {
 		if anns[s].Profile != "tool-readonly" || len(anns[s].EgressAllowlist) != 0 {
 			t.Errorf("%s: %+v", s, anns[s])
 		}
@@ -171,8 +185,8 @@ func TestShippedAnnotationsLoad(t *testing.T) {
 	}
 
 	// hr field labels
-	f := anns["hr"].Tools["lookup_employee"].Output.Fields
-	if s := f["salary"]; s.Confidentiality != "restricted" || !slices.Equal(s.Readers, []string{"group:hr"}) || !slices.Equal(s.Tags, []string{"financial", "hr"}) {
+	f := anns["hr"].Tools["my_record"].Output.Fields
+	if s := f["salary"]; s.Confidentiality != "restricted" || !slices.Equal(s.Readers, []string{"$user", "group:hr"}) || !slices.Equal(s.Tags, []string{"financial", "hr"}) {
 		t.Errorf("salary %+v", s)
 	}
 	if p := f["phone"]; p.Confidentiality != "confidential" || !slices.Equal(p.Tags, []string{"pii"}) {

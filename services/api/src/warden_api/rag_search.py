@@ -1,4 +1,8 @@
-"""Hybrid retrieval over `chunks`: cosine top-20 + full-text top-20, RRF (k=60), top-k.
+"""Hybrid retrieval over `chunks`: cosine top-20 + full-text top-20, RRF (k=60), top-k (default 3).
+
+Three distance rules keep a shared word ("policy") from pulling in an unrelated document: a vector
+candidate must be within max_distance(); a text-only candidate must still be within
+max_distance() + TEXT_EXTRA; and every hit must be within RELATIVE_MARGIN of the best candidate.
 
 The readers filter and the soft-delete filter are in the SQL of both rankings, so a row the user
 cannot read is never fetched. Chunks whose document was embedded with another model than the
@@ -19,9 +23,18 @@ CANDIDATES = 20
 RRF_K = 60
 MAX_QUERY_CHARS = 1000
 # Cosine distance (0 = identical) above which a chunk is not a vector candidate. Measured on the
-# real corpus with nomic-embed-text: relevant queries' best hit 0.26-0.47, unrelated queries'
-# best hit 0.54-0.60. A chunk that matches the text query is a candidate whatever its distance.
+# real corpus (nomic-embed-text): the right document is 0.19-0.36 for on-topic queries, an
+# unrelated document that shares a word ("policy") is 0.44-0.55, unrelated queries' best hit is
+# 0.54-0.60. RAG_MAX_DISTANCE overrides it.
 DEFAULT_MAX_DISTANCE = 0.50
+# A chunk found only by full text (not close enough as a vector) must still be within
+# max_distance() + TEXT_EXTRA, so a keyword match cannot pull in an unrelated document.
+TEXT_EXTRA = 0.10
+# Relative cut: drop a hit whose distance is more than this above the best candidate's. With
+# refund-policy at 0.26 this drops parental-leave (0.49) and expense-policy (0.44) but keeps the
+# related refund runbook (0.38).
+RELATIVE_MARGIN = 0.12
+DEFAULT_K = 3
 
 
 class RagError(WardenError):
@@ -84,16 +97,17 @@ async def principals_of(conn: Any, user_id: str) -> list[str]:
 
 
 _VECTOR_SQL = """
-SELECT c.id FROM chunks c JOIN documents d ON d.id = c.document_id
+SELECT c.id, c.embedding <=> $3::vector AS dist FROM chunks c
+  JOIN documents d ON d.id = c.document_id
 WHERE c.readers && $1::text[] AND d.deleted_at IS NULL AND d.embed_model = $2
   AND c.embedding <=> $3::vector <= $5
 ORDER BY c.embedding <=> $3::vector, c.id LIMIT $4
 """
 _TEXT_SQL = """
-SELECT c.id FROM chunks c JOIN documents d ON d.id = c.document_id,
-     plainto_tsquery('english', $3) q
+SELECT c.id, c.embedding <=> $5::vector AS dist FROM chunks c
+  JOIN documents d ON d.id = c.document_id, plainto_tsquery('english', $3) q
 WHERE c.readers && $1::text[] AND d.deleted_at IS NULL AND d.embed_model = $2
-  AND c.tsv @@ q
+  AND c.tsv @@ q AND c.embedding <=> $5::vector <= $6
 ORDER BY ts_rank(c.tsv, q) DESC, c.id LIMIT $4
 """
 _MISMATCH_SQL = """
@@ -104,7 +118,7 @@ SELECT EXISTS (SELECT 1 FROM documents d
 
 
 async def search(
-    conn: Any, embedder: EmbedderLike, query: str, user_id: str, k: int = 5
+    conn: Any, embedder: EmbedderLike, query: str, user_id: str, k: int = DEFAULT_K
 ) -> list[ChunkHit]:
     if not any(ch.isalnum() for ch in query):  # empty / whitespace / punctuation-only
         return []
@@ -120,11 +134,16 @@ async def search(
         raise RagError("RAG_EMBED_MODEL_MISMATCH")
     (vec,) = await embedder.embed([query])
     vector = "[" + ",".join(repr(float(x)) for x in vec) + "]"
-    by_vec = [
-        r["id"]
-        for r in await conn.fetch(_VECTOR_SQL, principals, model, vector, CANDIDATES, threshold)
-    ]
-    by_text = [r["id"] for r in await conn.fetch(_TEXT_SQL, principals, model, query, CANDIDATES)]
+    vec_rows = await conn.fetch(_VECTOR_SQL, principals, model, vector, CANDIDATES, threshold)
+    text_rows = await conn.fetch(
+        _TEXT_SQL, principals, model, query, CANDIDATES, vector, threshold + TEXT_EXTRA
+    )
+    dist = {r["id"]: float(r["dist"]) for r in [*text_rows, *vec_rows]}
+    if not dist:
+        return []
+    cutoff = min(dist.values()) + RELATIVE_MARGIN
+    by_vec = [r["id"] for r in vec_rows if dist[r["id"]] <= cutoff]
+    by_text = [r["id"] for r in text_rows if dist[r["id"]] <= cutoff]
     scores = _rrf_scores([by_vec, by_text])
     top = sorted(scores, key=lambda i: -scores[i])[:k]
     if not top:

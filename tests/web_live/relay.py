@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 
 BASE = os.environ.get("WEB_API_URL", "http://api:8001")
-ORIGIN = os.environ["WARDEN_UI_ORIGIN"]
+ORIGIN = os.environ["WARDEN_UI_ORIGIN"].split(",")[0].strip()  # the first of the list
 COOKIE = "__Host-warden_session"
 sessions: dict[str, dict[str, str]] = {}
 
