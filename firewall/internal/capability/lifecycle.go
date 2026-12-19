@@ -303,7 +303,25 @@ func (r *Runs) Reissue(ctx context.Context, runID, agentID, userID string) (stri
 		if err != nil {
 			return err
 		}
+		var userOn bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM principals WHERE id = $1 AND kind = 'user' AND disabled_at IS NULL)`, userID).Scan(&userOn); err != nil {
+			return fmt.Errorf("capability: user check: %w", err)
+		}
+		if !userOn {
+			return ErrRunNotRunning // a disabled user's run gets no new authority
+		}
+		reason := "approval"
 		bound, err := r.approvalBound(ctx, tx, runID, status)
+		if errors.Is(err, ErrRunNotRunning) && status == "running" {
+			// Mid-work, not paused: allowed while the run has a live step (ready or working).
+			var live bool
+			if qerr := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM run_steps WHERE run_id = $1 AND status IN ('ready','working'))`, runID).Scan(&live); qerr != nil {
+				return fmt.Errorf("capability: live step check: %w", qerr)
+			}
+			if live {
+				bound, reason, err = time.Time{}, "recovered", nil // the normal TTL
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -326,7 +344,7 @@ func (r *Runs) Reissue(ctx context.Context, runID, agentID, userID string) (stri
 			claims.ID, runID, agentID, cj, claims.IssuedAt.Time, claims.ExpiresAt.Time); err != nil {
 			return fmt.Errorf("capability: insert token: %w", err)
 		}
-		payload := map[string]any{"run_id": runID, "revoked_jtis": len(old), "new_jti": claims.ID}
+		payload := map[string]any{"run_id": runID, "revoked_jtis": len(old), "new_jti": claims.ID, "reason": reason}
 		full, err := canon.JCS(payload)
 		if err != nil {
 			return fmt.Errorf("capability: audit payload: %w", err)

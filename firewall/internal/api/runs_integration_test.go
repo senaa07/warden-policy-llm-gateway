@@ -20,6 +20,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/audit"
 	"github.com/senaa07/warden/firewall/internal/auth"
 	"github.com/senaa07/warden/firewall/internal/capability"
+	"github.com/senaa07/warden/firewall/internal/pipeline"
 	"github.com/senaa07/warden/firewall/internal/registry"
 	"github.com/senaa07/warden/firewall/internal/store"
 	"github.com/senaa07/warden/firewall/internal/testenv"
@@ -94,7 +95,7 @@ func newRunsEnv(t *testing.T) *runsEnv {
 	}
 	closed := &closeRecorder{}
 	rt := &capability.Runs{Service: &capability.Service{Key: key, Redis: rdb}, DB: db, Values: vs, Sessions: closed}
-	a := &RunsAPI{Admin: &ToolsAdmin{Reg: registry.New(db, rdb, nil, nil, nil), DB: db}, Runs: rt}
+	a := &RunsAPI{Admin: &ToolsAdmin{Reg: registry.New(db, rdb, nil, nil, nil), DB: db}, Runs: rt, Steps: fakeSteps{}}
 	caller := "api"
 	mux := http.NewServeMux()
 	a.Register(mux, func(h http.Handler) http.Handler {
@@ -655,6 +656,58 @@ func TestRunReissueRefusals(t *testing.T) {
 			t.Fatalf("the refusal must keep the token: %d", n)
 		}
 	})
+	t.Run("a live step allows a reissue of a running run", func(t *testing.T) {
+		e := newRunsEnv(t)
+		e.start(t)
+		// the table comes from a migration; create it here when the test database predates it
+		if _, err := e.db.Pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS run_steps (run_id text NOT NULL REFERENCES runs(id), seq int NOT NULL, stage text NOT NULL,
+			status text NOT NULL CHECK (status IN ('ready','working','done','dead')), attempts int NOT NULL DEFAULT 0, PRIMARY KEY (run_id, seq))`); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = e.db.Pool.Exec(ctx, `DELETE FROM run_steps WHERE run_id=$1`, e.run) })
+		step := func(status string) {
+			t.Helper()
+			if _, err := e.db.Pool.Exec(ctx, `DELETE FROM run_steps WHERE run_id=$1`, e.run); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.db.Pool.Exec(ctx, `INSERT INTO run_steps (run_id, seq, stage, status) VALUES ($1, 1, 'control', $2)`, e.run, status); err != nil {
+				t.Fatal(err)
+			}
+		}
+		step("done") // finished steps do not count
+		if rec := e.reissue("api"); rec.Code != 409 || errCode(rec) != "RUN_NOT_RUNNING" {
+			t.Fatalf("done step: %d %s", rec.Code, rec.Body)
+		}
+		step("ready")
+		if exp := e.reissueExp(t); time.Until(exp) > capability.TTL+time.Second {
+			t.Fatalf("exp %v beyond the TTL", exp)
+		}
+		var reason string
+		if err := e.db.Pool.QueryRow(ctx, `SELECT input_redacted->>'reason' FROM policy_decisions WHERE run_id=$1 AND 'capability_reissued' = ANY(reasons)`, e.run).Scan(&reason); err != nil || reason != "recovered" {
+			t.Fatalf("audit reason %q %v", reason, err)
+		}
+		step("working")
+		if rec := e.reissue("api"); rec.Code != 200 {
+			t.Fatalf("working step: %d %s", rec.Code, rec.Body)
+		}
+		// a disabled user gets nothing, with or without a live step; the old token stays
+		if _, err := e.db.Pool.Exec(ctx, `UPDATE principals SET disabled_at = now() WHERE id=$1`, e.user); err != nil {
+			t.Fatal(err)
+		}
+		if rec := e.reissue("api"); rec.Code != 409 || errCode(rec) != "RUN_NOT_RUNNING" {
+			t.Fatalf("disabled user: %d %s", rec.Code, rec.Body)
+		}
+		// an ended run is refused whatever its steps say
+		if _, err := e.db.Pool.Exec(ctx, `UPDATE principals SET disabled_at = NULL WHERE id=$1`, e.user); err != nil {
+			t.Fatal(err)
+		}
+		if rec := e.post("/v1/runs/"+e.run+"/end", "", nil); rec.Code != 200 {
+			t.Fatal(rec.Body)
+		}
+		if rec := e.reissue("api"); rec.Code != 409 || errCode(rec) != "RUN_ENDED" {
+			t.Fatalf("ended: %d %s", rec.Code, rec.Body)
+		}
+	})
 	t.Run("an expired approval is refused", func(t *testing.T) {
 		e := newRunsEnv(t)
 		e.start(t)
@@ -698,4 +751,40 @@ func (e *runsEnv) reissueExp(t *testing.T) time.Time {
 		t.Fatal(err)
 	}
 	return c.ExpiresAt.Time
+}
+
+type fakeSteps struct{}
+
+func (fakeSteps) StepOutcome(_ context.Context, runID string, step int) (pipeline.StepResult, error) {
+	if runID == "run_nope" {
+		return pipeline.StepResult{}, pipeline.ErrStepRunNotFound
+	}
+	return pipeline.StepResult{Outcome: "done", Changes: step%2 == 0, OutputValueID: "v_1"}, nil
+}
+
+// The step outcome route is for the api service only and answers without content.
+func TestStepOutcomeRoute(t *testing.T) {
+	e := newRunsEnv(t)
+	get := func(caller, run, step string) *httptest.ResponseRecorder {
+		*e.caller = caller
+		defer func() { *e.caller = "api" }()
+		rec := httptest.NewRecorder()
+		e.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/runs/"+run+"/steps/"+step+"/outcome", nil))
+		return rec
+	}
+	if rec := get("cli", e.run, "2"); rec.Code != 403 {
+		t.Fatalf("cli: %d", rec.Code)
+	}
+	for _, step := range []string{"x", "-1", "1.5"} {
+		if rec := get("api", e.run, step); rec.Code != 400 {
+			t.Fatalf("step %q: %d", step, rec.Code)
+		}
+	}
+	if rec := get("api", "run_nope", "1"); rec.Code != 404 || errCode(rec) != "RUN_NOT_FOUND" {
+		t.Fatalf("unknown run: %d %s", rec.Code, rec.Body)
+	}
+	rec := get("api", e.run, "2")
+	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"outcome":"done","changes":true,"output_value_id":"v_1"}` {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
 }
