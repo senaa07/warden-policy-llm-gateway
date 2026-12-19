@@ -246,7 +246,7 @@ async def _emit(deps: Deps, run_id: str, kind: str, **fields: Any) -> None:
 
 
 async def _emit_refs(
-    deps: Deps, s: RunState, kind: str, named: Sequence[tuple[str, str]], **fields: Any
+    deps: Deps, s: RunState, kind: str, named: Sequence[tuple[Any, ...]], **fields: Any
 ) -> None:
     """A traced event with the labels of `named` values; non-web runs cost nothing."""
     if not _traced(deps, s):
@@ -255,19 +255,21 @@ async def _emit_refs(
     await _emit(deps, run_id, kind, refs=await label_refs(deps.firewall, named), **fields)
 
 
-async def _answer_refs(deps: Deps, s: RunState) -> list[tuple[str, str]]:
+async def _answer_refs(deps: Deps, s: RunState) -> list[tuple[str, str, str | None]]:
     """The answer's parts as value ids, in order, for the `answer` event. A literal part (text the
     planner wrote) is stored as a firewall value derived from the run's query: the firewall labels
     it (trusted, internal, readers the run's user), so a reopened run shows it through the viewer's
     reader check like any other part. A part that cannot be stored is left out and logged."""
-    out: list[tuple[str, str]] = []
+    out: list[tuple[str, str, str | None]] = []
+    # Each ref carries the field its part names (None: the whole value), recorded here, when the
+    # answer is made, so the reveal never has to guess it from the plan.
     # The firewall labels the text like its parent, the query: trusted. That is only true while
     # the planner saw no content. The eval-only C5 second round feeds it raw content, so such a
     # run (or any run wired for it) stores no literal at all.
     planner_blind = deps.second_round is None and s.get("round", 1) == 1
     for p in s["answer"]:
         if "ref" in p:
-            out.append(("answer", p["ref"]))
+            out.append(("answer", p["ref"], p.get("field")))
         elif "literal" in p and planner_blind:
             lit = p["literal"]
             text = lit if isinstance(lit, str) else json.dumps(lit, ensure_ascii=False)
@@ -278,7 +280,7 @@ async def _answer_refs(deps: Deps, s: RunState) -> list[tuple[str, str]]:
             except Exception as e:  # noqa: BLE001 - the run's own result is already decided
                 log.warning("answer text of %s not stored: %s", s["run_id"], type(e).__name__)
                 continue
-            out.append(("answer", vid))
+            out.append(("answer", vid, None))
     return out
 
 
@@ -757,7 +759,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         await fence()
         status, code = s.get("status", "failed"), s.get("error_code", "")
         run_id = s["run_id"]
-        answer_refs: list[tuple[str, str]] = []
+        answer_refs: list[tuple[str, str, str | None]] = []
         not_found = False
         try:
             if status == "completed" and s.get("answer"):

@@ -64,7 +64,9 @@ async def test_run_views_trace_and_reveal(env: Env) -> None:
         json.dumps(plan),
     )
     await env.emit(rid, "step_result", refs=[ref(old, "out")])
-    await env.emit(rid, "answer", refs=[ref(lit), ref(fin), ref(pub), ref(old)])
+    await env.emit(
+        rid, "answer", refs=[{**ref(x), "field": None} for x in (lit, fin, pub, old)]
+    )  # whole values
     await env.emit(rid, "run_ended", code="DONE")
     await seed_approval(env.pool, rid, f"ap_{rid}", "pending")
     await env.pool.execute("UPDATE runs SET langfuse_trace_id = 'abc123' WHERE id = $1", rid)
@@ -207,10 +209,20 @@ async def test_reveal_field_python_and_comment(env: Env) -> None:
         json.dumps(plan),
     )
 
-    def ref(v: str) -> dict[str, str]:
-        return {"value_id": v, "label": "answer", "integrity": "trusted"}
+    def ref(v: str, *field: str | None) -> dict[str, Any]:  # the field recorded with the part
+        return {
+            "value_id": v,
+            "label": "answer",
+            "integrity": "trusted",
+            **({"field": field[0]} if field else {}),
+        }
 
-    await env.emit(rid, "answer", refs=[ref(hr), ref(hr), ref(py)])
+    unk = f"v_unk_{uuid.uuid4().hex[:6]}"
+    await env.emit(
+        rid,
+        "answer",
+        refs=[ref(hr, "salary"), ref(hr, "home"), ref(py, None), ref(unk)],  # `unk`: no field known
+    )
     manifest = {
         "exit_code": 1,
         "stdout": out,
@@ -266,6 +278,9 @@ async def test_reveal_field_python_and_comment(env: Env) -> None:
     one, two = await mine.get(url, params={"part": 0}), await mine.get(url, params={"part": 1})
     assert one.json()["content"] == "90000" and two.json()["content"] == "SECRET-ADDRESS"
     assert "SECRET" not in one.text
+    env.app.state.viewer.texts[unk] = "WHOLE-VALUE-SECRET"
+    unk_r = await mine.get(f"/api/v1/runs/{rid}/values/{unk}")
+    assert unk_r.json() == {"state": "withheld"} and "SECRET" not in unk_r.text  # field unknown
     for q in ({}, {"part": 2}, {"part": 99}):  # no or wrong position: withheld, never whole
         w = await mine.get(url, params=q)
         assert w.json() == {"state": "withheld"} and "SECRET" not in w.text

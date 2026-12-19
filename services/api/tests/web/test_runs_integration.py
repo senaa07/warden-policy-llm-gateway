@@ -45,6 +45,7 @@ from warden_api.content import ContentViewer
 from warden_api.firewall_client import ToolCallResult
 from warden_api.graph import Deps, build_graph
 from warden_api.main import create_app
+from warden_api.run_steps import Claim
 from warden_api.runtime import Runtime
 from warden_api.web.app import WebSettings, create_browser_app
 from warden_api.web.notices import ApprovalNotices
@@ -888,6 +889,25 @@ async def test_saved_answers(
             assert (r["s"], r["cached_from"]) == ("completed", origin)
             assert await pool.fetchval("SELECT queued_query FROM runs WHERE id=$1", hit) is None
             assert hit in h.fw.started and hit in h.fw.ended
+            # a stop after the saved answer's event and before the run's end: the repeated first step
+            # ends the run and never answers a second time
+            await pool.execute(
+                "UPDATE runs SET status = 'running', ended_at = NULL WHERE id = $1", hit
+            )
+            before = await pool.fetchval(
+                "SELECT count(*) FROM run_events WHERE run_id = $1 AND kind = 'answer'", hit
+            )
+            assert (
+                await h.web.state.web_runs.begin(Claim(hit, 99, "control", uuid.uuid4(), 2)) is None
+            )
+            assert (await row(pool, hit))["s"] == "completed"
+            assert (
+                before == 1
+                and await pool.fetchval(
+                    "SELECT count(*) FROM run_events WHERE run_id = $1 AND kind = 'answer'", hit
+                )
+                == 1
+            )
             kinds = await h.kinds(hit)
             assert kinds == ["answer", "run_ended"]
             body = (await b.get(f"/api/v1/runs/{hit}")).json()

@@ -434,6 +434,11 @@ class WebRuns:
         )
         if row is None:
             return None
+        if await pool.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM run_events WHERE run_id = $1 AND kind = 'answer')", run_id
+        ):  # a stop after a saved answer's event: end the run, never answer a second time
+            await self._end_served(rt.deps, pool, run_id)
+            return None
         # The cache snapshot comes FIRST, before this run reads the user, the bundle, the groups or
         # anything else: a change after it makes the final save fail, a change before it is read by
         # the later reads. The scope is that of this execution (after the claim), not of the POST.
@@ -583,7 +588,18 @@ class WebRuns:
                         [rs.query_value_id], p["literal"], "text", "composed", run_id
                     )
                 )
-            refs = await label_refs(deps.firewall, [("answer", v) for v in ids])
+            origin = await pool.fetchval(
+                "SELECT refs::text FROM run_events WHERE run_id = $1 AND kind = 'answer'"
+                " ORDER BY seq DESC LIMIT 1",
+                entry.origin_run,
+            )
+            was = json.loads(origin) if origin else []
+            # the field of each part is the origin answer's, by position; an unknown one is not served
+            if len(was) != len(ids) or any("field" not in r for r in was):
+                raise RuntimeError("answer fields unknown")
+            refs = await label_refs(
+                deps.firewall, [("answer", v, r["field"]) for v, r in zip(ids, was, strict=True)]
+            )
             if len(refs) != len(ids) or deps.events is None:
                 raise RuntimeError("answer labels incomplete")  # never a partial answer
             if limit is not None:
@@ -603,24 +619,7 @@ class WebRuns:
 
         async def finish() -> None:
             async def work() -> dict[str, Any]:
-                try:
-                    try:
-                        await deps.firewall.end_run(run_id)
-                    except WardenError as e:
-                        if e.code != "RUN_ENDED":
-                            raise
-                    done = await pool.fetchval(
-                        "UPDATE runs SET status = 'completed', error = NULL, ended_at = now(),"
-                        " queued_query = NULL WHERE id = $1 AND status = 'running' RETURNING id",
-                        run_id,
-                    )
-                    if done is None:
-                        raise RuntimeError("run no longer running")
-                    await deps.events.emit(run_id, "run_ended", decision="completed")
-                    return {"run_id": run_id, "status": "completed", "parts": []}
-                except Exception as e:  # noqa: BLE001 - class only; the run ends failed
-                    log.error("saved answer of %s failed to end: %s", run_id, type(e).__name__)
-                    return await abort_run(deps, run_id, "INTERNAL_ERROR")
+                return await self._end_served(deps, pool, run_id)
 
             try:
                 await svc.serve_cached(run_id, work, user, state["planner"])
@@ -629,6 +628,29 @@ class WebRuns:
                 await abort_run(deps, run_id, "INTERNAL_ERROR")
 
         return finish
+
+    @staticmethod
+    async def _end_served(deps: Any, pool: Any, run_id: str) -> dict[str, Any]:
+        """End a run whose answer event is out (served from a saved answer): completed, never run
+        again."""
+        try:
+            try:
+                await deps.firewall.end_run(run_id)
+            except WardenError as e:
+                if e.code != "RUN_ENDED":
+                    raise
+            done = await pool.fetchval(
+                "UPDATE runs SET status = 'completed', error = NULL, ended_at = now(),"
+                " queued_query = NULL WHERE id = $1 AND status = 'running' RETURNING id",
+                run_id,
+            )
+            if done is None:
+                raise RuntimeError("run no longer running")
+            await deps.events.emit(run_id, "run_ended", decision="completed")
+            return {"run_id": run_id, "status": "completed", "parts": []}
+        except Exception as e:  # noqa: BLE001 - class only; the run ends failed
+            log.error("saved answer of %s failed to end: %s", run_id, type(e).__name__)
+            return await abort_run(deps, run_id, "INTERNAL_ERROR")
 
     async def _settle(self, rt: Any, run_id: str, code: str, unstarted: bool = False) -> None:
         if not await self._end_open(rt, run_id, code, unstarted):

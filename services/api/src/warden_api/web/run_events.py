@@ -18,7 +18,9 @@ log = logging.getLogger(__name__)
 STEP: contextvars.ContextVar[int | None] = contextvars.ContextVar("warden_event_step", default=None)
 
 MESSAGE_MAX = 500
-REF_KEYS = ("value_id", "label", "integrity", "confidentiality", "readers")
+# `field` is set on an answer event's refs only: the one field of the value the part shows (null: the
+# whole value); a ref without it has no known field and is withheld by the reveal
+REF_KEYS = ("value_id", "label", "integrity", "confidentiality", "readers", "field")
 
 
 def channel(run_id: str) -> str:
@@ -32,12 +34,12 @@ class ValueMetaSource(Protocol):
 
 
 async def label_refs(
-    firewall: ValueMetaSource, named: Iterable[tuple[str, str]]
+    firewall: ValueMetaSource, named: Iterable[tuple[Any, ...]]
 ) -> list[dict[str, Any]]:
     """[(name, value id)] -> refs with the firewall's effective label. A value whose label cannot
     be read is left out (the trace never guesses a label)."""
     out: list[dict[str, Any]] = []
-    for name, vid in named:
+    for name, vid, *extra in named:
         try:
             m = await firewall.value_meta(vid)
         except Exception as e:  # noqa: BLE001 - a missing label never stops a run
@@ -50,6 +52,7 @@ async def label_refs(
                 "integrity": m.integrity,
                 "confidentiality": m.confidentiality,
                 "readers": list(m.readers),
+                **({"field": extra[0]} if extra else {}),
             }
         )
     return out

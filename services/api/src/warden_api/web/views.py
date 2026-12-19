@@ -166,28 +166,20 @@ async def get_run(
 
 
 async def _answer_fields(pool: Any, run_id: str) -> tuple[list[str], list[str | None]]:
-    """The answer's value ids and, by position, the field each part names (from the plan, never
-    from the browser). When the two lists do not line up every field is "" (withheld)."""
-    row = await pool.fetchrow(
-        "SELECT p.plan_json, (SELECT refs FROM run_events e WHERE e.run_id = r.id"
-        " AND e.kind = 'answer' ORDER BY e.seq DESC LIMIT 1) AS refs"
-        " FROM runs r JOIN plans p ON p.run_id = COALESCE(r.cached_from, r.id) AND p.valid"
-        " WHERE r.id = $1 ORDER BY p.revision DESC LIMIT 1",
+    """The answer's value ids and, by position, the field each part shows. The field was recorded
+    with the part when the answer was made (the event's reference); a part without one is withheld
+    (""), never shown whole. None: the part shows the whole value."""
+    refs = await pool.fetchval(
+        "SELECT refs::text FROM run_events WHERE run_id = $1 AND kind = 'answer'"
+        " ORDER BY seq DESC LIMIT 1",
         run_id,
     )
-    if row is None or row["refs"] is None:
+    if refs is None:
         return [], []
-    plan = json.loads(row["plan_json"]) if isinstance(row["plan_json"], str) else row["plan_json"]
-    steps = plan.get("steps", []) if isinstance(plan, dict) else []
-    parts: list[Any] = []
-    for st in steps:
-        if isinstance(st, dict) and st.get("op") == "answer":
-            parts = st.get("parts") or []
-    fields = [p.get("field") if isinstance(p, dict) else None for p in parts]
-    ids = [r["value_id"] for r in _refs(row["refs"])]
-    if not any(fields):
-        return ids, [None] * len(ids)
-    return ids, fields if len(ids) == len(fields) else [""] * len(ids)
+    items = _refs(refs)
+    ids = [r["value_id"] for r in items]
+    fields = [r.get("field", "") for r in items]
+    return ids, fields
 
 
 def _field_for(
@@ -360,6 +352,9 @@ async def reveal_file(
     ):
         raise WardenError("NOT_FOUND", "file not found", 404)
     try:
+        ids, fields = await _answer_fields(pool, run_id)
+        if _field_for(ids, fields, value_id, None) is not None:  # the answer shows one field only
+            raise WardenError("NOT_FOUND", "file not found", 404)
         py = _python_manifest(await content.view(value_id, user.principal_id))
         call = await _pyexec_call(pool, run_id, value_id) if py is not None else None
         if (
