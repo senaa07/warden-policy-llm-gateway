@@ -59,6 +59,12 @@
 - [ ] Failing tests: the before/after access matrix for all documents and people; joining both groups grants and leaving either removes; direct edits, chains and unknown groups are refused; an admin save keeps the automatic rows; ingest and the database refuse a person as a document reader.
 - [ ] Implement, migrate up, down and up, run the suites, re-ingest check, commit.
 
+### Task 8: Group limits on single documents and Slack channels (runs after Task 7, before Task 4)
+**Spec:** `docs/superpowers/specs/2026-12-19-resource-groups-design.md` (binding)
+**Files:** Modify `policies/bundles/ops-assistant.yaml`, `policies/rego/toolcall.rego`, `policies/tests/toolcall_test.rego`, the bundle compiler in `firewall/internal`, `firewall/internal/pipeline/codes.go`, the docs and slack skills if their text is wrong afterwards, and golden cases whose expected outcome changes.
+- [ ] Failing Rego and integration tests for the spec's table, the fail-closed cases and the single message.
+- [ ] Implement, run the suites and the golden case checker, `make up`, commit.
+
 ### Task 4: Sessions, groups, admin cache routes (spec 7, 8)
 **Files:** Modify `web/{sessions,deps,auth_routes,admin_users,admin_platform,app}.py`, `rag_search.py` only if the group reader needs a wrapper. Tests: existing auth and admin files.
 **Produces:** `GET /api/v1/admin/cache`, `POST /api/v1/admin/cache/clear`.
