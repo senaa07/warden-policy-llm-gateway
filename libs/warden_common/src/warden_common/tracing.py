@@ -5,6 +5,7 @@ import logging
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from typing import Any
 from urllib.parse import urlsplit
@@ -14,7 +15,9 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 log = logging.getLogger(__name__)
+_RUN_ID: ContextVar[str | None] = ContextVar("warden_run_id", default=None)
 _TAGS_ATTR = "langfuse.trace.tags"
+_TRACE_META = "langfuse.trace.metadata."
 _TRACEPARENT_RE = re.compile(r"00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}")
 _MASKED_LEVELS = {"confidential", "restricted"}
 _SECRET_RE = re.compile(
@@ -79,6 +82,16 @@ def get_langfuse() -> Langfuse:
     )
 
 
+_STABLE_CODE = re.compile(r"[A-Z][A-Z0-9_]{1,63}")
+
+
+def _error_label(e: BaseException) -> str:
+    """What a span says about an exception: its stable error code when it has one (WardenError,
+    RunStop), else its class name. Never its message or stack."""
+    code = getattr(e, "code", None)
+    return code if isinstance(code, str) and _STABLE_CODE.fullmatch(code) else type(e).__name__
+
+
 @contextmanager
 def observation(
     name: str, trace_id: str | None = None, parent_span_id: str | None = None, **kw: Any
@@ -97,7 +110,7 @@ def observation(
             yield inner
         except BaseException as e:  # noqa: BLE001 - re-raised below
             err = e
-            inner.update(level="ERROR", status_message=type(e).__name__)
+            inner.update(level="ERROR", status_message=_error_label(e))
     if err is not None:
         raise err
 
@@ -127,10 +140,12 @@ def llm_trace_meta(generation: str, standalone: str | None = None) -> dict[str, 
     own trace), or, when `standalone` is given, a trace of that name. Ids and labels only."""
     ids = current_ids()
     if ids is not None:
+        run = _RUN_ID.get()  # the gateway reads the run's user from its record, by this id
         return {
             "existing_trace_id": ids[0],
             "parent_observation_id": ids[1],
             "generation_name": generation,
+            **({"run_id": run} if run else {}),
         }
     return {"trace_name": standalone, "generation_name": generation} if standalone else {}
 
@@ -143,24 +158,58 @@ def traceparent_headers() -> dict[str, str]:
 
 @contextmanager
 def run_trace(
-    name: str, user_id: str, session_id: str, tags: list[str], trace_id: str | None = None
+    name: str,
+    user_id: str,
+    session_id: str,
+    tags: list[str],
+    trace_id: str | None = None,
+    metadata: dict[str, str] | None = None,
 ) -> Iterator[Any]:
-    """Root observation of a run: names the trace and sets its user, session and tags for every
-    span below. Tags are labels only (agent, planner alias, final status)."""
+    """Root observation of a run: names the trace and sets its user, session, tags and metadata
+    for every span below. `user_id` must come from Warden's own run record. Tags and metadata are
+    labels only (agent, planner alias, policy version)."""
+    token = _RUN_ID.set(session_id[:64])
     with (
         propagate_attributes(
             trace_name=name[:200],
             user_id=user_id[:200],
             session_id=session_id[:200],
             tags=[t[:200] for t in tags],
+            metadata={k[:50]: str(v)[:200] for k, v in (metadata or {}).items()} or None,
         ),
         observation(name, trace_id=trace_id) as span,
     ):
-        yield span
+        try:
+            yield span
+        finally:
+            _RUN_ID.reset(token)
 
 
 def add_trace_tag(span: Any, tag: str) -> None:
     """Add a tag (e.g. the final status) to the span's trace after the fact; best effort."""
+    add_trace_tags(span, [tag])
+
+
+def add_trace_tags(span: Any, tags: list[str]) -> None:
     with contextlib.suppress(Exception):
         old = list(getattr(span._otel_span, "attributes", {}).get(_TAGS_ATTR, ()))
-        span._otel_span.set_attribute(_TAGS_ATTR, [*old, tag[:200]])
+        new = [t[:200] for t in tags if t[:200] not in old]
+        span._otel_span.set_attribute(_TAGS_ATTR, [*old, *new])
+
+
+def set_trace_metadata(span: Any, meta: dict[str, Any]) -> None:
+    """Trace-level metadata known only at the end of the run (counts, final status); labels and
+    numbers only. Best effort."""
+    with contextlib.suppress(Exception):
+        for k, v in meta.items():
+            span._otel_span.set_attribute(_TRACE_META + k[:50], str(v)[:200])
+
+
+def flag_trace(span: Any, level: str, message: str, outcome: str) -> None:
+    """Mark the run's root observation (WARNING / ERROR with a status message) and score the
+    trace `policy_outcome` (categorical). Best effort: Langfuse down or slow changes nothing."""
+    with contextlib.suppress(Exception):
+        if level in ("WARNING", "ERROR"):
+            span.update(level=level, status_message=message[:200])
+    with contextlib.suppress(Exception):
+        span.score_trace(name="policy_outcome", value=outcome, data_type="CATEGORICAL")

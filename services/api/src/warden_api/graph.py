@@ -17,6 +17,7 @@ import asyncio
 import functools
 import json
 import logging
+import time
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -54,7 +55,7 @@ from warden_api.plan.validate import Catalog, validate
 from warden_api.planner import PLANNERS
 from warden_api.second_round import SecondRound, is_eval_agent
 from warden_api.skills import Selection, Skill
-from warden_api.spans import span
+from warden_api.spans import code_of_reason, flag_message, span
 from warden_api.web.run_events import label_refs
 
 log = logging.getLogger(__name__)
@@ -229,6 +230,22 @@ def _guard(name: str, fn: Node) -> Node:
     return inner
 
 
+async def _approval_facts(deps: Deps, approval_id: str) -> dict[str, Any]:
+    """The approval's reason codes and who decided it (a principal id), from Warden's own record.
+    Best effort: tracing never waits long for it or changes the run."""
+    try:
+        async with asyncio.timeout(1):
+            raw = await deps.pool.fetchval(
+                "SELECT jsonb_build_object('reasons', reasons, 'decided_by', decided_by)::text"
+                " FROM approvals WHERE id = $1",
+                approval_id,
+            )
+        facts = json.loads(raw) if isinstance(raw, str) else {}
+        return facts if isinstance(facts, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def _arg_refs(args: Mapping[str, Any] | None) -> list[tuple[str, str]]:
     """(argument name, value id) of the firewall argument forms; literals have no id."""
     return [(n, a["ref"]) for n, a in (args or {}).items() if "ref" in a]
@@ -282,8 +299,13 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         s = state
         try:
             approved = (await deps.load_catalog()).tools
-            with span("select skills"):
+            with span("select skills") as sp:
                 sel = await deps.select_fn(s["query"], s["capability_tools"], list(approved))
+                sp.set(route=sel.method, parents=len(sel.skills))
+                sp.io(
+                    input={"capability_tools": len(s["capability_tools"])},
+                    output={"skills": [k.name for k in sel.skills], "method": sel.method},
+                )
         except WardenError as e:
             return _fail(e.code)  # NO_SKILL_MATCH ends the run: no planner call, no tools
         return {
@@ -304,7 +326,14 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             metas: list[ValueMeta] = [
                 await deps.firewall.value_meta(s["query_value_id"], ref=QUERY_REF)
             ]
-            with span("plan", revision=s["revision"] + 1):
+            began = time.monotonic()
+            with span(
+                "plan",
+                revision=s["revision"] + 1,
+                planner=s["planner"],
+                route=PLANNERS[s["planner"]][0],
+            ) as sp:
+                sp.io(input={"tools": len(catalog.tools), "values": len(metas)})
                 out = await deps.plan_fn(
                     s["query"],
                     catalog,
@@ -313,6 +342,9 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                     run_id=s["run_id"],
                     skills=guides,
                 )
+                sp.set(latency_ms=int((time.monotonic() - began) * 1000))
+                steps = out.get("steps") if isinstance(out, dict) else None
+                sp.io(output={"steps": len(steps) if isinstance(steps, list) else 0})
         except WardenError as e:
             return _fail(e.code)
         await _emit_refs(deps, s, "plan", [("query", s["query_value_id"])])
@@ -456,14 +488,40 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
 
     async def approve(state: RunState) -> dict[str, Any]:
         s = state
+        facts = await _approval_facts(deps, s["approval_id"])
+        codes = [code_of_reason(r) for r in (facts.get("reasons") or [])]
         try:
             decision = interrupt({"approval_id": s["approval_id"]})
         except GraphInterrupt:  # the run pauses here: a span marks the start of the wait
-            with span("approval wait", approval_id=s["approval_id"], decision="pending"):
-                pass
+            with span(
+                "approval wait",
+                approval_id=s["approval_id"],
+                decision="pending",
+                codes=codes,
+                tool=s.get("pending_tool"),
+            ) as sp:
+                sp.flag("WARNING", flag_message("approval required", ",".join(codes)))
+                sp.io(output={"decision": "pending", "reasons": codes})
             raise
-        with span("approval wait", approval_id=s["approval_id"], decision=str(decision)[:20]):
-            pass
+        with span(
+            "approval wait",
+            approval_id=s["approval_id"],
+            decision=str(decision)[:20],
+            codes=codes,
+            decided_by=facts.get("decided_by"),
+            tool=s.get("pending_tool"),
+        ) as sp:
+            sp.io(output={"decision": str(decision)[:20], "decided_by": facts.get("decided_by")})
+            if decision in ("rejected", "expired"):
+                sp.flag(
+                    "ERROR",
+                    flag_message(
+                        "APPROVAL_REJECTED" if decision == "rejected" else "APPROVAL_TIMEOUT",
+                        "An approver rejected this call."
+                        if decision == "rejected"
+                        else "The approval timed out; the call was not run.",
+                    ),
+                )
         # a resume re-enters this node from the top: this line runs once, after the decision
         valid = decision in ("approved", "rejected", "expired")
         if _traced(deps, s):

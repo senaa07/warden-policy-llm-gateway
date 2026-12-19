@@ -26,7 +26,7 @@ from warden_api.extractor import ExtractionFailed, Extractor
 from warden_api.firewall_client import FirewallClient, ToolCallResult
 from warden_api.plan.validate import Catalog
 from warden_api.rag_manifest import chunk_values_of, parse_manifest
-from warden_api.spans import label, span, tool_outcome
+from warden_api.spans import Span, flag_message, label, span, tool_outcome
 
 MAX_EXECUTED = 20  # calls + extracts + answers actually run (same bound as the validator)
 # A denial with one of these codes ends the run: the firewall refuses everything after it.
@@ -112,6 +112,8 @@ class Executor:
         rag: RagSearcher | None = None,
         emit: Callable[..., Awaitable[None]] | None = None,
     ) -> None:
+        self._metas: dict[str, Any] = {}  # value id -> ValueMeta of the args this step resolved
+        self._plan: dict[str, Any] = {}
         self._emit = emit  # (kind, [(name, value id)], **fields): the web run trace, or None
         self._external = external
         self._rag = rag
@@ -126,7 +128,7 @@ class Executor:
         self, plan: dict[str, Any], state: dict[str, Any], approval_id: str | None = None
     ) -> StepOutcome:
         """Run the next task. `approval_id` resubmits the pending call after an approval."""
-        del plan  # the validated plan is already expanded into state["todo"]
+        self._plan = plan  # only to name an extract step by its source tools; todo drives the run
         todo: list[dict[str, Any]] = list(state["todo"])
         if not todo:
             return StepOutcome("done")
@@ -160,10 +162,13 @@ class Executor:
         if op == "call":
             return await self._call(step, rest, env, state, approval_id)
         if op == "extract":
-            with span(
-                f"extract · {', '.join(label(r[1:]) for r in step['from'][:3])}",
-                parents=len(step["from"]),
-            ):
+            sources = self._sources(step["from"])
+            name = f"extract · {', '.join(sources)}" if sources else "extract"
+            with span(name, parents=len(step["from"]), source_tools=sources) as sp:
+                sp.io(
+                    input={"from": len(step["from"]), "sources": sources},
+                    output={"fields": len((step["schema"] or {}).get("properties") or {})},
+                )
                 vid = await self._extractor.extract(
                     state["run_id"],
                     [env[r[1:]] for r in step["from"]],
@@ -200,6 +205,47 @@ class Executor:
             return StepOutcome("continue", {"todo": [*body, *rest]})
         return await self._answer(step, rest, env, state)
 
+    def _sources(self, refs: list[str]) -> list[str]:
+        """The tools that produced the references an extract reads (a closed set: catalog tools),
+        never the plan-chosen reference names themselves."""
+        made: dict[str, str] = {}
+
+        def walk(steps: list[dict[str, Any]]) -> None:
+            for st in steps:
+                if st.get("op") == "call" and "out" in st:
+                    made[st["out"]] = st["tool"]
+                walk(st.get("body") or [])
+                for case in (st.get("cases") or {}).values():
+                    walk(case)
+
+        walk(self._plan.get("steps") or [])
+        tools = {made.get(r[1:], "") for r in refs}
+        known = sorted(label(t) for t in tools if t in self._catalog.tools)
+        return known[:3]
+
+    def _arg_summary(self, tool: Any, fw_args: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        """Per argument: its name (from the tool schema), integrity, confidentiality, tags and the
+        number of readers or their group names. Labels only; a literal is marked as such."""
+        props = (tool.input_schema or {}).get("properties") or {}
+        out: list[dict[str, Any]] = []
+        for name, a in list(fw_args.items())[:12]:
+            item: dict[str, Any] = {"name": label(name) if name in props else "?"}
+            meta = self._metas.get(a.get("ref", ""))
+            if meta is None:
+                item["source"] = "literal" if "literal" in a else "value"
+            else:
+                readers = list(meta.readers)
+                item.update(
+                    source="value",
+                    integrity=meta.integrity,
+                    confidentiality=meta.confidentiality,
+                    tags=list(meta.tags),
+                    readers=len(readers),
+                    groups=[r for r in readers if r.startswith("group:")][:5],
+                )
+            out.append(item)
+        return out
+
     async def _json(self, vid: str) -> Any:
         try:
             return json.loads(await self._content.read(vid, "control", self._run_id))
@@ -229,6 +275,7 @@ class Executor:
                 raise RunStop("failed", "FIELD_MISSING")
             vid = await self._project(vid, obj[val["field"]])
         meta = await self._fw.value_meta(vid)
+        self._metas[vid] = meta
         raw = await self._content.read(vid, "control", self._run_id)
         value: Any = raw
         if meta.value_type in ("json", "number"):
@@ -295,7 +342,15 @@ class Executor:
         if is_rag and self._rag is None:
             raise RunStop("failed", "RAG_UNAVAILABLE")
         ext = is_rag or (self._external is not None and self._external.handles(step["tool"]))
-        with span(f"tool · {label(step['tool'])}", risk_tier=tool.risk) as sp:
+        # the tool is in the (narrowed) catalog here, so its name is one of a closed set
+        with span(
+            f"tool · {label(step['tool'])}",
+            tool=label(step["tool"]),
+            risk_tier=tool.risk,
+            step=n,
+            n_args=len(fw_args),
+        ) as sp:
+            sp.io(input={"tool": label(step["tool"]), "args": self._arg_summary(tool, fw_args)})
             res: ToolCallResult = await self._fw.toolcall(
                 state["run_id"],
                 n,
@@ -305,13 +360,23 @@ class Executor:
                 executor="external" if ext else "sandbox",
                 approval_id=approval_id or None,
             )
-            sp.set(decision=res.status, code=res.code or None, risk_tier=tool.risk)
+            sp.set(
+                decision=res.status,
+                code=res.code or None,
+                risk_tier=tool.risk,
+                approval_id=res.approval_id or approval_id or None,
+            )
+            sp.io(output={"decision": res.status, "code": res.code, "risk_tier": tool.risk})
             sp.rename(f"tool · {label(step['tool'])} → {tool_outcome(res.status, res.code)}")
+            if res.status == "pending_approval":
+                sp.flag("WARNING", "approval required")
+            elif res.status in ("blocked", "failed"):
+                sp.flag("ERROR", flag_message(res.code, res.safe_message))
         await self._trace_decided(step["tool"], res, fw_args, resubmit)
         if res.status == "allowed":
             if is_rag:
-                with span("rag search"):
-                    out_id = await self._run_rag(res.tool_call_id, fw_args, n, state)
+                with span("rag search") as rsp:
+                    out_id = await self._run_rag(res.tool_call_id, fw_args, n, state, rsp)
             elif ext:
                 assert self._external is not None
                 out_id = await self._run_external(step["tool"], res.tool_call_id, fw_args, n, state)
@@ -400,6 +465,7 @@ class Executor:
         fw_args: dict[str, dict[str, Any]],
         n: int,
         state: dict[str, Any],
+        sp: Span | None = None,
     ) -> str:
         """Search as the run's user and post chunk ids only (never text or labels): the firewall
         re-checks the readers, reads each chunk's labels itself and returns the manifest value.
@@ -412,6 +478,9 @@ class Executor:
             if not isinstance(query, str):
                 raise RunStop("failed", "ARGS_INVALID_AT_CALL")
             ids = await self._rag.chunk_ids(state["user_id"], query)
+            if sp is not None:
+                sp.set(rag_hits=len(ids))
+                sp.io(output={"hits": len(ids)})
         except RunStop:
             raise
         except Exception as e:  # noqa: BLE001 - recorded as a tool error, then the run ends

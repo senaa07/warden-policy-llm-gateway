@@ -41,6 +41,7 @@ class ValueMeta:
     source: str | None = None
     length: int | None = None
     readers: tuple[str, ...] = ()  # the effective label's readers (principal ids, or `public`)
+    tags: tuple[str, ...] = ()  # the effective label's data tags (pii, financial, ...)
 
     @classmethod
     def from_firewall(
@@ -68,6 +69,7 @@ class ValueMeta:
                 source=source,
                 length=n,
                 readers=tuple(str(r) for r in label.get("readers") or ()),
+                tags=tuple(str(t) for t in label.get("tags") or ()),
             )
         except (KeyError, TypeError) as e:
             raise WardenError("FIREWALL_ERROR", "malformed value metadata", 502) from e

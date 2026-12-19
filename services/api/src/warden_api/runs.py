@@ -15,12 +15,13 @@ from fastapi import APIRouter, Depends, Header
 from pydantic import BaseModel
 from warden_common import service_token
 from warden_common.errors import Unauthenticated, WardenError
-from warden_common.tracing import add_trace_tag, run_trace
+from warden_common.tracing import add_trace_tags, flag_trace, run_trace, set_trace_metadata
 
 from warden_api.approval_watch import APPROVAL_SQL, ApprovalWatcher, decision_of
 from warden_api.baseline import Agent, ToolCall
 from warden_api.graph import Decision, RunState, resume_graph, run_graph
 from warden_api.runtime import Runtime
+from warden_api.spans import flag_message, outcome_of, run_tags
 
 log = logging.getLogger(__name__)
 _TRACE_ID = re.compile(r"[0-9a-f]{32}")
@@ -176,8 +177,15 @@ class WardenRuns:
             user = await pool.fetchval("SELECT user_id FROM runs WHERE id = $1", run_id)
         agent = self._agent_id.removeprefix("agent:")
         tags = [agent, *([f"planner:{planner}"] if planner else [])]
+        meta = {"agent": agent, **({"planner": planner} if planner else {})}
+        meta.update(await _policy_meta(pool, run_id))
         with run_trace(
-            f"warden run · {agent}", str(user or "unknown"), run_id, tags, trace_id=prior
+            f"warden run · {agent}",
+            str(user or "unknown"),
+            run_id,
+            tags,
+            trace_id=prior,
+            metadata=meta,
         ) as span:
             if set(span.trace_id) != {"0"} and span.trace_id != prior:  # zeros: Langfuse is off
                 try:
@@ -190,7 +198,7 @@ class WardenRuns:
                     log.warning("trace id of %s not recorded: %s", run_id, type(e).__name__)
             summary = await work()
             out = _response(summary)
-            add_trace_tag(span, f"status:{out['status']}")
+            await _finish_trace(pool, span, run_id, out)
         if out["status"] == "waiting_approval" and out["approvals"]:
             if self._watcher is not None:  # auto-resume once the firewall's record is decided
                 self._watcher.start(run_id, out["approvals"][0]["approval_id"], self.resume_run)
@@ -339,6 +347,68 @@ def build_router(
         return d
 
     return router
+
+
+async def _policy_meta(pool: asyncpg.Pool, run_id: str) -> dict[str, str]:
+    """The run's policy bundle (name, version) for the trace; best effort, labels only."""
+    try:
+        async with asyncio.timeout(1):
+            row = await pool.fetchrow(
+                "SELECT b.name, b.version FROM runs r JOIN policy_bundles b"
+                " ON b.sha256 = r.policy_bundle_sha WHERE r.id = $1 LIMIT 1",
+                run_id,
+            )
+        return {"policy": str(row["name"]), "policy_version": str(row["version"])} if row else {}
+    except Exception:  # noqa: BLE001 - tracing never changes a run
+        return {}
+
+
+async def _finish_trace(pool: asyncpg.Pool, span: Any, run_id: str, out: dict[str, Any]) -> None:
+    """Final status, outcome, counts, tags and score on the run's trace, from the run's own audit
+    rows (effect and reason codes only) and the response. Best effort: nothing here can fail or
+    delay a run beyond one short query."""
+    try:
+        status, code = str(out["status"]), str(out.get("error_code") or "")
+        effects: list[tuple[str, list[str]]] = []
+        try:
+            async with asyncio.timeout(1):
+                rows = await pool.fetch(
+                    "SELECT effect::text AS effect, reasons FROM policy_decisions"
+                    " WHERE run_id = $1 ORDER BY chain_seq",
+                    run_id,
+                )
+            effects = [(str(r["effect"]), [str(x) for x in r["reasons"]]) for r in rows]
+        except Exception as e:  # noqa: BLE001
+            log.debug("audit summary of %s unavailable: %s", run_id, type(e).__name__)
+        n = {e: sum(1 for x, _ in effects if x == e) for e in {x for x, _ in effects}}
+        outcome = outcome_of(status, code, out.get("blocked") or [])
+        add_trace_tags(span, run_tags(outcome, status, code, effects))
+        set_trace_metadata(
+            span,
+            {
+                "final_status": status,
+                "end_code": code,
+                "outcome": outcome,
+                "decisions": len(effects),
+                "allowed": n.get("allow", 0) + n.get("allow_redacted", 0),
+                "denied": n.get("deny", 0),
+                "approvals": n.get("require_approval", 0),
+                "redacted": n.get("allow_redacted", 0),
+            },
+        )
+        safe = next((b.get("safe_message") for b in out.get("blocked") or []), "")
+        if outcome in ("blocked", "failed"):
+            flag_trace(span, "ERROR", flag_message(code, safe), outcome)
+        elif outcome == "approval":
+            pending = [r for e, rs in effects if e == "require_approval" for r in rs]
+            codes = ",".join(dict.fromkeys(r.split(":", 1)[0] for r in pending))
+            flag_trace(span, "WARNING", flag_message("approval required", codes), outcome)
+        elif n.get("allow_redacted"):
+            flag_trace(span, "WARNING", "redactions applied", outcome)
+        else:
+            flag_trace(span, "DEFAULT", "", outcome)
+    except Exception as e:  # noqa: BLE001 - tracing never changes a run
+        log.debug("trace summary of %s failed: %s", run_id, type(e).__name__)
 
 
 def _response(summary: dict[str, Any]) -> dict[str, Any]:
