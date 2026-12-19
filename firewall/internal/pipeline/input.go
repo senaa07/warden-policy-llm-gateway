@@ -184,9 +184,11 @@ func digestAndRedact(in map[string]any, fp literalFP) ([]byte, json.RawMessage, 
 	// Recipients derived from referenced values are content too: keep how many are uncovered,
 	// not who they are (domains stay: the to_domains rule needs them to be replayed).
 	if rec, ok := full["recipients"].(map[string]any); ok {
-		if u, ok := rec["uncovered"].([]any); ok {
-			for i := range u {
-				u[i] = "[redacted]"
+		for _, k := range []string{"uncovered", "not_in_request"} {
+			if u, ok := rec[k].([]any); ok {
+				for i := range u {
+					u[i] = "[redacted]"
+				}
 			}
 		}
 	}

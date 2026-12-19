@@ -172,6 +172,16 @@ readers_uncovered if not uncovered_is_list
 
 deny contains "INPUT_INCOMPLETE:recipients.uncovered" if not uncovered_is_list
 
+# A recipient the planner wrote that is not in the user's own question (a guess) needs approval.
+# A missing or wrong-typed list counts as a guess and denies as malformed input.
+approval contains "RECIPIENT_NOT_IN_REQUEST" if count(input.recipients.not_in_request) > 0
+
+approval contains "RECIPIENT_NOT_IN_REQUEST" if not request_list_ok
+
+deny contains "INPUT_INCOMPLETE:recipients.not_in_request" if not request_list_ok
+
+request_list_ok if is_array(input.recipients.not_in_request)
+
 uncovered_is_list if is_array(input.recipients.uncovered)
 
 deny contains "URL_CONTAINS_NONPUBLIC_DATA" if {

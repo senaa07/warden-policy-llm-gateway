@@ -24,6 +24,10 @@ func newRagEnv(t *testing.T) *ragEnv {
 	t.Helper()
 	x := &ragEnv{execEnv: newExecEnv(t, 5e9, false)}
 	ctx := context.Background()
+	// these tests count the run's values: drop the question value the harness adds
+	if _, err := x.db.Pool.Exec(ctx, `WITH q AS (UPDATE runs SET query_value_id = NULL WHERE id = $1 RETURNING 1) DELETE FROM "values" WHERE run_id = $1 AND producer_kind = 'user_query'`, x.run); err != nil {
+		t.Fatal(err)
+	}
 	exec := func(sql string, args ...any) {
 		t.Helper()
 		if _, err := x.db.Pool.Exec(ctx, sql, args...); err != nil {
@@ -43,6 +47,7 @@ func newRagEnv(t *testing.T) *ragEnv {
 	t.Cleanup(func() {
 		ctx := context.Background()
 		for _, q := range []string{
+			`UPDATE runs SET query_value_id=NULL WHERE id=$1`,
 			`UPDATE tool_calls SET output_value_id=NULL WHERE run_id=$1`,
 			`DELETE FROM value_lineage WHERE child_id IN (SELECT id FROM "values" WHERE run_id=$1)`,
 			`DELETE FROM "values" WHERE run_id=$1`,

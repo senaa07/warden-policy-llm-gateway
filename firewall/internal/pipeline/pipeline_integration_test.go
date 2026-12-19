@@ -494,7 +494,6 @@ func TestCallerInputCannotForgeTrust(t *testing.T) {
 			"object":        map[string]any{"email": "x@evil.io"},
 			"object in arr": []any{"alice@acme.test", map[string]any{"email": "x@evil.io"}},
 			"list in str":   []any{"alice@acme.test", "bob@acme.test, x@evil.io"},
-			"empty":         []any{},
 			"number":        5,
 			"junk":          "not a recipient",
 		} {
@@ -502,6 +501,10 @@ func TestCallerInputCannotForgeTrust(t *testing.T) {
 			if out.Status != StatusBlocked || out.Code != "RECIPIENT_UNPARSEABLE" {
 				t.Errorf("%s: %+v", name, out)
 			}
+		}
+		// An empty list means no recipients: it is not an unparseable recipient.
+		if out := e.invite([]any{}); out.Code == "RECIPIENT_UNPARSEABLE" {
+			t.Errorf("empty list: %+v", out)
 		}
 		// Tricks on send_email's `to` (bundle constraint: acme.test only).
 		for to, want := range map[string]string{

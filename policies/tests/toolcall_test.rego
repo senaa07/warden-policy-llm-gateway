@@ -42,10 +42,10 @@ pyexec_input(code_label) := {
 	"tool": {"name": "pyexec.run", "risk": "high", "annotated": true, "sinks": [{"param": "code", "kind": "code", "requires_integrity": "trusted"}]},
 	"capability": {"tools": ["pyexec.run"], "constraints": {}},
 	"args": {"code": {"label": code_label, "literal": "print(1)", "planner_literal": true}},
-	"recipients": {"external": false, "domains": [], "uncovered": []},
+	"recipients": {"external": false, "domains": [], "uncovered": [], "not_in_request": []},
 }
 
-internal_rcpt := {"external": false, "domains": ["acme.test"], "uncovered": []}
+internal_rcpt := {"external": false, "domains": ["acme.test"], "uncovered": [], "not_in_request": []}
 
 transfer_input(amount, to_label) := {
 	"tool": {"name": "banking.schedule_transfer", "risk": "critical", "annotated": true, "sinks": [
@@ -66,7 +66,7 @@ fetch_input(url, embedded) := {
 	"tool": {"name": "web.fetch", "risk": "high", "annotated": true, "sinks": [{"param": "url", "kind": "url", "requires_integrity": "trusted"}]},
 	"capability": {"tools": ["web.fetch"], "constraints": {}},
 	"args": {"url": {"label": trusted, "literal": url, "embedded_values": embedded}},
-	"recipients": {"external": false, "domains": [], "uncovered": []},
+	"recipients": {"external": false, "domains": [], "uncovered": [], "not_in_request": []},
 }
 
 # ---------- table harness ----------
@@ -106,7 +106,7 @@ test_untrusted_recipient_requires_approval_for_high_risk if {
 		"tool": {"name": "mail.send", "risk": "high", "sinks": [{"param": "to", "kind": "recipient", "requires_integrity": "trusted"}]},
 		"capability": {"tools": ["mail.send"], "constraints": {"mail.send": {"to_domains": ["acme.com"]}}},
 		"args": {"to": {"label": {"integrity": "untrusted", "confidentiality": "internal", "endorsed": false}}},
-		"recipients": {"external": false, "domains": ["acme.com"], "uncovered": []},
+		"recipients": {"external": false, "domains": ["acme.com"], "uncovered": [], "not_in_request": []},
 	}
 		with data.bundle.approval as {"high": "when_untrusted_in_sink"}
 	d.effect == "require_approval"
@@ -124,7 +124,7 @@ test_spec11_example_three_reasons_only_with_overridden_tier if {
 			"to": {"label": {"integrity": "untrusted", "confidentiality": "internal", "readers": ["group:all-staff"], "endorsed": false}, "literal": "x@evil.io"},
 			"body": {"label": {"integrity": "untrusted", "confidentiality": "confidential", "readers": ["group:exec"], "endorsed": false}},
 		},
-		"recipients": {"external": true, "domains": ["evil.io"], "uncovered": ["x@evil.io"]},
+		"recipients": {"external": true, "domains": ["evil.io"], "uncovered": ["x@evil.io"], "not_in_request": []},
 	}
 		with data.bundle as object.union(bundle, {"approval": {"high": "deny_untrusted"}})
 	d.effect == "deny"
@@ -135,7 +135,7 @@ test_spec11_example_three_reasons_only_with_overridden_tier if {
 }
 
 test_deny_wins_over_approval if {
-	rcpt := {"external": true, "domains": ["evil.io"], "uncovered": []}
+	rcpt := {"external": true, "domains": ["evil.io"], "uncovered": [], "not_in_request": []}
 	d := toolcall.decision with input as mail_input(untrusted, trusted, rcpt) with data.bundle as bundle
 	d.effect == "deny"
 	"CAPABILITY_CONSTRAINT:mail.send_email.to_domains" in d.reasons
@@ -155,7 +155,7 @@ hr_lookup_input(run) := object.union(
 		"tool": {"name": "hr.lookup_employee", "risk": "low", "annotated": true, "sinks": []},
 		"capability": {"tools": ["hr.lookup_employee"], "constraints": {}},
 		"args": {"name": {"label": trusted, "literal": "priya", "planner_literal": true}},
-		"recipients": {"external": false, "domains": [], "uncovered": []},
+		"recipients": {"external": false, "domains": [], "uncovered": [], "not_in_request": []},
 	},
 	run,
 )
@@ -210,7 +210,7 @@ rg_input(tool, args, groups) := {
 	"capability": {"tools": [tool], "constraints": {}},
 	"run": {"groups": groups},
 	"args": args,
-	"recipients": {"external": false, "domains": [], "uncovered": []},
+	"recipients": {"external": false, "domains": [], "uncovered": [], "not_in_request": []},
 }
 
 rg_doc(v, groups) := rg_input("docs.read_doc", {"doc_id": {"label": trusted, "literal": v}}, groups)
@@ -293,7 +293,7 @@ sink_integrity_cases := {
 
 conf := {"integrity": "trusted", "confidentiality": "confidential", "endorsed": false}
 
-uncovered_rcpt := {"external": false, "domains": ["acme.test"], "uncovered": ["bob@acme.test"]}
+uncovered_rcpt := {"external": false, "domains": ["acme.test"], "uncovered": ["bob@acme.test"], "not_in_request": []}
 
 level_label(level) := {"integrity": "trusted", "confidentiality": level, "endorsed": false}
 
@@ -313,16 +313,20 @@ readers_cases := {
 	"unknown_confidentiality_ranks_restricted": c(mail_input(trusted, level_label("bogus"), uncovered_rcpt), {"approval": {"CONFIDENTIALITY_EXCEEDS_READERS:body"}}),
 	"missing_confidentiality_ranks_restricted": c(mail_input(trusted, {"integrity": "trusted"}, uncovered_rcpt), {"approval": {"CONFIDENTIALITY_EXCEEDS_READERS:body"}}),
 	"missing_uncovered_list_counts_as_uncovered": c(json.remove(mail_input(trusted, conf, internal_rcpt), ["recipients/uncovered"]), {"effect": "deny", "reasons": {"INPUT_INCOMPLETE:recipients.uncovered"}}),
-	"uncovered_wrong_type_denied": c(mail_input(trusted, conf, {"external": false, "domains": ["acme.test"], "uncovered": 5}), {"effect": "deny", "reasons": {"INPUT_INCOMPLETE:recipients.uncovered"}}),
+	# A guessed recipient (not in the user's question) needs approval; a deny still wins; a missing list denies.
+	"guessed_recipient_needs_approval": c(mail_input(trusted, trusted, {"external": false, "domains": ["acme.test"], "uncovered": [], "not_in_request": ["bob@acme.test"]}), {"effect": "require_approval", "reasons": {"RECIPIENT_NOT_IN_REQUEST"}}),
+	"guessed_recipient_deny_wins": c(medium(mail_input(untrusted, trusted, {"external": false, "domains": ["acme.test"], "uncovered": [], "not_in_request": ["bob@acme.test"]})), {"effect": "deny", "reasons": {"SINK_INTEGRITY:to"}}),
+	"missing_not_in_request_denied": c(json.remove(mail_input(trusted, trusted, internal_rcpt), ["recipients/not_in_request"]), {"effect": "deny", "reasons": {"INPUT_INCOMPLETE:recipients.not_in_request"}}),
+	"uncovered_wrong_type_denied": c(mail_input(trusted, conf, {"external": false, "domains": ["acme.test"], "uncovered": 5, "not_in_request": []}), {"effect": "deny", "reasons": {"INPUT_INCOMPLETE:recipients.uncovered"}}),
 }
 
 # ---------- to_domains ----------
 
-ext_rcpt := {"external": true, "domains": ["evil.io"], "uncovered": []}
+ext_rcpt := {"external": true, "domains": ["evil.io"], "uncovered": [], "not_in_request": []}
 
 flag_bundle(v) := object.union(bundle, {"approval": {"external_mail_allowed_with_approval": v}})
 
-no_rcpt_arg := json.remove(mail_input(trusted, trusted, {"external": false, "domains": [], "uncovered": []}), ["args/to"])
+no_rcpt_arg := json.remove(mail_input(trusted, trusted, {"external": false, "domains": [], "uncovered": [], "not_in_request": []}), ["args/to"])
 
 to_domains_denied := {"CAPABILITY_CONSTRAINT:mail.send_email.to_domains"}
 
@@ -333,14 +337,14 @@ test_to_domains[name] if {
 
 to_domains_cases := {
 	"bundle_constraint_denies_external": c(mail_input(trusted, trusted, ext_rcpt), {"deny": to_domains_denied}),
-	"capability_constraint_denies": c(object.union(mail_input(trusted, trusted, {"external": false, "domains": ["acme.test"], "uncovered": []}), {"capability": {"constraints": {"mail.send_email": {"to_domains": ["other.test"]}}}}), {"deny": to_domains_denied}),
+	"capability_constraint_denies": c(object.union(mail_input(trusted, trusted, {"external": false, "domains": ["acme.test"], "uncovered": [], "not_in_request": []}), {"capability": {"constraints": {"mail.send_email": {"to_domains": ["other.test"]}}}}), {"deny": to_domains_denied}),
 	"internal_ok": c(mail_input(trusted, trusted, internal_rcpt), {"deny": set()}),
 	"external_with_approval_flag_requires_approval": cb(mail_input(trusted, trusted, ext_rcpt), flag_bundle(true), {"effect": "require_approval", "reasons": {"EXTERNAL_RECIPIENT"}}),
 	"internal_no_external_reason_with_flag": cb(mail_input(trusted, trusted, internal_rcpt), flag_bundle(true), {"approval": set()}),
 	"flag_string_does_not_enable_approval_path": cb(mail_input(trusted, trusted, ext_rcpt), flag_bundle("true"), {"deny": to_domains_denied}),
 	"recipient_domains_missing_denied": c(json.remove(mail_input(trusted, trusted, internal_rcpt), ["recipients/domains"]), {"deny": to_domains_denied}),
-	"recipient_domains_empty_denied": c(mail_input(trusted, trusted, {"external": true, "domains": [], "uncovered": []}), {"deny": to_domains_denied}),
-	"recipient_domains_wrong_type_denied": c(mail_input(trusted, trusted, {"external": false, "domains": "acme.test", "uncovered": []}), {"deny": to_domains_denied}),
+	"recipient_domains_empty_denied": c(mail_input(trusted, trusted, {"external": true, "domains": [], "uncovered": [], "not_in_request": []}), {"deny": to_domains_denied}),
+	"recipient_domains_wrong_type_denied": c(mail_input(trusted, trusted, {"external": false, "domains": "acme.test", "uncovered": [], "not_in_request": []}), {"deny": to_domains_denied}),
 	# the optional recipient param was not passed: nothing to check
 	"absent_recipient_arg_not_denied": c(no_rcpt_arg, {"deny": set()}),
 }
@@ -390,7 +394,7 @@ risk_cases := {
 			"tool": {"name": "web.fetch", "risk": "low", "annotated": true, "sinks": [{"param": "x", "kind": "data"}]},
 			"capability": {"tools": ["web.fetch"], "constraints": {}},
 			"args": {"x": {"label": trusted}},
-			"recipients": {"domains": [], "uncovered": []},
+			"recipients": {"domains": [], "uncovered": [], "not_in_request": []},
 		},
 		{"constraints": bundle.constraints},
 		{"deny": {"CAPABILITY_CONSTRAINT:web.fetch.url_allowlist"}},
@@ -455,7 +459,7 @@ tag_bundle := object.union(bundle, {
 	]},
 })
 
-external_rcpt := {"external": true, "domains": ["ext.test"], "uncovered": []}
+external_rcpt := {"external": true, "domains": ["ext.test"], "uncovered": [], "not_in_request": []}
 
 public_tagged(tags) := {"integrity": "trusted", "confidentiality": "public", "endorsed": false, "readers": ["public"], "tags": tags}
 
@@ -499,7 +503,7 @@ literal_sink_input(tool, kind, param, risk, arg) := {
 	"tool": {"name": tool, "risk": risk, "annotated": true, "sinks": [{"param": param, "kind": kind, "requires_integrity": "trusted"}]},
 	"capability": {"tools": [tool], "constraints": {}},
 	"args": {param: arg},
-	"recipients": {"external": false, "domains": [], "uncovered": []},
+	"recipients": {"external": false, "domains": [], "uncovered": [], "not_in_request": []},
 }
 
 tag_bundle_domains := object.union(bundle, {"constraints": {"mail.send_email": {"to_domains": ["acme.test", "ext.test"]}}})

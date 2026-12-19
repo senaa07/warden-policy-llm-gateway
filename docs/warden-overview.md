@@ -84,7 +84,7 @@ An all-Python design was considered and rejected; see the design spec, section "
 1. **Login, then the run starts.** The api checks the session. The firewall then:
    - creates the run;
    - issues an **EdDSA capability token**, which lists the allowed tools, sets a budget of 40 calls, and expires;
-   - **pins policy bundle 1.11.1** to the run.
+   - **pins policy bundle 1.12.0** to the run.
 2. **Planning.** The planner matches a skill (by trigger word; with no trigger it uses the document search skill `rag`; a greeting gets a fixed help text with no model call). It writes a plan of references: `rag.search → extract → mail.send_email`.
 3. **Each tool call goes through the firewall pipeline:**
 
@@ -125,7 +125,7 @@ An all-Python design was considered and rejected; see the design spec, section "
 - `policies/bundles/ops-assistant.yaml`: the settings.
 - `policies/rego/toolcall.rego`: the rules.
 
-**Bundles:** 3 (`ops-assistant` 1.11.1, `agentdojo-banking`, `agentdojo-slack`).
+**Bundles:** 3 (`ops-assistant` 1.12.0, `agentdojo-banking`, `agentdojo-slack`).
 
 **Rules (measured):** 21 deny rules, 7 approval rules and 1 redaction rule. They are covered by 165 Rego tests with 100% coverage.
 

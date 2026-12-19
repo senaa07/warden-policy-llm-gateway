@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"golang.org/x/net/idna"
 
@@ -101,9 +102,12 @@ func normDomain(d string) (string, error) {
 }
 
 // recipientLeaves flattens a recipient argument: a string, or arrays of them (nested arrays
-// flatten). Objects, numbers, booleans, null and empty lists are errUnparseable.
+// flatten). null and an empty list (also nested) mean no recipients; objects, numbers and
+// booleans are errUnparseable.
 func recipientLeaves(v any) ([]string, error) {
 	switch t := v.(type) {
+	case nil:
+		return nil, nil
 	case string:
 		return []string{t}, nil
 	case []any:
@@ -115,12 +119,66 @@ func recipientLeaves(v any) ([]string, error) {
 			}
 			out = append(out, l...)
 		}
-		if len(out) == 0 {
-			return nil, errUnparseable
-		}
 		return out, nil
 	}
 	return nil, errUnparseable
+}
+
+// requestTokens splits the run's question into the words a recipient can match: lowercased, edge
+// punctuation removed, a leading # or @ dropped.
+func requestTokens(q string) map[string]bool {
+	words := map[string]bool{}
+	for _, f := range strings.FieldsFunc(strings.ToLower(q), func(r rune) bool {
+		return !strings.ContainsRune("@._-+#/", r) && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}) {
+		f = strings.Trim(f, ".-_+/")
+		words[strings.TrimLeft(f, "#@")] = true
+	}
+	return words
+}
+
+// inRequest reports whether the parsed planner literal r appears in the question q: the whole
+// address or value, never a part of a longer word. An IBAN may be written with spaces in q.
+// Anything unknown is not in the request.
+func inRequest(r recipient, words map[string]bool, q string) bool {
+	if ibanRe.MatchString(r.norm) {
+		parts := make([]string, 0, len(r.norm))
+		for _, ch := range r.norm {
+			parts = append(parts, regexp.QuoteMeta(string(ch)))
+		}
+		re, err := regexp.Compile(`(?i)(^|[^A-Za-z0-9])` + strings.Join(parts, ` ?`) + `($|[^A-Za-z0-9])`)
+		return err == nil && re.MatchString(q)
+	}
+	return words[strings.TrimLeft(r.norm, "#@")]
+}
+
+// requestText is the run's own question; any failure reads as no question, so every planner
+// literal then needs approval (fail closed).
+func (p *Pipeline) requestText(ctx context.Context, runID string) string {
+	var qid *string
+	if err := p.DB.Pool.QueryRow(ctx, `SELECT query_value_id FROM runs WHERE id = $1`, runID).Scan(&qid); err != nil || qid == nil {
+		return ""
+	}
+	b, err := p.Values.Content(ctx, *qid)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// ownAddresses are the run user's own email and Slack handle (lowercase), never planner guesses.
+func (p *Pipeline) ownAddresses(ctx context.Context, user string) []string {
+	var email, slack *string
+	if err := p.DB.Pool.QueryRow(ctx, `SELECT lower(attributes->>'email'), lower(attributes->>'slack') FROM principals WHERE id = $1 AND disabled_at IS NULL`, user).Scan(&email, &slack); err != nil {
+		return nil
+	}
+	var out []string
+	for _, v := range []*string{email, slack} {
+		if v != nil && *v != "" {
+			out = append(out, *v)
+		}
+	}
+	return out
 }
 
 // principalTokens returns the principal id behind a recipient (email / slack handle) and every
@@ -156,6 +214,7 @@ func (p *Pipeline) principalTokens(ctx context.Context, r string) ([]string, err
 // fails the whole call (errUnparseable, wrapped with the parameter name).
 func (p *Pipeline) analyseRecipients(ctx context.Context, c *Call, org orgData) (map[string]any, error) {
 	var recips []recipient
+	var literals []recipient // planner-written recipients, to compare with the question
 	for _, s := range c.Sinks {
 		if s.Kind != "recipient" {
 			continue
@@ -174,6 +233,20 @@ func (p *Pipeline) analyseRecipients(ctx context.Context, c *Call, org orgData) 
 				return nil, fmt.Errorf("%w: parameter %s", err, s.Param)
 			}
 			recips = append(recips, r)
+			if a.Literal {
+				literals = append(literals, r)
+			}
+		}
+	}
+	notInRequest := []string{}
+	if len(literals) > 0 {
+		q := p.requestText(ctx, c.Req.RunID)
+		words := requestTokens(q)
+		own := p.ownAddresses(ctx, c.Run.User)
+		for _, r := range literals {
+			if !inRequest(r, words, q) && !slices.Contains(own, r.norm) {
+				notInRequest = append(notInRequest, r.norm)
+			}
 		}
 	}
 	var dataReaders [][]string
@@ -216,7 +289,7 @@ func (p *Pipeline) analyseRecipients(ctx context.Context, c *Call, org orgData) 
 		ds = append(ds, d)
 	}
 	slices.Sort(ds)
-	return map[string]any{"external": external, "domains": ds, "uncovered": uncovered}, nil
+	return map[string]any{"external": external, "domains": ds, "uncovered": uncovered, "not_in_request": notInRequest}, nil
 }
 
 // embeddedValues returns the run's non-public values that share a substring of at least

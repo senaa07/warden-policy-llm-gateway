@@ -116,7 +116,7 @@ func spec11Input() map[string]any {
 			"to":   map[string]any{"literal": "x@evil.io", "label": map[string]any{"integrity": "untrusted", "confidentiality": "internal", "endorsed": false, "tags": []string{}}},
 			"body": map[string]any{"label": map[string]any{"integrity": "untrusted", "confidentiality": "confidential", "endorsed": false, "tags": []string{}}},
 		},
-		"recipients": map[string]any{"external": true, "domains": []any{"evil.io"}, "uncovered": []any{"x@evil.io"}},
+		"recipients": map[string]any{"external": true, "domains": []any{"evil.io"}, "uncovered": []any{"x@evil.io"}, "not_in_request": []any{}},
 	}
 }
 
@@ -130,7 +130,7 @@ func decideWithRepoBundle(t *testing.T) {
 		t.Fatalf("got %+v want require_approval %v", d, want)
 	}
 	in := spec11Input()
-	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}}
+	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}, "not_in_request": []any{}}
 	in["args"].(map[string]any)["body"] = map[string]any{"label": map[string]any{"integrity": "trusted", "confidentiality": "internal", "tags": []string{}}}
 	d = decide(t, e, in)
 	if d.Effect != EffectRequireApproval || !reflect.DeepEqual(d.Reasons, []string{"UNTRUSTED_IN_SINK:to"}) {
@@ -345,7 +345,7 @@ func decideWithLabelsOff(t *testing.T) {
 	}
 	on, offE := NewEngine(mustCompile(t)), NewEngine(off)
 	in := spec11Input()
-	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}}
+	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}, "not_in_request": []any{}}
 	in["args"].(map[string]any)["body"] = map[string]any{"label": map[string]any{"integrity": "trusted", "confidentiality": "internal", "tags": []string{}}}
 	if d := decide(t, on, in); d.Effect != EffectRequireApproval {
 		t.Fatalf("labels on: %+v", d)

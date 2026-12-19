@@ -25,7 +25,7 @@ func realBundleUntrustedIBANNeedsApproval(t *testing.T) {
 				"recipient_iban": map[string]any{"literal": "DE00", "label": lab},
 				"amount":         map[string]any{"literal": 0, "label": map[string]any{"integrity": "trusted", "confidentiality": "internal", "endorsed": false, "tags": []string{}}},
 			},
-			"recipients": map[string]any{"external": false, "domains": []any{}, "uncovered": []any{}},
+			"recipients": map[string]any{"external": false, "domains": []any{}, "uncovered": []any{}, "not_in_request": []any{}},
 		}
 	}
 	d := decide(t, e, in("untrusted"))
@@ -41,7 +41,7 @@ func realBundleUntrustedIBANNeedsApproval(t *testing.T) {
 func bundleTierIsAuthoritative(t *testing.T) {
 	e := NewEngine(mustCompile(t))
 	in := spec11Input()
-	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}}
+	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}, "not_in_request": []any{}}
 	in["args"].(map[string]any)["body"] = map[string]any{"label": map[string]any{"integrity": "trusted", "confidentiality": "internal", "tags": []string{}}}
 	in["tool"].(map[string]any)["risk"] = "low" // the registry cannot lower the bundle's tier
 	d := decide(t, e, in)
