@@ -15,3 +15,14 @@ def test_web_bind_host(monkeypatch: pytest.MonkeyPatch) -> None:
     main, web = build_servers(FastAPI(), FastAPI(), "10.231.78.200")
     assert (main.config.port, web.config.port) == (8000, 8001)
     assert web.config.host == "10.231.78.200"
+
+
+def test_queue_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    from warden_api.serve import _int_env
+
+    monkeypatch.delenv("WARDEN_RUN_WORKERS", raising=False)
+    assert (_int_env("WARDEN_RUN_WORKERS", 4), _int_env("WARDEN_QUEUE_MAX", 100)) == (4, 100)
+    for bad in ("0", "-1", "many"):
+        monkeypatch.setenv("WARDEN_QUEUE_MAX", bad)
+        with pytest.raises(ValueError, match="WARDEN_QUEUE_MAX"):
+            _int_env("WARDEN_QUEUE_MAX", 100)

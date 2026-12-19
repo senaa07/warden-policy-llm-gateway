@@ -126,10 +126,14 @@ async def get_run(
         " ORDER BY revision DESC LIMIT 1",
         run_id,
     )
+    wr = request.app.state.web_runs
     return {
         "run_id": run["id"],
         "user_id": run["user_id"],
         "status": run["status"],
+        "queue_position": (
+            await wr.queue.position(run_id) if run["status"] == "queued" and wr else None
+        ),
         "planner_model": plan["planner_model"] if plan else None,
         "plan_tools": _plan_tools(plan["plan_json"]) if plan else [],
         "source": run["source"],

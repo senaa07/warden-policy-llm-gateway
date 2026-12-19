@@ -102,9 +102,9 @@ class WardenRuns:
         run_id, state, rt = await self.prepare(user, query, planner)
         return await self.execute(run_id, state, rt)
 
-    async def prepare(
-        self, user: str, query: str, planner: str, source: str = "service"
-    ) -> tuple[str, RunState, Runtime]:
+    async def _validate(self, user: str) -> tuple[asyncpg.Pool, Any, list[str]]:
+        """Skills valid, the user is known, the agent has a usable active bundle. Raises before any
+        row exists."""
         if self._get_runtime is None or self._ensure_skills is None:
             raise WardenError("MODE_NOT_AVAILABLE", "warden mode is not configured", 503)
         await self._ensure_skills()  # fail closed: SKILLS_INVALID 503 before anything is recorded
@@ -122,6 +122,34 @@ class WardenRuns:
         tools = _capability_tools(bundle["data_json"]) if bundle else []
         if bundle is None or not tools:
             raise WardenError("RUN_NOT_RECORDED", "agent or its active bundle is not usable", 503)
+        return pool, bundle, tools
+
+    async def runtime(self) -> Runtime:
+        assert self._get_runtime is not None
+        return await self._get_runtime()
+
+    async def record_queued(self, user: str, seal: Callable[[str], bytes]) -> str:
+        """A web run that waits for a worker: the row exists as `queued` with its question sealed
+        (`seal(run_id)`, the run id is the associated data) before the id goes anywhere else. The
+        bundle sha is the one in force now; the claim updates it to the one in force at the start."""
+        pool, bundle, _ = await self._validate(user)
+        run_id = f"run_{uuid.uuid4().hex[:16]}"
+        await pool.execute(
+            "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode, source, status,"
+            " queued_query, queued_at) VALUES ($1, $2, $3, $4, 'warden', 'web', 'queued', $5, now())",
+            run_id,
+            self._agent_id,
+            user,
+            bundle["sha256"],
+            seal(run_id),
+        )
+        return run_id
+
+    async def prepare(
+        self, user: str, query: str, planner: str, source: str = "service"
+    ) -> tuple[str, RunState, Runtime]:
+        pool, bundle, tools = await self._validate(user)
+        assert self._get_runtime is not None
         rt = (
             await self._get_runtime()
         )  # before the row: a setup failure must not leave a running run

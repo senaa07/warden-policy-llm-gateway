@@ -5,8 +5,8 @@ Spec: docs/superpowers/specs/2026-12-19-redis-cache-and-queue-design.md, section
 Postgres is the truth. Triggers fill `cache_outbox`; `OutboxWorker` turns those rows into `INCR`s of
 `gen:<topic>` in the cache Redis. An entry stores the generation of every topic it depends on and is
 a hit only while all of them still match and the `cache:live` heartbeat exists. Every cache error is
-a miss: nothing here raises to a caller of Cache (except `ValueError` for a topic that does not
-exist, a bug in the caller). Never logged: keys, values, questions or answers; only exception classes.
+a miss: nothing here raises to a caller of Cache (an unknown topic is logged and treated as a miss
+too). Never logged: keys, values, questions or answers; only exception classes.
 """
 
 import asyncio

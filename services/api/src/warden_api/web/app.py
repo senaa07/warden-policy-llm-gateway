@@ -21,6 +21,7 @@ from warden_api.web.app_state import Viewer
 from warden_api.web.approvals_routes import router as approvals_router
 from warden_api.web.auth_routes import router as auth_router
 from warden_api.web.hardening import install_hardening
+from warden_api.web.run_queue import RunQueue
 from warden_api.web.runs_routes import router as runs_router
 from warden_api.web.sse import StreamCounter
 from warden_api.web.sse import router as sse_router
@@ -81,7 +82,8 @@ class WebSettings:
     ui_origins: tuple[str, ...]
     run_limit: int = 10  # WARDEN_UI_RUN_LIMIT: runs per user per window
     run_window_s: int = 600  # WARDEN_UI_RUN_WINDOW_S
-    run_concurrency: int = 4  # runs executing at once in this process
+    run_concurrency: int = 4  # WARDEN_RUN_WORKERS: runs executing at once in this process
+    queue_max: int = 100  # WARDEN_QUEUE_MAX: runs waiting for a worker
     langfuse_public_url: str = ""  # WARDEN_LANGFUSE_PUBLIC_URL: browser-reachable Langfuse base
     # admin health and usage: what the status page probes, and the gateway's Claude Max caps it shows
     firewall_url: str = "http://firewall:8080"
@@ -95,8 +97,8 @@ class WebSettings:
     claude_max_tokens_day: int = 500000  # WARDEN_CLAUDE_MAX_TOKENS_PER_DAY
 
     def __post_init__(self) -> None:
-        if min(self.run_limit, self.run_window_s, self.run_concurrency) < 1:
-            raise ValueError("run limit, window and concurrency must be positive")
+        if min(self.run_limit, self.run_window_s, self.run_concurrency, self.queue_max) < 1:
+            raise ValueError("run limit, window, concurrency and queue size must be positive")
         # re-validate so a hand-built tuple (or a bare string) cannot weaken the check
         if not isinstance(self.ui_origins, tuple) or parse_origins(",".join(self.ui_origins)) != (
             self.ui_origins
@@ -119,13 +121,26 @@ def create_browser_app(
     """`redis` is a redis.asyncio client (closed with the app), `firewall` the service-token
     FirewallClient the api already uses. With a `run_service` (the main app's WardenRuns) the app
     also starts and traces background runs. `viewer` reveals a value to its viewer (purpose view only)."""
-    web_runs = WebRuns(run_service, RunWorker(settings.run_concurrency)) if run_service else None
+    if run_service is not None and sealer is None:
+        raise ValueError("a run service needs the sealer that seals queued questions")
+    web_runs = (
+        WebRuns(
+            run_service,
+            RunWorker(settings.run_concurrency),
+            RunQueue(redis, settings.queue_max),
+            sealer,  # type: ignore[arg-type]  # checked above
+        )
+        if run_service
+        else None
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if web_runs is not None:
+            web_runs.start(ready)  # the workers wait for the startup sweep
         yield
         if web_runs is not None:
-            await web_runs.worker.close()
+            await web_runs.close()
         await redis.aclose()
 
     app = FastAPI(

@@ -16,8 +16,11 @@ from test_runs_integration import (
     h,
     logged_in,
     make_user,
+    quiet,
+    row_of,
 )
 from test_sessions_integration import pool, pw_hash, redis
+from warden_api.approval_watch import fail_orphans
 from warden_api.firewall_client import ToolCallResult
 from warden_common.errors import WardenError
 
@@ -197,3 +200,29 @@ async def test_refused_reissue_fails_the_run_with_the_firewalls_code(
         "failed",
         "AGENT_SUSPENDED",
     )
+
+
+async def test_restart_keeps_queued_runs_and_fails_running_ones(
+    h: Harness, pool: asyncpg.Pool, redis: Any, agent: str, pw_hash: str
+) -> None:
+    """A restart ends the runs that were executing (never repeated) and keeps the waiting ones:
+    Redis is empty after it, `reconcile` refills it from Postgres and the run is then started once."""
+    quiet(h)  # the "old process": accepts a run, never starts it
+    h.plans[:] = [{"steps": [answer({"literal": "ok"})]}]
+    async with logged_in(h, pool, pw_hash, "zz-run-a") as c:
+        waiting = (await h.post(c)).json()["run_id"]
+    running = await orphan(pool, agent, "running")
+    await redis.flushall()  # the queue lived in the old Redis state
+    await pool.execute(
+        "UPDATE runs SET queued_at = queued_at - interval '10 s' WHERE id = $1", waiting
+    )
+    await h.web.state.web_runs.close()
+
+    app, web2 = h.rebuild(h.fw, 3600, False)  # the new process: sweep first, then workers
+    await fail_orphans(pool, h.fw.end_run, h.events, None)
+    assert (await row_of(pool, running))["error"] == "RUN_INTERRUPTED"
+    assert (await row_of(pool, waiting))["s"] == "queued"  # the sweep leaves waiting runs alone
+    app.state.started.set()
+    web2.state.web_runs.start(app.state.started)
+    assert await wait_status(pool, waiting, "completed") == "completed"
+    assert (await row_of(pool, waiting))["queued_query"] is None

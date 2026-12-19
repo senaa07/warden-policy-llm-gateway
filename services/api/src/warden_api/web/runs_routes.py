@@ -8,8 +8,10 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from warden_common.errors import WardenError
 
+from warden_api.web.app_state import pool_of
 from warden_api.web.deps import csrf_checked
 from warden_api.web.sessions import SessionUser
+from warden_api.web.visibility import run_not_found, visible_run
 
 router = APIRouter(prefix="/api/v1")
 
@@ -61,3 +63,19 @@ async def create_run(
     await admit(request.app.state.redis, user.principal_id, s.run_limit, s.run_window_s)
     run_id = await request.app.state.web_runs.start_web_run(user, body.query)
     return JSONResponse({"run_id": run_id}, status_code=202)
+
+
+@router.post("/runs/{run_id}/cancel")
+async def cancel_run(
+    run_id: str, request: Request, user: Annotated[SessionUser, Depends(csrf_checked)]
+) -> dict[str, Any]:
+    """A waiting run is cancelled by its owner (nobody else, admins included) and only while it is
+    still queued: ends RUN_CANCELLED, the question is wiped from the row."""
+    run = await visible_run(await pool_of(request), user, run_id)
+    if run is None:
+        raise run_not_found()
+    if run["user_id"] != user.principal_id:
+        raise WardenError("FORBIDDEN", "only the owner may cancel a run", 403)
+    if not await request.app.state.web_runs.cancel(user, run_id):
+        raise WardenError("NOT_QUEUED", "the run is no longer waiting", 409)
+    return {"run_id": run_id, "status": "failed", "error_code": "RUN_CANCELLED"}

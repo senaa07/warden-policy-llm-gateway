@@ -64,6 +64,8 @@ def build_browser_app(main_app: FastAPI) -> FastAPI:
         ui_origins=parse_origins(os.environ.get("WARDEN_UI_ORIGIN", "")),
         run_limit=_int_env("WARDEN_UI_RUN_LIMIT", 10),
         run_window_s=_int_env("WARDEN_UI_RUN_WINDOW_S", 600),
+        run_concurrency=_int_env("WARDEN_RUN_WORKERS", 4),
+        queue_max=_int_env("WARDEN_QUEUE_MAX", 100),
         langfuse_public_url=os.environ.get("WARDEN_LANGFUSE_PUBLIC_URL", "").rstrip("/"),
         firewall_url=os.environ.get("FIREWALL_URL", "http://firewall:8080").rstrip("/"),
         gateway_url=os.environ.get("GATEWAY_URL", "http://gateway:4000").rstrip("/"),
