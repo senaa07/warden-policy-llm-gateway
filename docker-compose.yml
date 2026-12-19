@@ -280,7 +280,7 @@ services:
       timeout: 3s
       retries: 10
 
-  # Slack approval notice (M5): BLPOPs warden:notify (core) and posts to the fake Slack through the
+  # Slack approval notice (M5): reads the warden:notices stream (core) with a consumer group and posts to the fake Slack through the
   # mock backend's slack.acme.test alias (fakenet): no other route. Real Slack is not wired in M5:
   # WARDEN_SLACK_WEBHOOK_URL is logged once and ignored.
   notifier:

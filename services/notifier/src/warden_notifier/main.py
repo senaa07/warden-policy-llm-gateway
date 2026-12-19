@@ -1,4 +1,7 @@
-"""The Slack approval notifier: BLPOP `warden:notify`, post one line per notice to the fake Slack.
+"""The Slack approval notifier: read the stream `warden:notices` (consumer group), post one line per
+notice to the fake Slack, and acknowledge only after the post worked. A notice taken and not
+acknowledged (this process died) is taken over after STALE_MS; after 3 deliveries it is dead (moved
+to `warden:notices:dead`, no content in it). A repeated notice is possible, a lost one is not.
 
 Target: the mock backend's `#approvals` channel through `slack.acme.test:8100`, signed with the notifier's
 own Ed25519 key (the backend accepts it for that one POST and nothing else). Real Slack is not wired
@@ -6,7 +9,7 @@ in M5: if WARDEN_SLACK_WEBHOOK_URL is set it is logged once and ignored.
 
 Redis on core has no auth, so any queue item is untrusted: it must be exactly the five keys with
 strict per-field formats (see `valid`), else it is dropped and only that fact is logged. A failed post
-is retried at most 3 times, then logged (exception class only) and the loop goes on.
+is left unacknowledged and tried again (3 deliveries), then logged (exception class only).
 """
 
 import asyncio
@@ -29,7 +32,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 log = logging.getLogger("warden_notifier")
 
-QUEUE = "warden:notify"
+STREAM = "warden:notices"
+DEAD = "warden:notices:dead"
+GROUP = "notifier"
+OLD_LIST = "warden:notify"  # before the stream: moved over at the first start, then deleted
+STREAM_MAX = 1000
+DEAD_MAX = 100
+STALE_MS = 15_000
+DELIVERIES = 3
 KEYS = frozenset({"approval_id", "tool", "requester", "risk_tier", "inbox_path"})
 CHANNEL = "approvals"
 SENDER = "warden-notifier@acme.test"
@@ -123,33 +133,94 @@ async def deliver(send: Send, text: str, attempts: int = ATTEMPTS, pause_s: floa
     return False
 
 
+def _s(v: Any) -> str:
+    return v.decode() if isinstance(v, bytes) else str(v)
+
+
+async def move_old_list(redis: Any) -> None:
+    """Items still in the old list go to the stream, then the list is dropped by its exact name."""
+    items = await redis.lrange(OLD_LIST, 0, -1)
+    for it in items:
+        await redis.xadd(STREAM, {"notice": _s(it)}, maxlen=STREAM_MAX)
+    if items:
+        await redis.ltrim(OLD_LIST, len(items), -1)  # a notice pushed meanwhile stays
+    if not await redis.llen(OLD_LIST):
+        await redis.delete(OLD_LIST)
+
+
+async def _ensure(redis: Any) -> None:
+    try:
+        await redis.xgroup_create(STREAM, GROUP, id="0", mkstream=True)
+    except aioredis.ResponseError as e:
+        if "BUSYGROUP" not in str(e):
+            raise
+
+
+async def _done(redis: Any, mid: Any) -> None:
+    async with redis.pipeline(transaction=True) as p:
+        p.xack(STREAM, GROUP, mid)
+        p.xdel(STREAM, mid)
+        await p.execute()
+
+
+async def _handle(redis: Any, send: Send, mid: Any, fields: Any, pause_s: float) -> None:
+    try:
+        notice = json.loads(_s(dict(fields).get(b"notice", dict(fields).get("notice", ""))))
+    except ValueError:
+        notice = None
+    if not valid(notice):
+        log.warning("dropped an invalid approval notice")
+        await _done(redis, mid)
+        return
+    if await deliver(send, text_of(notice), attempts=1, pause_s=pause_s):
+        await _done(redis, mid)  # acknowledged only after the post worked
+        log.info("approval notice posted")
+
+
+async def _dead_ones(redis: Any, stale_ms: int) -> None:
+    """Entries delivered DELIVERIES times without an acknowledgement are dead."""
+    for p in await redis.xpending_range(STREAM, GROUP, "-", "+", 50):
+        if p["times_delivered"] >= DELIVERIES and p["time_since_delivered"] >= stale_ms:
+            await redis.xadd(
+                DEAD, {"id": _s(p["message_id"]), "code": "NOT_DELIVERED"}, maxlen=DEAD_MAX
+            )
+            await _done(redis, p["message_id"])
+            log.error("approval notice not delivered")
+
+
 async def run(
     redis: Any,
     send: Send,
     stop: asyncio.Event,
     pop_timeout_s: int = POP_TIMEOUT_S,
     pause_s: float = 1.0,
+    stale_ms: int = STALE_MS,
+    consumer: str = "notifier-1",
 ) -> None:
+    await _ensure(redis)
+    await move_old_list(redis)
     while not stop.is_set():
         try:
-            item = await redis.blpop(QUEUE, timeout=pop_timeout_s)
-        except Exception as e:  # noqa: BLE001 - Redis hiccup: wait and carry on
-            log.warning("notice queue not readable: %s", type(e).__name__)
+            await _dead_ones(redis, stale_ms)
+            got = await redis.xautoclaim(
+                STREAM, GROUP, consumer, min_idle_time=stale_ms, start_id="0-0", count=10
+            )
+            entries = [e for e in got[1] if e and e[1] is not None]
+            fresh = await redis.xreadgroup(
+                GROUP, consumer, {STREAM: ">"}, count=10, block=pop_timeout_s * 1000 or None
+            )
+            entries += [e for _, es in (fresh or []) for e in es]
+            for mid, fields in entries:
+                await _handle(redis, send, mid, fields, pause_s)
+        except aioredis.ResponseError as e:
+            if "NOGROUP" in str(e):
+                await _ensure(redis)
+                continue
+            log.warning("notice stream not readable: %s", type(e).__name__)
             await asyncio.sleep(pause_s)
-            continue
-        if item is None:
-            continue
-        try:
-            notice = json.loads(item[1])
-        except ValueError:
-            notice = None
-        if not valid(notice):
-            log.warning("dropped an invalid approval notice")
-            continue
-        if await deliver(send, text_of(notice), pause_s=pause_s):
-            log.info("approval notice posted")
-        else:
-            log.error("approval notice not delivered")
+        except Exception as e:  # noqa: BLE001 - Redis hiccup: wait and carry on
+            log.warning("notice stream not readable: %s", type(e).__name__)
+            await asyncio.sleep(pause_s)
 
 
 def setup_logging() -> None:
@@ -170,7 +241,7 @@ async def amain() -> None:
         loop.add_signal_handler(sig, stop.set)
     redis = aioredis.from_url(
         cfg.redis_url, socket_timeout=POP_TIMEOUT_S + 10
-    )  # longer than BLPOP's wait
+    )  # longer than the stream read's wait
     async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
         log.info("notifier up (fake slack)")
         try:
