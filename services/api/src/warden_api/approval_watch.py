@@ -158,13 +158,19 @@ async def fail_orphans(
     its watcher; the resume path asks the firewall for a new capability). Every other open run was
     mid-step, its work is lost: `running` ends RUN_INTERRUPTED, anything else RUN_NOT_RESUMABLE
     (firewall run ended too, and a `run_ended` event for web runs)."""
-    keep: list[str] = []
+    # a run with a live broker step goes on by itself: its message or its lease decides, not this sweep
+    keep: list[str] = [
+        r["run_id"]
+        for r in await pool.fetch(
+            "SELECT DISTINCT run_id FROM run_steps WHERE status IN ('ready', 'working')"
+        )
+    ]
     if paused is not None:
         for r in await pool.fetch(
             "SELECT id FROM runs WHERE mode = 'warden' AND driver = 'api'"
             " AND status IN ('running', 'waiting_approval')"
         ):
-            if await paused(r["id"]) is not None:
+            if r["id"] not in keep and await paused(r["id"]) is not None:
                 keep.append(r["id"])
     rows = await pool.fetch(
         "UPDATE runs SET status = 'failed', error = CASE WHEN status = 'running'"

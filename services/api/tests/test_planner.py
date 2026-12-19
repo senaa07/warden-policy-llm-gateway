@@ -317,7 +317,7 @@ async def test_retry_and_failure_codes(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(WardenError) as e2:
         await plan("q", CATALOG, [], "local", key="k", transport=httpx.MockTransport(other))
-    assert e2.value.code == "PLANNER_FAILED"
+    assert e2.value.code == "MODEL_BUSY"  # a rate limit is a busy server: the step goes back
 
     # test_missing_key_fails
     monkeypatch.delenv("LITELLM_KEY_PLANNER", raising=False)

@@ -14,8 +14,13 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from langgraph.types import Command
+
+from warden_api.approval_watch import APPROVAL_SQL, decision_of
 from warden_api.graph import (
+    ATTEMPT,
     FENCE,
+    Decision,
     LostClaim,
     RunState,
     _cfg,
@@ -24,16 +29,27 @@ from warden_api.graph import (
     stage_of,
 )
 from warden_api.run_steps import Claim, RunSteps
+from warden_api.web.run_events import STEP
 
 log = logging.getLogger(__name__)
 
 # seconds one message of a stage may take (the tool stage is bound by the firewall's own limit)
+RUN_WORK_S = 300.0  # working time of all finished steps of a run (waits and approvals do not count)
 STAGE_TIMEOUT_S = {"control": 30.0, "plan": 120.0, "extract": 120.0, "tool": 120.0, "notice": 15.0}
 
 # opens a run's first checkpoint input from its row; None: it ended the run itself (refused, or
 # served from a saved answer) and there is nothing to run
 Begin = Callable[[Claim], Awaitable["RunState | None"]]
 Settled = Callable[[str, dict[str, Any]], Awaitable[None]]
+
+
+def _waiting_on(snap: Any) -> str:
+    """The approval a paused checkpoint waits on ('' when it is not paused)."""
+    for t in snap.tasks:
+        for i in t.interrupts:
+            if isinstance(i.value, dict) and i.value.get("approval_id"):
+                return str(i.value["approval_id"])
+    return ""
 
 
 class StepDriver:
@@ -64,7 +80,18 @@ class StepDriver:
         async def mine() -> bool:
             return await self.steps.renew(claim)
 
-        token = FENCE.set(mine)
+        used = await pool.fetchval(
+            "SELECT coalesce(sum(extract(epoch FROM finished_at - started_at)), 0) FROM run_steps"
+            " WHERE run_id = $1 AND status = 'done'",
+            claim.run_id,
+        )
+        if used > RUN_WORK_S:  # the run has used its time: it ends, whatever stage is next
+            out = await abort_run(rt.deps, claim.run_id, "RUN_TIMEOUT")
+            if self.settled is not None:
+                await self.settled(claim.run_id, out)
+            return None
+        token, step_token = FENCE.set(mine), STEP.set(claim.seq)
+        attempt_token = ATTEMPT.set(claim.attempt)
         try:
             async with asyncio.timeout(STAGE_TIMEOUT_S[stage]):
                 out = await self.svc._drive(
@@ -77,6 +104,8 @@ class StepDriver:
             raise
         finally:
             FENCE.reset(token)
+            STEP.reset(step_token)
+            ATTEMPT.reset(attempt_token)
         if nxt and nxt[0] is None and self.settled is not None:
             await self.settled(claim.run_id, out)
         return nxt[0] if nxt else None
@@ -87,7 +116,7 @@ class StepDriver:
         graph, deps, run_id = rt.graph, rt.deps, claim.run_id
         cfg = _cfg(run_id)
         snap = await graph.aget_state(cfg)
-        inputs: RunState | None = None
+        inputs: Any = None  # a RunState (the first step) or a Command (a resume)
         if not snap.next and not snap.values:  # the first message of a run: no checkpoint yet
             inputs = self.inputs.pop(run_id, None) or await self.begin(claim)
             if inputs is None:
@@ -103,6 +132,9 @@ class StepDriver:
                 if stage_of(node, snap.values) != stage or (ran and node == "execute_step"):
                     break
             first = inputs is not None
+            if inputs is None and snap.next[0] == "approve" and _waiting_on(snap):
+                # a resume after an approval: the decision is the firewall's record, not the message
+                inputs = Command(resume=await self._decision(snap))
             result = await graph.ainvoke(inputs, cfg, interrupt_after="*")
             if first:  # the checkpoint holds the question now: the sealed copy goes
                 await (await self.svc.pool()).execute(
@@ -120,6 +152,16 @@ class StepDriver:
             return _summary(deps, snap.values)
         nxt.append(stage_of(snap.next[0], snap.values))
         return {"run_id": run_id, "status": "running"}
+
+    async def _decision(self, snap: Any) -> Decision:
+        approval_id = _waiting_on(snap)
+        row = await (await self.svc.pool()).fetchrow(APPROVAL_SQL, approval_id)
+        decision = decision_of(row) if row is not None else None
+        if (
+            decision is None
+        ):  # not decided (or unknown): nothing may run; the step is retried, then ends
+            raise RuntimeError("approval not decided")
+        return decision
 
     async def _ended(self, deps: Any, run_id: str) -> dict[str, Any]:
         row = await (await self.svc.pool()).fetchrow(

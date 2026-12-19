@@ -436,6 +436,23 @@ def _branches(plan: Any) -> bool:
     return False
 
 
+def restricted_plan(plan: Any) -> bool:
+    """True when any step reads restricted data (`restricted: true`) or the plan cannot be read: what
+    such a run answers is never saved or shared."""
+    todo: list[Any] = [plan]
+    if plan is None:
+        return True
+    while todo:
+        x = todo.pop()
+        if isinstance(x, dict):
+            if x.get("restricted") is True:
+                return True
+            todo.extend(x.values())
+        elif isinstance(x, list):
+            todo.extend(x)
+    return False
+
+
 async def maybe_save(
     deps: Any, ctx: AnswerCtx, answer: list[dict[str, Any]], plan: Any = None
 ) -> bool:
@@ -444,7 +461,7 @@ async def maybe_save(
     every referenced value readable by the asker and not by the asker alone. Anything unclear: no."""
     parts = parts_of(answer)
     refs = [p["ref"] for p in parts if "ref" in p]
-    if not parts or not refs or len(parts) > MAX_PARTS or _branches(plan):
+    if not parts or not refs or len(parts) > MAX_PARTS or _branches(plan) or restricted_plan(plan):
         return False  # a branch (if_enum, for_each) makes literals depend on content the entry never names
     tools = await deps.pool.fetchval(
         "SELECT array_agg(DISTINCT td.tool_name) FROM tool_calls tc"

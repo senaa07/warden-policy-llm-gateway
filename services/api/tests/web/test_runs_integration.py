@@ -22,6 +22,7 @@ from run_fakes import (
     answer,
     call,
     load_catalog,
+    seed_approval,
     select_all,
 )
 from test_cache_integration import cache, worker
@@ -48,7 +49,6 @@ from warden_api.runtime import Runtime
 from warden_api.web.app import WebSettings, create_browser_app
 from warden_api.web.notices import ApprovalNotices
 from warden_api.web.run_events import RunEvents
-from warden_api.web.run_queue import RunQueue
 from warden_common.errors import WardenError
 
 pytestmark = pytest.mark.integration
@@ -172,6 +172,11 @@ async def clean_queue(pool: asyncpg.Pool, redis: Any) -> None:
     await pool.execute(
         "UPDATE runs SET status = 'failed', error = 'TEST_CLEANUP', ended_at = now(),"
         " queued_query = NULL WHERE status = 'queued'"
+    )
+    # steps a stopped runner left live must not be picked up by the next test's runner
+    await pool.execute(
+        "UPDATE run_steps SET status = 'dead', ended_at = now(), lease_until = NULL"
+        " WHERE status IN ('ready', 'working')"
     )
 
 
@@ -332,7 +337,8 @@ async def test_post_runs_and_events(h: Harness, pool: asyncpg.Pool, pw_hash: str
                 ]
             }
         ]
-        h.fw.results = [ToolCallResult("pending_approval", approval_id="ap_1"), allowed("v9")]
+        ap = f"ap_zz_{uuid.uuid4().hex[:10]}"
+        h.fw.results = [ToolCallResult("pending_approval", approval_id=ap), allowed("v9")]
         seq_run = (await h.post(c)).json()["run_id"]
         for _ in range(100):
             st = await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", seq_run)
@@ -340,7 +346,9 @@ async def test_post_runs_and_events(h: Harness, pool: asyncpg.Pool, pw_hash: str
                 break
             await asyncio.sleep(0.05)
         await h.idle()
-        await h.app.state.run_service.resume_run(seq_run, "ap_1", "approved")
+        await seed_approval(pool, seq_run, ap, "approved")  # the firewall's record decides
+        await h.app.state.run_service.resume_run(seq_run, ap, "approved")
+        await h.idle()  # the resume is a step of its own now
 
         # content never reaches an event or the pub/sub channel
         h.plans[:] = [
@@ -748,12 +756,11 @@ async def test_main_redis_timeouts() -> None:
 
     r = main_redis(REDIS_URL, read_timeout_s=1.5)
     try:
-        q = RunQueue(r)
-        await r.delete("warden:q:wake")
-        woke = asyncio.create_task(q.wait(timeout_s=1))
+        await r.delete("warden:test:wake")
+        woke = asyncio.create_task(r.blpop(["warden:test:wake"], timeout=1))
         for _ in range(2):  # idle for 2 s in all: longer than the read timeout
-            await q.wait(timeout_s=1)
-        await r.rpush("warden:q:wake", "1")
+            await r.blpop(["warden:test:wake"], timeout=1)
+        await r.rpush("warden:test:wake", "1")
         await asyncio.wait_for(woke, 3)  # the idle wait wakes and ends without an error
         ps = r.pubsub()
         await ps.subscribe("warden:test:quiet")
@@ -766,7 +773,7 @@ async def test_main_redis_timeouts() -> None:
         assert (await ps.get_message(ignore_subscribe_messages=True, timeout=1)) is not None
         await ps.aclose()
     finally:
-        await r.delete("warden:q:wake")
+        await r.delete("warden:test:wake")
         await r.aclose()
 
 

@@ -64,6 +64,7 @@ from warden_api.planner import PLANNERS
 from warden_api.second_round import SecondRound, is_eval_agent
 from warden_api.skills import Selection, Skill
 from warden_api.spans import code_of_reason, flag_message, span
+from warden_api.stages import Busy
 from warden_api.web.run_events import label_refs
 
 log = logging.getLogger(__name__)
@@ -86,6 +87,13 @@ ATTEMPT: contextvars.ContextVar[int] = contextvars.ContextVar("warden_attempt", 
 CAP_FRESH_S = (
     600.0  # a capability older than this is asked for again (the firewall's TTL is 15 min)
 )
+
+
+def _busy(e: WardenError) -> None:
+    """A busy model server is no failure of the run: in the broker the step goes back and the stage
+    limit is halved (`stages.Busy`). In process (the eval) it stays the run's own failure."""
+    if e.code == "MODEL_BUSY" and FENCE.get() is not None:
+        raise Busy() from None
 
 
 async def fence() -> None:
@@ -476,6 +484,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                 steps = out.get("steps") if isinstance(out, dict) else None
                 sp.io(output={"steps": len(steps) if isinstance(steps, list) else 0})
         except WardenError as e:
+            _busy(e)
             return _fail(e.code)
         await _emit_refs(deps, s, "plan", [("query", s["query_value_id"])])
         return {
@@ -518,6 +527,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                 raw_context=raw,
             )
         except WardenError as e:
+            _busy(e)
             return _fail(e.code)
         return {
             "plan": out,
@@ -562,7 +572,10 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                     "plan_errors": [{"code": e["code"], "path": e["path"]} for e in errs],
                 }
             return _fail("PLAN_INVALID")  # nothing was sent to the firewall
-        if _tools_of(plan_obj) - {"rag.search"}:  # not cacheable: the parked runs may go on now
+        from warden_api.web.answer_cache import restricted_plan
+
+        if _tools_of(plan_obj) - {"rag.search"} or restricted_plan(plan_obj):
+            # not cacheable: the parked runs may go on now
             await _drop_answer_ctx(deps, s["run_id"])
         return {
             "plan": plan_obj,
@@ -915,6 +928,7 @@ async def resume_graph(
     approval_id: str,
     decision: Decision,
     timeout: float = RUN_TIMEOUT_S,
+    launch: Callable[[str], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """Resume a paused run (auto-resume watcher and POST /v1/runs/{id}/resume share this path).
     The decision itself was recorded by the firewall; the call is resubmitted with its approval_id.
@@ -969,6 +983,13 @@ async def resume_graph(
                 raise WardenError(code, "the run's capability is lost; run failed", 409) from None
         if not await _cas_status(deps, run_id, _PAUSED, "running"):
             raise WardenError("RUN_NOT_AWAITING_APPROVAL", "the run is not awaiting approval", 409)
+        if launch is not None:  # the broker: the resume is a step; its handler reads the decision
+            try:
+                await launch(run_id)
+            except Exception:
+                await _cas_status(deps, run_id, ("running",), "waiting_approval")
+                raise
+            return {"run_id": run_id, "status": "running"}
         return await _execute(
             deps, run_id, graph.ainvoke(Command(resume=decision), _cfg(run_id)), timeout
         )

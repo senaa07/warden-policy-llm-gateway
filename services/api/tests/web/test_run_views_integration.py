@@ -4,7 +4,7 @@ import uuid
 from typing import Any
 
 import pytest
-from test_restart_resume_integration import seed_approval
+from run_fakes import seed_approval
 from test_runs_integration import agent, make_user
 from test_sessions_integration import ORIGIN, Noclose, login, pool, pw_hash, redis
 from test_sse_integration import Env, env

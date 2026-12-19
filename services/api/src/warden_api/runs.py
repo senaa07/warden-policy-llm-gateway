@@ -86,6 +86,8 @@ class WardenRuns:
         self._ensure_skills = ensure_skills
         self._agent_id = agent_id
         self._watcher = watcher
+        # set by the broker (WebRuns): a resume then becomes a step instead of running in process
+        self.launch: Callable[[str], Awaitable[None]] | None = None
         # Runs finished by the auto-resume watcher have nobody waiting for the response: keep the
         # last results in memory (bounded) for GET /v1/runs/{id}.
         self.finished: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -268,7 +270,13 @@ class WardenRuns:
             pool,
             run_id,
             lambda: resume_graph(
-                rt.graph, rt.deps, run_id, approval_id, decision, timeout=RUN_TIMEOUT_S
+                rt.graph,
+                rt.deps,
+                run_id,
+                approval_id,
+                decision,
+                timeout=RUN_TIMEOUT_S,
+                launch=self.launch,
             ),
         )
 

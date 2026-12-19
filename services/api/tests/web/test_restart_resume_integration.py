@@ -6,7 +6,7 @@ from typing import Any
 
 import asyncpg
 import pytest
-from run_fakes import FakeFW, allowed, answer, call
+from run_fakes import FakeFW, allowed, answer, call, seed_approval
 
 # fixtures and helpers of the run tests are reused as they are
 from test_cache_integration import cache, worker
@@ -65,47 +65,6 @@ async def orphan(pool: asyncpg.Pool, agent: str, status: str) -> str:
         status,
     )
     return rid
-
-
-async def seed_approval(pool: asyncpg.Pool, run_id: str, approval_id: str, status: str) -> None:
-    """The firewall's record of an approval of this run (what the watcher polls). The rows it
-    hangs on (tool server/definition, a policy decision) are append-only or shared: fixed ids."""
-    await pool.execute(
-        "INSERT INTO tool_servers (id, name, transport, image_digest, sandbox_profile_id, owner_id)"
-        " VALUES ('zz-web-srv', 'zz-web-srv', 'streamable_http', 'sha256:x', 'tool-readonly', 'sec')"
-        " ON CONFLICT DO NOTHING"
-    )
-    await pool.execute(
-        "INSERT INTO tool_definitions (id, server_id, tool_name, version, description, input_schema,"
-        " definition_sha256, risk) VALUES ('zz-web-def', 'zz-web-srv', 'mail.send', 1, 'd', '{}',"
-        " '\\x01', 'high') ON CONFLICT DO NOTHING"
-    )
-    tc = f"tc_{approval_id}"
-    await pool.execute(
-        "INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status)"
-        " VALUES ($1, $2, 1, 'zz-web-def', '{}', 'pending_approval')",
-        tc,
-        run_id,
-    )
-    did = await pool.fetchval(
-        "INSERT INTO policy_decisions (run_id, tool_call_id, stage, effect, reasons,"
-        " policy_bundle_sha, input_sha256, input_redacted, latency_us, chain_seq, row_hash)"
-        " VALUES ($1, $2, 'S6', 'require_approval', '{}', '\\x00', '\\x00', '{}', 0, 1, '\\x00')"
-        " RETURNING id",
-        run_id,
-        tc,
-    )
-    await pool.execute(
-        "INSERT INTO approvals (id, tool_call_id, decision_id, requested_from, status,"
-        " shown_provenance, expires_at, decided_by, decided_at)"
-        " VALUES ($1, $2, $3, 'role:approver', $4::approval_status, '{}',"
-        " now() + interval '10 minutes', CASE WHEN $4 = 'pending' THEN NULL ELSE 'sec' END,"
-        " CASE WHEN $4 = 'pending' THEN NULL ELSE now() END)",
-        approval_id,
-        tc,
-        did,
-        status,
-    )
 
 
 async def wait_status(pool: asyncpg.Pool, run_id: str, want: str) -> str:

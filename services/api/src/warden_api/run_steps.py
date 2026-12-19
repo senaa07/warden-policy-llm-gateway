@@ -11,6 +11,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+import asyncpg
+
 
 @dataclass(frozen=True)
 class Claim:
@@ -48,6 +50,22 @@ class RunSteps:
             stage,
         )
         return got is not None
+
+    async def append(self, run_id: str, stage: str) -> int | None:
+        """The run's next step, `ready` (a resume after an approval). None while the run still has a
+        live step: one execution of a run at a time."""
+        try:
+            return int(
+                await self._pool.fetchval(
+                    "INSERT INTO run_steps (run_id, seq, stage, status)"
+                    " SELECT $1, coalesce(max(seq), 0) + 1, $2, 'ready' FROM run_steps WHERE run_id = $1"
+                    " RETURNING seq",
+                    run_id,
+                    stage,
+                )
+            )
+        except asyncpg.UniqueViolationError:
+            return None
 
     async def claim(self, run_id: str, seq: int) -> Claim | None:
         owner = uuid.uuid4()

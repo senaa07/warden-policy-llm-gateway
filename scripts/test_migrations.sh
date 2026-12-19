@@ -83,7 +83,7 @@ dbmate up; dbmate up
 psql -c "DELETE FROM chunks WHERE id = 'mig-c1'; DELETE FROM documents WHERE id LIKE 'mig-d%'"
 echo "rule-based groups: refuses an unknown person reader, rewrites the four documents, down restores them: ok"
 
-for m in group_rules_hardening group_rules runs_cached_from run_queue cache_outbox settings drop_group_approvers run_events m5_auth rag m5_org annotation_hash egress_event_reason m4_sandboxes; do dbmate down; done
+for m in tool_calls_started_backfill tool_calls_started run_events_step run_steps group_rules_hardening group_rules runs_cached_from run_queue cache_outbox settings drop_group_approvers run_events m5_auth rag m5_org annotation_hash egress_event_reason m4_sandboxes; do dbmate down; done
 left=$(psql -c "SELECT (SELECT count(*) FROM egress_events) || ',' || (SELECT count(*) FROM sandbox_executions) || ',' || (SELECT count(*) FROM pg_roles WHERE rolname = 'warden_sandboxmgr')")
 [ "$left" = "0,0,0" ] || { echo "after the down migrations: egress_events,sandbox_executions,role = $left, want 0,0,0" >&2; exit 1; }
 echo "rolled back M4 with egress rows present: ok"
@@ -99,7 +99,7 @@ export MIGRATE_DUMP="docker exec -i $pg pg_dump -U postgres -Fc warden"
 export MIGRATE_DBMATE="docker run --rm --network $net -v $PWD/db:/db:ro -e DATABASE_URL=$url ghcr.io/amacneil/dbmate:2.39.0 --no-dump-schema"
 bk=$(mktemp -d)
 export MIGRATE_BACKUP_DIR="$bk"
-for _ in 1 2 3 4 5 6 7 8; do dbmate down; done # eight pending: group_rules_hardening, group_rules, runs_cached_from, run_queue, cache_outbox, settings, drop_group_approvers and run_events (which adds a table)
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do dbmate down; done # twelve pending: tool_calls_started_backfill, tool_calls_started, run_events_step, run_steps, group_rules_hardening, group_rules, runs_cached_from, run_queue, cache_outbox, settings, drop_group_approvers and run_events (which adds a table)
 # a held lock must refuse a second runner (held from a sleeping session: a one-shot psql releases at exit)
 docker exec -d "$pg" psql -U postgres -d warden -Atq -c "SELECT pg_advisory_lock(7264301)" -c "SELECT pg_sleep(60)"
 sleep 1

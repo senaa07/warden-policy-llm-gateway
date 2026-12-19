@@ -20,8 +20,8 @@ def test_web_bind_host(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_queue_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     from warden_api.serve import _int_env
 
-    monkeypatch.delenv("WARDEN_RUN_WORKERS", raising=False)
-    assert (_int_env("WARDEN_RUN_WORKERS", 4), _int_env("WARDEN_QUEUE_MAX", 100)) == (4, 100)
+    monkeypatch.delenv("WARDEN_LIMIT_PLAN", raising=False)
+    assert (_int_env("WARDEN_LIMIT_PLAN", 1), _int_env("WARDEN_QUEUE_MAX", 100)) == (1, 100)
     for bad in ("0", "-1", "many"):
         monkeypatch.setenv("WARDEN_QUEUE_MAX", bad)
         with pytest.raises(ValueError, match="WARDEN_QUEUE_MAX"):

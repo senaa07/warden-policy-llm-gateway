@@ -1299,3 +1299,94 @@ async def test_my_access_answers_without_planner(monkeypatch: pytest.MonkeyPatch
             "summarize the access policy doc for my team and email it to dana",
         ]
     )
+
+
+def test_a_restricted_plan_is_never_saved_as_an_answer() -> None:
+    from warden_api.web.answer_cache import restricted_plan
+
+    ok = {"steps": [{"op": "extract", "restricted": False}, {"op": "answer"}]}
+    assert not restricted_plan(ok)
+    assert restricted_plan({"steps": [{"op": "extract", "restricted": True}]})
+    assert restricted_plan(None)  # an unreadable plan is not saved either
+
+
+class CountingFW(FirewallClient):
+    """The firewall as seen by one tool step: counts the calls that would reach the tool."""
+
+    def __init__(self, outcome: Any, send_error: WardenError | None = None) -> None:
+        super().__init__("http://fw", "s")
+        self.sent: list[int] = []
+        self.asked = 0
+        self._outcome, self._send_error = outcome, send_error
+
+    async def toolcall(self, run_id: str, step: int, *a: Any, **k: Any) -> ToolCallResult:
+        self.sent.append(step)
+        if self._send_error is not None and len(self.sent) == 1:
+            raise self._send_error
+        return ToolCallResult("allowed", output_value_id="v_new")
+
+    async def call_outcome(self, run_id: str, step: int) -> Any:
+        self.asked += 1
+        if isinstance(self._outcome, Exception):
+            raise self._outcome
+        return self._outcome
+
+
+async def _send(fw: CountingFW, attempt: int, approval_id: str | None = None) -> ToolCallResult:
+    from warden_api.executor import Executor
+
+    none = cast(Any, None)
+    ex = Executor(fw, none, none, none, lambda _r: "cap", "run_1", attempt=attempt)
+    return await ex._send_call("run_1", 7, "mail.send", {}, False, approval_id, none)
+
+
+async def test_a_repeated_tool_step_asks_the_firewall_before_it_sends() -> None:
+    from warden_api.executor import RunStop, StepRetry
+    from warden_api.firewall_client import CallOutcome as O
+
+    # the first try: sent once, the outcome route is not needed
+    fw = CountingFW(O("none"))
+    assert (await _send(fw, 1)).status == "allowed" and (fw.sent, fw.asked) == ([7], 0)
+    # tried before, never started: sent (same step number)
+    fw = CountingFW(O("none"))
+    await _send(fw, 2)
+    assert (fw.sent, fw.asked) == ([7], 1)
+    # it already finished: its stored value is used, nothing is sent
+    fw = CountingFW(O("done", changes=True, output_value_id="v_done"))
+    res = await _send(fw, 2)
+    assert (res.output_value_id, fw.sent) == ("v_done", [])
+    # it failed: the run ends with its code, never sent again
+    fw = CountingFW(O("failed", code="TOOL_ERROR"))
+    with pytest.raises(RunStop) as e:
+        await _send(fw, 2)
+    assert (e.value.code, fw.sent) == ("TOOL_ERROR", [])
+    # it waits at an approval: the pause, not a second call
+    fw = CountingFW(O("pending_approval", approval_id="ap_1"))
+    assert (await _send(fw, 2)).status == "pending_approval" and fw.sent == []
+    # unknown and it changes something: the run ends, nothing is sent
+    fw = CountingFW(O("unknown", changes=True))
+    with pytest.raises(RunStop) as e:
+        await _send(fw, 3)
+    assert (e.value.code, fw.sent) == ("TOOL_OUTCOME_UNKNOWN", [])
+    # unknown and it only reads: sent again, under a step number of its own
+    fw = CountingFW(O("unknown", changes=False))
+    await _send(fw, 2)
+    assert len(fw.sent) == 1 and fw.sent[0] != 7
+    # the outcome route fails: nothing is sent, the step is left to its next try
+    fw = CountingFW(WardenError("FIREWALL_UNAVAILABLE", "down", 503))
+    with pytest.raises(StepRetry):
+        await _send(fw, 2)
+    assert fw.sent == []
+
+
+async def test_a_lost_answer_is_not_a_reason_to_send_again() -> None:
+    from warden_api.executor import RunStop
+    from warden_api.firewall_client import CallOutcome as O
+
+    lost = WardenError("FIREWALL_UNAVAILABLE", "timeout", 503)
+    fw = CountingFW(O("unknown", changes=True), send_error=lost)  # the call may have run
+    with pytest.raises(RunStop) as e:
+        await _send(fw, 1)
+    assert (e.value.code, fw.sent, fw.asked) == ("TOOL_OUTCOME_UNKNOWN", [7], 1)
+    fw = CountingFW(O("none"), send_error=lost)  # it never started: one more send is safe
+    assert (await _send(fw, 1)).status == "allowed" and fw.sent == [7, 7]

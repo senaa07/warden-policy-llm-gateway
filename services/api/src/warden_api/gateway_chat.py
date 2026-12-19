@@ -39,12 +39,16 @@ async def complete(
                 json=body,
                 headers={"Authorization": f"Bearer {key}"},
             )
+    except httpx.TimeoutException as e:  # the model server is slow: busy, not broken
+        raise WardenError("MODEL_BUSY", "the model server did not answer in time", 503) from e
     except httpx.HTTPError as e:
         raise WardenError("PLANNER_FAILED", f"gateway unreachable: {type(e).__name__}", 502) from e
     if r.status_code == 429 and "BUDGET_EXCEEDED" in r.text:
         # The gateway's Claude usage cap. A distinct code (never the firewall's per-run
         # BUDGET_EXCEEDED): the eval interrupts and resumes on it instead of recording an error.
         raise WardenError("CLAUDE_CAP_REACHED", "the Claude usage cap is reached", 429)
+    if r.status_code in (429, 503):  # the cap is answered above; this is a busy model server
+        raise WardenError("MODEL_BUSY", f"model server busy ({r.status_code})", 503)
     if r.status_code != 200:
         raise WardenError("PLANNER_FAILED", f"gateway returned {r.status_code}", 502)
     try:

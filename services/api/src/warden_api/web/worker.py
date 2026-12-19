@@ -111,7 +111,9 @@ class WebRuns:
         self.admission = Admission(
             pool, self.capacity, self.max_wait_s, self.max_total, self.max_per_user
         )
+        self.steps = steps
         self.driver = StepDriver(self.service, steps, self.begin, self._settled)
+        self.service.launch = self._launch_resume
         self.runner = StageRunner(
             Broker(self.redis, f"{os.uname().nodename}-{os.getpid()}"),
             steps,
@@ -120,6 +122,26 @@ class WebRuns:
             Budget(self.model_budget),
             self.driver.end,
         )
+
+    async def _drop_old_queue(self) -> None:
+        """The old run queue (before the broker) left four kinds of keys. They hold only run ids and
+        user ids, and the waiting runs are rows in Postgres now. Deleted by exact name, never by
+        pattern: `warden:q:owner` (run -> user), `warden:q:users`, `warden:q:wake`, and one
+        `warden:q:u:<user>` per user found in the owner hash."""
+        try:
+            owners = await self.redis.hvals("warden:q:owner")
+            keys = [f"warden:q:u:{u.decode() if isinstance(u, bytes) else u}" for u in set(owners)]
+            await self.redis.delete(*keys, "warden:q:owner", "warden:q:users", "warden:q:wake")
+        except Exception as e:  # noqa: BLE001 - leftovers are harmless
+            log.warning("old queue keys not removed: %s", type(e).__name__)
+
+    async def _launch_resume(self, run_id: str) -> None:
+        """A resume after an approval is the run's next step (never two executions at once)."""
+        assert self.runner is not None
+        seq = await self.steps.append(run_id, "control")
+        if seq is None:
+            raise WardenError("RUN_BUSY", "the run is already being executed", 409)
+        await self.runner.broker.publish("control", run_id, seq)
 
     def start(self, ready: asyncio.Event | None = None) -> None:
         t = asyncio.create_task(self._main(ready))
@@ -146,6 +168,7 @@ class WebRuns:
                 log.warning("run broker not built: %s", type(e).__name__)
                 await asyncio.sleep(1)
         assert self.admission is not None
+        await self._drop_old_queue()
         self.runner.start()
         while True:
             self.admission.wake.clear()  # before the look: a kick during it is not lost
@@ -275,7 +298,7 @@ class WebRuns:
         return True
 
     async def end_cancelled(self, user: str, run_ids: list[str]) -> None:
-        """The rest of `run_queue.cancel_waiting` (rows already ended in the caller's transaction):
+        """The rest of `admission.cancel_waiting` (rows already ended in the caller's transaction):
         off the parked set and the queue, `run_ended` emitted. Safe to repeat."""
         for run_id in run_ids:
             await asyncio.shield(self._after_cancel(user, run_id))
