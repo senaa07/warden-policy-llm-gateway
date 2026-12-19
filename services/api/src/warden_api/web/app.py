@@ -90,6 +90,8 @@ class WebSettings:
     queue_max_per_user: int = (
         10  # WARDEN_QUEUE_MAX_PER_USER: waiting runs of one user (parked count)
     )
+    # WARDEN_QUEUE_IN_FLIGHT_PER_USER: runs of one user in flight at once (one user cannot fill the planner line)
+    queue_in_flight_per_user: int = 4
     queue_max_wait_s: int = 3600  # WARDEN_QUEUE_MAX_WAIT_S: a run that waited longer is not started
     answer_ttl_s: int = 18000  # WARDEN_ANSWER_TTL_S: how long a saved answer lives
     answer_min_similarity: float = 0.75  # WARDEN_ANSWER_MIN_SIMILARITY: above 1 = exact match only
@@ -112,6 +114,7 @@ class WebSettings:
                 self.run_window_s,
                 self.queue_max,
                 self.queue_max_per_user,
+                self.queue_in_flight_per_user,
                 self.queue_max_wait_s,
                 self.answer_ttl_s,
             )
@@ -158,6 +161,7 @@ def create_browser_app(
             settings.stage_limits,
             settings.queue_max,
             settings.queue_max_per_user,
+            settings.queue_in_flight_per_user,
         )
         if run_service
         else None

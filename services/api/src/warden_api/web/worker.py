@@ -68,9 +68,11 @@ class WebRuns:
         limits: dict[str, int] | None = None,
         max_total: int = 100,
         max_per_user: int = 10,
+        in_flight_per_user: int = 4,
     ) -> None:
         self.max_wait_s = max_wait_s  # a run that waited longer is not started (RUN_EXPIRED)
         self.max_total, self.max_per_user = max_total, max_per_user
+        self.in_flight_per_user = in_flight_per_user
         self.limits = {"control": 8, "plan": 1, "extract": 2, "tool": 8, **(limits or {})}
         self.model_budget = self.limits.pop("model", 2)
         self.answers = (
@@ -109,7 +111,12 @@ class WebRuns:
         pool = await self.service.pool()
         steps = RunSteps(pool)
         self.admission = Admission(
-            pool, self.capacity, self.max_wait_s, self.max_total, self.max_per_user
+            pool,
+            self.capacity,
+            self.max_wait_s,
+            self.max_total,
+            self.max_per_user,
+            self.in_flight_per_user,
         )
         self.steps = steps
         self.driver = StepDriver(self.service, steps, self.begin, self._settled)

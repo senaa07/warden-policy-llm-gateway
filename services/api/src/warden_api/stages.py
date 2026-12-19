@@ -208,10 +208,12 @@ class StageRunner:
             n += 1
         for run_id in await self.steps.overdue():  # over its time: ends, picked up or not
             await self.end_run(run_id, "RUN_TIMEOUT")
-            await self.steps.end_all(run_id)
+            if await self.steps.run_ended(run_id):  # abort_run swallows a database error: then wait
+                await self.steps.end_all(run_id)
         for d in await self.steps.dead_unended():
             await self.end_run(d.run_id, "STEP_FAILED")
-            await self.steps.mark_ended(d.run_id, d.seq)
+            if await self.steps.run_ended(d.run_id):
+                await self.steps.mark_ended(d.run_id, d.seq)
         return n
 
     async def _one(self, msg: Msg) -> None:
@@ -223,11 +225,13 @@ class StageRunner:
             try:
                 claim = await self.steps.claim(msg.run_id, msg.seq)
                 if claim is None:
+                    self._delay.pop((msg.run_id, msg.seq), None)  # nothing left to wait for
                     if await self.steps.exhausted(msg.run_id, msg.seq):
                         self._dead[stage] += 1
                         await self.broker.dead(stage, msg.run_id, msg.seq, "STEP_FAILED")
                         await self.end_run(msg.run_id, "STEP_FAILED")
-                        await self.steps.mark_ended(msg.run_id, msg.seq)
+                        if await self.steps.run_ended(msg.run_id):
+                            await self.steps.mark_ended(msg.run_id, msg.seq)
                     await self.broker.ack(msg)
                     return
                 await self._work(msg, claim, lost)

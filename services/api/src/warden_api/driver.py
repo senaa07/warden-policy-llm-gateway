@@ -86,7 +86,8 @@ class StepDriver:
             age > MAX_AGE_S or work > MAX_WORK_S
         ):  # the run has used its time, whatever stage is next
             out = await abort_run(rt.deps, claim.run_id, "RUN_TIMEOUT")
-            await self.steps.end_all(claim.run_id)
+            if await self.steps.run_ended(claim.run_id):
+                await self.steps.end_all(claim.run_id)
             if self.settled is not None:
                 await self.settled(claim.run_id, out)
             return None

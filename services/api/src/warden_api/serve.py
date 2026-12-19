@@ -88,6 +88,7 @@ def build_browser_app(main_app: FastAPI) -> FastAPI:
         },
         queue_max=_int_env("WARDEN_QUEUE_MAX", 100),
         queue_max_per_user=_int_env("WARDEN_QUEUE_MAX_PER_USER", 10),
+        queue_in_flight_per_user=_int_env("WARDEN_QUEUE_IN_FLIGHT_PER_USER", 4),
         queue_max_wait_s=_int_env("WARDEN_QUEUE_MAX_WAIT_S", 3600),
         answer_ttl_s=_int_env("WARDEN_ANSWER_TTL_S", 18000),
         answer_min_similarity=_similarity_env("WARDEN_ANSWER_MIN_SIMILARITY", 0.75),

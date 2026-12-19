@@ -8,6 +8,7 @@ holds what is waiting or pending and needs no trimming.
 """
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,6 +31,10 @@ class Msg:
 
 def _s(v: Any) -> str:
     return v.decode() if isinstance(v, bytes) else str(v)
+
+
+_RUN = re.compile(r"[A-Za-z0-9_.:-]+")
+_SEQ = re.compile(r"[0-9]{1,9}")
 
 
 class Broker:
@@ -110,9 +115,9 @@ class Broker:
         except Exception:  # noqa: BLE001 - any odd shape is a bad message
             return None
         run, seq = f.get("run", ""), f.get("seq", "")
-        if set(f) != {"run", "seq"} or not run or len(run) > MAX_RUN_ID:
-            return None
-        if not (seq.isascii() and seq.isdigit()) or int(seq) < 1:
+        if set(f) != {"run", "seq"} or not _RUN.fullmatch(run) or len(run) > MAX_RUN_ID:
+            return None  # a newline or a strange character never reaches a log line
+        if not _SEQ.fullmatch(seq) or int(seq) < 1:  # at most 9 digits: int() of a huge one is slow
             return None
         return Msg(stage, mid, run, int(seq))
 

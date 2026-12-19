@@ -33,6 +33,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, TypedDict
 
+import asyncpg
+import psycopg
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.errors import GraphBubbleUp, GraphInterrupt
@@ -130,6 +132,7 @@ PLAN_INSERT = (
     "INSERT INTO plans (id, run_id, revision, plan_json, planner_model, valid,"
     " validation_errors, skills, skills_method)"
     " VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8::text[], $9)"
+    " ON CONFLICT (id) DO NOTHING"  # a repeated step records the same plan from its checkpoint
 )
 
 
@@ -348,6 +351,15 @@ class Node(Protocol):
     def __call__(self, state: RunState) -> Awaitable[dict[str, Any]]: ...
 
 
+_DB_DOWN = (
+    asyncpg.exceptions.PostgresConnectionError,
+    asyncpg.exceptions.CannotConnectNowError,
+    asyncpg.InterfaceError,
+    psycopg.OperationalError,
+    ConnectionError,
+)
+
+
 def _guard(name: str, fn: Node) -> Node:
     """Last resort: an unexpected exception ends the run through finalize (failed, firewall run
     ended, capability dropped). Only the exception class is logged: its text may hold content."""
@@ -366,6 +378,11 @@ def _guard(name: str, fn: Node) -> Node:
             if FENCE.get() is not None:  # in the broker: the step is tried again
                 raise
             return _fail(e.code)  # in process: no next attempt
+        except _DB_DOWN as e:  # Postgres restarts or blips: back off and go on, never end the run
+            log.warning("node %s: database unavailable: %s", name, type(e).__name__)
+            if FENCE.get() is not None:
+                raise StepRetry("INTERNAL_ERROR") from None
+            return _fail("INTERNAL_ERROR")
         except Exception as e:  # noqa: BLE001 - fail closed through finalize
             log.error("node %s failed unexpectedly: %s", name, type(e).__name__)
             return _fail("INTERNAL_ERROR")
@@ -768,6 +785,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                         status, code = "failed", "INTERNAL_ERROR"
         finally:  # whatever happened above, the run is recorded and the capability dropped
             deps.capabilities.pop(run_id, None)
+            deps.capability_at.pop(run_id, None)
             if status != "completed":
                 deps.rendered.pop(run_id, None)
             # `halted` set by the firewall is kept, and the returned status is the stored one.
@@ -775,11 +793,15 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             stored = await deps.pool.fetchval(
                 "UPDATE runs SET status = CASE WHEN status = 'halted' THEN status"
                 " ELSE $2::run_status END, error = $3, ended_at = now(), queued_query = NULL"
-                " WHERE id = $1 RETURNING status::text",
+                " WHERE id = $1 AND (ended_at IS NULL OR status = 'halted') RETURNING status::text",
                 run_id,
                 status,
                 code or None,
             )
+            if stored is None:  # ended by someone else meanwhile (a time limit): that stays
+                stored = await deps.pool.fetchval(
+                    "SELECT status::text FROM runs WHERE id = $1", run_id
+                )
         if stored is not None and stored != status:
             status = str(stored)
             deps.rendered.pop(run_id, None)
@@ -880,6 +902,7 @@ async def abort_run(deps: Deps, run_id: str, code: str) -> dict[str, Any]:
     ended anyway. Firewall run ended (capability revoked), capability dropped, run row failed
     unless the firewall already halted it. Never raises; returns a summary."""
     deps.capabilities.pop(run_id, None)
+    deps.capability_at.pop(run_id, None)
     deps.rendered.pop(run_id, None)
     deps.locks.pop(run_id, None)
     deps.prestarted.pop(run_id, None)
@@ -1043,6 +1066,10 @@ async def resume_graph(
         if launch is not None:  # the broker: the resume is a step; its handler reads the decision
             try:
                 await launch(run_id)
+            except WardenError as e:
+                if e.code != "RUN_BUSY":  # busy: another resume owns the run, leave its status alone
+                    await _cas_status(deps, run_id, ("running",), "waiting_approval")
+                raise
             except Exception:
                 await _cas_status(deps, run_id, ("running",), "waiting_approval")
                 raise

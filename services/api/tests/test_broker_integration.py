@@ -160,11 +160,13 @@ async def test_broker_bad_message_and_flushed_keys(rds: tuple[Any, str]) -> None
     await r.xadd(prefix + "plan", {"run": "x" * 101, "seq": "1"})
     await r.xadd(prefix + "plan", {"run": "ok", "seq": "0"})
     await r.xadd(prefix + "plan", {"run": "ok", "seq": "1", "extra": "secret"})
+    await r.xadd(prefix + "plan", {"run": "ok", "seq": "9" * 5000})  # one huge number poisons nothing
+    await r.xadd(prefix + "plan", {"run": "a\nb", "seq": "1"})  # no newline into a log line
     await bk.publish("plan", "good", 3)
     got = await bk.read("plan", 10, block_ms=100)
     assert [(m.run_id, m.seq) for m in got] == [("good", 3)]
     dead = await r.xrange(prefix + "dead")
-    assert len(dead) == 3 and all(
+    assert len(dead) == 5 and all(
         f[b"code"] == b"BAD_MESSAGE" and f[b"run"] == b"" for _, f in dead
     )
     # the test's own keys vanish while running: the next read recreates group and stream
@@ -548,6 +550,18 @@ async def test_admission_fair_order_room_limits_and_expiry(pool: asyncpg.Pool) -
     assert await pool.fetchval("SELECT count(*) FROM run_steps WHERE run_id = 'a3'") == 0
 
 
+async def test_one_user_cannot_fill_the_line(pool: asyncpg.Pool) -> None:
+    adm = Admission(pool, lambda: 9, max_per_user=5, in_flight_per_user=2)
+    for rid, user in (("a1", "ann"), ("a2", "ann"), ("a3", "ann"), ("b1", "bob")):
+        await _enqueue(adm, rid, user)
+    assert await adm.claim("a1") is not None and await adm.claim("a2") is not None
+    assert await adm.claim("a3") is None  # two in flight: the third waits
+    assert await adm.candidates(limit=5) == ["b1"]  # bob goes before ann's third
+    assert await adm.claim("b1") is not None
+    await pool.execute("UPDATE run_steps SET status = 'done' WHERE run_id = 'a1'")
+    assert await adm.claim("a3") is not None  # a place came free
+
+
 async def test_run_time_limits_count_failed_tries_and_leave_out_approval_waits(rig: Rig) -> None:
     async def never(c: Claim) -> str | None:
         return None
@@ -620,3 +634,13 @@ async def test_checkpoint_write_is_fenced_in_the_saver(pool: asyncpg.Pool, steps
             await saver.aput_writes(cfg, [("c", 1)], "t1")  # service runs and the eval say so
         finally:
             UNFENCED.reset(u)
+
+
+async def test_downtime_beyond_a_lease_is_not_working_time(steps: RunSteps) -> None:
+    await steps.create("dt", 1, "tool")
+    a = await steps.claim("dt", 1)
+    assert a is not None
+    await asyncio.sleep(1.0)  # nobody runs: the lease (0.3 s) ended long ago
+    assert await steps.claim("dt", 1) is not None
+    _, work = await steps.times("dt")
+    assert work < 0.6

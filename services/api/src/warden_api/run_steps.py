@@ -83,7 +83,10 @@ class RunSteps:
         owner = uuid.uuid4()
         row = await self._pool.fetchrow(
             "UPDATE run_steps SET status = 'working', owner = $3, attempts = attempts + 1,"
-            " lease_until = now() + make_interval(secs => $4), started_at = coalesce(started_at, now())"
+            " lease_until = now() + make_interval(secs => $4),"
+            # a takeover leaves out the time nobody worked on the step (beyond the lease it held)
+            " started_at = CASE WHEN status = 'working' AND started_at IS NOT NULL"
+            " THEN started_at + (now() - lease_until) ELSE coalesce(started_at, now()) END"
             " WHERE run_id = $1 AND seq = $2 AND attempts < $5"
             " AND (status = 'ready' OR (status = 'working' AND lease_until < now()))"
             " RETURNING stage, attempts",
@@ -96,6 +99,14 @@ class RunSteps:
         if row is None:
             return None
         return Claim(run_id, seq, row["stage"], owner, row["attempts"])
+
+    async def run_ended(self, run_id: str) -> bool:
+        """The run row is ended (or gone): only then is a step marked as handled."""
+        return bool(
+            await self._pool.fetchval(
+                "SELECT NOT EXISTS (SELECT 1 FROM runs WHERE id = $1 AND ended_at IS NULL)", run_id
+            )
+        )
 
     async def exhausted(self, run_id: str, seq: int) -> bool:
         """Mark the step dead when no attempt is left and nobody holds it. True only for the caller

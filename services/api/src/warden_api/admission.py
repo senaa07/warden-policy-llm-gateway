@@ -24,6 +24,13 @@ IN_FLIGHT = (
 LOCK_KEY = 7264401  # pg_advisory_xact_lock: admission and enqueue decide one after the other
 DEFAULT_MAX = 100
 DEFAULT_USER_MAX = 10
+DEFAULT_IN_FLIGHT_USER = 4  # runs of one user in flight at once; the rest of its runs wait
+# the in-flight runs of the user of run `r` (same meaning as IN_FLIGHT)
+_USER_FLIGHT = (
+    "(SELECT count(*) FROM runs f WHERE f.user_id = r.user_id AND f.status = 'running'"
+    " AND f.ended_at IS NULL AND EXISTS (SELECT 1 FROM run_steps s WHERE s.run_id = f.id"
+    " AND s.status IN ('ready','working')))"
+)
 
 
 @dataclass(frozen=True)
@@ -41,10 +48,12 @@ class Admission:
         max_wait_s: float = 3600,
         max_total: int = DEFAULT_MAX,
         max_per_user: int = DEFAULT_USER_MAX,
+        in_flight_per_user: int = DEFAULT_IN_FLIGHT_USER,
     ) -> None:
         self._pool = pool
         self._capacity = capacity
         self.max_wait_s, self.max_total, self.max_per_user = max_wait_s, max_total, max_per_user
+        self.in_flight_per_user = in_flight_per_user
         self.wake = asyncio.Event()
 
     def kick(self) -> None:
@@ -63,15 +72,15 @@ class Admission:
         return int(row["n"]), float(row["age"])
 
     async def candidates(self, skip: Collection[str] = (), limit: int = 1) -> list[str]:
+        """Waiting runs, the users with the fewest runs in flight first; a user at its in-flight
+        limit is left out (its runs wait for its own runs to end)."""
         rows = await self._pool.fetch(
             "SELECT r.id FROM runs r WHERE r.status = 'queued' AND r.ended_at IS NULL"
-            " AND r.id <> ALL($1::text[]) ORDER BY (SELECT count(*) FROM runs f"
-            " WHERE f.user_id = r.user_id AND f.status = 'running' AND f.ended_at IS NULL"
-            " AND EXISTS (SELECT 1 FROM run_steps s WHERE s.run_id = f.id"
-            " AND s.status IN ('ready','working'))),"
-            " r.queued_at, r.id LIMIT $2",
+            f" AND r.id <> ALL($1::text[]) AND {_USER_FLIGHT} < $3"
+            f" ORDER BY {_USER_FLIGHT}, r.queued_at, r.id LIMIT $2",
             list(skip),
             limit,
+            self.in_flight_per_user or 1_000_000,
         )
         return [r["id"] for r in rows]
 
@@ -83,6 +92,14 @@ class Admission:
             running = await conn.fetchval(IN_FLIGHT)
             if running >= self._capacity():
                 return None
+            if self.in_flight_per_user and (
+                await conn.fetchval(
+                    f"SELECT {_USER_FLIGHT} FROM runs r WHERE r.id = $1 AND r.status = 'queued'",
+                    run_id,
+                )
+                or 0
+            ) >= self.in_flight_per_user:
+                return None  # this user has enough runs going: the run waits
             row = await conn.fetchrow(
                 "WITH old AS (SELECT id, coalesce(queued_at < now() - make_interval(secs => $2),"
                 " false) AS expired FROM runs WHERE id = $1 AND status = 'queued'"
