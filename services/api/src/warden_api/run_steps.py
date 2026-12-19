@@ -144,15 +144,17 @@ class RunSteps:
             )
             return claim.seq + 1
 
-    async def retry(self, claim: Claim) -> bool:
-        """Back to `ready` at once and the attempt given back (a clean stop or a busy model)."""
+    async def retry(self, claim: Claim, give_back: bool = False) -> bool:
+        """Back to `ready` at once. The attempt is given back only when nothing was sent (a busy
+        model); any other interruption counts, so the next attempt asks the outcome first."""
         got = await self._pool.fetchval(
             "UPDATE run_steps SET status = 'ready', owner = NULL, lease_until = NULL,"
-            " attempts = greatest(attempts - 1, 0), hinted_at = now()"
+            " attempts = attempts - $4, hinted_at = now()"
             " WHERE run_id = $1 AND seq = $2 AND owner = $3 AND status = 'working' RETURNING 1",
             claim.run_id,
             claim.seq,
             claim.owner,
+            1 if give_back else 0,
         )
         return got is not None
 

@@ -116,7 +116,7 @@ async def test_dead_after_attempts_once(steps: RunSteps) -> None:
 async def test_retry_gives_the_attempt_back(steps: RunSteps) -> None:
     await steps.create("r4", 1, "plan")
     c = await steps.claim("r4", 1)
-    assert c is not None and await steps.retry(c)
+    assert c is not None and await steps.retry(c, give_back=True)
     again = await steps.claim("r4", 1)
     assert again is not None and again.attempt == 1
 
@@ -339,7 +339,7 @@ async def test_busy_gives_attempt_back_and_halves_limit(rig: Rig) -> None:
     assert await rig.pool.fetchval("SELECT attempts FROM run_steps WHERE run_id='b1'") == 1
 
 
-async def test_stop_gives_work_back(rig: Rig) -> None:
+async def test_stop_gives_work_back_but_counts_the_attempt(rig: Rig) -> None:
     started = asyncio.Event()
 
     async def hang(c: Claim) -> str | None:
@@ -353,7 +353,7 @@ async def test_stop_gives_work_back(rig: Rig) -> None:
     await asyncio.wait_for(started.wait(), 3)
     await runner.stop(0.1)
     row = await rig.pool.fetchrow("SELECT status, attempts FROM run_steps WHERE run_id='s1'")
-    assert row is not None and (row["status"], row["attempts"]) == ("ready", 0)
+    assert row is not None and (row["status"], row["attempts"]) == ("ready", 1)  # a stop counts
 
 
 async def test_budget_does_not_starve_and_cancel_loses_no_slot() -> None:
