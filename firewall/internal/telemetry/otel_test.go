@@ -94,3 +94,26 @@ func TestSpanName(t *testing.T) {
 		t.Errorf("middleware span name = %q", got)
 	}
 }
+
+// The request span carries the run's user and session and a flag, all cleaned to a closed charset.
+func TestRunAttributesAndFlag(t *testing.T) {
+	h := Middleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		SetRun(r.Context(), "priya", "run_1")
+		SetFlag(r.Context(), "ERROR", "EGRESS_DENIED: evil.io\n<script>")
+	}))
+	exp := tracetest.NewInMemoryExporter()
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp)))
+	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/egress/authorize", nil))
+	got := map[string]string{}
+	for _, kv := range exp.GetSpans()[0].Attributes {
+		got[string(kv.Key)] = kv.Value.Emit()
+	}
+	if got["user.id"] != "priya" || got["session.id"] != "run_1" || got["langfuse.observation.level"] != "ERROR" {
+		t.Errorf("attributes = %v", got)
+	}
+	if m := got["langfuse.observation.status_message"]; m != "EGRESS_DENIED: evil.ioscript" {
+		t.Errorf("status message not cleaned: %q", m)
+	}
+}

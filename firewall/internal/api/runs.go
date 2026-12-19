@@ -12,6 +12,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/auth"
 	"github.com/senaa07/warden/firewall/internal/capability"
 	"github.com/senaa07/warden/firewall/internal/httpx"
+	"github.com/senaa07/warden/firewall/internal/telemetry"
 )
 
 const maxStartBody = 64 << 10 // the query must stay under values.InlineMax
@@ -111,6 +112,7 @@ func (a *RunsAPI) start(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "body must be {agent_id, user_id, query}")
 		return
 	}
+	telemetry.SetRun(r.Context(), req.UserID, r.PathValue("run_id")) // the api (authenticated) names the run's user
 	res, err := a.Runs.Start(r.Context(), r.PathValue("run_id"), req.AgentID, req.UserID, req.Query)
 	if err != nil {
 		a.fail(w, "start", err)

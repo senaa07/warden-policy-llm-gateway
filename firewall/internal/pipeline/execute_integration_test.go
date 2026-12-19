@@ -145,6 +145,29 @@ func TestMetricsAndSpans(t *testing.T) {
 	if !names["policy.decision"] || !names["tool.execute"] {
 		t.Fatalf("spans %v", names)
 	}
+	// the denied call is flagged ERROR with its code and the run's user, and no argument value or
+	// recipient reaches any attribute of any span
+	var flagged bool
+	for _, s := range exp.GetSpans() {
+		attrs := map[string]string{}
+		for _, kv := range s.Attributes {
+			attrs[string(kv.Key)] = kv.Value.Emit()
+			if strings.Contains(kv.Value.Emit(), "alice@acme.test") {
+				t.Errorf("span %s attribute %s carries the recipient", s.Name, kv.Key)
+			}
+		}
+		if s.Name == "policy.decision" && attrs["langfuse.observation.level"] == "ERROR" {
+			flagged = true
+			if !strings.HasPrefix(attrs["langfuse.observation.status_message"], CodeArgsInvalid+": ") ||
+				attrs["langfuse.observation.metadata.code"] != CodeArgsInvalid || attrs["user.id"] == "" ||
+				attrs["langfuse.observation.metadata.stage"] == "" || attrs["session.id"] != x.run {
+				t.Errorf("denied span attributes %v", attrs)
+			}
+		}
+	}
+	if !flagged {
+		t.Fatal("no policy.decision span was flagged ERROR")
+	}
 	d := x.m.Decisions
 	if testutil.ToFloat64(d.WithLabelValues("allow", "none")) != 1 || testutil.ToFloat64(d.WithLabelValues("deny", CodeArgsInvalid)) != 1 {
 		t.Fatal("decision counters")

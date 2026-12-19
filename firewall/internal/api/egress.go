@@ -16,6 +16,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/auth"
 	"github.com/senaa07/warden/firewall/internal/httpx"
 	"github.com/senaa07/warden/firewall/internal/store"
+	"github.com/senaa07/warden/firewall/internal/telemetry"
 )
 
 const maxEgressBody = 64 << 10
@@ -74,12 +75,13 @@ func (e *Egress) authorize(w http.ResponseWriter, r *http.Request) {
 	// (run id "sync-<uuid>", no runs row): they only list tools and never get egress.
 	var hash []byte
 	var raw []byte
+	var user, run string
 	err := e.DB.Pool.QueryRow(r.Context(), `
-		SELECT se.proxy_secret_hash, ts.egress_allowlist
+		SELECT se.proxy_secret_hash, ts.egress_allowlist, r.user_id, r.id
 		FROM sandbox_executions se
 		JOIN tool_servers ts ON ts.name = se.server
 		JOIN runs r ON r.id = se.run_id AND r.status = 'running'
-		WHERE se.id = $1 AND se.ended_at IS NULL AND se.proxy_secret_hash IS NOT NULL`, req.SandboxID).Scan(&hash, &raw)
+		WHERE se.id = $1 AND se.ended_at IS NULL AND se.proxy_secret_hash IS NOT NULL`, req.SandboxID).Scan(&hash, &raw, &user, &run)
 	if err != nil {
 		if err != pgx.ErrNoRows {
 			e.logger().Error("egress authorize lookup", "err", err)
@@ -105,7 +107,12 @@ func (e *Egress) authorize(w http.ResponseWriter, r *http.Request) {
 		list[i] = strings.ToLower(list[i])
 	}
 	want := fmt.Sprintf("%s:%d", strings.ToLower(req.Host), req.Port)
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"allowed": slices.Contains(list, want), "allowlist": list})
+	allowed := slices.Contains(list, want)
+	telemetry.SetRun(r.Context(), user, run) // the run's own record, after the sandbox proved itself
+	if !allowed {
+		telemetry.SetFlag(r.Context(), "ERROR", "EGRESS_DENIED: the destination is not on the tool's allowlist")
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"allowed": allowed, "allowlist": list})
 }
 
 func (e *Egress) events(w http.ResponseWriter, r *http.Request) {
@@ -123,11 +130,12 @@ func (e *Egress) events(w http.ResponseWriter, r *http.Request) {
 	req.Host = clean(req.Host)
 	req.Reason = clean(req.Reason)
 	var runID, server *string
+	var evUser *string
 	var isRun bool // false for a sync sandbox: its run id ("sync-<uuid>") is not a runs row
 	err := e.DB.Pool.QueryRow(r.Context(), `
-		SELECT se.run_id, se.server, r.id IS NOT NULL
+		SELECT se.run_id, se.server, r.id IS NOT NULL, r.user_id
 		FROM sandbox_executions se LEFT JOIN runs r ON r.id = se.run_id
-		WHERE se.id = $1`, req.SandboxID).Scan(&runID, &server, &isRun)
+		WHERE se.id = $1`, req.SandboxID).Scan(&runID, &server, &isRun, &evUser)
 	if err == pgx.ErrNoRows {
 		httpx.WriteError(w, http.StatusNotFound, "SANDBOX_NOT_FOUND", "unknown sandbox")
 		return
@@ -136,6 +144,12 @@ func (e *Egress) events(w http.ResponseWriter, r *http.Request) {
 		e.logger().Error("egress event lookup", "err", err)
 		httpx.WriteError(w, http.StatusServiceUnavailable, "UNAVAILABLE", "lookup failed")
 		return
+	}
+	if evUser != nil && runID != nil {
+		telemetry.SetRun(r.Context(), *evUser, *runID)
+	}
+	if !req.Allowed {
+		telemetry.SetFlag(r.Context(), "ERROR", "EGRESS_DENIED: "+req.Reason)
 	}
 	halted := false
 	err = e.DB.Tx(r.Context(), func(tx pgx.Tx) error {

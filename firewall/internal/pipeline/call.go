@@ -143,6 +143,8 @@ type Call struct {
 	Authenticated bool
 	Decision      policy.Decision
 	Latency       time.Duration
+	// OutputLabel is the label of the stored output (trace summary only).
+	OutputLabel *values.Label
 }
 
 func (c *Call) sink(param string) (sinkSpec, bool) {

@@ -177,8 +177,15 @@ func (x *ToolExecutor) Execute(ctx context.Context, c *Call, decisionID int64) (
 	out := x.execute(ctx, c, server, name)
 	out.DecisionID = decisionID
 	span.SetAttributes(attribute.String("warden.status", out.Status), attribute.String("warden.code", out.Code))
+	span.SetAttributes(telemetry.RunAttrs(c.Run.User, c.Req.RunID)...)
+	span.SetAttributes(telemetry.Meta("tool", toolOf(c)), telemetry.Meta("decision", out.Status),
+		telemetry.Meta("code", out.Code), telemetry.Meta("stage", "S9"))
+	if c.OutputLabel != nil {
+		span.SetAttributes(telemetry.Output(`{"output":` + labelSummary(*c.OutputLabel) + `}`))
+	}
 	if out.Status == StatusFailed {
 		span.SetStatus(codes.Error, out.Code)
+		telemetry.Flag(span, "ERROR", out.Code+": "+out.SafeMessage)
 	}
 	return out, nil
 }
@@ -192,6 +199,7 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 	if err != nil {
 		return x.failed(ctx, c, CodeExecutionFailed, err)
 	}
+	c.OutputLabel = &label
 	var email string
 	if err := x.DB.Pool.QueryRow(ctx, `SELECT COALESCE(attributes->>'email','') FROM principals WHERE id = $1`, c.Run.User).Scan(&email); err != nil || email == "" {
 		return x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("mailbox of %s: %w", c.Run.User, errors.Join(err, errors.New("empty email"))))

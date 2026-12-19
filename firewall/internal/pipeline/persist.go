@@ -247,6 +247,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 		return Outcome{Status: StatusBlocked, Code: CodeAuditUnavailable, SafeMessage: SafeMessage(CodeAuditUnavailable)}
 	}
 	p.Metrics.Decision(effect, code, c.Latency.Seconds())
+	p.traceDecision(ctx, c, effect, code, stage, reasons, decisionID, approvalID)
 	if c.Pin != nil && c.ToolCallID != "" {
 		p.Metrics.ToolCall(c.Req.Tool, map[string]string{policy.EffectDeny: "blocked", policy.EffectRequireApproval: "pending_approval", policy.EffectAllow: "decided"}[effect])
 	}

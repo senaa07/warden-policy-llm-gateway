@@ -84,6 +84,12 @@ func Middleware(next http.Handler) http.Handler {
 		next.ServeHTTP(sw, r.WithContext(ctx))
 		span.SetName(SpanName(r.Method, r.URL.Path, op.detail)) // by operation, never by id
 		span.SetAttributes(attribute.Int("http.response.status_code", sw.status))
+		if op.user != "" {
+			span.SetAttributes(RunAttrs(op.user, op.session)...)
+		}
+		if op.flag != "" {
+			Flag(span, op.level, op.flag)
+		}
 		if sw.status >= http.StatusInternalServerError {
 			span.SetStatus(codes.Error, http.StatusText(sw.status))
 		}
@@ -107,7 +113,7 @@ func normalizeTraceparent(h http.Header) {
 
 type opKey struct{}
 
-type operation struct{ detail string }
+type operation struct{ detail, user, session, level, flag string }
 
 // SetOperationDetail adds a short label (a tool name) to the request's span name. Identifiers only,
 // never content. A no-op outside Middleware.
@@ -175,4 +181,12 @@ func SpanName(method, path, detail string) string {
 		name += " " + detail
 	}
 	return "firewall \u00b7 " + name
+}
+
+// SetFlag marks the request's span (WARNING or ERROR with a short status message), e.g. an egress
+// denial. A no-op outside Middleware.
+func SetFlag(ctx context.Context, level, message string) {
+	if op, ok := ctx.Value(opKey{}).(*operation); ok {
+		op.level, op.flag = level, message
+	}
 }
