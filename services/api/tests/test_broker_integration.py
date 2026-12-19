@@ -25,7 +25,8 @@ CREATE TABLE run_steps (
   run_id text NOT NULL, seq int NOT NULL, stage text NOT NULL,
   status text NOT NULL CHECK (status IN ('ready','working','done','dead')),
   attempts int NOT NULL DEFAULT 0, owner uuid, lease_until timestamptz,
-  created_at timestamptz NOT NULL DEFAULT now(), started_at timestamptz, finished_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(), hinted_at timestamptz NOT NULL DEFAULT now(),
+  ended_at timestamptz, started_at timestamptz, finished_at timestamptz,
   PRIMARY KEY (run_id, seq));
 CREATE UNIQUE INDEX run_steps_one_live ON run_steps (run_id) WHERE status IN ('ready','working');
 """
@@ -54,7 +55,7 @@ async def pool() -> AsyncIterator[asyncpg.Pool]:
 
 @pytest.fixture
 def steps(pool: asyncpg.Pool) -> RunSteps:
-    return RunSteps(pool, lease_s=0.3, max_attempts=3)
+    return RunSteps(pool, lease_s=0.3, max_attempts=3, hint_s=0.3)
 
 
 async def test_claim_takeover_and_lost_lease(steps: RunSteps) -> None:
@@ -80,14 +81,17 @@ async def test_finish_and_next_step_are_one_transaction(steps: RunSteps) -> None
     c = await steps.claim("r2", 1)
     assert c is not None
     assert await steps.finish(c, "plan") == 2
-    # the publish never happened: the ready row is what the reconciler finds
-    got = await steps.unpublished(older_than_s=0)
+    # the publish never happened: the ready row is what the reconciler finds, once per hint period
+    assert await steps.unpublished() == []  # just created: it is not due yet
+    await asyncio.sleep(0.35)
+    got = await steps.unpublished()
     assert [(s.run_id, s.seq, s.stage) for s in got] == [("r2", 2, "plan")]
-    assert await steps.unpublished(older_than_s=60) == []
+    assert await steps.unpublished() == []  # hinted just now
     d = await steps.claim("r2", 2)
     assert d is not None
     assert await steps.finish(d, None) == 0
-    assert await steps.unpublished(older_than_s=0) == []
+    await asyncio.sleep(0.35)
+    assert await steps.unpublished() == []
 
 
 async def test_dead_after_attempts_once(steps: RunSteps) -> None:
@@ -177,14 +181,27 @@ class Rig:
         self.limit = Limit(2)
         self.runner: StageRunner | None = None
 
-    def runner_for(self, handlers: dict[str, Any], name: str = "w1") -> StageRunner:
+    def runner_for(
+        self,
+        handlers: dict[str, Any],
+        name: str = "w1",
+        backoff: tuple[float, float] = (1.0, 15.0),
+        budget: Budget | None = None,
+    ) -> StageRunner:
         async def end_run(run_id: str, code: str) -> None:
             self.ended.append((run_id, code))
 
         broker = Broker(self.r, name, self.prefix)
         limits = {s: self.limit for s in handlers}
         self.runner = StageRunner(
-            broker, self.steps, handlers, limits, Budget(4), end_run, reconcile_s=0.1
+            broker,
+            self.steps,
+            handlers,
+            limits,
+            budget or Budget(4),
+            end_run,
+            reconcile_s=0.1,
+            busy_backoff_s=backoff,
         )
         self.runner.start()
         return self.runner
@@ -309,7 +326,7 @@ async def test_busy_gives_attempt_back_and_halves_limit(rig: Rig) -> None:
     rig.limit = Limit(4)
     await rig.steps.create("b1", 1, "extract")
     await Broker(rig.r, "pub", rig.prefix).publish("extract", "b1", 1)
-    rig.runner_for({"extract": flaky})
+    rig.runner_for({"extract": flaky}, backoff=(0.05, 0.4))
     await until(lambda: _is(rig, "b1", "done"))
     assert rig.limit.current == 2
     assert await rig.pool.fetchval("SELECT attempts FROM run_steps WHERE run_id='b1'") == 1
@@ -374,3 +391,115 @@ def test_limit_halves_and_returns_with_a_fake_clock() -> None:
     assert lim.current == 8
     lim.set(3)
     assert (lim.current, lim.configured) == (3, 3)
+
+
+async def test_stage_outside_the_budget_never_waits_for_it(rig: Rig) -> None:
+    b = Budget(1, ("extract", "plan"))
+    await b.acquire("extract")  # the model server is full
+
+    async def tool(c: Claim) -> str | None:
+        return None
+
+    await rig.steps.create("g1", 1, "tool")
+    await Broker(rig.r, "pub", rig.prefix).publish("tool", "g1", 1)
+    rig.runner_for({"tool": tool}, budget=b)
+    await until(lambda: _is(rig, "g1", "done"), timeout=3)
+
+
+async def test_reconcile_does_not_pile_up_duplicates(rig: Rig) -> None:
+    async def never(c: Claim) -> str | None:
+        return None
+
+    runner = rig.runner_for({"extract": never})
+    runner._stopping = True  # no reader: the 50 steps wait, as behind a limit
+    for t in runner._loops:
+        t.cancel()
+    for i in range(50):
+        await rig.steps.create(f"p{i}", 1, "extract")
+    key = rig.prefix + "extract"
+    for _ in range(4):
+        await asyncio.sleep(0.35)
+        await runner.reconcile()
+        assert await rig.r.xlen(key) == 50
+    await rig.r.delete(key)  # flushed: every step comes back
+    await asyncio.sleep(0.35)
+    await runner.reconcile()
+    assert await rig.r.xlen(key) == 50
+
+
+async def test_dead_step_is_ended_again_after_a_crash(rig: Rig) -> None:
+    async def never(c: Claim) -> str | None:
+        return None
+
+    runner = rig.runner_for({"extract": never})
+    runner._stopping = True
+    for t in runner._loops:
+        t.cancel()
+    await rig.steps.create("e1", 1, "extract")
+    await rig.pool.execute("UPDATE run_steps SET attempts = 3 WHERE run_id = 'e1'")
+    assert await rig.steps.exhausted("e1", 1)  # ... and the process died before end_run
+    await rig.pool.execute("UPDATE run_steps SET finished_at = now() - interval '10 s'")
+    await runner.reconcile()
+    await runner.reconcile()
+    assert rig.ended == [("e1", "STEP_FAILED")]  # once ended it is not called again
+
+
+async def test_busy_waits_before_it_publishes_again(rig: Rig) -> None:
+    calls = 0
+
+    async def always_busy(c: Claim) -> str | None:
+        nonlocal calls
+        calls += 1
+        raise Busy
+
+    rig.limit = Limit(4)
+    rig.steps.hint_s = 5  # as in production, longer than the longest wait
+    await rig.steps.create("y1", 1, "extract")
+    await Broker(rig.r, "pub", rig.prefix).publish("extract", "y1", 1)
+    rig.runner_for({"extract": always_busy}, backoff=(0.2, 1.0))
+    await asyncio.sleep(1.0)
+    assert 2 <= calls <= 4  # waits of 0.2, 0.4, 0.8 s
+    assert await rig.status("y1", 1) == "ready"
+
+
+async def test_own_message_in_flight_is_not_started_twice(rig: Rig) -> None:
+    peak = 0
+
+    async def long(c: Claim) -> str | None:
+        await asyncio.sleep(1.0)  # several leases: XAUTOCLAIM returns our own pending message
+        return None
+
+    await rig.steps.create("f1", 1, "extract")
+    await Broker(rig.r, "pub", rig.prefix).publish("extract", "f1", 1)
+    runner = rig.runner_for({"extract": long})
+    for _ in range(40):
+        peak = max(peak, runner._inflight["extract"])
+        await asyncio.sleep(0.03)
+    assert peak == 1
+    await until(lambda: _is(rig, "f1", "done"))
+
+
+async def test_utilisation_uses_the_time_since_start(rig: Rig) -> None:
+    t = [1000.0]
+
+    async def never(c: Claim) -> str | None:
+        return None
+
+    broker = Broker(rig.r, "u", rig.prefix)
+    lim = Limit(1)
+
+    async def end_run(run_id: str, code: str) -> None:
+        pass
+
+    runner = StageRunner(
+        broker,
+        rig.steps,
+        {"extract": never},
+        {"extract": lim},
+        Budget(1),
+        end_run,
+        clock=lambda: t[0],
+    )
+    runner._spans["extract"].append([1000.0, 1010.0])
+    t[0] = 1010.0
+    assert (await runner.stats())["extract"]["utilisation"] == pytest.approx(1.0)

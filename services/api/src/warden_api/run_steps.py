@@ -26,11 +26,15 @@ class Step:
     run_id: str
     seq: int
     stage: str
+    status: str = "ready"
 
 
 class RunSteps:
-    def __init__(self, pool: Any, lease_s: float = 30, max_attempts: int = 3) -> None:
+    def __init__(
+        self, pool: Any, lease_s: float = 30, max_attempts: int = 3, hint_s: float = 30
+    ) -> None:
         self._pool = pool
+        self.hint_s = hint_s
         self.lease_s = lease_s
         self.max_attempts = max_attempts
 
@@ -114,7 +118,7 @@ class RunSteps:
         """Back to `ready` at once and the attempt given back (a clean stop or a busy model)."""
         got = await self._pool.fetchval(
             "UPDATE run_steps SET status = 'ready', owner = NULL, lease_until = NULL,"
-            " attempts = greatest(attempts - 1, 0)"
+            " attempts = greatest(attempts - 1, 0), hinted_at = now()"
             " WHERE run_id = $1 AND seq = $2 AND owner = $3 AND status = 'working' RETURNING 1",
             claim.run_id,
             claim.seq,
@@ -122,14 +126,43 @@ class RunSteps:
         )
         return got is not None
 
-    async def unpublished(self, older_than_s: float = 5, limit: int = 200) -> list[Step]:
-        """Ready steps older than `older_than_s` and working steps whose lease is over: the reconciler
-        publishes them again (a duplicate message is harmless, `claim` decides)."""
+    async def unpublished(self, limit: int = 200) -> list[Step]:
+        """Rows the reconciler should publish again, marked `hinted_at = now()` in the same
+        statement (SKIP LOCKED: two processes never take the same row): ready steps not hinted for
+        `hint_s`, and working steps whose lease is over and not hinted for a lease. A duplicate
+        message is harmless, `claim` decides."""
         rows = await self._pool.fetch(
-            "SELECT run_id, seq, stage FROM run_steps WHERE"
-            " (status = 'ready' AND created_at < now() - make_interval(secs => $1))"
-            " OR (status = 'working' AND lease_until < now()) ORDER BY created_at LIMIT $2",
+            "UPDATE run_steps SET hinted_at = now() WHERE (run_id, seq) IN ("
+            " SELECT run_id, seq FROM run_steps WHERE"
+            " (status = 'ready' AND hinted_at < now() - make_interval(secs => $1))"
+            " OR (status = 'working' AND lease_until < now()"
+            "     AND hinted_at < now() - make_interval(secs => $2))"
+            " ORDER BY created_at LIMIT $3 FOR UPDATE SKIP LOCKED)"
+            " RETURNING run_id, seq, stage, status",
+            float(self.hint_s),
+            float(self.lease_s),
+            limit,
+        )
+        return [Step(r["run_id"], r["seq"], r["stage"], r["status"]) for r in rows]
+
+    async def ready_counts(self) -> dict[str, int]:
+        rows = await self._pool.fetch(
+            "SELECT stage, count(*) AS n FROM run_steps WHERE status = 'ready' GROUP BY stage"
+        )
+        return {r["stage"]: int(r["n"]) for r in rows}
+
+    async def dead_unended(self, older_than_s: float = 5, limit: int = 100) -> list[Step]:
+        """Dead steps whose run was not ended yet (a crash between `exhausted` and `end_run`)."""
+        rows = await self._pool.fetch(
+            "SELECT run_id, seq, stage, status FROM run_steps WHERE status = 'dead'"
+            " AND ended_at IS NULL AND finished_at < now() - make_interval(secs => $1)"
+            " ORDER BY finished_at LIMIT $2",
             float(older_than_s),
             limit,
         )
-        return [Step(r["run_id"], r["seq"], r["stage"]) for r in rows]
+        return [Step(r["run_id"], r["seq"], r["stage"], r["status"]) for r in rows]
+
+    async def mark_ended(self, run_id: str, seq: int) -> None:
+        await self._pool.execute(
+            "UPDATE run_steps SET ended_at = now() WHERE run_id = $1 AND seq = $2", run_id, seq
+        )

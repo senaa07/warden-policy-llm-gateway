@@ -74,8 +74,11 @@ class Budget:
         for q in self._waiters.values():
             while q and q[0].done():  # cancelled waiters
                 q.popleft()
-        names = [s for s in self.order if self._waiters.get(s)]
-        return names + [s for s, q in self._waiters.items() if q and s not in self.order]
+        return [s for s in self.order if self._waiters.get(s)]
+
+    def covers(self, stage: str) -> bool:
+        """Only the stages named in `order` share the slots; any other stage never waits here."""
+        return stage in self.order
 
     def _grant(self) -> None:
         while self.in_use < self.total:
@@ -91,6 +94,8 @@ class Budget:
             self._waiters[pick].popleft().set_result(None)
 
     async def acquire(self, stage: str) -> None:
+        if not self.covers(stage):
+            raise ValueError("stage is not part of this budget")
         fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._waiters.setdefault(stage, deque()).append(fut)
         self._grant()
@@ -117,7 +122,13 @@ class StageRunner:
         end_run: Callable[[str, str], Awaitable[None]],
         clock: Clock = time.monotonic,
         reconcile_s: float = RECONCILE_S,
+        busy_backoff_s: tuple[float, float] = (1.0, 15.0),
     ) -> None:
+        self._busy_backoff = busy_backoff_s
+        self._delay: dict[tuple[str, int], float] = {}
+        self._delayed: set[asyncio.Task[None]] = set()
+        self._active: set[tuple[str, int]] = set()
+        self._started = clock()
         self._reconcile_s = reconcile_s
         self.broker, self.steps, self.handlers = broker, steps, handlers
         self.limits, self.budget, self.end_run, self._clock = limits, budget, end_run, clock
@@ -160,6 +171,9 @@ class StageRunner:
                 await asyncio.sleep(0.5)
 
     def _spawn(self, msg: Msg) -> None:
+        if (msg.run_id, msg.seq) in self._active:
+            return  # our own message again (XAUTOCLAIM): the task that has it will acknowledge it
+        self._active.add((msg.run_id, msg.seq))
         self._inflight[msg.stage] += 1
         t = asyncio.create_task(self._one(msg))
         self._tasks.add(t)
@@ -168,8 +182,7 @@ class StageRunner:
     async def _reconciler(self) -> None:
         while not self._stopping:
             try:
-                for s in await self.steps.unpublished():
-                    await self.broker.publish(s.stage, s.run_id, s.seq)
+                await self.reconcile()
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
@@ -177,16 +190,33 @@ class StageRunner:
             await asyncio.sleep(self._reconcile_s)
 
     async def reconcile(self) -> int:
-        """Publish steps nobody has a message for (a crash between finish and publish, a flush)."""
+        """Publish steps nobody has a message for (a crash between finish and publish, a flush), and
+        end the runs of dead steps whose `end_run` never finished. Ready rows of a stage whose stream
+        already holds at least as many waiting entries as it has ready rows are left alone.
+        Returns how many messages were published. `end_run` may be called twice for one run."""
         rows = await self.steps.unpublished()
+        ready = await self.steps.ready_counts() if rows else {}
+        waiting: dict[str, int] = {}
+        n = 0
         for s in rows:
+            if s.status == "ready":
+                if s.stage not in waiting:
+                    waiting[s.stage] = (await self.broker.depth(s.stage))["waiting"]
+                if waiting[s.stage] >= ready.get(s.stage, 0):
+                    continue
             await self.broker.publish(s.stage, s.run_id, s.seq)
-        return len(rows)
+            n += 1
+        for d in await self.steps.dead_unended():
+            await self.end_run(d.run_id, "STEP_FAILED")
+            await self.steps.mark_ended(d.run_id, d.seq)
+        return n
 
     async def _one(self, msg: Msg) -> None:
         stage, claim, lost = msg.stage, None, asyncio.Event()
         try:
-            await self.budget.acquire(stage)
+            shared = self.budget.covers(stage)
+            if shared:
+                await self.budget.acquire(stage)
             try:
                 claim = await self.steps.claim(msg.run_id, msg.seq)
                 if claim is None:
@@ -194,11 +224,13 @@ class StageRunner:
                         self._dead[stage] += 1
                         await self.broker.dead(stage, msg.run_id, msg.seq, "STEP_FAILED")
                         await self.end_run(msg.run_id, "STEP_FAILED")
+                        await self.steps.mark_ended(msg.run_id, msg.seq)
                     await self.broker.ack(msg)
                     return
                 await self._work(msg, claim, lost)
             finally:
-                self.budget.release()
+                if shared:
+                    self.budget.release()
         except asyncio.CancelledError:
             if claim is not None and not lost.is_set():
                 await asyncio.shield(self._give_back(msg, claim))
@@ -209,6 +241,7 @@ class StageRunner:
                 await self.broker.ack(msg)
         finally:
             self._inflight[stage] -= 1
+            self._active.discard((msg.run_id, msg.seq))
             self._changed.set()
 
     async def _work(self, msg: Msg, claim: Claim, lost: asyncio.Event) -> None:
@@ -229,7 +262,9 @@ class StageRunner:
         except Busy:
             self._retries[stage] += 1
             self.limits[stage].busy()
-            await self._give_back(msg, claim)
+            if await self.steps.retry(claim):  # `ready` again; the new message comes after a wait
+                self._publish_later(msg.stage, claim.run_id, claim.seq)
+            await self.broker.ack(msg)
             return
         except Exception as e:  # noqa: BLE001
             log.warning("step %s/%s handler: %s", claim.run_id, claim.seq, type(e).__name__)
@@ -239,6 +274,7 @@ class StageRunner:
             renewer.cancel()
             span[1] = self._clock()
             self._working[stage] -= 1
+        self._delay.pop((claim.run_id, claim.seq), None)
         done = await self.steps.finish(claim, nxt)
         if done:
             assert nxt is not None
@@ -259,6 +295,20 @@ class StageRunner:
                 handler.cancel()
                 return
 
+    def _publish_later(self, stage: str, run_id: str, seq: int) -> None:
+        """1 s, doubling up to 15 s per step; holds no slot and no budget. A crash meanwhile loses
+        nothing: the row is `ready` and the reconciler publishes it."""
+        first, top = self._busy_backoff
+        delay = self._delay[(run_id, seq)] = min(top, self._delay.get((run_id, seq), first / 2) * 2)
+
+        async def later() -> None:
+            await asyncio.sleep(delay)
+            await self.broker.publish(stage, run_id, seq)
+
+        t = asyncio.create_task(later())
+        self._delayed.add(t)
+        t.add_done_callback(self._delayed.discard)
+
     async def _give_back(self, msg: Msg, claim: Claim) -> None:
         if await self.steps.retry(claim):
             await self.broker.publish(msg.stage, claim.run_id, claim.seq)
@@ -267,9 +317,9 @@ class StageRunner:
     async def stop(self, timeout_s: float = 10) -> None:
         """Stop reading, wait for running handlers, then cancel the rest and give their steps back."""
         self._stopping = True
-        for t in self._loops:
+        for t in [*self._loops, *self._delayed]:
             t.cancel()
-        await asyncio.gather(*self._loops, return_exceptions=True)
+        await asyncio.gather(*self._loops, *self._delayed, return_exceptions=True)
         running = set(self._tasks)
         if running:
             _, pending = await asyncio.wait(running, timeout=timeout_s)
@@ -280,20 +330,21 @@ class StageRunner:
     async def stats(self) -> dict[str, dict[str, Any]]:
         now = self._clock()
         out: dict[str, dict[str, Any]] = {}
+        window = max(1e-3, min(WINDOW_S, now - self._started))
         for stage, limit in self.limits.items():
             if stage not in self.handlers:
                 continue
             spans = self._spans[stage]
             while spans and spans[0][1] < now - WINDOW_S:
                 spans.popleft()
-            busy = sum(min(e, now) - max(s, now - WINDOW_S) for s, e in spans)
+            busy = sum(min(e, now) - max(s, now - window) for s, e in spans)
             d = await self.broker.depth(stage)
             out[stage] = {
                 "waiting": d["waiting"],
                 "working": self._working[stage],
                 "limit": limit.current,
                 "configured": limit.configured,
-                "utilisation": busy / (limit.current * WINDOW_S),
+                "utilisation": busy / (limit.current * window),
                 "oldest_wait_ms": d["oldest_age_ms"],
                 "retries": self._retries[stage],
                 "dead": self._dead[stage],
