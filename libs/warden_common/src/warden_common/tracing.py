@@ -6,7 +6,6 @@ import re
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any
@@ -18,7 +17,6 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 log = logging.getLogger(__name__)
-_RUN_ID: ContextVar[str | None] = ContextVar("warden_run_id", default=None)
 _TAGS_ATTR = "langfuse.trace.tags"
 _TRACE_META = "langfuse.trace.metadata."
 _TRACEPARENT_RE = re.compile(r"00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}")
@@ -66,6 +64,12 @@ class LangfuseSettings(BaseSettings):
         """Keys AND a host, like the Go firewall; there is no default host (the SDK's own default
         is the public cloud) and a cloud host never counts."""
         return bool(self.public_key and self.secret_key and self.host) and not self.cloud_host
+
+
+def tracing_enabled() -> bool:
+    """Whether spans are exported at all (keys and a local host): trace-only reads are skipped
+    when not."""
+    return LangfuseSettings().configured
 
 
 @lru_cache(maxsize=1)
@@ -143,12 +147,10 @@ def llm_trace_meta(generation: str, standalone: str | None = None) -> dict[str, 
     own trace), or, when `standalone` is given, a trace of that name. Ids and labels only."""
     ids = current_ids()
     if ids is not None:
-        run = _RUN_ID.get()  # the gateway reads the run's user from its record, by this id
         return {
             "existing_trace_id": ids[0],
             "parent_observation_id": ids[1],
             "generation_name": generation,
-            **({"run_id": run} if run else {}),
         }
     return {"trace_name": standalone, "generation_name": generation} if standalone else {}
 
@@ -171,7 +173,6 @@ def run_trace(
     """Root observation of a run: names the trace and sets its user, session, tags and metadata
     for every span below. `user_id` must come from Warden's own run record. Tags and metadata are
     labels only (agent, planner alias, policy version)."""
-    token = _RUN_ID.set(session_id[:64])
     with (
         propagate_attributes(
             trace_name=name[:200],
@@ -182,10 +183,7 @@ def run_trace(
         ),
         observation(name, trace_id=trace_id) as span,
     ):
-        try:
-            yield span
-        finally:
-            _RUN_ID.reset(token)
+        yield span
 
 
 def add_trace_tag(span: Any, tag: str) -> None:
@@ -232,7 +230,8 @@ async def score_outcome(trace_id: str, outcome: str) -> None:
                     "type": "score-create",
                     "timestamp": datetime.now(UTC).isoformat(),
                     "body": {
-                        "id": uuid.uuid4().hex,
+                        # one score per trace: a later segment of a resumed run replaces it
+                        "id": f"{trace_id}-policy_outcome",
                         "traceId": trace_id,
                         "name": "policy_outcome",
                         "value": outcome,

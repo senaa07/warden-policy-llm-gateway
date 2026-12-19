@@ -243,26 +243,26 @@ async def test_traces_nest_and_show_real_models() -> None:
     await run(h, "planner", d)
     assert "extra_headers" not in d
 
-    # user and session come from Warden's own run record, never from the caller
-    class Pool:
-        async def fetchval(self, q: str, run_id: str) -> str | None:
-            return {"run_aaaaaaaa": "priya"}.get(run_id)
+    # langfuse_* request headers (any case) never reach LiteLLM's own header merge: run the real one
+    from litellm.integrations.langfuse.langfuse import LangFuseLogger
 
-    h.pool = Pool()  # type: ignore[assignment]
+    hdr = {
+        "langfuse_existing_trace_id": "ff" * 16, "Langfuse_Trace_User_Id": "alice",
+        "langfuse_update_trace_keys": "trace_user_id", "user-agent": "x",
+    }  # fmt: skip
     d = {
         "model": "extractor",
-        "metadata": {
-            "existing_trace_id": t, "run_id": "run_aaaaaaaa", "trace_user_id": "mallory",
-            "update_trace_keys": ["trace_input"],
-        },
-    }  # fmt: skip
+        "metadata": {"existing_trace_id": t, "headers": dict(hdr)},
+        "proxy_server_request": {"headers": dict(hdr)},
+    }
     await run(h, "extractor", d)
-    m = d["metadata"]
-    assert (m["trace_user_id"], m["trace_session_id"]) == ("priya", "run_aaaaaaaa")
-    assert m["update_trace_keys"] == ["trace_user_id", "trace_session_id"]
-    d = {"model": "extractor", "metadata": {"existing_trace_id": t, "run_id": "run_bbbbbbbb"}}
-    await run(h, "extractor", d)  # unknown run: no user is named
-    assert "trace_user_id" not in d["metadata"]
+    merged = LangFuseLogger.add_metadata_from_header(
+        {"proxy_server_request": d["proxy_server_request"]}, dict(d["metadata"])
+    )
+    assert not {"trace_user_id", "Trace_User_Id", "update_trace_keys"} & set(merged)
+    assert merged["existing_trace_id"] == t  # the api's own value, not the header's
+    assert d["proxy_server_request"]["headers"] == {"user-agent": "x"}
+    assert d["metadata"]["headers"] == {"user-agent": "x"}
 
     local = SimpleNamespace(
         _hidden_params={

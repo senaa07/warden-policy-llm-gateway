@@ -32,7 +32,6 @@ litellm_settings:
     - provider: claude-max
       custom_handler: warden_gateway.claude_max.claude_max_llm
   callbacks: [warden_gateway.hooks.proxy_hooks, langfuse]
-  langfuse_enable_update_trace_keys: true # the gateway sets update_trace_keys itself (user, session)
   turn_off_message_logging: true # traces keep metadata/usage, not prompt or completion text
 
 general_settings:
