@@ -1523,3 +1523,39 @@ async def test_an_id_with_path_tricks_builds_no_request() -> None:
         if len(bad) <= 100:  # a caller's quoted id: a `/`, `?`, `#` or `%` stays inside it
             with pytest.raises(WardenError):
                 await fw.approvals_call("GET", f"/v1/approvals/{quote(bad, safe='')}", "p")
+
+
+async def test_an_extract_over_nothing_fits_its_schema_and_never_feeds_a_call() -> None:
+    from warden_api.executor import NOTHING_FOUND, Executor, RunStop, _nothing_found
+
+    schema = {
+        "type": "object",
+        "properties": {"answer": {"type": "string"}, "items": {"type": "array"}},
+        "required": ["answer"],
+        "additionalProperties": False,
+    }
+    assert json.loads(cast(str, _nothing_found(schema))) == {"answer": NOTHING_FOUND, "items": []}
+    assert _nothing_found({"type": "object", "properties": {"n": {"type": "number"}}}) is None
+    assert _nothing_found({"type": "object", "properties": {"k": {"enum": ["a"]}}}) is None
+
+    class Content:
+        async def read(self, vid: str, *a: Any, **k: Any) -> str:
+            return json.dumps({"answer": NOTHING_FOUND})
+
+    class Fw(CountingFW):
+        async def derive(self, *a: Any, **k: Any) -> str:
+            return "v_p"
+
+        async def value_meta(self, value_id: str, *a: Any, **k: Any) -> Any:
+            return SimpleNamespace(value_type="json")
+
+    none = cast(Any, None)
+    tool = SimpleNamespace(
+        input_schema={"type": "object"}, risk="high", name="mail.send", sinks=[], reads=[]
+    )
+    ex = Executor(Fw(none), cast(Any, Content()), none, {"mail.send": tool}, lambda _r: "c", "r1")
+    step = {"tool": "mail.send", "args": {"body": {"ref": "$e", "field": "answer"}}, "out": "m"}
+    state = {"run_id": "r1", "step_no": 1, "executed": 0}
+    with pytest.raises(RunStop) as e:  # the words are not an argument of a call
+        await ex._call(step, [], {"e": "v_e"}, state, None)
+    assert e.value.code == "NOTHING_FOUND"

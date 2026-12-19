@@ -191,11 +191,11 @@ class Executor:
                     output={"fields": len((step["schema"] or {}).get("properties") or {})},
                 )
                 inputs = [env[r[1:]] for r in step["from"]]
-                if await self._all_empty(
-                    inputs
-                ):  # nothing to read: no model call, no new information
+                nothing = _nothing_found(step["schema"])
+                if nothing is not None and await self._all_empty(inputs):
+                    # nothing to read: no model call, no new information; the value fits the schema
                     vid = await self._fw.derive(
-                        inputs, "Nothing found.", "text", "composed", state["run_id"]
+                        inputs, nothing, "json", "composed", state["run_id"]
                     )
                     env[step["out"]] = vid
                     return StepOutcome(
@@ -400,6 +400,8 @@ class Executor:
             bad = True
         if bad and not resubmit:
             raise RunStop("failed", "ARGS_INVALID_AT_CALL")
+        if not resubmit and any(NOTHING_FOUND in _text(v) for v in concrete.values()):
+            raise RunStop("failed", "NOTHING_FOUND")  # the words never go on into a call
         n = state["step_no"]
         is_rag = step["tool"] == RAG_TOOL
         if is_rag and self._rag is None:
@@ -646,6 +648,33 @@ class Executor:
 
 
 PYTHON_TOOL = "pyexec.run"
+NOTHING_FOUND = "Nothing found."
+
+
+def _nothing_found(schema: Any) -> str | None:
+    """The value of an extract over empty input: an object that fits the step's schema, with the
+    words "Nothing found." in its string fields. None when the schema cannot hold that (a number, an
+    enum, a limit): then the extractor decides."""
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(props, dict) or not props:
+        return None
+    obj: dict[str, Any] = {}
+    for k, v in props.items():
+        t = v.get("type") if isinstance(v, dict) else None
+        if t == "string" and "enum" not in v:
+            obj[k] = NOTHING_FOUND
+        elif t == "array":
+            obj[k] = []
+        else:
+            return None
+    try:
+        if next(validator_for(schema)(schema).iter_errors(obj), None) is not None:
+            return None
+    except Exception:  # noqa: BLE001 - an unusable schema: the extractor decides
+        return None
+    return json.dumps(obj, sort_keys=True)
+
+
 NOT_FOUND = "Not found in the documents you can read."
 
 
