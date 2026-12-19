@@ -57,7 +57,7 @@ from warden_api.executor import (
     without_sources,
 )
 from warden_api.extractor import Extractor, ModelBusy
-from warden_api.firewall_client import FirewallClient, ValueMeta
+from warden_api.firewall_client import FirewallClient, RunStart, ValueMeta
 from warden_api.my_access import HELP_TEXT, is_greeting, is_my_access, my_access_text
 from warden_api.plan.validate import Catalog, validate
 from warden_api.planner import PLANNERS
@@ -403,15 +403,28 @@ async def _emit_named(
     await _emit_refs(deps, s, kind, named, **fields)
 
 
+async def _start_or_continue(deps: Deps, s: RunState) -> Any:
+    """The firewall's start is single use. A step that stopped after the start and before the first
+    checkpoint finds the run started: it goes on with the recorded query value and a new capability."""
+    try:
+        return await deps.firewall.start_run(s["run_id"], s["agent_id"], s["user_id"], s["query"])
+    except WardenError as e:
+        if e.code != "RUN_ALREADY_STARTED":
+            raise
+        qvid = await deps.pool.fetchval("SELECT query_value_id FROM runs WHERE id = $1", s["run_id"])
+        if not qvid:
+            raise
+        cap = await deps.firewall.reissue_capability(s["run_id"], s["agent_id"], s["user_id"])
+        return RunStart(cap, str(qvid))
+
+
 def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
     async def start(state: RunState) -> dict[str, Any]:
         s = state
         if deps.second_round is not None and not is_eval_agent(s["agent_id"]):
             return _fail("SECOND_ROUND_FORBIDDEN")  # before anything reaches the firewall
         try:
-            rs = deps.prestarted.pop(s["run_id"], None) or await deps.firewall.start_run(
-                s["run_id"], s["agent_id"], s["user_id"], s["query"]
-            )
+            rs = deps.prestarted.pop(s["run_id"], None) or await _start_or_continue(deps, s)
         except WardenError as e:
             return _fail(e.code)
         deps.capabilities[s["run_id"]] = rs.capability
@@ -617,6 +630,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             deps.rag,
             functools.partial(_emit_named, deps, s) if _traced(deps, s) else None,
             ATTEMPT.get(),
+            functools.partial(_pending_refs, deps),
         )
         resubmit = s.get("resubmit", False)
         if resubmit:
@@ -900,6 +914,23 @@ async def abort_run(deps: Deps, run_id: str, code: str) -> dict[str, Any]:
         "parts": [],
         "blocked": [],
         "approvals": [],
+    }
+
+
+async def _pending_refs(deps: Deps, run_id: str, step: int) -> dict[str, str]:
+    """The value ids the call of this step holds while an approval waits (the firewall's record):
+    a repeated call must reuse them, because the approval is bound to exactly these ids."""
+    row = await deps.pool.fetchval(
+        "SELECT args_refs::text FROM tool_calls WHERE run_id = $1 AND step_index = $2"
+        " AND status = 'pending_approval' ORDER BY created_at DESC LIMIT 1",
+        run_id,
+        step,
+    )
+    refs = json.loads(row) if row else {}
+    return {
+        k: v["ref"]
+        for k, v in refs.items()
+        if isinstance(v, dict) and isinstance(v.get("ref"), str)
     }
 
 

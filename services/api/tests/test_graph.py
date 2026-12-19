@@ -1405,6 +1405,19 @@ async def test_a_repeated_tool_step_asks_the_firewall_before_it_sends() -> None:
     with pytest.raises(StepRetry):
         await _send(fw, 2)
     assert fw.sent == []
+    # the resubmit after an approval, tried before: the approval was used and the call went out,
+    # so its stored value is taken and nothing is sent (never APPROVAL_MISMATCH for a sent mail)
+    fw = CountingFW(O("done", changes=True, output_value_id="v_done"))
+    res = await _send(fw, 2, "ap_1")
+    assert (res.output_value_id, fw.sent) == ("v_done", [])
+    # the approval is approved and not yet used: this is the resubmit, sent once
+    fw = CountingFW(O("pending_approval", approval_id="ap_1"))
+    assert (await _send(fw, 2, "ap_1")).status == "allowed" and fw.sent == [7]
+    # a call that may have run and changes something is never sent again
+    fw = CountingFW(O("unknown", changes=True))
+    with pytest.raises(RunStop):
+        await _send(fw, 2, "ap_1")
+    assert fw.sent == []
 
 
 async def test_a_lost_answer_is_not_a_reason_to_send_again() -> None:
@@ -1418,3 +1431,50 @@ async def test_a_lost_answer_is_not_a_reason_to_send_again() -> None:
     assert (e.value.code, fw.sent, fw.asked) == ("TOOL_OUTCOME_UNKNOWN", [7], 1)
     fw = CountingFW(O("none"), send_error=lost)  # it never started: one more send is safe
     assert (await _send(fw, 1)).status == "allowed" and fw.sent == [7, 7]
+
+
+async def test_a_repeated_call_reuses_the_ids_of_its_pending_call() -> None:
+    """The approval is bound to the value ids of the call: a field argument is derived once, a
+    repeat takes the id the pending call holds and derives nothing."""
+    from warden_api.executor import Executor
+
+    derived: list[str] = []
+
+    class Fw(CountingFW):
+        async def derive(self, *a: Any, **k: Any) -> str:
+            derived.append("d")
+            return "v_new"
+
+        async def value_meta(self, vid: str, *a: Any, **k: Any) -> Any:
+            return SimpleNamespace(value_type="text")
+
+    class Content:
+        async def read(self, vid: str, *a: Any, **k: Any) -> str:
+            return '{"to": "a@b.co"}' if vid == "v_src" else "a@b.co"
+
+    none = cast(Any, None)
+    ex = Executor(Fw(none), cast(Any, Content()), none, none, lambda _r: "cap", "run_1", attempt=2)
+    val = {"ref": "$m", "field": "to"}
+    first, _ = await ex._resolve_arg(val, {"m": "v_src"})
+    again, _ = await ex._resolve_arg(val, {"m": "v_src"}, "v_old")
+    assert (first, again) == ({"ref": "v_new"}, {"ref": "v_old"}) and len(derived) == 1
+
+
+async def test_a_run_started_before_the_stop_goes_on_with_its_recorded_query() -> None:
+    from warden_api.graph import _start_or_continue
+
+    class Pool:
+        async def fetchval(self, sql: str, *a: Any) -> Any:
+            return "v_q"
+
+    class Fw:
+        async def start_run(self, *a: Any) -> Any:
+            raise WardenError("RUN_ALREADY_STARTED", "x", 409)
+
+        async def reissue_capability(self, *a: Any) -> str:
+            return "cap2"
+
+    deps: Any = SimpleNamespace(firewall=Fw(), pool=Pool())
+    s: Any = {"run_id": "r", "agent_id": "a", "user_id": "u", "query": "q"}
+    rs = await _start_or_continue(deps, s)
+    assert (rs.capability, rs.query_value_id) == ("cap2", "v_q")

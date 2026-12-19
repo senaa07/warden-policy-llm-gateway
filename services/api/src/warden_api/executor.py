@@ -127,7 +127,9 @@ class Executor:
         rag: RagSearcher | None = None,
         emit: Callable[..., Awaitable[None]] | None = None,
         attempt: int = 1,
+        pending_refs: Callable[[str, int], Awaitable[dict[str, str]]] | None = None,
     ) -> None:
+        self._pending_refs = pending_refs  # (run, step) -> the value ids of a pending call's args
         self._attempt = attempt  # above 1: this step was tried before (a stop, a lost lease)
         self._metas: dict[str, Any] = {}  # value id -> ValueMeta of the args this step resolved
         self._plan: dict[str, Any] = {}
@@ -284,7 +286,7 @@ class Executor:
         return await self._fw.derive([parent], content, vtype, "composed")
 
     async def _resolve_arg(
-        self, val: dict[str, Any], env: dict[str, str]
+        self, val: dict[str, Any], env: dict[str, str], stored: str | None = None
     ) -> tuple[dict[str, Any], Any]:
         """(firewall arg form, concrete value for call-time validation)."""
         if "literal" in val:  # data, even if it looks like {"ref": ...}
@@ -294,7 +296,8 @@ class Executor:
             obj = await self._json(vid)
             if not isinstance(obj, dict) or val["field"] not in obj:
                 raise RunStop("failed", "FIELD_MISSING")
-            vid = await self._project(vid, obj[val["field"]])
+            # a repeated call reuses the id its pending call already holds: the approval is bound to it
+            vid = stored or await self._project(vid, obj[val["field"]])
         meta = await self._fw.value_meta(vid)
         self._metas[vid] = meta
         raw = await self._content.read(vid, "control", self._run_id)
@@ -343,8 +346,11 @@ class Executor:
         if resubmit:  # the exact args the approval is bound to: value ids, never re-derived
             fw_args = state["pending_args"]
         else:
+            stored: dict[str, str] = {}
+            if self._attempt > 1 and self._pending_refs is not None:
+                stored = await self._pending_refs(state["run_id"], state["step_no"])
             for name, val in step["args"].items():
-                fw_args[name], concrete[name] = await self._resolve_arg(val, env)
+                fw_args[name], concrete[name] = await self._resolve_arg(val, env, stored.get(name))
         try:  # resolved values were not checked by the static validator
             schema = tool.input_schema
             bad = (
@@ -462,6 +468,8 @@ class Executor:
             if out.outcome == "failed":
                 raise RunStop("failed", out.code or "TOOL_ERROR", n)
             if out.outcome == "pending_approval":
+                if approval_id and out.approval_id == approval_id:
+                    return await send(n)  # the approved call, not yet used: this is the resubmit
                 return ToolCallResult("pending_approval", approval_id=out.approval_id)
             if out.outcome == "done" and not ext:
                 return ToolCallResult("allowed", output_value_id=out.output_value_id)
@@ -470,7 +478,7 @@ class Executor:
             # a tool that only reads: again, under a step number of its own (the old one is used)
             return await send(n + 1_000_000 * max(1, self._attempt))
 
-        if self._attempt > 1 and not approval_id:
+        if self._attempt > 1:  # also a resubmit after an approval: it may have been sent already
             found = await after_a_stop()
             if found is not None:
                 return found
