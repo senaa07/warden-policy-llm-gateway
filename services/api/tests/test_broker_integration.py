@@ -29,6 +29,7 @@ CREATE TABLE run_steps (
   attempts int NOT NULL DEFAULT 0, owner uuid, lease_until timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(), hinted_at timestamptz NOT NULL DEFAULT now(),
   ended_at timestamptz, started_at timestamptz, finished_at timestamptz,
+  worked_s double precision NOT NULL DEFAULT 0,
   PRIMARY KEY (run_id, seq));
 CREATE UNIQUE INDEX run_steps_one_live ON run_steps (run_id) WHERE status IN ('ready','working');
 CREATE TYPE run_status AS ENUM ('queued','running','waiting_approval','completed','failed','halted');
@@ -653,3 +654,28 @@ async def test_downtime_beyond_a_lease_is_not_working_time(steps: RunSteps) -> N
     assert await steps.claim("dt", 1) is not None
     _, work = await steps.times("dt")
     assert work < 0.6
+
+
+async def test_working_time_stops_at_the_lease_and_a_stop_saves_it(
+    pool: asyncpg.Pool, steps: RunSteps
+) -> None:
+    await steps.create("wk", 1, "tool")
+    c = await steps.claim("wk", 1)
+    assert c is not None
+    # the api went away 6 minutes ago: the step counts up to the end of its lease, not to now
+    await pool.execute(
+        "UPDATE run_steps SET started_at = now() - interval '400 s',"
+        " lease_until = now() - interval '395 s' WHERE run_id = 'wk'"
+    )
+    _, work = await steps.times("wk")
+    assert 4 < work < 7 and "wk" not in await steps.overdue()
+    # a clean stop keeps what was worked, and the waiting after it is not work
+    await pool.execute(
+        "UPDATE run_steps SET started_at = now() - interval '2 s', lease_until = now() + interval '9 s'"
+        " WHERE run_id = 'wk'"
+    )
+    assert await steps.retry(c)
+    _, saved = await steps.times("wk")
+    await asyncio.sleep(0.5)
+    _, later = await steps.times("wk")
+    assert 1.5 < saved < 3 and abs(later - saved) < 0.05

@@ -37,9 +37,16 @@ class Step:
 MAX_AGE_S = 3600.0
 MAX_WORK_S = 300.0
 _AGE = "sum(extract(epoch FROM coalesce(finished_at, now()) - created_at))"
+# A working row counts only up to its lease (the api that held it may be gone: that is not work),
+# a stopped one keeps what it worked in worked_s.
+_END = (
+    "coalesce(finished_at, CASE WHEN status = 'working' AND lease_until IS NOT NULL"
+    " THEN least(now(), lease_until) ELSE now() END)"
+)
 _WORK = (
-    "coalesce(sum(extract(epoch FROM coalesce(finished_at, now()) - started_at))"
+    "coalesce(sum(worked_s + extract(epoch FROM " + _END + " - started_at))"
     " FILTER (WHERE started_at IS NOT NULL), 0)"
+    " + coalesce(sum(worked_s) FILTER (WHERE started_at IS NULL), 0)"
 )
 
 
@@ -160,7 +167,11 @@ class RunSteps:
         model); any other interruption counts, so the next attempt asks the outcome first."""
         got = await self._pool.fetchval(
             "UPDATE run_steps SET status = 'ready', owner = NULL, lease_until = NULL,"
-            " attempts = attempts - $4, hinted_at = now()"
+            " attempts = attempts - $4, hinted_at = now(),"
+            # a stop (not a busy model) saves the time worked and ends this stretch
+            " worked_s = CASE WHEN $4 = 0 AND started_at IS NOT NULL THEN worked_s + extract(epoch"
+            " FROM least(now(), coalesce(lease_until, now())) - started_at) ELSE worked_s END,"
+            " started_at = CASE WHEN $4 = 0 THEN NULL ELSE started_at END"
             " WHERE run_id = $1 AND seq = $2 AND owner = $3 AND status = 'working' RETURNING 1",
             claim.run_id,
             claim.seq,
