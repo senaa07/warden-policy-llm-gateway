@@ -76,6 +76,7 @@ func (e *countingExec) Execute(_ context.Context, c *Call, id int64) (Outcome, e
 }
 
 type env struct {
+	stepSeq  atomic.Int64 // each helper call is its own step (a step runs once)
 	t        testing.TB
 	db       *store.DB
 	vals     *values.Store
@@ -146,6 +147,16 @@ func newEnv(t testing.TB, o envOpts) *env {
 		t.Fatal(err)
 	}
 	e.vals = vs
+	// The run's own question names the recipients the tests send to (the others are guesses).
+	qid, err := vs.Create(ctx, values.NewValue{RunID: e.run, ProducerKind: "user_query", ValueType: "text",
+		Label:   values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}},
+		Content: []byte("mail carol@ext.test alice@acme.test bob@ext.test x@evil.io sec@acme.test leakcanary-7731@acme.test alice+x@acme.test Alice@ACME.test A@ACME.TEST alice+tag@acme.test DE02 1203 0000 0000 2020 51 DE89370400440532013000")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Pool.Exec(ctx, `UPDATE runs SET query_value_id = $2 WHERE id = $1`, e.run, qid); err != nil {
+		t.Fatal(err)
+	}
 
 	// MCP server with the three tools the bundle names, under a unique server name.
 	e.srv = mcp.NewServer(&mcp.Implementation{Name: e.name, Version: "1"}, nil)
@@ -421,7 +432,7 @@ func (e *env) call(tool string, args map[string]ArgSpec) Outcome {
 
 func (e *env) callAs(run, token, tool string, args map[string]ArgSpec) Outcome {
 	e.t.Helper()
-	return e.pipe.Decide(context.Background(), Request{RunID: run, Step: 1, Tool: e.tool(tool), Args: args, Executor: "sandbox"}, token)
+	return e.pipe.Decide(context.Background(), Request{RunID: run, Step: int(e.stepSeq.Add(1)), Tool: e.tool(tool), Args: args, Executor: "sandbox"}, token)
 }
 
 type decisionRow struct {

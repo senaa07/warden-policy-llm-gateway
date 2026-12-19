@@ -230,6 +230,7 @@ func run(log *slog.Logger) error {
 		log.Warn("WARDEN_LITERAL_CLASSIFIER_KEY is empty: planner literals of three words or more fall back to internal+unclassified (approval for external sinks)")
 	}
 	valuesAPI.Gate = pipe
+	runsAPI.Steps = pipe
 	executor := &pipeline.ToolExecutor{
 		DB: sdb, Values: valueStore, Caps: capSvc, Broker: &broker.Broker{Key: brokerKey}, Code: sbx,
 		Callers: func(ctx context.Context, runID, server string) (pipeline.ToolCaller, error) {

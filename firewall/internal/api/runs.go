@@ -1,17 +1,20 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/senaa07/warden/firewall/internal/auth"
 	"github.com/senaa07/warden/firewall/internal/capability"
 	"github.com/senaa07/warden/firewall/internal/httpx"
+	"github.com/senaa07/warden/firewall/internal/pipeline"
 	"github.com/senaa07/warden/firewall/internal/telemetry"
 )
 
@@ -21,13 +24,21 @@ const maxStartBody = 64 << 10 // the query must stay under values.InlineMax
 type RunsAPI struct {
 	Admin *ToolsAdmin // reused for the admin-role check
 	Runs  *capability.Runs
+	// Steps answers "what became of the call for this step" (the pipeline).
+	Steps StepOutcomes
 	Log   *slog.Logger
+}
+
+// StepOutcomes is pipeline.Pipeline.StepOutcome.
+type StepOutcomes interface {
+	StepOutcome(ctx context.Context, runID string, step int) (pipeline.StepResult, error)
 }
 
 // Register mounts the routes on mux, wrapped by auth (service-token middleware).
 func (a *RunsAPI) Register(mux *http.ServeMux, auth func(http.Handler) http.Handler) {
 	mux.Handle("POST /v1/runs/{run_id}/start", auth(http.HandlerFunc(a.start)))
 	mux.Handle("POST /v1/runs/{run_id}/reissue", auth(http.HandlerFunc(a.reissue)))
+	mux.Handle("GET /v1/runs/{run_id}/steps/{step}/outcome", auth(http.HandlerFunc(a.stepOutcome)))
 	mux.Handle("POST /v1/runs/{run_id}/end", auth(http.HandlerFunc(a.end)))
 	mux.Handle("POST /admin/agents/{id}/revoke", auth(http.HandlerFunc(a.revoke)))
 	mux.Handle("POST /admin/agents/{id}/restore", auth(http.HandlerFunc(a.restore)))
@@ -143,6 +154,31 @@ func (a *RunsAPI) reissue(w http.ResponseWriter, r *http.Request) {
 	}
 	a.logger().Warn("capability reissued", "run_id", r.PathValue("run_id"))
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"capability": tok})
+}
+
+// stepOutcome tells the api what became of the call it made for a step (see pipeline.StepOutcome).
+func (a *RunsAPI) stepOutcome(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAPI(w, r) {
+		return
+	}
+	step, err := strconv.Atoi(r.PathValue("step"))
+	if err != nil || step < 0 {
+		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "step must be a non-negative integer")
+		return
+	}
+	if a.Steps == nil {
+		httpx.WriteError(w, http.StatusServiceUnavailable, "AUDIT_UNAVAILABLE", "step outcomes are not available")
+		return
+	}
+	res, err := a.Steps.StepOutcome(r.Context(), r.PathValue("run_id"), step)
+	switch {
+	case errors.Is(err, pipeline.ErrStepRunNotFound):
+		httpx.WriteError(w, http.StatusNotFound, "RUN_NOT_FOUND", "run not found")
+	case err != nil:
+		a.fail(w, "step outcome", err)
+	default:
+		httpx.WriteJSON(w, http.StatusOK, res)
+	}
 }
 
 func (a *RunsAPI) end(w http.ResponseWriter, r *http.Request) {

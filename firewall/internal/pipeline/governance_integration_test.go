@@ -5,6 +5,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/senaa07/warden/firewall/internal/governance"
 	"slices"
 	"strings"
@@ -937,4 +938,113 @@ func TestReadersGateContentReads(t *testing.T) {
 		}
 		verifyChain(t, x.env)
 	})
+}
+
+// A recipient the planner wrote that the user's question does not contain needs approval.
+func TestGuessedRecipientsNeedApproval(t *testing.T) {
+	x := newGovEnv(t)
+	body := x.derived("hello", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+	reasons := func() string {
+		return x.q(`SELECT array_to_string(reasons, ',') FROM policy_decisions WHERE run_id=$1 ORDER BY id DESC LIMIT 1`, x.run)
+	}
+	send := func(to ArgSpec) Outcome { return x.call("send_email", mailArgs(to, ref(body))) }
+	// named in the question (any case, whole address): no extra approval
+	if out := send(lit("ALICE@acme.test")); out.Status != StatusAllowed {
+		t.Fatalf("recipient from the question: %+v", out)
+	}
+	// a guess, even internal, needs approval with the new reason (no address in the reason)
+	if out := send(lit("zed@acme.test")); out.Status != StatusPendingApproval || reasons() != "RECIPIENT_NOT_IN_REQUEST" {
+		t.Fatalf("guessed recipient: %+v %s", out, reasons())
+	}
+	// a longer address that merely contains a named one is a guess
+	if out := send(lit("xalice@acme.test")); out.Status != StatusPendingApproval {
+		t.Fatalf("part of a word: %+v", out)
+	}
+	// the user's own address is no guess
+	x.q(`UPDATE principals SET attributes = '{"email":"me@acme.test"}' WHERE id=$1 RETURNING id`, x.user)
+	if out := send(lit("me@acme.test")); out.Status != StatusAllowed {
+		t.Fatalf("own address: %+v", out)
+	}
+	// an empty recipient list means no recipients: nothing is guessed
+	if out := send(lit([]string{})); out.Status == StatusPendingApproval && reasons() == "RECIPIENT_NOT_IN_REQUEST" {
+		t.Fatalf("empty list treated as a guess: %+v", out)
+	}
+	// without a question every literal recipient is a guess (fail closed)
+	x.q(`UPDATE runs SET query_value_id = NULL WHERE id=$1 RETURNING id`, x.run)
+	if out := send(lit("alice@acme.test")); out.Status != StatusPendingApproval {
+		t.Fatalf("no question: %+v", out)
+	}
+	// IBAN matches without spaces; slack channels with or without #
+	q := "pay DE02 1203 0000 0000 2020 51 and post in general"
+	words := requestTokens(q)
+	if !inRequest(recipient{norm: "DE02120300000000202051"}, words, q) || !inRequest(recipient{norm: "#general"}, words, q) ||
+		inRequest(recipient{norm: "DE0212030000000020205"}, words, q) || inRequest(recipient{norm: "#gener"}, words, q) {
+		t.Fatal("request matching")
+	}
+}
+
+// A step runs once; the outcome of a lost call is answered from the record, and a call that never
+// started is closed so it cannot start later.
+func TestStepOutcomeAndSingleStep(t *testing.T) {
+	x := newGovEnv(t)
+	ctx := context.Background()
+	body := x.derived("hello", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+	send := func(step int) Outcome {
+		return x.pipe.Decide(ctx, Request{RunID: x.run, Step: step, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), ref(body)), Executor: "sandbox"}, x.token)
+	}
+	outcome := func(step int) StepResult {
+		t.Helper()
+		r, err := x.pipe.StepOutcome(ctx, x.run, step)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	if r := outcome(50); r.Outcome != "none" || !r.Changes {
+		t.Fatalf("no row: %+v", r)
+	}
+	if _, err := x.pipe.StepOutcome(ctx, "run_nope", 1); !errors.Is(err, ErrStepRunNotFound) {
+		t.Fatalf("unknown run: %v", err)
+	}
+	first := send(50)
+	if first.Status != StatusAllowed {
+		t.Fatalf("%+v", first)
+	}
+	if r := outcome(50); r.Outcome != "done" || r.OutputValueID != first.OutputValueID || !r.Changes {
+		t.Fatalf("done: %+v", r)
+	}
+	if again := send(50); again.Status != StatusBlocked || again.Code != CodeStepAlreadyUsed {
+		t.Fatalf("a second call for a finished step: %+v", again)
+	}
+	// seed rows in each state for other steps, from the real call's tool record
+	seed := func(step int, status, code string) {
+		t.Helper()
+		x.q(`INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status, error_code, executor)
+			SELECT 'tc_seed' || ($2::int)::text, run_id, $2::int, tool_definition_id, '{}', $3, NULLIF($4, ''), 'sandbox' FROM tool_calls WHERE run_id = $1 LIMIT 1 RETURNING id`, x.run, step, status, code)
+	}
+	seed(51, "executing", "")
+	seed(52, "failed", CodeExecInterrupted)
+	seed(53, "failed", CodeToolError)
+	for step, want := range map[int]string{51: "unknown", 52: "unknown"} {
+		if r := outcome(step); r.Outcome != want || !r.Changes {
+			t.Fatalf("step %d: %+v", step, r)
+		}
+	}
+	if r := outcome(53); r.Outcome != "failed" || r.Code != CodeToolError {
+		t.Fatalf("failed: %+v", r)
+	}
+	// a decided row is closed now and the same step can be tried again
+	seed(54, "decided", "")
+	if blocked := send(54); blocked.Status != StatusBlocked || blocked.Code != CodeStepAlreadyUsed {
+		t.Fatalf("a decided call blocks its step: %+v", blocked)
+	}
+	if r := outcome(54); r.Outcome != "none" {
+		t.Fatalf("decided: %+v", r)
+	}
+	if st := x.q(`SELECT status || ':' || error_code FROM tool_calls WHERE id = 'tc_seed54'`); st != "failed:"+CodeNotExecutable {
+		t.Fatalf("decided row not closed: %s", st)
+	}
+	if r := send(54); r.Status != StatusAllowed {
+		t.Fatalf("retry after close: %+v", r)
+	}
 }

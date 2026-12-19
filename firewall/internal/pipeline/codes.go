@@ -12,6 +12,7 @@ const (
 	CodeUnauthenticated      = "UNAUTHENTICATED"
 	CodeRunNotFound          = "RUN_NOT_FOUND"
 	CodeRunHalted            = "RUN_HALTED"
+	CodeStepAlreadyUsed      = "STEP_ALREADY_USED"
 	CodeToolUnknown          = "TOOL_UNKNOWN"
 	CodeToolQuarantined      = "TOOL_QUARANTINED"
 	CodeToolChanged          = "TOOL_DEFINITION_CHANGED"
@@ -80,6 +81,7 @@ func deny(code string, err error, reasons ...string) *Deny {
 var safeMessages = map[string]string{
 	CodeUnauthenticated:               "The caller is not authenticated.",
 	CodeRunNotFound:                   "The run does not exist.",
+	CodeStepAlreadyUsed:               "This step already has a call that is running, waiting for approval or finished.",
 	CodeRunHalted:                     "This run is no longer active (it was halted or has ended).",
 	CodeCapabilityInvalid:             "The capability token is missing or invalid.",
 	"CAPABILITY_REVOKED":              "This run's capability was revoked.",
@@ -100,6 +102,7 @@ var safeMessages = map[string]string{
 	CodeBundleUnavailable:             "The policy bundle this run is pinned to could not be loaded.",
 	"SINK_INTEGRITY":                  "The recipient or target must come from your request or the directory, not from retrieved content.",
 	"CONFIDENTIALITY_EXCEEDS_READERS": "The content may not be shared with these recipients.",
+	"RECIPIENT_NOT_IN_REQUEST":        "A recipient was not named in your request, so the assistant may have guessed it. Please check it.",
 	"URL_CONTAINS_NONPUBLIC_DATA":     "The URL would carry non-public data out of the system.",
 	"TAG_DENIED":                      "The data carries a tag that may not go to this destination.",
 	CodeTagRedactionUnsupported:       "The data must be redacted for this destination, which this tool cannot do.",

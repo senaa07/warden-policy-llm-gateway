@@ -137,6 +137,20 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 			// The run was halted by a concurrent decision after this call passed S1.
 			effect, reasons, code, stage = policy.EffectDeny, []string{CodeRunHalted}, CodeRunHalted, "S7"
 		}
+		if effect != policy.EffectDeny && c.Pin != nil {
+			// One live or finished call per step: a second row for the same step could run an action twice.
+			var taken bool
+			if err := tx.QueryRow(ctx, `
+				SELECT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.run_id = $1 AND tc.step_index = $2 AND (
+				  tc.status IN ('decided','executing','succeeded')
+				  OR (tc.status = 'pending_approval' AND EXISTS (SELECT 1 FROM approvals a WHERE a.tool_call_id = tc.id AND a.status = 'pending'))))`,
+				c.Req.RunID, c.Req.Step).Scan(&taken); err != nil {
+				return fmt.Errorf("step check: %w", err)
+			}
+			if taken {
+				effect, reasons, code, stage = policy.EffectDeny, []string{CodeStepAlreadyUsed}, CodeStepAlreadyUsed, "S7"
+			}
+		}
 		var approvalUsed *string
 		if c.Approval != nil && effect == policy.EffectAllow {
 			switch err := approvals.Consume(ctx, tx, c.Approval.ID); {
