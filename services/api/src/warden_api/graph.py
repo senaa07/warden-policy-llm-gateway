@@ -794,12 +794,13 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             deps.capability_at.pop(run_id, None)
             if status != "completed":
                 deps.rendered.pop(run_id, None)
-            # `halted` set by the firewall is kept, and the returned status is the stored one.
+            # `halted` set by the firewall is kept, and the returned status is the stored one. The
+            # status decides who ended the run, not `ended_at`: the firewall's end_run stamps that.
             await fence()
             stored = await deps.pool.fetchval(
                 "UPDATE runs SET status = CASE WHEN status = 'halted' THEN status"
                 " ELSE $2::run_status END, error = $3, ended_at = now(), queued_query = NULL"
-                " WHERE id = $1 AND (ended_at IS NULL OR status = 'halted') RETURNING status::text",
+                " WHERE id = $1 AND status NOT IN ('completed', 'failed') RETURNING status::text",
                 run_id,
                 status,
                 code or None,

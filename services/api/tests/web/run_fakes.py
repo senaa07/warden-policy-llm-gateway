@@ -65,7 +65,9 @@ class FakeFW(FirewallClient):
         self.ended: list[str] = []
         self.derived: list[tuple[list[str], str, str, str, str | None]] = []
         self.up = True  # what ready() says (a firewall outage in the queue tests)
-        self.pool: Any = None  # with `audited`: tool_calls rows like the real firewall's audit
+        self.pool: Any = (
+            None  # the end of a run and, with `audited`, tool_calls rows like the real one
+        )
         self.audited: set[str] = set()  # tools whose calls are recorded in tool_calls
         self.rag_out = "v1"  # the manifest value a rag.search result is stored as
         self.readers: dict[str, tuple[str, ...]] = {}  # value id -> effective readers
@@ -87,6 +89,12 @@ class FakeFW(FirewallClient):
 
     async def end_run(self, run_id: str) -> None:
         self.ended.append(run_id)
+        if (
+            self.pool is not None
+        ):  # the real firewall stamps the end; the status is the api's to write
+            await self.pool.execute(
+                "UPDATE runs SET ended_at = COALESCE(ended_at, now()) WHERE id = $1", run_id
+            )
 
     async def derive(
         self,

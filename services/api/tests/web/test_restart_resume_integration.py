@@ -101,6 +101,7 @@ async def test_paused_runs_survive_an_api_restart(
     run_id = await pause_a_run(h, pool, pw_hash, ap_web)  # then the "old process" is stopped
     midstep = await orphan(pool, agent, "running")  # was executing when the api died
     fw2 = FakeFW([allowed("v9"), allowed("v9")])
+    fw2.pool = pool
     app2, _ = h.rebuild(fw2, 0.1)  # new process: empty capabilities, same checkpoints
     async with app2.router.lifespan_context(app2):  # the startup sweep
         for rid in (run_id, svc_run):
@@ -148,6 +149,7 @@ async def test_refused_reissue_fails_the_run_with_the_firewalls_code(
 ) -> None:
     run_id = await pause_a_run(h, pool, pw_hash)
     fw2 = FakeFW([])
+    fw2.pool = pool
     fw2.reissue_error = WardenError("AGENT_SUSPENDED", "agent is suspended", 403)
     app2, _ = h.rebuild(fw2)
     async with app2.router.lifespan_context(app2):

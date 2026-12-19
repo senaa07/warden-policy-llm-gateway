@@ -108,10 +108,13 @@ class RunSteps:
         return Claim(run_id, seq, row["stage"], owner, row["attempts"])
 
     async def run_ended(self, run_id: str) -> bool:
-        """The run row is ended (or gone): only then is a step marked as handled."""
+        """The run's end is recorded (or the row is gone): only then is a step marked as handled.
+        `ended_at` alone is the firewall's stamp, written before the api records the status."""
         return bool(
             await self._pool.fetchval(
-                "SELECT NOT EXISTS (SELECT 1 FROM runs WHERE id = $1 AND ended_at IS NULL)", run_id
+                "SELECT NOT EXISTS (SELECT 1 FROM runs WHERE id = $1"
+                " AND status::text IN ('queued', 'running', 'waiting_approval'))",
+                run_id,
             )
         )
 
