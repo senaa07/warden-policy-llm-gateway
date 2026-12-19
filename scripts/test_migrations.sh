@@ -40,6 +40,17 @@ INSERT INTO egress_events (sandbox_execution_id, dest_host, dest_port, allowed, 
 VALUES ('sbx-mig', 'evil.io', 80, false, 'not_allowlisted'), ('sbx-mig', 'mail.acme.test', 8100, true, 'allowed');
 SQL
 
+# A `working` run event (run_events is append-only): rolling its migration back must keep the row,
+# not delete it. Every run after this point is removed once the round trip is over.
+psql <<'SQL'
+INSERT INTO principals (id, kind, name) VALUES ('migw-u', 'user', 'u'), ('migw-a', 'agent', 'a');
+INSERT INTO policy_bundles (id, name, version, rego_uri, data_json, sha256, created_by) VALUES ('migw-b', 'migw', '1', 'x', '{}', '\x00', 'migw-u');
+INSERT INTO agents (id, owner_id, purpose, policy_bundle_id, gateway_key_alias) VALUES ('migw-a', 'migw-u', 'p', 'migw-b', 'k');
+INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, status, queued_query, ended_at)
+VALUES ('migw-r', 'migw-a', 'migw-u', '\x00', 'completed', '\x0102', now());
+INSERT INTO run_events (run_id, seq, kind, decision, tool, step) VALUES ('migw-r', 1, 'working', 'plan', NULL, 1);
+SQL
+
 # Rule-based groups: roll the migration back, put the four documents back with the people they named
 # (and a chunk), then migrate. A person as reader of any other document stops it with a clear message;
 # without it the four are rewritten to groups, down restores the people, and up again.
@@ -88,12 +99,13 @@ dbmate up; dbmate up
 psql -c "DELETE FROM chunks WHERE id = 'mig-c1'; DELETE FROM documents WHERE id LIKE 'mig-d%'"
 echo "rule-based groups: refuses an unknown person reader, rewrites the four documents, down restores them: ok"
 
-for m in run_events_working_validate run_events_working tool_calls_started_backfill tool_calls_started run_events_step run_steps group_rules_hardening group_rules runs_cached_from run_queue cache_outbox settings drop_group_approvers run_events m5_auth rag m5_org annotation_hash egress_event_reason m4_sandboxes; do dbmate down; done
+for m in runs_live_idx run_events_one_per_step_idx runs_wipe_sealed_question run_events_working_validate run_events_working tool_calls_started_backfill tool_calls_started run_events_step run_steps group_rules_hardening group_rules runs_cached_from run_queue cache_outbox settings drop_group_approvers run_events m5_auth rag m5_org annotation_hash egress_event_reason m4_sandboxes; do dbmate down; done
 left=$(psql -c "SELECT (SELECT count(*) FROM egress_events) || ',' || (SELECT count(*) FROM sandbox_executions) || ',' || (SELECT count(*) FROM pg_roles WHERE rolname = 'warden_sandboxmgr')")
 [ "$left" = "0,0,0" ] || { echo "after the down migrations: egress_events,sandbox_executions,role = $left, want 0,0,0" >&2; exit 1; }
 echo "rolled back M4 with egress rows present: ok"
 
 dbmate up
+psql -c "DELETE FROM runs WHERE id = 'migw-r'" -c "DELETE FROM agents WHERE id = 'migw-a'" -c "DELETE FROM policy_bundles WHERE id = 'migw-b'" -c "DELETE FROM principals WHERE id LIKE 'migw-%'"
 echo "re-applied: $(psql -c 'SELECT count(*) FROM schema_migrations') migrations, profiles: $(psql -c "SELECT string_agg(id, ',' ORDER BY id) FROM sandbox_profiles WHERE id IN ('tool-readonly','tool-egress','code-exec')")"
 echo "migration round trip ok"
 
@@ -104,7 +116,7 @@ export MIGRATE_DUMP="docker exec -i $pg pg_dump -U postgres -Fc warden"
 export MIGRATE_DBMATE="docker run --rm --network $net -v $PWD/db:/db:ro -e DATABASE_URL=$url ghcr.io/amacneil/dbmate:2.39.0 --no-dump-schema"
 bk=$(mktemp -d)
 export MIGRATE_BACKUP_DIR="$bk"
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do dbmate down; done # fourteen pending: run_events_working_validate, run_events_working, tool_calls_started_backfill, tool_calls_started, run_events_step, run_steps, group_rules_hardening, group_rules, runs_cached_from, run_queue, cache_outbox, settings, drop_group_approvers and run_events (which adds a table)
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do dbmate down; done # seventeen pending: runs_live_idx, run_events_one_per_step_idx, runs_wipe_sealed_question, run_events_working_validate, run_events_working, tool_calls_started_backfill, tool_calls_started, run_events_step, run_steps, group_rules_hardening, group_rules, runs_cached_from, run_queue, cache_outbox, settings, drop_group_approvers and run_events (which adds a table)
 # a held lock must refuse a second runner (held from a sleeping session: a one-shot psql releases at exit)
 docker exec -d "$pg" psql -U postgres -d warden -Atq -c "SELECT pg_advisory_lock(7264301)" -c "SELECT pg_sleep(60)"
 sleep 1
@@ -116,7 +128,7 @@ sleep 1
 [ "$(ls "$bk" | wc -l | tr -d ' ')" = 1 ] || { echo "make migrate must leave exactly one dump" >&2; exit 1; }
 ./scripts/migrate.sh | grep -q "no pending migrations"
 [ "$(ls "$bk" | wc -l | tr -d ' ')" = 1 ] || { echo "no pending migrations must not dump" >&2; exit 1; }
-# make db-restore: back to the dump (taken with 14 migrations pending) in a recreated database, so what the
+# make db-restore: back to the dump (taken with 17 migrations pending) in a recreated database, so what the
 # migration added is gone; then migrate forward again. A safety dump of the current database is kept.
 export MIGRATE_ADMIN_PSQL="docker exec -i $pg psql -U postgres -d postgres -v ON_ERROR_STOP=1"
 export MIGRATE_RESTORE="docker exec -i $pg pg_restore -U postgres -d warden --single-transaction --exit-on-error"
@@ -124,7 +136,7 @@ export MIGRATE_DB_OWNER=postgres
 dump=$(ls "$bk"/warden-2*.dump)
 ./scripts/db_restore.sh "$dump" >/dev/null
 ls "$bk"/warden-prerestore-*.dump >/dev/null
-[ "$(dbmate status | sed -n 's/^Pending: *//p')" = 14 ] || { echo "after db-restore the dump's migration must be pending again" >&2; exit 1; }
+[ "$(dbmate status | sed -n 's/^Pending: *//p')" = 17 ] || { echo "after db-restore the dump's migration must be pending again" >&2; exit 1; }
 [ "$(psql -c "SELECT to_regclass('run_events') IS NULL")" = t ] || { echo "db-restore left the table the migration added" >&2; exit 1; }
 ./scripts/migrate.sh >/dev/null
 dbmate status --exit-code >/dev/null

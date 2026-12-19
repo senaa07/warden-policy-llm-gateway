@@ -35,7 +35,10 @@ release() {
 }
 trap release EXIT
 
-$PSQL -Atq -c "SELECT pg_try_advisory_lock($KEY), pg_backend_pid()" -c "SELECT pg_sleep(3600)" >"$out" 2>&1 &
+# The session idles in a shell sleep, not in a running statement: a statement would hold a snapshot, and
+# CREATE INDEX CONCURRENTLY waits for every older snapshot, so it would wait for this script for ever.
+# (After release the sleep ends by itself within the hour.)
+$PSQL -Atq -c "SELECT pg_try_advisory_lock($KEY), pg_backend_pid()" -c '\! sleep 3600' >"$out" 2>&1 &
 lock_pid=$!
 line=
 for _ in $(seq 1 100); do

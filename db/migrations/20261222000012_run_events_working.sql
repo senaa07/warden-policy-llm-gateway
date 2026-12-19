@@ -13,7 +13,8 @@ ALTER TABLE run_events ADD CONSTRAINT run_events_kind_check CHECK (kind IN ('pla
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '60s';
 
-DELETE FROM run_events WHERE kind = 'working';
+-- run_events is append-only: `working` rows cannot be deleted. They stay, and the old check goes back
+-- NOT VALID (it is not checked against the rows that exist, only against new ones).
 ALTER TABLE run_events DROP CONSTRAINT run_events_kind_check;
 ALTER TABLE run_events ADD CONSTRAINT run_events_kind_check CHECK (kind IN ('plan', 'step_decided',
-    'step_result', 'approval_requested', 'approval_decided', 'answer', 'run_ended'));
+    'step_result', 'approval_requested', 'approval_decided', 'answer', 'run_ended')) NOT VALID;

@@ -4,9 +4,9 @@ SET LOCAL statement_timeout = '60s';
 
 -- A step of a run may be tried twice (a stop, a lost lease): its events must not show twice. Each
 -- event records the step (run_steps.seq) that wrote it, and one step writes one event of a kind.
--- The index is partial on a column that is empty when it is built: it holds no rows to scan.
+-- Nullable without a default: instant. The unique index that enforces it is built without blocking
+-- writes in the migration that follows the last one of this series (run_events_one_per_step).
 ALTER TABLE run_events ADD COLUMN step INT;
-CREATE UNIQUE INDEX run_events_one_per_step ON run_events (run_id, step, kind) WHERE step IS NOT NULL;
 
 -- migrate:down
 SET LOCAL lock_timeout = '5s';
