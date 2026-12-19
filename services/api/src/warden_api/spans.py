@@ -125,6 +125,17 @@ BLOCKED_CODES = frozenset(
         "PLAN_INVALID", "STEP_LIMIT",
     }
 )  # fmt: skip
+# A tool, sandbox, search or infrastructure failure is `failed` even when the firewall's answer
+# carried a code and a safe message: no policy stopped it.
+FAILED_CODES = frozenset(
+    {
+        "EXECUTION_FAILED", "TOOL_ERROR", "SANDBOX_UNAVAILABLE", "SANDBOX_TIMEOUT",
+        "EXECUTION_INTERRUPTED", "EXTERNAL_RESULT_TIMEOUT", "CALL_NOT_EXECUTABLE",
+        "REGISTRY_UNAVAILABLE", "AUDIT_UNAVAILABLE", "PDP_UNAVAILABLE", "VALUE_UNAVAILABLE",
+        "RAG_UNAVAILABLE", "EMBEDDER_UNAVAILABLE", "INTERNAL_ERROR", "RUN_TIMEOUT",
+        "RUN_CANCELLED", "PLANNER_FAILED", "EXTRACTION_FAILED",
+    }
+)  # fmt: skip
 OUTCOMES = ("allowed", "approval", "blocked", "failed")
 
 
@@ -136,6 +147,8 @@ def outcome_of(status: str, code: str, blocked: list[Any], redacted: bool = Fals
         return "approval"
     if status == "completed":
         return "allowed"
+    if code in FAILED_CODES:
+        return "failed"
     if blocked or status == "halted" or code in BLOCKED_CODES:
         return "blocked"
     return "failed"
@@ -152,7 +165,8 @@ def run_tags(
     """Trace tags for a finished run segment: `blocked`, `approval-required`, `redacted`,
     `approval-rejected`, `no-plan`, `failed` and `code:<CODE>`, from the run's own audit rows
     (effect, reasons) and its end code. Labels only."""
-    tags = [f"status:{status}"]
+    # a paused run is not tagged: tags only accumulate, and `approval-required` says it already
+    tags = [] if status == "waiting_approval" else [f"status:{status}"]
     codes: list[str] = []
     for effect, reasons in effects:
         if effect in ("deny", "require_approval"):

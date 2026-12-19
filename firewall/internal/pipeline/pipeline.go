@@ -85,10 +85,10 @@ func (p *Pipeline) logger() *slog.Logger {
 // S0 (service token) is the HTTP middleware's job. Every failure is a blocked outcome; no error
 // path returns allowed.
 func (p *Pipeline) Decide(ctx context.Context, req Request, token string) Outcome {
-	dctx, span := p.tracer().Start(ctx, "policy.decision", trace.WithAttributes(
-		attribute.String("warden.run_id", req.RunID), attribute.String("warden.tool", req.Tool)))
+	dctx, span := p.tracer().Start(ctx, "policy.decision")
 	out, c := p.decide(dctx, req, token)
-	span.SetAttributes(attribute.String("warden.status", out.Status), attribute.String("warden.code", out.Code),
+	// the caller chose these strings: the tool shows only once the registry knows it, both cleaned
+	span.SetAttributes(attribute.String("warden.run_id", telemetry.Clean(req.RunID, 64)), attribute.String("warden.tool", toolOf(c)), attribute.String("warden.status", out.Status), attribute.String("warden.code", out.Code),
 		attribute.Int64("warden.decision_id", out.DecisionID))
 	if out.Status == StatusBlocked {
 		span.SetStatus(codes.Error, out.Code)

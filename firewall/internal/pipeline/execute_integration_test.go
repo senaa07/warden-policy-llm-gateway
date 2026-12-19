@@ -134,10 +134,24 @@ func TestMetricsAndSpans(t *testing.T) {
 	if out.Status != StatusAllowed {
 		t.Fatalf("%+v", out)
 	}
-	wantBlocked(t, x.pipe.Decide(parent, Request{RunID: x.run, Step: 2, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), lit(1)), Executor: "sandbox"}, x.token), CodeArgsInvalid)
+	// canaries made of characters the span cleaners keep: a leak cannot hide behind a stripped "@"
+	deniedArgs := mailArgs(lit("leakcanary-7731@acme.test"), lit(1))
+	deniedArgs["canary-name-4471"] = lit("leakcanary-9902")
+	wantBlocked(t, x.pipe.Decide(parent, Request{RunID: x.run, Step: 2, Tool: x.tool("send_email"), Args: deniedArgs, Executor: "sandbox"}, x.token), CodeArgsInvalid)
+	// a call that fails S1 (bad capability) must not put the claimed run's user on its span
+	wantBlocked(t, x.pipe.Decide(parent, Request{RunID: x.run, Step: 3, Tool: x.tool("send_email"), Args: mailArgs(lit("a"), lit("b")), Executor: "sandbox"}, "bogus"), CodeCapabilityInvalid)
 	names := map[string]bool{}
 	for _, s := range exp.GetSpans() {
 		names[s.Name] = true
+		for _, kv := range s.Attributes {
+			if kv.Key == "langfuse.observation.metadata.code" && kv.Value.Emit() == CodeCapabilityInvalid {
+				for _, k2 := range s.Attributes {
+					if k2.Key == "user.id" || k2.Key == "session.id" {
+						t.Errorf("unauthenticated call attributed to a user: %s", k2.Key)
+					}
+				}
+			}
+		}
 		if s.SpanContext.TraceID() != tid {
 			t.Fatalf("span %s left the incoming trace", s.Name)
 		}
@@ -152,11 +166,13 @@ func TestMetricsAndSpans(t *testing.T) {
 		attrs := map[string]string{}
 		for _, kv := range s.Attributes {
 			attrs[string(kv.Key)] = kv.Value.Emit()
-			if strings.Contains(kv.Value.Emit(), "alice@acme.test") {
-				t.Errorf("span %s attribute %s carries the recipient", s.Name, kv.Key)
+			for _, canary := range []string{"leakcanary-7731", "canary-name-4471", "leakcanary-9902"} {
+				if strings.Contains(kv.Value.Emit(), canary) {
+					t.Errorf("span %s attribute %s carries %s", s.Name, kv.Key, canary)
+				}
 			}
 		}
-		if s.Name == "policy.decision" && attrs["langfuse.observation.level"] == "ERROR" {
+		if s.Name == "policy.decision" && attrs["langfuse.observation.metadata.code"] == CodeArgsInvalid {
 			flagged = true
 			if !strings.HasPrefix(attrs["langfuse.observation.status_message"], CodeArgsInvalid+": ") ||
 				attrs["langfuse.observation.metadata.code"] != CodeArgsInvalid || attrs["user.id"] == "" ||

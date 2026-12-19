@@ -38,6 +38,7 @@ from langgraph.errors import GraphBubbleUp, GraphInterrupt
 from langgraph.graph import END, StateGraph
 from langgraph.types import Command, interrupt
 from warden_common.errors import WardenError
+from warden_common.tracing import tracing_enabled
 
 from warden_api.content import ContentClient
 from warden_api.executor import (
@@ -233,8 +234,10 @@ def _guard(name: str, fn: Node) -> Node:
 async def _approval_facts(deps: Deps, approval_id: str) -> dict[str, Any]:
     """The approval's reason codes and who decided it (a principal id), from Warden's own record.
     Best effort: tracing never waits long for it or changes the run."""
+    if not tracing_enabled():
+        return {}
     try:
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(0.2):
             raw = await deps.pool.fetchval(
                 "SELECT jsonb_build_object('reasons', reasons, 'decided_by', decided_by)::text"
                 " FROM approvals WHERE id = $1",

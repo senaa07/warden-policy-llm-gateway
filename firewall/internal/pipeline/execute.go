@@ -177,7 +177,9 @@ func (x *ToolExecutor) Execute(ctx context.Context, c *Call, decisionID int64) (
 	out := x.execute(ctx, c, server, name)
 	out.DecisionID = decisionID
 	span.SetAttributes(attribute.String("warden.status", out.Status), attribute.String("warden.code", out.Code))
-	span.SetAttributes(telemetry.RunAttrs(c.Run.User, c.Req.RunID)...)
+	if c.Authenticated {
+		span.SetAttributes(telemetry.RunAttrs(c.Run.User, c.Req.RunID)...)
+	}
 	span.SetAttributes(telemetry.Meta("tool", toolOf(c)), telemetry.Meta("decision", out.Status),
 		telemetry.Meta("code", out.Code), telemetry.Meta("stage", "S9"))
 	if c.OutputLabel != nil {

@@ -112,8 +112,10 @@ func (p *Pipeline) traceDecision(ctx context.Context, c *Call, effect, code, sta
 		return
 	}
 	rc := reasonCodes(reasons)
-	span.SetAttributes(telemetry.RunAttrs(c.Run.User, c.Req.RunID)...)
-	telemetry.SetRun(ctx, c.Run.User, c.Req.RunID)
+	if c.Authenticated { // a call that failed S1 must not put its claimed run's user on any span
+		span.SetAttributes(telemetry.RunAttrs(c.Run.User, c.Req.RunID)...)
+		telemetry.SetRun(ctx, c.Run.User, c.Req.RunID)
+	}
 	bundle, version := "", ""
 	if c.Engine != nil {
 		bundle, version = c.Engine.Bundle().Name, c.Engine.Bundle().Version

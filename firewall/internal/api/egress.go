@@ -149,7 +149,11 @@ func (e *Egress) events(w http.ResponseWriter, r *http.Request) {
 		telemetry.SetRun(r.Context(), *evUser, *runID)
 	}
 	if !req.Allowed {
-		telemetry.SetFlag(r.Context(), "ERROR", "EGRESS_DENIED: "+req.Reason)
+		if slices.Contains(nonHaltingReasons, req.Reason) { // infrastructure or malformed, not a policy block
+			telemetry.SetFlag(r.Context(), "WARNING", "EGRESS_FAILED: "+req.Reason)
+		} else {
+			telemetry.SetFlag(r.Context(), "ERROR", "EGRESS_DENIED: "+req.Reason)
+		}
 	}
 	halted := false
 	err = e.DB.Tx(r.Context(), func(tx pgx.Tx) error {

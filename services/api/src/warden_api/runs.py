@@ -21,6 +21,7 @@ from warden_common.tracing import (
     run_trace,
     score_outcome,
     set_trace_metadata,
+    tracing_enabled,
 )
 
 from warden_api.approval_watch import APPROVAL_SQL, ApprovalWatcher, decision_of
@@ -30,6 +31,7 @@ from warden_api.runtime import Runtime
 from warden_api.spans import flag_message, outcome_of, run_tags
 
 log = logging.getLogger(__name__)
+TRACE_READ_S = 0.2  # trace-only reads never hold a run for long
 _BACKGROUND: set[asyncio.Task[None]] = set()
 _TRACE_ID = re.compile(r"[0-9a-f]{32}")
 
@@ -358,8 +360,10 @@ def build_router(
 
 async def _policy_meta(pool: asyncpg.Pool, run_id: str) -> dict[str, str]:
     """The run's policy bundle (name, version) for the trace; best effort, labels only."""
+    if not tracing_enabled():
+        return {}
     try:
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(TRACE_READ_S):
             row = await pool.fetchrow(
                 "SELECT b.name, b.version FROM runs r JOIN policy_bundles b"
                 " ON b.sha256 = r.policy_bundle_sha WHERE r.id = $1 LIMIT 1",
@@ -375,10 +379,12 @@ async def _finish_trace(pool: asyncpg.Pool, span: Any, run_id: str, out: dict[st
     rows (effect and reason codes only) and the response. Best effort: nothing here can fail or
     delay a run beyond one short query."""
     try:
+        if not tracing_enabled():
+            return
         status, code = str(out["status"]), str(out.get("error_code") or "")
         effects: list[tuple[str, list[str]]] = []
         try:
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(TRACE_READ_S):
                 rows = await pool.fetch(
                     "SELECT effect::text AS effect, reasons FROM policy_decisions"
                     " WHERE run_id = $1 ORDER BY chain_seq",
@@ -407,8 +413,8 @@ async def _finish_trace(pool: asyncpg.Pool, span: Any, run_id: str, out: dict[st
         if outcome in ("blocked", "failed"):
             flag_trace(span, "ERROR", flag_message(code, safe))
         elif outcome == "approval":
-            pending = [r for e, rs in effects if e == "require_approval" for r in rs]
-            codes = ",".join(dict.fromkeys(r.split(":", 1)[0] for r in pending))
+            asks = [rs for e, rs in effects if e == "require_approval"]  # the pending one: the last
+            codes = ",".join(dict.fromkeys(r.split(":", 1)[0] for r in (asks[-1] if asks else [])))
             flag_trace(span, "WARNING", flag_message("approval required", codes))
         elif n.get("allow_redacted"):
             flag_trace(span, "WARNING", "redactions applied")
