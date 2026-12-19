@@ -43,6 +43,10 @@ func DB(t testing.TB) *store.DB {
 		t.Fatalf("test postgres unreachable (set WARDEN_TEST_DATABASE_URL): %v", err)
 	}
 	t.Cleanup(db.Close)
+	// A test database that predates migration 20261222000007 gets its column here (idempotent).
+	if _, err := db.Pool.Exec(ctx, `ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ`); err != nil {
+		t.Fatalf("test database: %v", err)
+	}
 	return db
 }
 

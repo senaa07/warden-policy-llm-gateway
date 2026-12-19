@@ -6,9 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/senaa07/warden/firewall/internal/governance"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1017,24 +1020,48 @@ func TestStepOutcomeAndSingleStep(t *testing.T) {
 		t.Fatalf("a second call for a finished step: %+v", again)
 	}
 	// seed rows in each state for other steps, from the real call's tool record
-	seed := func(step int, status, code string) {
+	seed := func(step int, status, code string, started bool) {
 		t.Helper()
-		x.q(`INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status, error_code, executor)
-			SELECT 'tc_seed' || ($2::int)::text, run_id, $2::int, tool_definition_id, '{}', $3, NULLIF($4, ''), 'sandbox' FROM tool_calls WHERE run_id = $1 LIMIT 1 RETURNING id`, x.run, step, status, code)
+		x.q(`INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status, error_code, executor, started_at)
+			SELECT 'tc_seed' || ($2::int)::text, run_id, $2::int, tool_definition_id, '{}', $3, NULLIF($4, ''), 'sandbox', CASE WHEN $5 THEN now() END
+			FROM tool_calls WHERE run_id = $1 LIMIT 1 RETURNING id`, x.run, step, status, code, started)
 	}
-	seed(51, "executing", "")
-	seed(52, "failed", CodeExecInterrupted)
-	seed(53, "failed", CodeToolError)
-	for step, want := range map[int]string{51: "unknown", 52: "unknown"} {
+	seed(51, "executing", "", true)
+	seed(52, "failed", CodeExecInterrupted, true)
+	seed(53, "failed", CodeToolError, true)
+	seed(56, "failed", CodeExecutionFailed, false)
+	// a failure after the start is unknown, whatever its code; only a call that never started is failed
+	for step, want := range map[int]string{51: "unknown", 52: "unknown", 53: "unknown", 56: "failed"} {
 		if r := outcome(step); r.Outcome != want || !r.Changes {
 			t.Fatalf("step %d: %+v", step, r)
 		}
 	}
-	if r := outcome(53); r.Outcome != "failed" || r.Code != CodeToolError {
-		t.Fatalf("failed: %+v", r)
+	if r := outcome(56); r.Code != CodeExecutionFailed {
+		t.Fatalf("failed code: %+v", r)
+	}
+	// a started call that changes something blocks its step for ever; one that never started may go again
+	if b := send(53); b.Status != StatusBlocked || b.Code != CodeStepAlreadyUsed {
+		t.Fatalf("a started failed sending call may not run again: %+v", b)
+	}
+	if b := send(56); b.Status != StatusAllowed {
+		t.Fatalf("a call that never started may go again: %+v", b)
+	}
+	// a reading tool that failed after the start may be sent again
+	read := func(step int) Outcome {
+		return x.pipe.Decide(ctx, Request{RunID: x.run, Step: step, Tool: x.tool("lookup_employee"), Args: map[string]ArgSpec{"name": lit("priya")}, Executor: "sandbox"}, x.token)
+	}
+	if o := read(57); o.Status != StatusAllowed {
+		t.Fatalf("%+v", o)
+	}
+	x.q(`UPDATE tool_calls SET status='failed', error_code=$2 WHERE run_id=$1 AND step_index=57 RETURNING id`, x.run, CodeSandboxTimeout)
+	if r := outcome(57); r.Outcome != "unknown" || r.Changes {
+		t.Fatalf("reading tool: %+v", r)
+	}
+	if o := read(57); o.Status != StatusAllowed {
+		t.Fatalf("a reading call may use its step again: %+v", o)
 	}
 	// a decided row is closed now and the same step can be tried again
-	seed(54, "decided", "")
+	seed(54, "decided", "", false)
 	if blocked := send(54); blocked.Status != StatusBlocked || blocked.Code != CodeStepAlreadyUsed {
 		t.Fatalf("a decided call blocks its step: %+v", blocked)
 	}
@@ -1046,5 +1073,94 @@ func TestStepOutcomeAndSingleStep(t *testing.T) {
 	}
 	if r := send(54); r.Status != StatusAllowed {
 		t.Fatalf("retry after close: %+v", r)
+	}
+}
+
+// A tool that sends and then times out or returns an unusable reply: the outcome is unknown and the
+// step never sends again.
+func TestStartedCallsAreUnknown(t *testing.T) {
+	for _, mode := range []string{"timeout", "nontext"} {
+		t.Run(mode, func(t *testing.T) {
+			x := newExecEnv(t, 300*time.Millisecond, true, externalOK)
+			sent := 0
+			x.onSend = func(context.Context, *mcp.CallToolRequest, sendIn) (*mcp.CallToolResult, any, error) {
+				sent++
+				if mode == "timeout" {
+					time.Sleep(600 * time.Millisecond)
+				}
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.ImageContent{Data: []byte("x"), MIMEType: "image/png"}}}, nil, nil
+			}
+			body := x.derived("hello", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+			send := func() Outcome {
+				return x.pipe.Decide(context.Background(), Request{RunID: x.run, Step: 70, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), ref(body)), Executor: "sandbox"}, x.token)
+			}
+			if first := send(); first.Status != StatusFailed {
+				t.Fatalf("setup: %+v", first)
+			}
+			r, err := x.pipe.StepOutcome(context.Background(), x.run, 70)
+			if err != nil || r.Outcome != "unknown" || !r.Changes {
+				t.Fatalf("outcome %+v %v", r, err)
+			}
+			time.Sleep(700 * time.Millisecond)
+			if again := send(); again.Status != StatusBlocked || again.Code != CodeStepAlreadyUsed || sent != 1 {
+				t.Fatalf("second send: %+v sent=%d", again, sent)
+			}
+		})
+	}
+}
+
+// markExecuting and the outcome route race for a decided call: either the call is executing (and the
+// answer says so) or it was closed and can never start; never "none" for a call that runs.
+func TestStepOutcomeRace(t *testing.T) {
+	x := newGovEnv(t)
+	ctx := context.Background()
+	body := x.derived("hello", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+	if o := x.pipe.Decide(ctx, Request{RunID: x.run, Step: 1000, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), ref(body)), Executor: "sandbox"}, x.token); o.Status != StatusAllowed {
+		t.Fatalf("%+v", o)
+	}
+	for i := 0; i < 60; i++ {
+		step := 2000 + i
+		x.q(`INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status, executor)
+			SELECT 'tc_race' || ($2::int)::text, run_id, $2::int, tool_definition_id, '{}', 'decided', 'sandbox' FROM tool_calls WHERE run_id = $1 LIMIT 1 RETURNING id`, x.run, step)
+		var wg sync.WaitGroup
+		var res StepResult
+		var affected int64
+		var oerr, uerr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			res, oerr = x.pipe.StepOutcome(ctx, x.run, step)
+		}()
+		go func() {
+			defer wg.Done()
+			tag, err := x.db.Pool.Exec(ctx, `UPDATE tool_calls tc SET status='executing', started_at=now() FROM runs r
+				WHERE tc.id=$1 AND tc.status='decided' AND r.id = tc.run_id AND r.status IN ('running','waiting_approval')`, "tc_race"+strconv.Itoa(step))
+			affected, uerr = tag.RowsAffected(), err
+		}()
+		wg.Wait()
+		if oerr != nil || uerr != nil {
+			t.Fatalf("round %d: %v %v", i, oerr, uerr)
+		}
+		switch {
+		case affected == 1 && res.Outcome != "unknown":
+			t.Fatalf("round %d: the call started but the answer is %+v", i, res)
+		case affected == 0 && res.Outcome != "none":
+			t.Fatalf("round %d: the call was closed but the answer is %+v", i, res)
+		}
+	}
+}
+
+// An approval that was approved and not yet used still waits for its call: pending_approval with its id.
+func TestApprovedUnusedIsPending(t *testing.T) {
+	x := newGovEnv(t)
+	body := x.derived("hello", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+	out := x.pipe.Decide(context.Background(), Request{RunID: x.run, Step: 90, Tool: x.tool("send_email"), Args: mailArgs(lit("zed@acme.test"), ref(body)), Executor: "sandbox"}, x.token)
+	if out.Status != StatusPendingApproval {
+		t.Fatalf("%+v", out)
+	}
+	x.q(`UPDATE approvals SET status='approved', decided_by='sec', decided_at=now() WHERE id=$1 RETURNING id`, out.ApprovalID)
+	r, err := x.pipe.StepOutcome(context.Background(), x.run, 90)
+	if err != nil || r.Outcome != "pending_approval" || r.ApprovalID != out.ApprovalID {
+		t.Fatalf("%+v %v", r, err)
 	}
 }

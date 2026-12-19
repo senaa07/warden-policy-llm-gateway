@@ -418,7 +418,7 @@ func (x *ToolExecutor) capCheck(ctx context.Context, c *Call) *Outcome {
 
 // markExecuting moves the call from decided to executing, or says why it cannot run.
 func (x *ToolExecutor) markExecuting(ctx context.Context, c *Call) *Outcome {
-	tag, err := x.DB.Pool.Exec(ctx, `UPDATE tool_calls tc SET status='executing' FROM runs r
+	tag, err := x.DB.Pool.Exec(ctx, `UPDATE tool_calls tc SET status='executing', started_at=now() FROM runs r
 		WHERE tc.id=$1 AND tc.status='decided' AND r.id = tc.run_id AND r.status IN ('running','waiting_approval')`, c.ToolCallID)
 	if err != nil {
 		out := x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("mark executing: %w", err))

@@ -20,44 +20,56 @@ type StepResult struct {
 	ApprovalID    string `json:"approval_id,omitempty"`
 }
 
-// StepOutcome says what became of the call the run made for step. A row that never left
-// `decided` is closed here, in the same transaction that reads it (under the run row lock the
-// decision path takes), so it can never start later: the answer is then "none". Changes comes
-// from the pinned tool record: false only for a tool of risk low or medium whose sinks are all
-// data; any doubt (no row, unknown risk, other sink) is true.
+type stepCall struct {
+	ID, Status, Out, Code, Def, Approval string
+	Started, Changes                     bool
+}
+
+// StepOutcome says what became of the call the run made for step.
+//   - done: succeeded, with the output value id.
+//   - pending_approval: an approval waits, or was approved and is not yet used (with its id).
+//   - unknown: the call is executing, or it failed after it started (the tool may have run).
+//   - failed: it surely never reached the tool (denied, or failed before it started).
+//   - none: no row, or a row that never left `decided`, closed here so it can never start later.
+//
+// The call rows are locked (FOR UPDATE OF tc, the lock markExecuting takes first) so a call that
+// starts at this moment is read as executing, never closed. Changes comes from the pinned tool
+// record: false only for a low or medium risk tool with data-only sinks; any doubt is true.
 func (p *Pipeline) StepOutcome(ctx context.Context, runID string, step int) (StepResult, error) {
 	res := StepResult{Outcome: "none", Changes: true}
 	err := p.DB.Tx(ctx, func(tx pgx.Tx) error {
 		var one int
-		if err := tx.QueryRow(ctx, `SELECT 1 FROM runs WHERE id = $1 FOR UPDATE`, runID).Scan(&one); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT 1 FROM runs WHERE id = $1`, runID).Scan(&one); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrStepRunNotFound
 			}
-			return fmt.Errorf("lock run: %w", err)
+			return fmt.Errorf("find run: %w", err)
 		}
 		rows, err := tx.Query(ctx, `
-			SELECT tc.id, tc.Status, coalesce(tc.output_value_id, ''), coalesce(tc.error_code, ''), tc.tool_definition_id,
-			  coalesce((SELECT a.id FROM approvals a WHERE a.tool_call_id = tc.id AND a.status = 'pending' LIMIT 1), '')
-			FROM tool_calls tc WHERE tc.run_id = $1 AND tc.step_index = $2 ORDER BY tc.created_at DESC, tc.id DESC`, runID, step)
+			SELECT tc.id, tc.status, coalesce(tc.output_value_id, ''), coalesce(tc.error_code, ''), tc.tool_definition_id,
+			  coalesce((SELECT a.id FROM approvals a WHERE a.tool_call_id = tc.id AND (a.status = 'pending'
+			    OR (a.status = 'approved' AND a.consumed_at IS NULL AND a.expires_at > now())) LIMIT 1), ''),
+			  tc.started_at IS NOT NULL, `+changesSQL+`
+			FROM tool_calls tc WHERE tc.run_id = $1 AND tc.step_index = $2
+			ORDER BY tc.created_at DESC, tc.id DESC FOR UPDATE OF tc`, runID, step)
 		if err != nil {
 			return fmt.Errorf("list calls: %w", err)
 		}
-		type call struct{ ID, Status, Out, Code, Def, Approval string }
-		list, err := pgx.CollectRows(rows, pgx.RowToStructByPos[call])
+		list, err := pgx.CollectRows(rows, pgx.RowToStructByPos[stepCall])
 		if err != nil {
 			return fmt.Errorf("list calls: %w", err)
 		}
-		var pick *call
-		rank := func(c call) int { // what the caller must know first: it ran, it may have run, it waits
+		var pick *stepCall
+		rank := func(c stepCall) int { // what the caller must know first
 			switch {
 			case c.Status == "succeeded":
+				return 6
+			case c.Status == "executing" || (c.Status == "failed" && c.Started):
 				return 5
-			case c.Status == "executing" || c.Code == CodeExecInterrupted:
-				return 4
 			case c.Status == "pending_approval" && c.Approval != "":
-				return 3
+				return 4
 			case c.Status == "decided":
-				return 2
+				return 3
 			}
 			return 1
 		}
@@ -69,24 +81,25 @@ func (p *Pipeline) StepOutcome(ctx context.Context, runID string, step int) (Ste
 		if pick == nil {
 			return nil
 		}
-		res.Changes, err = changesOf(ctx, tx, pick.Def)
-		if err != nil {
-			return err
-		}
+		res.Changes = pick.Changes
 		switch {
 		case pick.Status == "succeeded":
 			res.Outcome, res.OutputValueID = "done", pick.Out
-		case pick.Status == "executing" || pick.Code == CodeExecInterrupted:
-			res.Outcome = "unknown"
+		case pick.Status == "executing" || (pick.Status == "failed" && pick.Started):
+			res.Outcome, res.Code = "unknown", ""
 		case pick.Status == "pending_approval" && pick.Approval != "":
 			res.Outcome, res.ApprovalID = "pending_approval", pick.Approval
 		case pick.Status == "decided":
-			if _, err := tx.Exec(ctx, `UPDATE tool_calls SET status = 'failed', error_code = $2, finished_at = now() WHERE id = $1 AND status = 'decided'`,
-				pick.ID, CodeNotExecutable); err != nil {
+			tag, err := tx.Exec(ctx, `UPDATE tool_calls SET status = 'failed', error_code = $2, finished_at = now() WHERE id = $1 AND status = 'decided'`,
+				pick.ID, CodeNotExecutable)
+			if err != nil {
 				return fmt.Errorf("close decided call: %w", err)
 			}
+			if tag.RowsAffected() != 1 {
+				return errors.New("close decided call: row changed under the lock")
+			}
 			res.Outcome, res.Changes = "none", true
-		default: // failed, blocked, or a pending_approval whose approval is no longer pending
+		default: // failed before it started, or blocked
 			res.Outcome, res.Code = "failed", pick.Code
 			if res.Code == "" {
 				res.Code = pick.Status
@@ -95,24 +108,4 @@ func (p *Pipeline) StepOutcome(ctx context.Context, runID string, step int) (Ste
 		return nil
 	})
 	return res, err
-}
-
-// changesOf reads the pinned tool record: true unless the tool is low or medium risk and every
-// sink is a plain data sink.
-func changesOf(ctx context.Context, tx pgx.Tx, def string) (bool, error) {
-	var risk string
-	if err := tx.QueryRow(ctx, `SELECT risk::text FROM tool_definitions WHERE id = $1`, def).Scan(&risk); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return true, nil
-		}
-		return true, fmt.Errorf("tool record: %w", err)
-	}
-	if risk != "low" && risk != "medium" {
-		return true, nil
-	}
-	var other bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM tool_sinks WHERE tool_definition_id = $1 AND sink_kind <> 'data')`, def).Scan(&other); err != nil {
-		return true, fmt.Errorf("tool sinks: %w", err)
-	}
-	return other, nil
 }

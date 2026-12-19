@@ -140,11 +140,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 		if effect != policy.EffectDeny && c.Pin != nil {
 			// One live or finished call per step: a second row for the same step could run an action twice.
 			var taken bool
-			if err := tx.QueryRow(ctx, `
-				SELECT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.run_id = $1 AND tc.step_index = $2 AND (
-				  tc.status IN ('decided','executing','succeeded')
-				  OR (tc.status = 'pending_approval' AND EXISTS (SELECT 1 FROM approvals a WHERE a.tool_call_id = tc.id AND a.status = 'pending'))))`,
-				c.Req.RunID, c.Req.Step).Scan(&taken); err != nil {
+			if err := tx.QueryRow(ctx, stepTakenSQL, c.Req.RunID, c.Req.Step).Scan(&taken); err != nil {
 				return fmt.Errorf("step check: %w", err)
 			}
 			if taken {
@@ -221,7 +217,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 		}
 		// Only denials of a call that authenticated for this run (S1 passed) count toward the halt:
 		// anyone able to post a run_id must not be able to halt or change that run's state.
-		if effect != policy.EffectDeny || !c.Authenticated || !countsDenial(dn) || (status != "running" && status != "waiting_approval") {
+		if effect != policy.EffectDeny || !c.Authenticated || !countsDenial(dn) || code == CodeStepAlreadyUsed || code == CodeRunHalted || (status != "running" && status != "waiting_approval") {
 			return nil
 		}
 		var n int
@@ -402,3 +398,18 @@ func (p *Pipeline) approvalDigest(runID string, refs []byte) ([]byte, error) {
 	}
 	return hex.DecodeString(p.Values.Fingerprint("approval", runID, plain))
 }
+
+// changesSQL is true for the tool record of tool_calls row tc when the tool may change something:
+// risk above medium, any sink other than plain data, or no record at all (any doubt is true).
+const changesSQL = `(NOT EXISTS (SELECT 1 FROM tool_definitions td WHERE td.id = tc.tool_definition_id)
+	OR EXISTS (SELECT 1 FROM tool_definitions td WHERE td.id = tc.tool_definition_id AND (td.risk::text NOT IN ('low','medium')
+	  OR EXISTS (SELECT 1 FROM tool_sinks s WHERE s.tool_definition_id = td.id AND s.sink_kind <> 'data'))))`
+
+// stepTakenSQL: a step has a call that is running, waiting for a pending approval, finished, or
+// started and failed while changing something (its outcome is unknown, so it never runs again).
+// A call that failed before it started, or a started reading call, may be sent again.
+const stepTakenSQL = `
+	SELECT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.run_id = $1 AND tc.step_index = $2 AND (
+	  tc.status IN ('decided','executing','succeeded')
+	  OR (tc.status = 'pending_approval' AND EXISTS (SELECT 1 FROM approvals a WHERE a.tool_call_id = tc.id AND a.status = 'pending'))
+	  OR (tc.status = 'failed' AND tc.started_at IS NOT NULL AND ` + changesSQL + `)))`
