@@ -36,3 +36,29 @@ harmless; the reconciler (every 5 s) publishes `ready` steps again.
 ## Looking
 Admin, Platform page: per stage the waiting and working steps, the limit, how busy it is, the oldest
 wait, retries and failed steps. `XINFO GROUPS warden:s:plan` shows the group's pending count.
+
+## Capacity: measure, then set the limits
+Settings (one place): `WARDEN_LIMIT_CONTROL|PLAN|EXTRACT|TOOL|MODEL` in `env.example` (override in `.env`). The Platform
+page shows per stage the limit now, the configured limit, working, waiting and utilisation.
+
+**Measure** (`make capacity`, `make capacity ARGS="--stage plan"`, `ARGS=--dry-run` shows the plan). Needs the stack up,
+the gateway keys planner-local, extractor, classifier, embedder and the api service secret (read from the api container,
+never from `.env`), the agent `agent:ops-assistant` and user `priya`. The tool and control stages create one test run
+(`run_cap...`), start it at the firewall and end it after; its append-only audit rows stay. Synthetic, varied input; the
+gateway and firewall are used as normal; Claude is never called. Per stage at 1, 2, 3, 4, 6, 8, 12, 16 ... parallel requests
+(at least 8 each, 3 minutes at most) until throughput grows less than 10 %, p95 passes the limit (plan 60 s, extract 30 s,
+tool 2 s, control 1 s) or an error appears. Knee = last good level, limit = floor(knee x 0.875), at least 1. Control is
+measured by a firewall state read (nearest call without a tool or model); treat its figure as an upper bound.
+Result: a table, and `docs/capacity/<date>-<machine>.json` (no content, no names).
+
+**Above the model-serving cap.** `served_models.max_concurrency` (and its queue, `MODEL_SERVING_QUEUE_MAX` 16, wait
+`MODEL_SERVING_QUEUE_TIMEOUT_S` 30) holds model requests back, so levels above it only queue. For the measurement only,
+set `MODEL_SERVING_MEASURE_CONCURRENCY=16` (default off, raises every model's cap) and recreate model-serving, e.g.
+`MODEL_SERVING_MEASURE_CONCURRENCY=16 MODEL_SERVING_QUEUE_MAX=64 docker compose up -d model-serving`; afterwards recreate it
+without them. Ollama's own parallelism is judged by behaviour (latency climbing), not read.
+
+**Repeat** after a change of model, quantisation, Ollama or machine, a macOS update, or when the Platform page shows
+utilisation always near 100 % or the limit halved often.
+
+**Apply** by hand: the script prints `WARDEN_LIMIT_*=n` lines; put them in `.env`, recreate the api. Raise
+`max_concurrency` of a served model only through the normal re-approval. Nothing is applied automatically.
