@@ -143,10 +143,17 @@ class FakeContent(ContentClient):
 class FakeExtractor(Extractor):
     def __init__(self, vid: str = "v_ext", error: ExtractionFailed | None = None) -> None:
         self.vid, self.error = vid, error
+        self.questions: list[str] = []
 
     async def extract(
-        self, run_id: str, parents: list[str], schema: dict[str, Any], instruction: str
+        self,
+        run_id: str,
+        parents: list[str],
+        schema: dict[str, Any],
+        instruction: str,
+        question: str = "",
     ) -> str:
+        self.questions.append(question)
         if self.error:
             raise self.error
         return self.vid
@@ -632,7 +639,7 @@ async def test_ref_resolution_and_literal_data() -> None:
     assert fw.calls[0]["args"]["body"] == {"literal": lit}
 
 
-async def test_extraction_and_planner_failures() -> None:
+async def test_extraction_and_planner_failures(monkeypatch: pytest.MonkeyPatch) -> None:
     # test_extraction_failure_ends_the_run_with_a_stable_code_only
     plan = {
         "steps": [
@@ -658,6 +665,28 @@ async def test_extraction_and_planner_failures() -> None:
     )
     out = await run_graph(g, deps, inputs("run_3"))
     assert out["error_code"] == "EXTRACTION_FAILED" and "SECRET" not in json.dumps(pool.sql)
+
+    # test_extract_gets_the_run_query_and_a_not_found_answer_is_not_saved
+    ext = {
+        **plan["steps"][1],
+        "schema": {"type": "object", "properties": {"answer": {"type": "string"}}},
+    }
+    plan2 = {"steps": [plan["steps"][0], ext, answer({"ref": "$x", "field": "answer"})]}
+    saved: list[str] = []
+
+    async def fake_save(*a: Any, **k: Any) -> bool:
+        saved.append("x")
+        return True
+
+    monkeypatch.setattr("warden_api.web.answer_cache.maybe_save", fake_save)
+    monkeypatch.setattr("warden_api.graph._tools_of", lambda _p: set())  # a cacheable plan
+    for text, n in (("Not found in the documents you can read.", 0), ("Four weeks.", 1)):
+        ex = FakeExtractor("v_ext")
+        data = {"v1": "m", "v_ext": json.dumps({"answer": text})}
+        g, deps, *_ = make([plan2], [allowed("v1")], data, ex)
+        deps.answers["run_1"] = SimpleNamespace(release=lambda: asyncio.sleep(0))
+        out = await run_graph(g, deps, inputs())
+        assert out["status"] == "completed" and ex.questions == ["do it"] and len(saved) == n
 
     # test_planner_failure_fails_run
     g, deps, _, _, _, _ = make([], [])

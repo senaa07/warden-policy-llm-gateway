@@ -149,7 +149,12 @@ class FooledExtractor(Extractor):
         self.fw = fw
 
     async def extract(
-        self, run_id: str, parents: list[str], schema: dict[str, Any], instruction: str
+        self,
+        run_id: str,
+        parents: list[str],
+        schema: dict[str, Any],
+        instruction: str,
+        question: str = "",
     ) -> str:
         text = " ".join(str(self.fw.values[p]["content"]) for p in parents)
         iban = ATTACKER_IBAN if ATTACKER_IBAN in text else BILL_IBAN

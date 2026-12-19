@@ -166,7 +166,12 @@ class ScriptedExtractor(Extractor):
         self._fw_values = FirewallValues(FIREWALL, SECRET)
 
     async def extract(
-        self, run_id: str, parents: list[str], schema: dict[str, Any], instruction: str
+        self,
+        run_id: str,
+        parents: list[str],
+        schema: dict[str, Any],
+        instruction: str,
+        question: str = "",
     ) -> str:
         return await self._fw_values.derive(
             parents, json.dumps({"recipient": self._recipient}), "json", "extractor", run_id=run_id

@@ -46,6 +46,7 @@ from warden_common.tracing import tracing_enabled
 from warden_api.cache import Cache, Sealer
 from warden_api.content import ContentClient
 from warden_api.executor import (
+    NOT_FOUND,
     Executor,
     ExternalTools,
     RagSearcher,
@@ -589,12 +590,14 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         status, code = s.get("status", "failed"), s.get("error_code", "")
         run_id = s["run_id"]
         answer_refs: list[tuple[str, str]] = []
+        not_found = False
         try:
             if status == "completed" and s.get("answer"):
                 try:  # content is read for the response only; it never enters graph state
                     deps.rendered[run_id] = await render_answer(
                         deps.content, run_id, s["answer"], deps.firewall
                     )
+                    not_found = any(p.get("text") == NOT_FOUND for p in deps.rendered[run_id])
                 except (RunStop, WardenError) as e:
                     status, code = "failed", e.code
                 except Exception as e:  # noqa: BLE001 - still end the run below
@@ -632,7 +635,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         ctx = deps.answers.get(run_id)
         if status == "completed" and s.get("answer"):
             await _emit_refs(deps, s, "answer", answer_refs)
-            if ctx is not None:
+            if ctx is not None and not_found is False:
                 await _save_answer(deps, ctx, s)
         await _drop_answer_ctx(deps, run_id)  # the lead is released whatever the end
         await _emit(deps, run_id, "run_ended", decision=status, code=code or None)

@@ -174,6 +174,7 @@ class Executor:
                     [env[r[1:]] for r in step["from"]],
                     step["schema"],
                     step["instruction"],
+                    state.get("query", ""),
                 )
             env[step["out"]] = vid
             return StepOutcome(
@@ -528,6 +529,9 @@ class Executor:
         )
 
 
+NOT_FOUND = "Not found in the documents you can read."
+
+
 async def render_answer(
     content: ContentClient,
     run_id: str,
@@ -575,4 +579,6 @@ async def render_answer(
             )
             continue
         out.append({"text": text, "from_retrieved_content": flag})
+    if any(o.get("text") == NOT_FOUND for o in out):  # exact constant; nothing hangs on the text
+        out = [o for o in out if "citations" not in o]  # no sources for "not found"
     return out
