@@ -160,6 +160,15 @@ class Cache:
             self._failed("put", e)
             return False
 
+    async def delete(self, key: str) -> None:
+        """Drop an entry that failed its checks. Best effort: it expires by TTL anyway."""
+        if self._r is None:
+            return
+        try:
+            await self._r.delete(key)
+        except Exception as e:  # noqa: BLE001
+            self._failed("delete", e)
+
     async def bump(self, *topics: str) -> None:
         """Best effort direct invalidation after a commit; the outbox row is the guarantee."""
         ts = _topics(topics)

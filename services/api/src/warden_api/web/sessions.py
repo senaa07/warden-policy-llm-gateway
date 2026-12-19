@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import json
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import asyncpg
 from asyncpg.pool import PoolConnectionProxy
@@ -22,6 +22,8 @@ class SessionUser:
     principal_id: str
     roles: frozenset[str]
     session_hash: str
+    # seconds until the absolute limit when read from Postgres (the cache entry's lifetime)
+    left_s: float = field(default=0.0, compare=False)
 
 
 def hash_session_id(raw: str) -> str:
@@ -66,14 +68,18 @@ async def touch_session(pool: asyncpg.Pool, session_hash: str) -> SessionUser | 
         "AND s.last_seen_at > now() - make_interval(mins => $2) "
         "AND s.created_at > now() - make_interval(hours => $3) "
         "AND s.expires_at > now() AND p.disabled_at IS NULL AND p.kind = 'user' "
-        "RETURNING s.principal_id, p.attributes->'roles' AS roles",
+        "RETURNING s.principal_id, p.attributes->'roles' AS roles, "
+        "extract(epoch FROM least(s.expires_at, s.created_at + make_interval(hours => $3)) - now())"
+        "::float8 AS left_s",
         session_hash,
         IDLE_MINUTES,
         ABSOLUTE_HOURS,
     )
     if row is None:
         return None
-    return SessionUser(row["principal_id"], parse_roles(row["roles"]), session_hash)
+    return SessionUser(
+        row["principal_id"], parse_roles(row["roles"]), session_hash, float(row["left_s"])
+    )
 
 
 def parse_roles(raw: object) -> frozenset[str]:

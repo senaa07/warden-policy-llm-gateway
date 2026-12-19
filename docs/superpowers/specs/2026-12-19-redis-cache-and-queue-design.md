@@ -164,6 +164,12 @@ A waiting user may cancel: `POST /api/v1/runs/{id}/cancel`, owner only, `queued`
 - Writes go to Postgres first, then Redis. Writing a role change to Redis first could lose it in a
   crash, or leave revoked access in place.
 - The streams' `session_alive` check stays on Postgres.
+- Decided in Task 4: `prin:<user id>` is read only for display (`GET /session` returns `groups`). The answer key
+  (`build_ctx`) keeps reading Postgres: it takes its snapshot first and the groups after, and a cached
+  group list older than the snapshot would key the run on a scope the snapshot never covered.
+- Only routes that use `cached_user` (opt-in, `web/deps.py`) may be answered from `sess:`; today that is
+  `GET /session`. `current_user`, `csrf_checked` and `require_role` always touch Postgres, so a new
+  route, any write and any route that reads `user.roles` is strict by default.
 
 ## 8. API and UI
 - `POST /runs` accepts `fresh`; errors `QUEUE_FULL`, `QUEUE_UNAVAILABLE`.

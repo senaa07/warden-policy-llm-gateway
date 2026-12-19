@@ -22,6 +22,7 @@ from warden_api.web.app_state import pool_of
 from warden_api.web.auth_events import Db, record_auth_event
 from warden_api.web.deps import require_role
 from warden_api.web.passwords import MIN_PASSWORD_LEN, hash_password
+from warden_api.web.session_cache import bump
 from warden_api.web.sessions import SessionUser, parse_roles, revoke_sessions
 
 router = APIRouter(prefix="/api/v1/admin/users")
@@ -235,6 +236,7 @@ async def create_user(request: Request, body: CreateBody, admin: Admin) -> dict[
             },
         )
         out = await _one(conn, body.id)
+    await bump(request, "org")
     await _publish_labels(request)
     assert out is not None
     return out
@@ -337,7 +339,8 @@ async def patch_user(
         if revoke:
             await revoke_sessions(conn, user_id)
         out = await _one(conn, user_id)
-    if changed:
+    if changed:  # roles, groups, disabled: the next request sees it, not when the worker runs
+        await bump(request, "org", "sessions")
         await _publish_labels(request)
     assert out is not None
     return out
@@ -363,3 +366,4 @@ async def reset_password(
         )
         await revoke_sessions(conn, user_id)
         await record_auth_event(conn, ev.PASSWORD_RESET, user_id, admin.principal_id, _ip(request))
+    await bump(request, "sessions")

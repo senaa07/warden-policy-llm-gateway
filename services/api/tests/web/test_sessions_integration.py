@@ -1,3 +1,4 @@
+# ruff: noqa: F811, F401
 import hashlib
 import json
 import os
@@ -9,8 +10,11 @@ import asyncpg
 import httpx
 import pytest
 import redis.asyncio as aioredis
+from test_cache_integration import cache, worker
+from warden_api.cache import Cache, OutboxWorker, Sealer
 from warden_api.web.app import WebSettings, create_browser_app
 from warden_api.web.passwords import hash_password
+from warden_api.web.sessions import csrf_token_for
 
 pytestmark = pytest.mark.integration
 
@@ -81,11 +85,20 @@ class Noclose:
         pass
 
 
-def make_client(pool: asyncpg.Pool, redis: Any) -> httpx.AsyncClient:
+def make_client(
+    pool: asyncpg.Pool, redis: Any, cache: Any = None, sealer: Any = None
+) -> httpx.AsyncClient:
     async def get_pool() -> asyncpg.Pool:
         return pool
 
-    app = create_browser_app(get_pool, Noclose(redis), object(), WebSettings((ORIGIN, ORIGIN2)))
+    app = create_browser_app(
+        get_pool,
+        Noclose(redis),
+        object(),
+        WebSettings((ORIGIN, ORIGIN2)),
+        cache=cache,
+        sealer=sealer,
+    )
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app, client=("10.0.0.7", 1234)),
         base_url=ORIGIN,
@@ -332,3 +345,100 @@ async def test_auth_events_no_secrets(pool: asyncpg.Pool, redis: Any, user: str)
     blob = json.dumps([[str(v) for v in r.values()] for r in rows])
     for secret in (PW, new_pw, "wrong password!!", cookie, sha(cookie)):
         assert secret not in blob
+
+
+async def last_seen(pool: asyncpg.Pool, user: str) -> Any:
+    return await pool.fetchval(
+        "SELECT last_seen_at FROM user_sessions WHERE principal_id = $1 AND revoked_at IS NULL",
+        user,
+    )
+
+
+async def test_cached_session_fails_closed(
+    pool: asyncpg.Pool, redis: Any, user: str, cache: Cache, worker: OutboxWorker
+) -> None:
+    sealer = Sealer("test-secret")
+    async with make_client(pool, redis, cache, sealer) as c, make_client(pool, redis) as plain:
+        await login(c, user)
+        token = c.cookies[COOKIE]
+        key = "sess:" + hashlib.sha256(token.encode()).hexdigest()
+        assert (await c.get("/api/v1/session")).json()["groups"] == []  # miss: touched and stored
+        assert 0 < await cache._r.ttl(key) <= 60
+        assert [k async for k in cache._r.scan_iter("sess:*")] == [key.encode()]
+        assert token.encode() not in await cache._r.get(key)
+        await pool.execute(  # age the row: a hit must not touch last_seen_at
+            "UPDATE user_sessions SET last_seen_at = last_seen_at - interval '10 seconds' "
+            "WHERE principal_id = $1",
+            user,
+        )
+        before = await last_seen(pool, user)
+        assert (await c.get("/api/v1/session")).status_code == 200
+        assert await last_seen(pool, user) == before  # no user_sessions write on a hit
+
+        # revoked in Postgres but the worker has not run: only the safe, non-role GET is stale;
+        # every other route (a role-checking GET, any write) asks Postgres and refuses
+        await pool.execute(
+            "UPDATE user_sessions SET revoked_at = now() WHERE principal_id = $1", user
+        )
+        h = {"X-CSRF-Token": csrf_token_for(token)}
+        assert (await c.get("/api/v1/session")).status_code == 200
+        assert (await c.get("/api/v1/runs")).status_code == 401
+        assert (await c.get("/api/v1/admin/users")).status_code == 401
+        assert (await c.post("/api/v1/logout", headers=h)).status_code == 401
+        await worker.drain()  # the worker applies the `sessions` topic
+        assert (await c.get("/api/v1/session")).status_code == 401
+        # a poisoned entry is a miss, and is deleted
+        snap = await cache.snapshot(["sessions", "org"])
+        assert snap is not None and await cache.put(key, b"x" * 64, snap, 60)
+        assert (await c.get("/api/v1/session")).status_code == 401
+        assert await cache._r.exists(key) == 0
+
+        # logout, logout everywhere and a password change refuse the next request at once (the
+        # direct bump), with the worker not running; their rows are in the outbox for `sessions`
+        await pool.execute("DELETE FROM cache_outbox")
+        await login(c, user)
+        await login(plain, user)
+        assert (await c.get("/api/v1/session")).status_code == 200
+        stolen = c.cookies[COOKIE]
+        assert (await c.post("/api/v1/logout", headers=await csrf(c))).status_code == 204
+        assert (
+            await pool.fetchval("SELECT count(*) FROM cache_outbox WHERE topic = 'sessions'") >= 1
+        )
+        c.cookies.set(COOKIE, stolen)
+        assert (await c.get("/api/v1/session")).status_code == 401
+
+        c.cookies.clear()
+        await login(c, user)
+        assert (await c.get("/api/v1/session")).status_code == 200
+        live = c.cookies[COOKIE]
+        r = await c.post(
+            "/api/v1/password",
+            headers=await csrf(c),
+            json={"current_password": PW, "new_password": "a brand new passphrase"},
+        )
+        assert r.status_code == 204
+        c.cookies.clear()
+        c.cookies.set(COOKIE, live)
+        assert (await c.get("/api/v1/session")).status_code == 401
+
+
+async def test_cached_session_lifetime(
+    pool: asyncpg.Pool, redis: Any, user: str, cache: Cache, worker: OutboxWorker
+) -> None:
+    async with make_client(pool, redis, cache, Sealer("test-secret")) as c:
+        await login(c, user)
+        key = "sess:" + hashlib.sha256(c.cookies[COOKIE].encode()).hexdigest()
+        await pool.execute(  # 20 s left of the 8 h limit: the entry may not outlive it
+            "UPDATE user_sessions SET created_at = now() - interval '8 hours' + interval '20 seconds'"
+            " WHERE principal_id = $1",
+            user,
+        )
+        assert (await c.get("/api/v1/session")).status_code == 200
+        assert 0 < await cache._r.ttl(key) <= 20
+        await pool.execute(  # idle past 30 min: a miss never touches, so it is refused
+            "UPDATE user_sessions SET last_seen_at = now() - interval '31 minutes' "
+            "WHERE principal_id = $1",
+            user,
+        )
+        await cache._r.delete(key)
+        assert (await c.get("/api/v1/session")).status_code == 401
