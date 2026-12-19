@@ -1326,3 +1326,42 @@ async def test_same_question_shares_one_run(
     finally:
         await pool.execute("DELETE FROM group_members WHERE group_id LIKE 'group:zz-g%'")
         await pool.execute("DELETE FROM principals WHERE id LIKE 'group:zz-g%'")
+
+
+async def test_undecided_approval_at_a_repeated_step_stays_paused(
+    h: Harness, pw_hash: str
+) -> None:
+    """The process stopped after the approval checkpoint and before the step finished: the step is
+    claimed again, finds the approval undecided and ends without error; the watcher stays armed and
+    the later decision still resumes the run."""
+    pool, wr = h.pool, h.web.state.web_runs
+    h.plans[:] = [
+        {"steps": [call("mail.send", {"to": {"literal": "a@b.co"}}, "m"), answer({"literal": "ok"})]}
+    ]
+    ap = f"ap_zz_{uuid.uuid4().hex[:10]}"
+    h.fw.results = [ToolCallResult("pending_approval", approval_id=ap), allowed("v9")]
+    async with logged_in(h, pool, pw_hash, "zz-run-u") as c:
+        run_id = (await h.post(c)).json()["run_id"]
+        for _ in range(100):
+            if await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", run_id) == (
+                "waiting_approval"
+            ):
+                break
+            await asyncio.sleep(0.05)
+        await h.idle()
+        seq = await pool.fetchval("SELECT max(seq) FROM run_steps WHERE run_id=$1", run_id)
+        assert await wr.steps.create(run_id, seq + 1, "control")  # the repeated step
+        await wr.runner.broker.publish("control", run_id, seq + 1)
+        await h.idle()
+        row = await pool.fetchrow("SELECT status::text AS s, error FROM runs WHERE id=$1", run_id)
+        assert (row["s"], row["error"]) == ("waiting_approval", None)
+        assert not await pool.fetchval(
+            "SELECT count(*) FROM run_steps WHERE run_id=$1 AND status='dead'", run_id
+        )
+        assert h.app.state.watcher.active() == 1  # armed: the decision will resume it
+        await seed_approval(pool, run_id, ap, "approved")
+        await h.app.state.run_service.resume_run(run_id, ap, "approved")
+        await h.idle()
+        assert await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", run_id) == (
+            "completed"
+        )

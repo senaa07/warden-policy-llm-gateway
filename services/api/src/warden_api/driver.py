@@ -24,6 +24,7 @@ from warden_api.graph import (
     Decision,
     LostClaim,
     RunState,
+    _cas_status,
     _cfg,
     _summary,
     abort_run,
@@ -135,7 +136,13 @@ class StepDriver:
             first = inputs is not None
             if inputs is None and snap.next[0] == "approve" and _waiting_on(snap):
                 # a resume after an approval: the decision is the firewall's record, not the message
-                inputs = Command(resume=await self._decision(snap))
+                decision = await self._decision(snap)
+                if decision is None:  # not decided yet: still paused, the watcher is armed again
+                    nxt.append(None)
+                    await _cas_status(deps, run_id, ("running",), "waiting_approval")
+                    waiting = [i for t in snap.tasks for i in t.interrupts]
+                    return _summary(deps, {**snap.values, "__interrupt__": waiting})
+                inputs = Command(resume=decision)
             result = await graph.ainvoke(inputs, cfg, interrupt_after="*")
             if first:  # the checkpoint holds the question now: the sealed copy goes
                 await (await self.svc.pool()).execute(
@@ -154,15 +161,10 @@ class StepDriver:
         nxt.append(stage_of(snap.next[0], snap.values))
         return {"run_id": run_id, "status": "running"}
 
-    async def _decision(self, snap: Any) -> Decision:
+    async def _decision(self, snap: Any) -> Decision | None:
         approval_id = _waiting_on(snap)
         row = await (await self.svc.pool()).fetchrow(APPROVAL_SQL, approval_id)
-        decision = decision_of(row) if row is not None else None
-        if (
-            decision is None
-        ):  # not decided (or unknown): nothing may run; the step is retried, then ends
-            raise RuntimeError("approval not decided")
-        return decision
+        return decision_of(row) if row is not None else None  # None: nothing may run
 
     async def _ended(self, deps: Any, run_id: str) -> dict[str, Any]:
         row = await (await self.svc.pool()).fetchrow(
