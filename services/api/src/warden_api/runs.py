@@ -205,6 +205,14 @@ class WardenRuns:
             planner=state["planner"],
         )
 
+    async def serve_cached(
+        self, run_id: str, work: Callable[[], Awaitable[dict[str, Any]]], user: str, planner: str
+    ) -> dict[str, Any]:
+        """A run answered from a saved answer: the same recording and trace as any run, tagged."""
+        return await self._drive(
+            await self._get_pool(), run_id, work, user=user, planner=planner, cached=True
+        )
+
     async def _drive(
         self,
         pool: asyncpg.Pool,
@@ -212,6 +220,7 @@ class WardenRuns:
         work: Callable[[], Awaitable[dict[str, Any]]],
         user: str | None = None,
         planner: str | None = None,
+        cached: bool = False,
     ) -> dict[str, Any]:
         """Run the graph (or a resume); the graph layer owns the timeout and ends the run on any
         failure, but only for the caller that actually executes it."""
@@ -243,6 +252,8 @@ class WardenRuns:
                 except Exception as e:  # noqa: BLE001 - a missing trace id never stops a run
                     log.warning("trace id of %s not recorded: %s", run_id, type(e).__name__)
             summary = await work()
+            if cached:  # served from a saved answer: no planner, extractor or tool ran
+                add_trace_tags(span, ["cached"])
             out = _response(summary)
             await _finish_trace(pool, span, run_id, out)
         if out["status"] == "waiting_approval" and out["approvals"]:

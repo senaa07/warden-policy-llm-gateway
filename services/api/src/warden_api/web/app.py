@@ -84,6 +84,7 @@ class WebSettings:
     run_window_s: int = 600  # WARDEN_UI_RUN_WINDOW_S
     run_concurrency: int = 4  # WARDEN_RUN_WORKERS: runs executing at once in this process
     queue_max: int = 100  # WARDEN_QUEUE_MAX: runs waiting for a worker
+    answer_ttl_s: int = 18000  # WARDEN_ANSWER_TTL_S: how long a saved answer lives
     langfuse_public_url: str = ""  # WARDEN_LANGFUSE_PUBLIC_URL: browser-reachable Langfuse base
     # admin health and usage: what the status page probes, and the gateway's Claude Max caps it shows
     firewall_url: str = "http://firewall:8080"
@@ -97,7 +98,16 @@ class WebSettings:
     claude_max_tokens_day: int = 500000  # WARDEN_CLAUDE_MAX_TOKENS_PER_DAY
 
     def __post_init__(self) -> None:
-        if min(self.run_limit, self.run_window_s, self.run_concurrency, self.queue_max) < 1:
+        if (
+            min(
+                self.run_limit,
+                self.run_window_s,
+                self.run_concurrency,
+                self.queue_max,
+                self.answer_ttl_s,
+            )
+            < 1
+        ):
             raise ValueError("run limit, window, concurrency and queue size must be positive")
         # re-validate so a hand-built tuple (or a bare string) cannot weaken the check
         if not isinstance(self.ui_origins, tuple) or parse_origins(",".join(self.ui_origins)) != (
@@ -129,6 +139,8 @@ def create_browser_app(
             RunWorker(settings.run_concurrency),
             RunQueue(redis, settings.queue_max, settings.run_concurrency),
             sealer,  # type: ignore[arg-type]  # checked above
+            cache,
+            settings.answer_ttl_s,
         )
         if run_service
         else None

@@ -6,17 +6,33 @@ from typing import Any
 from warden_api.catalog import catalog_from_rows
 from warden_api.content import ContentClient
 from warden_api.extractor import Extractor
-from warden_api.firewall_client import FirewallClient, RunStart, ToolCallResult, ValueMeta
+from warden_api.firewall_client import (
+    FirewallClient,
+    ResultPosted,
+    RunStart,
+    ToolCallResult,
+    ValueMeta,
+)
 from warden_api.skills import Selection, Skill
 from warden_common.errors import WardenError
 
 CAP = "CAPABILITY-SECRET-TOKEN"
-TOOLS = ["mail.search", "mail.send"]
+TOOLS = ["mail.search", "mail.send", "rag.search"]
 CATALOG = catalog_from_rows(
     [
         {
             "tool_name": "mail.search",
             "description": "search",
+            "input_schema": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+            "risk": "low",
+        },
+        {
+            "tool_name": "rag.search",
+            "description": "search documents",
             "input_schema": {
                 "type": "object",
                 "properties": {"query": {"type": "string"}},
@@ -48,6 +64,11 @@ class FakeFW(FirewallClient):
         self.ended: list[str] = []
         self.derived: list[tuple[list[str], str, str, str, str | None]] = []
         self.up = True  # what ready() says (a firewall outage in the queue tests)
+        self.pool: Any = None  # with `audited`: tool_calls rows like the real firewall's audit
+        self.audited: set[str] = set()  # tools whose calls are recorded in tool_calls
+        self.rag_out = "v1"  # the manifest value a rag.search result is stored as
+        self.readers: dict[str, tuple[str, ...]] = {}  # value id -> effective readers
+        self.started: list[str] = []
 
     async def ready(self) -> bool:
         return self.up
@@ -59,6 +80,7 @@ class FakeFW(FirewallClient):
         return CAP
 
     async def start_run(self, run_id: str, agent_id: str, user_id: str, query: str) -> RunStart:
+        self.started.append(run_id)
         return RunStart(CAP, "v_query")
 
     async def end_run(self, run_id: str) -> None:
@@ -75,8 +97,45 @@ class FakeFW(FirewallClient):
         self.derived.append((parents, content, value_type, producer_kind, run_id))
         return f"v_lit{len(self.derived)}"
 
+    async def seed_audit(self, *names: str) -> None:
+        """The rows the audit calls hang on, once and before a run's cache snapshot: a write to these
+        tables is a `tools` change, which correctly refuses a save."""
+        await self.pool.execute(
+            "INSERT INTO tool_servers (id, name, transport, image_digest, sandbox_profile_id,"
+            " owner_id) VALUES ('zz-web-srv', 'zz-web-srv', 'streamable_http', 'sha256:x',"
+            " 'tool-readonly', 'sec') ON CONFLICT DO NOTHING"
+        )
+        for name in names:
+            await self.pool.execute(
+                "INSERT INTO tool_definitions (id, server_id, tool_name, version, description,"
+                " input_schema, definition_sha256, risk) VALUES ($1, 'zz-web-srv', $2, 1, 'd',"
+                " '{}', '\\x01', 'low') ON CONFLICT DO NOTHING",
+                f"zz-def-{name}",
+                name,
+            )
+
     async def toolcall(self, *a: Any, **k: Any) -> ToolCallResult:
+        if self.pool is not None and a[2] in self.audited:  # (run_id, step, tool, ...)
+            name = a[2]
+            await self.pool.execute(
+                "INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs,"
+                " status) VALUES ($1, $2, $3, $4, '{}', 'succeeded')",
+                f"tc_{a[0]}_{a[1]}",
+                a[0],
+                a[1],
+                f"zz-def-{name}",
+            )
         return self.results.pop(0)
+
+    async def post_result(
+        self,
+        tool_call_id: str,
+        content: str,
+        is_error: bool,
+        capability: str,
+        chunk_ids: list[str] | None = None,
+    ) -> ResultPosted:
+        return ResultPosted("succeeded", tool_call_id, self.rag_out)
 
     async def value_meta(
         self, value_id: str, ref: str | None = None, source: str | None = None
@@ -90,7 +149,7 @@ class FakeFW(FirewallClient):
             ref=ref or f"${value_id}",
             source=source,
             length=5,
-            readers=("alice",),
+            readers=self.readers.get(value_id, ("alice",)),
         )
 
 
@@ -98,6 +157,7 @@ class FakeContent(ContentClient):
     def __init__(self, data: dict[str, str]) -> None:
         super().__init__("http://fw", "s")
         self.data = data
+        self.default: str | None = None  # text of any value not in `data` (derived literals)
 
     async def read(
         self,
@@ -106,7 +166,14 @@ class FakeContent(ContentClient):
         run_id: str | None = None,
         viewer: str | None = None,
     ) -> str:
-        return self.data[value_id]
+        return (
+            self.data[value_id] if self.default is None else self.data.get(value_id, self.default)
+        )
+
+
+class FakeRag:
+    async def chunk_ids(self, user_id: str, query: str) -> list[str]:
+        return ["c1"]
 
 
 class NoExtractor(Extractor):

@@ -269,3 +269,56 @@ def test_sealer_tampered_or_misused_blob_opens_as_none() -> None:
     assert s.mac("answer", b"q") == s.mac("answer", b"q")
     assert s.mac("answer", b"q") != s.mac("queue", b"q")
     assert "q" not in s.mac("answer", b"q")
+
+
+async def test_answer_entry_is_strict_and_a_poisoned_one_is_deleted(
+    cache: Cache, worker: OutboxWorker
+) -> None:
+    import json
+
+    from warden_api.web.answer_cache import SEAL, AnswerCache, answer_key, decode, encode
+
+    sealer = Sealer("k")
+    ac = AnswerCache(cache, sealer, 60)
+    key = answer_key(sealer, " What  IS this? ", "agent|g:public", "local", "d")
+    assert key == answer_key(sealer, "what is this?", "agent|g:public", "local", "d")
+    assert key != answer_key(sealer, "what is this?", "agent|g:public", "claude", "d")
+    assert key != answer_key(sealer, "what is this?", "agent|g:group:x,public", "local", "d")
+    good = [{"ref": "v_1"}, {"literal": "text"}]
+    run = "run_0123456789abcdef"
+    entry = decode(sealer, key, encode(sealer, key, run, good))
+    assert entry is not None and list(entry.parts) == good and entry.origin_run == run
+    assert decode(sealer, "ans:other", encode(sealer, key, run, good)) is None  # key is the aad
+
+    def seal(body: object) -> bytes:
+        return sealer.seal(SEAL, json.dumps(body).encode(), key)
+
+    base = {"v": 1, "run": run, "at": 1.0, "parts": good}
+    for bad in (
+        {**base, "v": 2},
+        {**base, "extra": 1},
+        {**base, "run": "x"},
+        {**base, "at": "1"},
+        {**base, "parts": []},
+        {**base, "parts": [{"ref": "has space"}]},
+        {**base, "parts": [{"ref": "v_1", "readers": ["public"]}]},
+        {**base, "parts": [{"literal": ""}]},
+        {**base, "parts": [{"literal": 5}]},
+        {**base, "parts": [{"ref": "v_1"}] * 21},
+        [1, 2],
+    ):
+        assert decode(sealer, key, seal(bad)) is None
+    assert decode(sealer, key, b"short") is None
+    # a poisoned value in Redis is a miss and is removed
+    snap = await cache.snapshot(["org", "documents", "policy", "tools", "models"])
+    assert snap is not None
+    assert await cache.put(key, b"not sealed at all, just bytes of some length", snap, 60)
+    assert await ac.get(key) is None
+    assert await cache._r.exists(key) == 0
+    assert await ac.save(key, snap, run, good) and await ac.get(key) is not None
+    # the lead: only the holder releases it
+    assert await ac.take_lead(key, "run_a") and not await ac.take_lead(key, "run_b")
+    await ac.release_lead(key, "run_b")
+    assert await ac.lead_held(key)
+    await ac.release_lead(key, "run_a")
+    assert not await ac.lead_held(key)

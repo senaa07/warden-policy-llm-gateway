@@ -120,6 +120,9 @@ class Deps:
     notify: Callable[[str, str, str, str], Awaitable[None]] | None = None
     cache: Cache | None = None  # the answer cache (production wiring only); None: no caching
     sealer: Sealer | None = None
+    # run id -> AnswerCtx (web runs of this process that may use the saved-answer cache); never
+    # checkpointed: a resumed run has none and so saves nothing
+    answers: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
 class RunState(TypedDict, total=False):
@@ -202,6 +205,29 @@ async def _answer_refs(deps: Deps, s: RunState) -> list[tuple[str, str]]:
                 continue
             out.append(("answer", vid))
     return out
+
+
+def _tools_of(plan: Any) -> set[str]:
+    """Every tool named anywhere in a plan (bodies of for_each and if_enum included)."""
+    out: set[str] = set()
+    todo: list[Any] = [plan]
+    while todo:
+        x = todo.pop()
+        if isinstance(x, dict):
+            if isinstance(x.get("tool"), str):
+                out.add(x["tool"])
+            todo.extend(x.values())
+        elif isinstance(x, list):
+            todo.extend(x)
+    return out
+
+
+async def _drop_answer_ctx(deps: Deps, run_id: str) -> Any:
+    """Forget the run's cache context and release its lead (any end, pause or non-cacheable plan)."""
+    ctx = deps.answers.pop(run_id, None)
+    if ctx is not None:
+        await ctx.release()
+    return ctx
 
 
 def _narrow(catalog: Catalog, tools: Sequence[str]) -> Catalog:
@@ -424,6 +450,8 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             return _fail("PLAN_NOT_RECORDED")
         if errors:
             return _fail("PLAN_INVALID")  # nothing was sent to the firewall
+        if _tools_of(s["plan"]) - {"rag.search"}:  # not cacheable: the parked runs may go on now
+            await _drop_answer_ctx(deps, s["run_id"])
         return {
             "todo": initial_tasks(s["plan"]),
             "env": dict(s["env"]) if second else {},
@@ -488,6 +516,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                     )
                 except Exception as e:  # noqa: BLE001 - only the class is logged
                     log.warning("approval notice not sent: %s", type(e).__name__)
+            await _drop_answer_ctx(deps, s["run_id"])  # an approval run is never saved
             await _set_status(deps, s["run_id"], "waiting_approval")
             return {**patch, "approval_id": out.approval_id, "route": "approve"}
         return _fail("INTERNAL_ERROR")  # unreachable: every outcome kind is handled above
@@ -592,8 +621,12 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         if stored is not None and stored != status:
             status = str(stored)
             deps.rendered.pop(run_id, None)
+        ctx = deps.answers.get(run_id)
         if status == "completed" and s.get("answer"):
             await _emit_refs(deps, s, "answer", answer_refs)
+            if ctx is not None:
+                await _save_answer(deps, ctx, s)
+        await _drop_answer_ctx(deps, run_id)  # the lead is released whatever the end
         await _emit(deps, run_id, "run_ended", decision=status, code=code or None)
         return {"status": status, "error_code": code, "route": "end"}
 
@@ -667,6 +700,17 @@ def _summary(deps: Deps, result: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+async def _save_answer(deps: Deps, ctx: Any, s: RunState) -> None:
+    """Best effort: a failure to save is never a failure of the run."""
+    from warden_api.web.answer_cache import maybe_save
+
+    try:
+        if s.get("source") == "web" and deps.second_round is None and s.get("round", 1) == 1:
+            await maybe_save(deps, ctx, s["answer"])
+    except Exception as e:  # noqa: BLE001 - only the class is logged
+        log.warning("answer not saved: %s", type(e).__name__)
+
+
 async def abort_run(deps: Deps, run_id: str, code: str) -> dict[str, Any]:
     """The graph itself was interrupted (timeout, crash outside a node, client gone): the run is
     ended anyway. Firewall run ended (capability revoked), capability dropped, run row failed
@@ -674,6 +718,7 @@ async def abort_run(deps: Deps, run_id: str, code: str) -> dict[str, Any]:
     deps.capabilities.pop(run_id, None)
     deps.rendered.pop(run_id, None)
     deps.locks.pop(run_id, None)
+    await _drop_answer_ctx(deps, run_id)
     try:
         await deps.firewall.end_run(run_id)
     except WardenError as e:

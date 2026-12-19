@@ -34,6 +34,7 @@ return 1
 class RunBody(BaseModel):
     model_config = ConfigDict(extra="forbid")  # a `user` field is a 422, never a principal
     query: str = Field(min_length=1, max_length=QUERY_MAX)
+    fresh: bool = False  # skip the saved answer and replace it
 
 
 def runs_key(user: str) -> str:
@@ -61,7 +62,7 @@ async def create_run(
     # The slot is taken before the run is recorded: a refusal below (SKILLS_INVALID,
     # RUN_NOT_RECORDED) still counts against the user's window.
     await admit(request.app.state.redis, user.principal_id, s.run_limit, s.run_window_s)
-    run_id = await request.app.state.web_runs.start_web_run(user, body.query)
+    run_id = await request.app.state.web_runs.start_web_run(user, body.query, body.fresh)
     return JSONResponse({"run_id": run_id}, status_code=202)
 
 

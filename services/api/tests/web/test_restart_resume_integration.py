@@ -9,6 +9,7 @@ import pytest
 from run_fakes import FakeFW, allowed, answer, call
 
 # fixtures and helpers of the run tests are reused as they are
+from test_cache_integration import cache, worker
 from test_runs_integration import (
     AGENT,
     Harness,

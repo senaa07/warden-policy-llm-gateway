@@ -16,6 +16,7 @@ from run_fakes import (
     MAIL,
     FakeContent,
     FakeFW,
+    FakeRag,
     NoExtractor,
     allowed,
     answer,
@@ -23,6 +24,7 @@ from run_fakes import (
     load_catalog,
     select_all,
 )
+from test_cache_integration import cache, worker
 
 # the fixtures and helpers of the session tests are reused as they are
 from test_sessions_integration import (
@@ -37,6 +39,8 @@ from test_sessions_integration import (
     redis,
 )
 from warden_api.approval_watch import fail_orphans
+from warden_api.cache import Cache, OutboxWorker
+from warden_api.content import ContentViewer
 from warden_api.firewall_client import ToolCallResult
 from warden_api.graph import Deps, build_graph
 from warden_api.main import create_app
@@ -47,8 +51,8 @@ from warden_api.web.run_events import RunEvents
 from warden_common.errors import WardenError
 
 pytestmark = pytest.mark.integration
-AGENT = "agent:zz-web-test"
-BUNDLE = "bundle:zz-web-test"
+AGENT = "agent:zz-web-test-2"
+BUNDLE = "bundle:zz-web-test-2"
 CANARY = "SECRET-CANARY-7731"
 
 
@@ -61,10 +65,10 @@ async def agent(pool: asyncpg.Pool) -> str:
     )
     await pool.execute(
         "INSERT INTO policy_bundles (id, name, version, status, rego_uri, data_json, sha256,"
-        " created_by) VALUES ($1, 'zz-web-test', '1', 'active', '', $2::jsonb, '\\x00', 'sec')"
+        " created_by) VALUES ($1, 'zz-web-test-2', '1', 'active', '', $2::jsonb, '\\x00', 'sec')"
         " ON CONFLICT DO NOTHING",
         BUNDLE,
-        json.dumps({"risk_tiers": {"low": ["mail.search"], "high": ["mail.send"]}}),
+        json.dumps({"risk_tiers": {"low": ["mail.search", "rag.search"], "high": ["mail.send"]}}),
     )
     await pool.execute(
         "INSERT INTO agents (id, owner_id, purpose, policy_bundle_id, gateway_key_alias)"
@@ -104,6 +108,8 @@ class Harness:
     planners: dict[str, str]  # run id -> the planner the graph was told to use
     gate: asyncio.Event
     rebuild: Callable[..., tuple[Any, Any]]  # a second "process" on the same checkpoints
+    cache: Cache
+    content: FakeContent
 
     def client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -146,14 +152,21 @@ async def clean_queue(pool: asyncpg.Pool, redis: Any) -> None:
 
 @pytest.fixture
 async def h(
-    pool: asyncpg.Pool, redis: Any, agent: str, monkeypatch: pytest.MonkeyPatch
+    pool: asyncpg.Pool,
+    redis: Any,
+    agent: str,
+    monkeypatch: pytest.MonkeyPatch,
+    cache: Cache,
+    worker: OutboxWorker,
 ) -> AsyncIterator[Harness]:
+    worker.start()  # seeds the generations and keeps the cache heartbeat alive
     monkeypatch.setenv("REDIS_URL", REDIS_URL)  # the app builds its own trace writer from it
     plans: list[dict[str, Any]] = []
     planners: dict[str, str] = {}
     gate = asyncio.Event()
     gate.set()
     fw = FakeFW([])
+    fw.pool = pool
     content = FakeContent({"v1": CANARY, "v9": CANARY})
 
     async def plan_fn(*a: Any, **k: Any) -> dict[str, Any]:
@@ -190,6 +203,7 @@ async def h(
             {MAIL.name: MAIL},
         )
         d.events = events
+        d.rag = FakeRag()
         d.notify = ApprovalNotices(Noclose(redis)).approval_requested
         a = create_app(
             pool=pool,
@@ -207,6 +221,8 @@ async def h(
             a.state.run_service,
             a.state.started,
             sealer=a.state.sealer,
+            cache=cache,
+            viewer=ContentViewer(content),
         )
         for _, old in started:  # a restart: the old process takes no more runs from the queue
             old.state.web_runs.worker.stop()
@@ -218,7 +234,7 @@ async def h(
     await clean_queue(pool, redis)  # a clean queue: other tests leave waiting runs behind
     app, web = build(fw)
     app.state.started.set()  # the lifespan (and its sweep) does not run under ASGITransport
-    yield Harness(pool, redis, app, fw, web, events, plans, planners, gate, build)
+    yield Harness(pool, redis, app, fw, web, events, plans, planners, gate, build, cache, content)
     gate.set()
     for a, w in started:
         await w.state.web_runs.close()
@@ -702,3 +718,234 @@ async def test_worker_survives_failures_and_idles() -> None:
     assert q.dequeues - n <= 4  # blocked in wait(), not polling
     await w.close()
     assert w.active() == 0
+
+
+# --- saved answers ---------------------------------------------------------------------------
+Q = "What is the refund limit?"
+RAG_PLAN = {
+    "steps": [
+        call("rag.search", {"query": {"literal": "refund"}}, "r"),
+        answer({"ref": "$r"}, {"literal": "Done."}),
+    ]
+}
+
+
+async def grp(pool: asyncpg.Pool, gid: str, members: list[str]) -> None:
+    await pool.execute(
+        "INSERT INTO principals (id, kind, name) VALUES ($1, 'group', $1) ON CONFLICT DO NOTHING",
+        gid,
+    )
+    await pool.execute("DELETE FROM group_members WHERE group_id = $1", gid)
+    for m in members:
+        await pool.execute(
+            "INSERT INTO group_members (group_id, member_id) VALUES ($1, $2)", gid, m
+        )
+
+
+async def settle(pool: asyncpg.Pool) -> None:
+    """The change queue is applied to the cache (outbox empty), then a moment for the INCR."""
+    for _ in range(100):
+        if await pool.fetchval("SELECT count(*) FROM cache_outbox") == 0:
+            break
+        await asyncio.sleep(0.05)
+    await asyncio.sleep(0.15)
+
+
+async def ask(h: Harness, c: httpx.AsyncClient, query: str = Q, fresh: bool = False) -> str:
+    await settle(
+        h.pool
+    )  # a change made just before must not land between the run's snapshot and save
+    r = await c.post("/api/v1/runs", json={"query": query, "fresh": fresh}, headers=await csrf(c))
+    assert r.status_code == 202, r.text
+    await h.idle()
+    return str(r.json()["run_id"])
+
+
+async def row(pool: asyncpg.Pool, run_id: str) -> Any:
+    return await pool.fetchrow(
+        "SELECT status::text s, error, cached_from FROM runs WHERE id = $1", run_id
+    )
+
+
+async def test_saved_answers(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:
+    """Same group scope shares, authorised on every hit by the firewall's live readers; an asker-only
+    answer, a my-access answer, a change during the run, a removed member and `fresh` never serve."""
+    users = ["zz-sa", "zz-sb", "zz-sc", "zz-sd"]
+    for u in users:
+        await make_user(pool, pw_hash, u)
+    await grp(pool, "group:zz-g1", ["zz-sa", "zz-sb", "zz-sc"])
+    await grp(pool, "group:zz-g2", ["zz-sd"])
+    h.content.default = "text"
+    await h.fw.seed_audit("rag.search")
+    await settle(pool)
+    h.fw.audited = {"rag.search"}
+    h.fw.readers = {"v1": ("zz-sa", "zz-sb")}  # user ids only, as the firewall expands groups
+    h.plans[:] = [RAG_PLAN]
+    h.fw.results = [ToolCallResult("allowed", tool_call_id="tc")] * 30
+    try:
+        async with (
+            logged_in(h, pool, pw_hash, "zz-sa") as a,
+            logged_in(h, pool, pw_hash, "zz-sb") as b,
+            logged_in(h, pool, pw_hash, "zz-sc") as c,
+            logged_in(h, pool, pw_hash, "zz-sd") as d,
+        ):
+            origin = await ask(h, a)
+            assert (await row(pool, origin))["s"] == "completed"
+            planned = len(h.planners)
+            # a listed user of the same groups is served: no planner, recorded, traced as a run
+            hit = await ask(h, b, "  what IS the   refund limit? ")
+            assert len(h.planners) == planned and hit not in h.planners
+            r = await row(pool, hit)
+            assert (r["s"], r["cached_from"]) == ("completed", origin)
+            assert hit in h.fw.started and hit in h.fw.ended
+            kinds = await h.kinds(hit)
+            assert kinds == ["answer", "run_ended"]
+            body = (await b.get(f"/api/v1/runs/{hit}")).json()
+            assert body["cached"] is True and body["cached_at"] is not None
+            parts = [p["value_id"] for p in body["answer_parts"]]
+            assert parts[0] == "v1" and len(parts) == 2
+            for vid in parts:  # the original ref and the literal derived again: both reveal
+                shown = await b.get(f"/api/v1/runs/{hit}/values/{vid}")
+                assert shown.json()["state"] == "shown"
+            listed = (await b.get("/api/v1/runs")).json()["runs"]
+            assert {x["run_id"]: x["cached"] for x in listed}[hit] is True
+            for text in (json.dumps(body), json.dumps(listed)):
+                assert origin not in text and "cached_from" not in text
+            # same groups but NOT among the readers: a miss and a normal run, nothing of the entry
+            miss = await ask(h, c)
+            assert miss in h.planners and (await row(pool, miss))["cached_from"] is None
+            # another group scope never finds it
+            other = await ask(h, d)
+            assert other in h.planners and (await row(pool, other))["cached_from"] is None
+            # fresh skips the lookup
+            fresh = await ask(h, b, fresh=True)
+            assert fresh in h.planners and (await row(pool, fresh))["cached_from"] is None
+            # asker-only and my-access answers are never saved
+            h.fw.readers["v1"] = ("zz-sa",)
+            solo = await ask(h, a, "solo question")
+            assert (await row(pool, solo))["s"] == "completed"
+            assert (await row(pool, await ask(h, b, "solo question")))["cached_from"] is None
+            mine = await ask(h, a, "what groups am i in")
+            assert (await row(pool, await ask(h, a, "what groups am i in")))["cached_from"] is None
+            assert mine not in h.planners
+            h.fw.readers["v1"] = ("zz-sa", "zz-sb")
+            # a change after the run read its data (while it waits at the planner): not saved
+            await settle(pool)
+            h.gate.clear()
+            r = await a.post("/api/v1/runs", json={"query": "late change"}, headers=await csrf(a))
+            late = r.json()["run_id"]
+            for _ in range(100):
+                if late in h.planners or (await row(pool, late))["s"] == "running":
+                    break
+                await asyncio.sleep(0.05)
+            await h.cache.bump("documents")
+            h.gate.set()
+            await h.idle()
+            assert (await row(pool, await ask(h, b, "late change")))["cached_from"] is None
+            # a user removed from the group after the save gets no hit
+            assert (await row(pool, await ask(h, a, "removal")))["s"] == "completed"
+            assert (await row(pool, await ask(h, b, "removal")))["cached_from"] is not None
+            await grp(pool, "group:zz-g1", ["zz-sa", "zz-sc"])
+            await settle(pool)
+            gone = await ask(h, b, "removal")
+            assert gone in h.planners and (await row(pool, gone))["cached_from"] is None
+    finally:
+        await pool.execute("DELETE FROM group_members WHERE group_id LIKE 'group:zz-g%'")
+        await pool.execute("DELETE FROM principals WHERE id LIKE 'group:zz-g%'")
+
+
+async def test_same_question_shares_one_run(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:
+    """The same question at the same time: one leader, the other run parks (queued, no worker, counted
+    in the limit, cancellable, no queue position) and is then served; a leader that ends without a
+    saved answer (a tool other than rag.search) releases the parked run at once, which runs normally."""
+    for u in ("zz-pa", "zz-pb", "zz-pc"):
+        await make_user(pool, pw_hash, u)
+    await grp(pool, "group:zz-g1", ["zz-pa", "zz-pb", "zz-pc"])
+    h.content.default = "text"
+    await h.fw.seed_audit("rag.search", "mail.send")
+    await settle(pool)
+    h.fw.audited = {"rag.search"}
+    h.fw.readers = {"v1": ("zz-pa", "zz-pb", "zz-pc")}
+    wr = h.web.state.web_runs
+    rag_ok = ToolCallResult("allowed", tool_call_id="tc")
+    try:
+        async with (
+            logged_in(h, pool, pw_hash, "zz-pa") as a,
+            logged_in(h, pool, pw_hash, "zz-pb") as b,
+            logged_in(h, pool, pw_hash, "zz-pc") as c,
+        ):
+            h.plans[:] = [RAG_PLAN]
+            h.fw.results = [rag_ok] * 5
+            await settle(pool)
+            h.gate.clear()  # the leader waits at the planner
+            lead = (await a.post("/api/v1/runs", json={"query": Q}, headers=await csrf(a))).json()
+            for _ in range(100):
+                if wr.worker.active() == 1:
+                    break
+                await asyncio.sleep(0.05)
+            parked = (await b.post("/api/v1/runs", json={"query": Q}, headers=await csrf(b))).json()
+            gone = (await c.post("/api/v1/runs", json={"query": Q}, headers=await csrf(c))).json()
+            for _ in range(100):
+                if len(wr._parked) == 2:
+                    break
+                await asyncio.sleep(0.05)
+            assert set(wr._parked) == {parked["run_id"], gone["run_id"]}
+            assert wr.worker.active() == 1  # parked runs hold no worker
+            assert (await row(pool, parked["run_id"]))["s"] == "queued"
+            body = (await b.get(f"/api/v1/runs/{parked['run_id']}")).json()
+            assert body["status"] == "queued" and body["queue_position"] is None
+            assert wr.queue.parked == set(wr._parked)  # they count toward the limit
+            # a parked run can be cancelled and is never started later
+            assert (
+                await c.post(f"/api/v1/runs/{gone['run_id']}/cancel", headers=await csrf(c))
+            ).status_code == 200
+            h.gate.set()
+            await h.idle()
+            for _ in range(100):
+                if (await row(pool, parked["run_id"]))["s"] == "completed":
+                    break
+                await asyncio.sleep(0.05)
+            served = await row(pool, parked["run_id"])
+            assert (served["s"], served["cached_from"]) == ("completed", lead["run_id"])
+            assert parked["run_id"] not in h.planners
+            assert (await row(pool, gone["run_id"]))["error"] == "RUN_CANCELLED"
+
+            # a leader that ends without a saved answer releases the parked run at once
+            q2 = "a different question"
+            h.plans[:] = [
+                {
+                    "steps": [
+                        call("mail.send", {"to": {"literal": "a@b.co"}}, "m"),
+                        answer({"literal": "x"}),
+                    ]
+                },
+                {"steps": [answer({"literal": "plain"})]},
+            ]
+            h.fw.results = [ToolCallResult("pending_approval", approval_id="ap_p")]
+            await settle(pool)
+            h.gate.clear()
+            lead2 = (await a.post("/api/v1/runs", json={"query": q2}, headers=await csrf(a))).json()
+            for _ in range(100):
+                if wr.worker.active() == 1:
+                    break
+                await asyncio.sleep(0.05)
+            second = (
+                await b.post("/api/v1/runs", json={"query": q2}, headers=await csrf(b))
+            ).json()
+            for _ in range(100):
+                if second["run_id"] in wr._parked:
+                    break
+                await asyncio.sleep(0.05)
+            assert second["run_id"] in wr._parked
+            h.gate.set()  # the leader's plan names mail.send: the lead is released, then it pauses
+            for _ in range(200):
+                if (await row(pool, second["run_id"]))["s"] == "completed":
+                    break
+                await asyncio.sleep(0.05)
+            r2 = await row(pool, second["run_id"])
+            assert (r2["s"], r2["cached_from"]) == ("completed", None)
+            assert (await row(pool, lead2["run_id"]))["s"] == "waiting_approval"
+            assert not wr._parked and not wr.queue.parked
+    finally:
+        await pool.execute("DELETE FROM group_members WHERE group_id LIKE 'group:zz-g%'")
+        await pool.execute("DELETE FROM principals WHERE id LIKE 'group:zz-g%'")

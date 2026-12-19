@@ -201,6 +201,7 @@ services:
       WARDEN_UI_RUN_WINDOW_S: ${WARDEN_UI_RUN_WINDOW_S:-600}
       WARDEN_RUN_WORKERS: ${WARDEN_RUN_WORKERS:-4}
       WARDEN_QUEUE_MAX: ${WARDEN_QUEUE_MAX:-100}
+      WARDEN_ANSWER_TTL_S: ${WARDEN_ANSWER_TTL_S:-18000}
       WARDEN_LANGFUSE_PUBLIC_URL: ${WARDEN_LANGFUSE_PUBLIC_URL:-}
       # shown by the admin usage page (the gateway enforces the same caps from the same settings)
       WARDEN_CLAUDE_MAX_CALLS_PER_5H: ${WARDEN_CLAUDE_MAX_CALLS_PER_5H:-50}

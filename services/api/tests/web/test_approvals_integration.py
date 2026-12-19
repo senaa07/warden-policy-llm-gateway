@@ -8,6 +8,7 @@ import asyncpg
 import httpx
 import pytest
 from run_fakes import allowed
+from test_cache_integration import cache, worker
 from test_restart_resume_integration import seed_approval, wait_status
 from test_runs_integration import CANARY, Harness, agent, h, make_user
 from test_sessions_integration import ORIGIN, csrf, login, pool, pw_hash, redis

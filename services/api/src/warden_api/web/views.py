@@ -63,7 +63,8 @@ async def list_runs(
     run id): runs that share that timestamp are ordered by id, so none is skipped. Admins see
     every run, everyone else their own."""
     rows = await (await pool_of(request)).fetch(
-        "SELECT id, user_id, status::text AS status, source, started_at, ended_at FROM runs"
+        "SELECT id, user_id, status::text AS status, source, started_at, ended_at,"
+        " cached_from IS NOT NULL AS cached FROM runs"
         " WHERE ($1 OR user_id = $2) AND ($3::timestamptz IS NULL OR started_at < $3"
         " OR ($5::text IS NOT NULL AND started_at = $3 AND id < $5))"
         " ORDER BY started_at DESC, id DESC LIMIT $4",
@@ -82,6 +83,7 @@ async def list_runs(
                 "source": r["source"],
                 "started_at": _iso(r["started_at"]),
                 "ended_at": _iso(r["ended_at"]),
+                "cached": r["cached"],
             }
             for r in rows
         ]
@@ -127,6 +129,10 @@ async def get_run(
         run_id,
     )
     wr = request.app.state.web_runs
+    # when the saved answer was made (the origin run's end); the origin run itself is never returned
+    cached_at = await pool.fetchval(
+        "SELECT o.ended_at FROM runs r JOIN runs o ON o.id = r.cached_from WHERE r.id = $1", run_id
+    )
     return {
         "run_id": run["id"],
         "user_id": run["user_id"],
@@ -137,6 +143,8 @@ async def get_run(
         "planner_model": plan["planner_model"] if plan else None,
         "plan_tools": _plan_tools(plan["plan_json"]) if plan else [],
         "source": run["source"],
+        "cached": cached_at is not None,
+        "cached_at": _iso(cached_at),
         "started_at": _iso(run["started_at"]),
         "ended_at": _iso(run["ended_at"]),
         "error_code": ended["code"] if ended else None,

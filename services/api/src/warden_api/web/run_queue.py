@@ -93,6 +93,9 @@ class RunQueue:
         self._r = redis
         self.max_waiting = max_waiting
         self.workers = workers  # wake tokens beyond one per worker are never useful
+        # runs parked behind a lead (worker.py): still `queued` in Postgres, out of Redis, but they
+        # count toward the limit like any waiting run
+        self.parked: set[str] = set()
 
     async def enqueue(self, user: str, run_id: str) -> None:
         """QUEUE_FULL (503) at the limit, QUEUE_UNAVAILABLE (503) when Redis fails. Idempotent."""
@@ -105,7 +108,7 @@ class RunQueue:
                 WAKE,
                 user,
                 run_id,
-                self.max_waiting,
+                max(0, self.max_waiting - len(self.parked - {run_id})),
                 user_key(user),
                 self.workers,
             )
