@@ -122,6 +122,14 @@ is switched off just before the answer event, which has its own bound (10 s): a 
 its answer event may be stored, so there is no second answer event. If the firewall start itself succeeded but its reply was lost, that run cannot
 be recovered (a start is single-use) and ends failed. Failure after the answer event ends the run failed. Opening an answer still goes through the firewall's reader check.
 
+**Reworded questions** (task 9). On an exact miss, `sim:<mac>` (the key's parts except the question, HMACed
+with its own purpose) lists the last 200 saved questions of the bucket as sealed elements (answer key, question,
+float32 vector). The candidates must pass the fixed rules (`web/question_match.py`: all non-filler words, digits
+and symbols equal, in order) and have cosine >= `WARDEN_ANSWER_MIN_SIMILARITY` (0.75; above 1 turns it off).
+The best three are tried through `AnswerCache.get`, `refs_allowed` and `_serve`: the index authorises nothing.
+The vector is the gateway embedder's (2 s, once per run, only when a stored question passes the rules; the save
+embeds after the answer event). Embedder or index errors mean exact matching only.
+
 **Ask again:** `POST /api/v1/runs {query, fresh: true}` skips the lookup, deletes the old entry when the run
 starts and saves the new answer if it qualifies.
 

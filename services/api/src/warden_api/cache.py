@@ -120,6 +120,7 @@ class Cache:
         self._misses = 0
         self.answer_hits = 0  # saved answers served / not served, counted where the lookup decides
         self.answer_misses = 0
+        self.answer_similar = 0  # of the hits: served through a reworded question
 
     @property
     def enabled(self) -> bool:
@@ -248,6 +249,7 @@ class Cache:
             "misses": self._misses,
             "answer_hits": self.answer_hits,
             "answer_misses": self.answer_misses,
+            "answer_similar": self.answer_similar,
         }
         if self._r is None:
             return out

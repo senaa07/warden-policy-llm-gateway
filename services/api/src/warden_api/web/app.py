@@ -1,6 +1,7 @@
 """The browser app (`/api/v1/*`, :8001): factory with the hardening middleware installed."""
 
 import asyncio
+import math
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -89,6 +90,7 @@ class WebSettings:
     )
     queue_max_wait_s: int = 3600  # WARDEN_QUEUE_MAX_WAIT_S: a run that waited longer is not started
     answer_ttl_s: int = 18000  # WARDEN_ANSWER_TTL_S: how long a saved answer lives
+    answer_min_similarity: float = 0.75  # WARDEN_ANSWER_MIN_SIMILARITY: above 1 = exact match only
     langfuse_public_url: str = ""  # WARDEN_LANGFUSE_PUBLIC_URL: browser-reachable Langfuse base
     # admin health and usage: what the status page probes, and the gateway's Claude Max caps it shows
     firewall_url: str = "http://firewall:8080"
@@ -115,6 +117,8 @@ class WebSettings:
             < 1
         ):
             raise ValueError("run limit, window, concurrency and queue size must be positive")
+        if not math.isfinite(self.answer_min_similarity) or self.answer_min_similarity <= 0:
+            raise ValueError("answer_min_similarity must be a finite number above 0")
         # re-validate so a hand-built tuple (or a bare string) cannot weaken the check
         if not isinstance(self.ui_origins, tuple) or parse_origins(",".join(self.ui_origins)) != (
             self.ui_origins
@@ -133,6 +137,7 @@ def create_browser_app(
     health_transport: Any = None,
     cache: Cache | None = None,
     sealer: Sealer | None = None,
+    embedder: Callable[[], Any] | None = None,
 ) -> FastAPI:
     """`redis` is a redis.asyncio client (closed with the app), `firewall` the service-token
     FirewallClient the api already uses. With a `run_service` (the main app's WardenRuns) the app
@@ -150,6 +155,8 @@ def create_browser_app(
             cache,
             settings.answer_ttl_s,
             settings.queue_max_wait_s,
+            embedder,
+            settings.answer_min_similarity,
         )
         if run_service
         else None

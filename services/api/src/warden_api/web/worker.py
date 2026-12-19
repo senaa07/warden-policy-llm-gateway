@@ -162,10 +162,12 @@ class WebRuns:
         cache: Cache | None = None,
         answer_ttl_s: int = 18000,
         max_wait_s: int = 3600,
+        embedder: Callable[[], Any] | None = None,
+        min_similarity: float = 2.0,
     ) -> None:
         self.max_wait_s = max_wait_s  # a run that waited longer is not started (RUN_EXPIRED)
         self.answers = (
-            AnswerCache(cache, sealer, answer_ttl_s)
+            AnswerCache(cache, sealer, answer_ttl_s, embedder, min_similarity)
             if cache is not None and cache.enabled
             else None
         )
@@ -542,8 +544,22 @@ class WebRuns:
             try:
                 async with asyncio.timeout(HIT_TIMEOUT_S) as limit:
                     entry = await self.answers.get(ctx.key)
-                    if entry is not None and await refs_allowed(rt.deps, entry, user, ctx.groups):
-                        finish = await self._serve(rt, state, entry, limit)
+                    similar = False
+                    if entry is not None:
+                        keys = [ctx.key]
+                    else:  # an exact miss: a reworded question of the same bucket, same checks
+                        keys = await self.answers.similar_keys(ctx)
+                        similar = True
+                    for i, k in enumerate(keys):
+                        if i or entry is None:
+                            entry = await self.answers.get(k)
+                        if entry is not None and await refs_allowed(
+                            rt.deps, entry, user, ctx.groups
+                        ):
+                            finish = await self._serve(rt, state, entry, limit)
+                            if finish is not None and similar:
+                                self.answers.cache.answer_similar += 1
+                            break  # a served or failed hit is never retried: its start is used
             except TimeoutError:
                 log.warning("saved answer timed out: the run goes on normally")
                 finish = None

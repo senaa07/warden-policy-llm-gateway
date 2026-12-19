@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import ipaddress
 import logging
+import math
 import os
 import signal
 import sys
@@ -58,6 +59,20 @@ def _int_env(name: str, default: int) -> int:
     return value
 
 
+def _similarity_env(name: str, default: float) -> float:
+    """A finite number above 0 (above 1 turns reworded-question matching off); else ValueError."""
+    raw = os.environ.get(name, "")
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0.0
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a number above 0, got {raw!r}")
+    return value
+
+
 def build_browser_app(main_app: FastAPI) -> FastAPI:
     """Raises ValueError when WARDEN_UI_ORIGIN is empty or malformed."""
     settings = WebSettings(
@@ -69,6 +84,7 @@ def build_browser_app(main_app: FastAPI) -> FastAPI:
         queue_max_per_user=_int_env("WARDEN_QUEUE_MAX_PER_USER", 10),
         queue_max_wait_s=_int_env("WARDEN_QUEUE_MAX_WAIT_S", 3600),
         answer_ttl_s=_int_env("WARDEN_ANSWER_TTL_S", 18000),
+        answer_min_similarity=_similarity_env("WARDEN_ANSWER_MIN_SIMILARITY", 0.75),
         langfuse_public_url=os.environ.get("WARDEN_LANGFUSE_PUBLIC_URL", "").rstrip("/"),
         firewall_url=os.environ.get("FIREWALL_URL", "http://firewall:8080").rstrip("/"),
         gateway_url=os.environ.get("GATEWAY_URL", "http://gateway:4000").rstrip("/"),
@@ -93,6 +109,7 @@ def build_browser_app(main_app: FastAPI) -> FastAPI:
         main_app.state.viewer,
         cache=main_app.state.cache,
         sealer=main_app.state.sealer,
+        embedder=main_app.state.embedder,
     )
 
 

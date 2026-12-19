@@ -252,6 +252,7 @@ async def cache_status(request: Request, _: Admin) -> dict[str, Any]:
             "saved": st.get("answers_saved") if asked else None,  # may include outdated entries
             "hits": st.get("answer_hits", 0),
             "misses": st.get("answer_misses", 0),
+            "similar": st.get("answer_similar", 0),
         },
         "running": wr.worker.active() if wr else None,
         "waiting": (await wr.queue.counts())["waiting"] if wr else None,

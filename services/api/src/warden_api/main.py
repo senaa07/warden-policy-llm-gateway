@@ -281,6 +281,7 @@ def create_app(
     app.state.settings = settings
     app.state.cache = cache  # shared with the browser app (warden_api.serve)
     app.state.sealer = sealer
+    app.state.embedder = embed_fn  # shared with the browser app: reworded saved answers
     app.state.skill_index = SkillIndex(skills)
     install_error_handlers(app)
     run_service = WardenRuns(get_pool, get_runtime, ensure_skills, baseline_agent_id, watcher)

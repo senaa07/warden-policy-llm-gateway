@@ -112,6 +112,7 @@ class Harness:
     rebuild: Callable[..., tuple[Any, Any]]  # a second "process" on the same checkpoints
     cache: Cache
     content: FakeContent
+    embed: dict[str, Any]  # "fn": the embedder the app uses (None: none)
 
     def client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -180,6 +181,7 @@ async def h(
     deps = Deps(
         fw, content, NoExtractor(), pool, load_catalog, plan_fn, select_all, {MAIL.name: MAIL}
     )
+    embed: dict[str, Any] = {"fn": None}
     deps.events = events
     saver = InMemorySaver()  # the checkpoints survive a "restart"
 
@@ -225,6 +227,7 @@ async def h(
             sealer=a.state.sealer,
             cache=cache,
             viewer=ContentViewer(content),
+            embedder=lambda: embed["fn"],
         )
         for _, old in started:  # a restart: the old process takes no more runs from the queue
             old.state.web_runs.worker.stop()
@@ -236,7 +239,9 @@ async def h(
     await clean_queue(pool, redis)  # a clean queue: other tests leave waiting runs behind
     app, web = build(fw)
     app.state.started.set()  # the lifespan (and its sweep) does not run under ASGITransport
-    yield Harness(pool, redis, app, fw, web, events, plans, planners, gate, build, cache, content)
+    yield Harness(
+        pool, redis, app, fw, web, events, plans, planners, gate, build, cache, content, embed
+    )
     gate.set()
     for a, w in started:
         await w.state.web_runs.close()
@@ -1070,6 +1075,83 @@ async def test_saved_answers(
             assert gone in h.planners and (await row(pool, gone))["cached_from"] is None
     finally:
         await pool.execute("DELETE FROM group_rules WHERE group_id LIKE 'group:zz-g%'")
+        await pool.execute("DELETE FROM group_members WHERE group_id LIKE 'group:zz-g%'")
+        await pool.execute("DELETE FROM principals WHERE id LIKE 'group:zz-g%'")
+
+
+async def test_reworded_saved_answers(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:
+    """A reworded question of the same groups is served from the saved answer when the fixed rules
+    and the cosine agree and the usual checks pass; a different question with cosine 1.0, a far one,
+    another group, a changed document set, a failing embedder and `fresh` run normally. Nothing
+    readable in Redis."""
+    for u in ("zz-ra", "zz-rb", "zz-rc"):
+        await make_user(pool, pw_hash, u)
+    await grp(pool, "group:zz-g1", ["zz-ra", "zz-rb"])
+    await grp(pool, "group:zz-g2", ["zz-rc"])
+    h.content.default = "text"
+    h.content.data["v1"] = MANIFEST
+    await h.fw.seed_audit("rag.search")
+    await settle(pool)
+    h.fw.audited = {"rag.search"}
+    h.fw.readers = {"v1": ("zz-ra", "zz-rb", "zz-rc")}
+    h.plans[:] = [RAG_PLAN]
+    h.fw.results = [ToolCallResult("allowed", tool_call_id="tc")] * 40
+    vecs = {
+        "What is the refund limit?": [1.0, 0.0],
+        "Tell me the refund limit": [0.9, 0.3],
+        "What is the refund limit for managers?": [1.0, 0.0],  # cosine 1.0, another question
+        "refund limit": [0.0, 1.0],  # same words, but too far for the cut-off
+    }
+
+    async def embed(texts: list[str]) -> list[list[float]]:
+        return [vecs[t] for t in texts]
+
+    async def boom(texts: list[str]) -> list[list[float]]:
+        raise RuntimeError("embedder down")
+
+    h.embed["fn"] = embed
+    try:
+        async with (
+            logged_in(h, pool, pw_hash, "zz-ra") as a,
+            logged_in(h, pool, pw_hash, "zz-rb") as b,
+            logged_in(h, pool, pw_hash, "zz-rc") as c,
+        ):
+            origin = await ask(h, a, Q)
+            assert (await row(pool, origin))["s"] == "completed"
+            planned = len(h.planners)
+            hit = await ask(h, b, "Tell me the refund limit")
+            r = await row(pool, hit)
+            assert (r["s"], r["cached_from"]) == ("completed", origin)
+            assert len(h.planners) == planned and h.cache.answer_similar == 1
+            assert (await h.cache.stats())["answers_saved"] == 1  # only `ans:` keys
+            for q in ("refund limit", "What is the refund limit for managers?"):
+                run = await ask(h, b, q)
+                assert run in h.planners and (await row(pool, run))["cached_from"] is None
+            assert h.cache.answer_similar == 1
+            other = await ask(h, c, "Tell me the refund limit")  # another group scope
+            assert other in h.planners and (await row(pool, other))["cached_from"] is None
+            fresh = await ask(h, b, "Tell me the refund limit", fresh=True)
+            assert fresh in h.planners
+            await h.cache.bump("documents")  # saved answers of the old documents are gone
+            await settle(pool)
+            changed = await ask(h, b, "Tell me the refund limit")
+            assert changed in h.planners and (await row(pool, changed))["cached_from"] is None
+            h.embed["fn"] = boom  # the exact match needs no embedder; a reworded one runs normally
+            exact = await ask(h, b, "Tell me the refund limit")
+            assert (await row(pool, exact))["cached_from"] is not None
+            assert h.cache.answer_similar == 1
+            down = await ask(h, a, Q)
+            assert down in h.planners and (await row(pool, down))["cached_from"] is None
+            rd = h.cache._r
+            for k in await rd.keys("*"):
+                got = (
+                    [await rd.get(k)]
+                    if await rd.type(k) == b"string"
+                    else await rd.lrange(k, 0, -1)
+                )
+                for text in [k, *got]:
+                    assert b"refund" not in bytes(text or b"").lower()
+    finally:
         await pool.execute("DELETE FROM group_members WHERE group_id LIKE 'group:zz-g%'")
         await pool.execute("DELETE FROM principals WHERE id LIKE 'group:zz-g%'")
 

@@ -177,6 +177,7 @@ function CacheCard() {
               "Questions answered from a saved answer since the api started",
               asked === 0 ? "no questions yet" : `${Math.round((d.answers.hits / asked) * 100)}% (${d.answers.hits} of ${asked})`,
             )}
+            {line("Reworded questions answered", String(d.answers.similar))}
           </>
         )}
         {d && (

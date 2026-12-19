@@ -30,6 +30,7 @@ A document question took 23.8 s even when someone had just asked it. Every web r
 - Clearing the cache signs nobody out.
 
 ## Known limits
+- Reworded questions (task 9): after an exact miss, a sealed per-bucket list (200 questions with vectors) finds the closest saved question of the same groups, planner and skills; cosine >= `WARDEN_ANSWER_MIN_SIMILARITY` (0.75) and fixed word rules in `web/question_match.py` must both hold. The found entry goes through the same `get`, reader check and serve as an exact hit. The embedder is the gateway one, 2 s; if it fails, only exact matches. The wrong-match risk is the rules' job: every unlisted word difference refuses.
 - A hit can be up to about 15 s out of date if the worker dies; normally under 1 s.
 - One api process runs the workers. The claim is safe for several, but parking behind the same question is per process.
 - The queue prevents overload. It does not make a run faster.

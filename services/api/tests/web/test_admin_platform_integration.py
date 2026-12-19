@@ -237,13 +237,13 @@ async def test_admin_cache_routes(
         assert body["running"] is None  # this app has no run service
         # answer numbers are only about saved answers: a session hit (and the sessions, groups and
         # generations in the cache) changes none of them
-        assert body["answers"] == {"saved": 0, "hits": 0, "misses": 0}
+        assert body["answers"] == {"saved": 0, "hits": 0, "misses": 0, "similar": 0}
         assert (await ca.get("/api/v1/session")).status_code == 200  # served from the session cache
         snap = await cache.snapshot(TOPICS)
         assert snap is not None and await cache.put("ans:test", b"x", snap, 60)
         cache.answer_hits, cache.answer_misses = 2, 1
         b2 = (await ca.get(f"{A}/cache")).json()
-        assert b2["answers"] == {"saved": 1, "hits": 2, "misses": 1}
+        assert b2["answers"] == {"saved": 1, "hits": 2, "misses": 1, "similar": 0}
         assert b2["entries"] > b2["answers"]["saved"]  # every key, not only answers
         assert set(body["limits"]) == {
             "run_limit", "run_window_s", "run_concurrency", "queue_max", "answer_ttl_s",

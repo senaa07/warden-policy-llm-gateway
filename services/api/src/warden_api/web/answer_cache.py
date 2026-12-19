@@ -5,15 +5,19 @@ The key's scope only decides where an entry is found. It authorises nothing: eve
 the firewall's live effective readers of each referenced value (`readers_allow`).
 """
 
+import array
+import asyncio
+import base64
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sys
 import time
 import unicodedata
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,12 +26,19 @@ from warden_api.cache import Cache, Sealer, Snapshot
 from warden_api.my_access import is_my_access
 from warden_api.rag_manifest import parse_manifest
 from warden_api.rag_search import principals_of
+from warden_api.skills import Embed
+from warden_api.web.question_match import same_question
 
 log = logging.getLogger(__name__)
 SCHEMA_VERSION = 1
 TOPICS = ("org", "documents", "policy", "tools", "models")
 SEAL = "answer"
 KEY_MAC = "answer-key"
+SIM_SEAL = "answer-sim"  # the similarity index: its own sealing purpose
+SIM_MAC = "answer-sim-bucket"
+SIM_KEEP = 200  # elements per bucket
+SIM_TRIES = 3  # candidates tried per lookup
+EMBED_TIMEOUT_S = 2.0
 LEAD_TTL_S = 330
 MAX_PARTS = 20
 MAX_LITERAL = 16_000
@@ -64,6 +75,39 @@ def scope_key(scope: Collection[str]) -> str:
 def answer_key(sealer: Sealer, query: str, scope: str, planner: str, digest: str) -> str:
     raw = json.dumps([normalise(query), scope, planner, digest, SCHEMA_VERSION]).encode()
     return "ans:" + sealer.mac(KEY_MAC, raw)
+
+
+def bucket_key(sealer: Sealer, scope: str, planner: str, digest: str) -> str:
+    """Where the similarity index of one bucket lives: everything of the answer key except the
+    question, HMACed with its own purpose. Questions in one bucket would have the same key but for
+    their wording."""
+    raw = json.dumps([scope, planner, digest, SCHEMA_VERSION]).encode()
+    return "sim:" + sealer.mac(SIM_MAC, raw)
+
+
+def pack_vector(vec: list[float]) -> str:
+    return base64.b64encode(array.array("f", vec).tobytes()).decode()
+
+
+def unpack_vector(text: str) -> list[float] | None:
+    try:
+        raw = base64.b64decode(text, validate=True)
+        if not raw or len(raw) % 4:
+            return None
+        a = array.array("f")
+        a.frombytes(raw)
+    except (ValueError, TypeError):
+        return None
+    return list(a) if all(math.isfinite(x) for x in a) else None
+
+
+def cosine(a: list[float], b: list[float]) -> float:
+    if len(a) != len(b) or not a:
+        return -1.0
+    na, nb = math.sqrt(sum(x * x for x in a)), math.sqrt(sum(x * x for x in b))
+    if na == 0 or nb == 0 or not math.isfinite(na * nb):
+        return -1.0
+    return sum(x * y for x, y in zip(a, b, strict=True)) / (na * nb)
 
 
 def lead_key(key: str) -> str:
@@ -135,8 +179,20 @@ def parts_of(answer: list[dict[str, Any]]) -> list[dict[str, str]]:
 class AnswerCache:
     """Entries and leads in cache-redis. Every error is a miss / no save."""
 
-    def __init__(self, cache: Cache, sealer: Sealer, ttl_s: int) -> None:
+    def __init__(
+        self,
+        cache: Cache,
+        sealer: Sealer,
+        ttl_s: int,
+        embedder: Callable[[], Embed | None] | None = None,
+        min_similarity: float = 2.0,
+    ) -> None:
         self.cache, self.sealer, self.ttl_s = cache, sealer, ttl_s
+        self.embedder, self.min_similarity = embedder, min_similarity
+
+    @property
+    def similar_on(self) -> bool:
+        return self.embedder is not None and self.min_similarity <= 1.0
 
     async def snapshot(self) -> Snapshot | None:
         return await self.cache.snapshot(TOPICS)
@@ -156,6 +212,73 @@ class AnswerCache:
         return await self.cache.put(
             key, encode(self.sealer, key, origin_run, parts), snap, self.ttl_s
         )
+
+    # --- the similarity index: one sealed list per bucket; it finds, it authorises nothing -----
+    async def similar_keys(self, ctx: "AnswerCtx") -> list[str]:
+        """Answer keys of saved questions of this bucket that the fixed rules call the same
+        question and whose cosine is at least the cut-off, best first, at most SIM_TRIES. Embeds
+        (once per run) only when a stored question passes the rules. Any error: none."""
+        r = self.cache._r
+        if r is None or not self.similar_on:
+            return []
+        try:
+            blobs = await r.lrange(ctx.bucket, 0, SIM_KEEP - 1)
+            cands: list[tuple[str, list[float]]] = []
+            for blob in blobs:
+                d = self._open_sim(ctx.bucket, blob)
+                if d is not None and d[0] != ctx.key and same_question(ctx.query, d[1]):
+                    cands.append((d[0], d[2]))
+            if not cands:
+                return []
+            vec = await ctx.vector()
+            if vec is None:
+                return []
+            best: dict[str, float] = {}
+            for key, v in cands:
+                score = cosine(vec, v)
+                if score >= self.min_similarity and score > best.get(key, -1.0):
+                    best[key] = score
+            return sorted(best, key=lambda k: -best[k])[:SIM_TRIES]
+        except Exception as e:  # noqa: BLE001 - exact match only
+            log.warning("similar lookup failed: %s", type(e).__name__)
+            return []
+
+    def _open_sim(self, bucket: str, blob: bytes) -> tuple[str, str, list[float]] | None:
+        raw = self.sealer.open(SIM_SEAL, blob, bucket)
+        if raw is None:
+            return None
+        try:
+            d = json.loads(raw)
+            if not isinstance(d, dict) or set(d) != {"k", "q", "v"}:
+                return None
+            k, q, v = d["k"], d["q"], d["v"]
+            if not (isinstance(k, str) and isinstance(q, str) and isinstance(v, str)):
+                return None
+            if not re.fullmatch(r"ans:[0-9a-f]{64}", k):
+                return None
+            vec = unpack_vector(v)
+            return None if vec is None else (k, q, vec)
+        except (ValueError, RecursionError, TypeError):
+            return None
+
+    async def index(self, ctx: "AnswerCtx") -> None:
+        """After a successful save: add the question to its bucket's list. Best effort."""
+        r = self.cache._r
+        if r is None or not self.similar_on:
+            return
+        try:
+            vec = await ctx.vector()
+            if vec is None:
+                return
+            body = {"k": ctx.key, "q": ctx.query, "v": pack_vector(vec)}
+            blob = self.sealer.seal(SIM_SEAL, json.dumps(body).encode(), ctx.bucket)
+            pipe = r.pipeline()
+            pipe.lpush(ctx.bucket, blob)
+            pipe.ltrim(ctx.bucket, 0, SIM_KEEP - 1)
+            pipe.expire(ctx.bucket, self.ttl_s)
+            await pipe.execute()
+        except Exception as e:  # noqa: BLE001 - the answer is saved; only the index is missing
+            log.warning("similar index not written: %s", type(e).__name__)
 
     async def _delete(self, key: str) -> None:
         r = self.cache._r
@@ -228,11 +351,36 @@ class AnswerCtx:
         user: str,
         key: str,
         groups: list[str],
+        bucket: str = "",
+        query: str = "",
     ) -> None:
         self.ac, self.snap, self.run_id, self.user = ac, snap, run_id, user
         self.key, self.groups = key, groups
+        self.bucket, self.query = bucket, query
+        self._vec: list[float] | None = None
+        self._vec_tried = False
         self.led = False  # this run holds the lead of `key`
         self.on_release: Any = None
+
+    async def vector(self) -> list[float] | None:
+        """The question's embedding, asked once per run, within EMBED_TIMEOUT_S. None on any error
+        or when there is no embedder (class only in the log)."""
+        if not self._vec_tried:
+            self._vec_tried = True
+            embed = self.ac.embedder() if self.ac.embedder is not None else None
+            if embed is not None:
+                try:
+                    async with asyncio.timeout(EMBED_TIMEOUT_S):
+                        (vec,) = await embed([normalise(self.query)])
+                    if (
+                        isinstance(vec, list)
+                        and vec
+                        and all(isinstance(x, int | float) and math.isfinite(x) for x in vec)
+                    ):
+                        self._vec = [float(x) for x in vec]
+                except Exception as e:  # noqa: BLE001 - exact match only
+                    log.warning("question embedding failed: %s", type(e).__name__)
+        return self._vec
 
     async def release(self) -> None:
         """Release the lead (compare-and-delete) and tell the parked runs. Idempotent."""
@@ -260,8 +408,10 @@ async def build_ctx(
     if got is None:
         return None
     scope, groups = got
-    key = answer_key(ac.sealer, query, f"{agent}|{scope}", planner, digest)
-    return AnswerCtx(ac, snap, run_id, user, key, groups)
+    full = f"{agent}|{scope}"
+    key = answer_key(ac.sealer, query, full, planner, digest)
+    bucket = bucket_key(ac.sealer, full, planner, digest)
+    return AnswerCtx(ac, snap, run_id, user, key, groups, bucket, query)
 
 
 def _branches(plan: Any) -> bool:
@@ -319,7 +469,10 @@ async def maybe_save(
         readers = set((await deps.firewall.value_meta(vid)).readers)
         if readers == {ctx.user} or not readers_allow(readers, ctx.user, ctx.groups):
             return False
-    return await ctx.ac.save(ctx.key, ctx.snap, ctx.run_id, parts)
+    saved = await ctx.ac.save(ctx.key, ctx.snap, ctx.run_id, parts)
+    if saved:
+        await ctx.ac.index(ctx)
+    return saved
 
 
 async def refs_allowed(deps: Any, entry: Entry, user: str, groups: Collection[str]) -> bool:

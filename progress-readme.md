@@ -80,7 +80,7 @@ M2 shipped with M3, and M4 with M5, so there is no `v0.2.0` or `v0.4.0`.
 On the branch `feature/redis-cache-queue`. No version has been cut.
 
 - A second Redis (`cache-redis`) for saved answers, cached sessions and group lists.
-- Saved answers for document questions, 5 hours, with "Ask again".
+- Saved answers for document questions, 5 hours, with "Ask again". A reworded question is answered from a saved answer when the local embedding model (cosine at least 0.75, `WARDEN_ANSWER_MIN_SIMILARITY`) and fixed word rules both say it is the same question.
 - A run queue with turn order between users, a place in the line, and cancel.
 - Rule-based groups, and group limits on single documents and Slack channels.
 - Web app: queue place, cancel, saved-answer badge, and a "Cache and queue" card on the admin Platform page.

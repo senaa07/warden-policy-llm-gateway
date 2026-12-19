@@ -61,7 +61,7 @@ export interface CacheStats {
   misses: number;
   running: number | null;
   waiting: number | null;
-  answers: { saved: number | null; hits: number; misses: number };
+  answers: { saved: number | null; hits: number; misses: number; similar: number };
   parked: number | null;
   limits: {
     run_limit: number;

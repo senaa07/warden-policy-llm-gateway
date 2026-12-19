@@ -26,3 +26,16 @@ def test_queue_settings(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("WARDEN_QUEUE_MAX", bad)
         with pytest.raises(ValueError, match="WARDEN_QUEUE_MAX"):
             _int_env("WARDEN_QUEUE_MAX", 100)
+
+
+def test_similarity_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    from warden_api.serve import _similarity_env
+
+    monkeypatch.delenv("WARDEN_ANSWER_MIN_SIMILARITY", raising=False)
+    assert _similarity_env("WARDEN_ANSWER_MIN_SIMILARITY", 0.75) == 0.75
+    monkeypatch.setenv("WARDEN_ANSWER_MIN_SIMILARITY", "1.5")  # above 1: matching is off
+    assert _similarity_env("WARDEN_ANSWER_MIN_SIMILARITY", 0.75) == 1.5
+    for bad in ("0", "-0.5", "nan", "inf", "high"):
+        monkeypatch.setenv("WARDEN_ANSWER_MIN_SIMILARITY", bad)
+        with pytest.raises(ValueError, match="WARDEN_ANSWER_MIN_SIMILARITY"):
+            _similarity_env("WARDEN_ANSWER_MIN_SIMILARITY", 0.75)
