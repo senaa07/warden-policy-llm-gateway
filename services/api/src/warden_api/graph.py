@@ -461,6 +461,8 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             guides = [deps.skills[n] for n in s["skills"]]
         except KeyError:
             return _fail("SKILLS_INVALID")
+        if _traced(deps, s):  # the run page: "Planning"
+            await _emit(deps, s["run_id"], "working", decision="plan")
         try:
             catalog = _narrow(await deps.load_catalog(), s["selected_tools"])
             metas: list[ValueMeta] = [

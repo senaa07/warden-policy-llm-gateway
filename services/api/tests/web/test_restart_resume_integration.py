@@ -118,16 +118,19 @@ async def test_paused_runs_survive_an_api_restart(
             rows = await pool.fetch(
                 "SELECT seq, kind FROM run_events WHERE run_id=$1 ORDER BY seq", run_id
             )
-            if len(rows) >= 7:
+            if len(rows) >= 10:
                 break
             await asyncio.sleep(0.05)
     assert sorted(fw2.reissued) == sorted([(run_id, AGENT, "zz-run-a"), (svc_run, AGENT, "sec")])
-    assert [r["seq"] for r in rows] == list(range(1, 8))
+    assert [r["seq"] for r in rows] == list(range(1, 11))
     assert [r["kind"] for r in rows] == [
+        "working",  # "Planning"
         "plan",
+        "working",  # "Checking and calling mail.send"
         "step_decided",
         "approval_requested",
         "approval_decided",
+        "working",  # the resubmit after the approval is a step of its own
         "step_result",
         "answer",
         "run_ended",

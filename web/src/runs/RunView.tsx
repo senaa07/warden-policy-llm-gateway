@@ -8,12 +8,13 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Answer } from "@/runs/Answer";
+import { workingText } from "@/runs/events";
 import { agoText, codeText, queueText } from "@/runs/format";
 import { RunTimeline } from "@/runs/RunTimeline";
 import { useRunEvents } from "@/runs/useRunEvents";
 
-const QUEUE_POLL_MS = 4000; // calm: a position, not a live feed
-const REFETCH_ON = new Set(["plan", "approval_decided", "answer", "run_ended"]);
+const QUEUE_POLL_MS = 4000; // calm: only while waiting to start
+const REFETCH_ON = new Set(["working", "plan", "approval_decided", "answer", "run_ended"]);
 
 // `onAskAgain` is given only where the question text is still known (the Chat page); the API does
 // not return the question, so a reloaded run has no "Ask again".
@@ -69,6 +70,9 @@ export function RunView({ runId, onAskAgain }: { runId: string; onAskAgain?: () 
         </CardHeader>
         <CardContent className="flex flex-col gap-3 text-sm">
           {run.isError && <p className="text-destructive">The run could not be loaded.</p>}
+          {r?.status === "running" && !ended && workingText(events) !== null && (
+            <p role="status">{workingText(events)}</p>
+          )}
           {queued && r && (
             <div className="flex flex-col gap-2">
               <p role="status">{queueText()}</p>

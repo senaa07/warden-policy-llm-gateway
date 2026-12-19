@@ -370,16 +370,44 @@ async def test_post_runs_and_events(h: Harness, pool: asyncpg.Pool, pw_hash: str
     rows = await pool.fetch(
         "SELECT seq, kind FROM run_events WHERE run_id=$1 ORDER BY seq", seq_run
     )
-    assert [r["seq"] for r in rows] == list(range(1, 8))  # gapless
+    assert [r["seq"] for r in rows] == list(range(1, 11))  # gapless
     assert [r["kind"] for r in rows] == [
+        "working",  # "Planning"
         "plan",
+        "working",  # "Checking and calling mail.send"
         "step_decided",
         "approval_requested",
         "approval_decided",
+        "working",  # the resubmit after the approval is a step of its own
         "step_result",
         "answer",
         "run_ended",
     ]
+    working = await pool.fetch(
+        "SELECT decision, tool, code, message, refs FROM run_events WHERE run_id=$1"
+        " AND kind='working' ORDER BY seq",
+        seq_run,
+    )  # a phase and a catalog tool name: no arguments, no content
+    assert [(w["decision"], w["tool"]) for w in working] == [
+        ("plan", None),
+        ("call", "mail.send"),
+        ("call", "mail.send"),
+    ]
+    assert all(w["message"] is None and w["code"] is None and w["refs"] == "[]" for w in working)
+    # a step tried again writes its event once
+    from warden_api.web.run_events import STEP, RunEvents
+
+    step = await pool.fetchval(
+        "SELECT step FROM run_events WHERE run_id=$1 AND kind='working' ORDER BY seq LIMIT 1",
+        seq_run,
+    )
+    token = STEP.set(step)
+    try:
+        assert (
+            await RunEvents(pool, Noclose(h.redis)).emit(seq_run, "working", decision="plan") == 0
+        )
+    finally:
+        STEP.reset(token)
     # the planner's own answer text was stored as a firewall value (derived from the query, so the
     # firewall labels it) and the answer event names it, never holds it
     assert (["v_query"], "Sent.", "text", "composed", seq_run) in h.fw.derived
@@ -893,7 +921,9 @@ async def test_saved_answers(
             assert fell in h.planners and h.fw.started.count(fell) == 1
             rf = await row(pool, fell)
             assert (rf["s"], rf["cached_from"]) == ("completed", None)
-            assert (await h.kinds(fell))[0] == "plan" and "answer" in await h.kinds(fell)
+            assert (await h.kinds(fell))[:2] == ["working", "plan"] and "answer" in await h.kinds(
+                fell
+            )
             # a search that found nothing is never saved
             h.content.data["v1"] = "[]"
             await ask(h, a, "nothing found")

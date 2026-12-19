@@ -397,7 +397,8 @@ async def test_block_and_failure_end_the_run() -> None:
     g, deps, *_, ev = traced([{"steps": [search()]}], [blocked("SINK_INTEGRITY")])
     await run_graph(g, deps, inputs())
     assert ev.kinds() == ["plan", "step_decided", "run_ended"]
-    d, end = ev.rows[1], ev.rows[2]
+    assert ev.working() == [("plan", None), ("call", "mail.search")]  # the run page's status line
+    d, end = ev.shown()[1], ev.shown()[2]
     assert (d["decision"], d["code"], d["message"]) == (
         "blocked",
         "SINK_INTEGRITY",
@@ -410,7 +411,7 @@ async def test_block_and_failure_end_the_run() -> None:
     g, deps, *_, ev = traced([{"steps": [search()]}], [res])
     await run_graph(g, deps, inputs())
     assert ev.kinds() == ["plan", "step_decided", "step_result", "run_ended"]
-    assert ev.rows[2]["decision"] == "failed" and ev.rows[2]["code"] == "TOOL_ERROR"
+    assert ev.shown()[2]["decision"] == "failed" and ev.shown()[2]["code"] == "TOOL_ERROR"
     pend = ToolCallResult("pending_approval", approval_id="ap_1")
     g, deps, *_, ev = traced([pending_plan()], [pend])
     await run_graph(g, deps, inputs())
@@ -934,7 +935,13 @@ class FakeEvents:
         return len(self.rows)
 
     def kinds(self) -> list[str]:
-        return [r["kind"] for r in self.rows]
+        return [r["kind"] for r in self.rows if r["kind"] != "working"]  # progress notes aside
+
+    def shown(self) -> list[dict[str, Any]]:
+        return [r for r in self.rows if r["kind"] != "working"]
+
+    def working(self) -> list[tuple[str, str | None]]:
+        return [(r["decision"], r.get("tool")) for r in self.rows if r["kind"] == "working"]
 
 
 def traced(*a: Any, **k: Any) -> tuple[Any, Deps, FakeFW, FakePool, FakeEvents]:
@@ -947,7 +954,7 @@ async def test_events_at_run_end_on_timeout_and_invalid_plan() -> None:
     bad = {"steps": [{"id": "s1", "op": "call", "tool": "admin.nuke", "args": {}, "out": "x"}]}
     g, deps, *_, ev = traced([bad, bad], [])
     await run_graph(g, deps, inputs())
-    assert ev.kinds() == ["plan", "plan", "run_ended"] and ev.rows[-1]["code"] == "PLAN_INVALID"
+    assert ev.kinds() == ["plan", "plan", "run_ended"] and ev.shown()[-1]["code"] == "PLAN_INVALID"
 
     async def slow(*_a: Any, **_k: Any) -> dict[str, Any]:
         await asyncio.sleep(5)
@@ -957,7 +964,7 @@ async def test_events_at_run_end_on_timeout_and_invalid_plan() -> None:
     deps.plan_fn = slow
     out = await run_graph(g, deps, inputs("run_t"), timeout=0.05)
     assert out["error_code"] == "RUN_TIMEOUT"
-    assert ev.kinds() == ["run_ended"] and ev.rows[0]["code"] == "RUN_TIMEOUT"
+    assert ev.kinds() == ["run_ended"] and ev.shown()[0]["code"] == "RUN_TIMEOUT"
 
 
 async def test_trace_failure_never_stops_a_run(monkeypatch: pytest.MonkeyPatch) -> None:

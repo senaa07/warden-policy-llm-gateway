@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { badgeFor, mergeEvents } from "./events";
+import { badgeFor, mergeEvents, workingText } from "./events";
 import type { RunEvent } from "./events";
 import { RunTimeline } from "./RunTimeline";
 import { labelLines, schemaRows } from "@/pages/admin/toolView";
@@ -138,5 +138,21 @@ describe("queue and saved answer texts", () => {
       expect(codeText(c)).toBeTruthy();
     expect(codeText("RESOURCE_GROUP_REQUIRED:slack.read_channel")).toContain("can't read");
     expect(codeText("SOMETHING_ELSE")).toBeUndefined();
+  });
+});
+
+describe("what the run is doing now", () => {
+  it("names the step from the newest working event, tool name only, and keeps it out of the timeline", () => {
+    const plan = ev(1, { kind: "working", decision: "plan" });
+    const call = ev(3, { kind: "working", decision: "call", tool: "mail.send" });
+    const read = ev(5, { kind: "working", decision: "extract" });
+    expect(workingText([])).toBeNull();
+    expect(workingText([plan])).toBe("Planning");
+    expect(workingText([plan, ev(2), call])).toBe("Checking and calling mail.send");
+    expect(workingText([plan, call, read])).toBe("Reading the result");
+    expect(workingText(mergeEvents([plan, call], call))).toBe("Checking and calling mail.send"); // a replay shows once
+    render(<RunTimeline events={[plan, call]} />);
+    expect(screen.queryByText("working")).toBeNull();
+    expect(screen.getByText("No events yet.")).toBeTruthy();
   });
 });

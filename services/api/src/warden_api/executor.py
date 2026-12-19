@@ -179,6 +179,8 @@ class Executor:
         if op == "call":
             return await self._call(step, rest, env, state, approval_id)
         if op == "extract":
+            if self._emit:  # the run page: "Reading the result"
+                await self._emit("working", [], decision="extract")
             sources = self._sources(step["from"])
             name = f"extract · {', '.join(sources)}" if sources else "extract"
             with span(name, parents=len(step["from"]), source_tools=sources) as sp:
@@ -330,6 +332,8 @@ class Executor:
         state: dict[str, Any],
         approval_id: str | None,
     ) -> StepOutcome:
+        if self._emit:  # the run page: "Checking and calling <tool>" (the tool's name only)
+            await self._emit("working", [], decision="call", tool=step["tool"])
         tool = self._catalog.get(step["tool"])
         if tool is None:
             raise RunStop("failed", "UNKNOWN_TOOL")

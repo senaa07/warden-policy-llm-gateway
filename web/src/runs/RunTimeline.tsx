@@ -14,7 +14,8 @@ export function RefBadges({ r }: { r: Ref }) {
 }
 
 // Every server string below is a React text child: never markup.
-export function RunTimeline({ events }: { events: RunEvent[] }) {
+export function RunTimeline({ events: all }: { events: RunEvent[] }) {
+  const events = all.filter((e) => e.kind !== "working"); // progress notes show as the status line
   if (events.length === 0) return <p className="text-sm text-muted-foreground">No events yet.</p>;
   return (
     <ol className="flex flex-col gap-2">
