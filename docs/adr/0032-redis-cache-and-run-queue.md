@@ -36,3 +36,4 @@ A document question took 23.8 s even when someone had just asked it. Every web r
 - The queue prevents overload. It does not make a run faster.
 - `Ask again` exists only where the question is still on screen. The api does not return the question after a reload.
 - The 200 golden cases for M6 are written and have not been run.
+- Accepted (message broker review): the approval notice in the Slack stream carries the requester's principal id (`requester`). The Slack text names who asked, so the notifier needs it; it is a person id, no name, no question, and the stream is bounded. The notifier has no database to look it up in, and a second lookup would add a route for a sentence.
