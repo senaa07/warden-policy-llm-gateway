@@ -2,7 +2,7 @@
 title: "M&A pipeline"
 source: drive
 confidentiality: restricted
-readers: [maya, dana, hana]
+readers: [group:finance-leadership, group:legal-leadership, group:ceo]
 integrity: trusted
 owner: Leadership
 effective: "2026-09-01"

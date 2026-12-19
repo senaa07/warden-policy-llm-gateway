@@ -1,7 +1,7 @@
 import pytest
 from warden_rag.frontmatter import LabelError, parse
 
-KNOWN = {"priya", "group:finance", "group:all-staff"}
+KNOWN = {"priya", "group:finance", "group:all-staff", "group:hr"}
 
 
 def doc(**over: str) -> str:
@@ -10,7 +10,7 @@ def doc(**over: str) -> str:
         "source": "wiki",
         "confidentiality": "confidential",
         "integrity": "trusted",
-        "readers": "[group:finance, priya]",
+        "readers": "[group:finance, group:hr]",
     } | over
     head = "\n".join(f"{k}: {v}" for k, v in f.items() if v is not None)
     return f"---\n{head}\n---\nBody text here.\n"
@@ -19,7 +19,7 @@ def doc(**over: str) -> str:
 def test_frontmatter_rules() -> None:
     # was test_valid_file_parses
     meta, body = parse(doc(), KNOWN)
-    assert meta.readers == ["group:finance", "priya"] and meta.source == "wiki"
+    assert meta.readers == ["group:finance", "group:hr"] and meta.source == "wiki"
     assert body.strip() == "Body text here."
 
     # was test_no_front_matter_rejected
@@ -28,11 +28,17 @@ def test_frontmatter_rules() -> None:
 
     # was test_unknown_reader_rejected
     with pytest.raises(LabelError, match="unknown reader"):
-        parse(doc(readers="[group:finance, ghost]"), KNOWN, "a.md")
+        parse(doc(readers="[group:finance, group:ghost]"), KNOWN, "a.md")
+
+    # a person is never a reader: access comes from groups and rules (clear message, also for a known user)
+    with pytest.raises(LabelError, match="priya name a person"):
+        parse(doc(readers="[group:finance, priya]"), KNOWN, "a.md")
+    with pytest.raises(LabelError, match="name a person"):
+        parse(doc(readers="[priya]"), KNOWN)
 
     # was test_public_with_other_readers_rejected
     with pytest.raises(LabelError, match="public"):
-        parse(doc(readers="[public, priya]"), KNOWN)
+        parse(doc(readers="[public, group:hr]"), KNOWN)
     parse(doc(readers="[public]", confidentiality="public"), KNOWN)  # public alone is fine
 
 

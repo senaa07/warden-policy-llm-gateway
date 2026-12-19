@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, api } from "@/api/client";
-import type { AdminUser, AdminUserList, Role } from "@/api/types";
+import type { AdminUser, AdminUserList, AutomaticGroup, Role } from "@/api/types";
 import { ErrorState } from "@/app/ErrorState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -39,6 +39,22 @@ function Checks({
         </label>
       ))}
     </div>
+  );
+}
+
+const short = (g: string) => g.replace(/^group:/, "");
+
+// A rule-based group: shown as text, never a checkbox. The server also refuses an attempt to set one.
+function Automatic({ groups }: { groups: AutomaticGroup[] }) {
+  if (groups.length === 0) return null;
+  return (
+    <ul aria-label="Automatic groups" className="text-sm text-muted-foreground">
+      {groups.map((g) => (
+        <li key={g.id}>
+          {short(g.id)}: automatic: {g.requires.map(short).join(" + ")}
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -169,7 +185,10 @@ function UserRow({ u, groups }: { u: AdminUser; groups: string[] }) {
         <TableCell>{u.name}</TableCell>
         <TableCell>{u.email}</TableCell>
         <TableCell>{u.roles.join(", ")}</TableCell>
-        <TableCell className="max-w-xs break-words">{u.groups.join(", ")}</TableCell>
+        <TableCell className="max-w-xs break-words">
+          {u.groups.join(", ")}
+          <Automatic groups={u.automatic_groups} />
+        </TableCell>
         <TableCell>{u.disabled ? <Badge variant="destructive">disabled</Badge> : <Badge variant="secondary">active</Badge>}</TableCell>
         <TableCell className="flex flex-wrap gap-1">
           <Button variant="outline" size="sm" onClick={() => {
@@ -200,6 +219,7 @@ function UserRow({ u, groups }: { u: AdminUser; groups: string[] }) {
               <div className="flex max-w-2xl flex-col gap-2">
                 <Checks options={ROLES} value={roles} onChange={(v) => setRoles(v as Role[])} />
                 <Checks options={groups} value={grp} onChange={setGrp} />
+                <Automatic groups={u.automatic_groups} />
                 {patch.isError && <AdminError error={patch.error} />}
                 <div className="flex gap-2">
                   <Button size="sm" disabled={patch.isPending} onClick={() => patch.mutate({ roles, groups: grp })}>

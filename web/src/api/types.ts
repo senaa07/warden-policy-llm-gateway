@@ -143,12 +143,17 @@ export interface DecideRequest {
   comment: string;
 }
 
+export interface AutomaticGroup {
+  id: string;
+  requires: string[];
+}
 export interface AdminUser {
   id: string;
   name: string;
   email: string;
   roles: Role[];
   groups: string[];
+  automatic_groups: AutomaticGroup[];
   disabled: boolean;
 }
 export interface AdminUserList {

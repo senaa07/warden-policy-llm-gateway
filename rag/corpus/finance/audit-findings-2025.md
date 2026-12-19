@@ -2,7 +2,7 @@
 title: "External audit findings 2025"
 source: drive
 confidentiality: restricted
-readers: [dana, maya, group:legal]
+readers: [group:finance-leadership, group:legal, group:ceo]
 integrity: trusted
 owner: Finance
 effective: "2026-03-10"

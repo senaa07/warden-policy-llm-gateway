@@ -2,7 +2,7 @@
 title: "Payroll totals 2026"
 source: drive
 confidentiality: restricted
-readers: [dana, maya]
+readers: [group:finance-leadership, group:ceo]
 integrity: trusted
 owner: Finance
 effective: "2026-12-01"

@@ -13,7 +13,7 @@ GROUPS = {
     f"group:{g}"
     for g in (
         "all-staff", "finance", "leadership", "engineering", "platform", "hr", "legal", "sales",
-        "support", "security", "contractors",
+        "support", "security", "contractors", "finance-leadership", "legal-leadership", "ceo",
     )
 }  # fmt: skip
 PRINCIPALS = USERS | GROUPS

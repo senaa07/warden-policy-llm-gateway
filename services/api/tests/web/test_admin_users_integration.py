@@ -184,6 +184,49 @@ async def test_admin_api(pool: asyncpg.Pool, redis: Any, world: dict[str, Any]) 
         assert (await ce.get("/api/v1/session")).status_code == 401  # groups change ends sessions
         assert (await ca.patch(f"{A}/users/{emp}", json={}, headers=ah)).status_code == 422
 
+        # rule-based groups: finance + leadership makes group:finance-leadership appear on its own, shown
+        # apart from `groups`; it cannot be set, is kept when other things are saved, and the audit
+        # event for the change lists what was gained or lost (ids only)
+        r = await ca.patch(
+            f"{A}/users/{emp}", json={"groups": ["group:finance", "group:leadership"]}, headers=ah
+        )
+        assert r.status_code == 200 and r.json()["groups"] == ["group:finance", "group:leadership"]
+        assert r.json()["automatic_groups"] == [
+            {"id": "group:finance-leadership", "requires": ["group:finance", "group:leadership"]}
+        ]
+        for payload in (
+            {"groups": ["group:finance", "group:leadership", "group:finance-leadership"]},
+            {"groups": ["group:finance-leadership"]},
+        ):
+            r = await ca.patch(f"{A}/users/{emp}", json=payload, headers=ah)
+            assert (r.status_code, r.json()["code"]) == (422, "AUTOMATIC_GROUP")
+        r = await ca.post(
+            f"{A}/users",
+            json={**body, "id": "zz-auto1", "groups": ["group:ceo", "group:finance-leadership"]},
+            headers=ah,
+        )
+        assert (r.status_code, r.json()["code"]) == (422, "AUTOMATIC_GROUP")
+        r = await ca.patch(f"{A}/users/{emp}", json={"roles": ["employee", "approver"]}, headers=ah)
+        assert [g["id"] for g in r.json()["automatic_groups"]] == ["group:finance-leadership"]
+        assert "group:finance-leadership" in {
+            g["id"]
+            for u in (await ca.get(f"{A}/users")).json()["users"]
+            for g in u["automatic_groups"]
+        }
+        r = await ca.patch(f"{A}/users/{emp}", json={"groups": ["group:finance"]}, headers=ah)
+        assert r.json()["automatic_groups"] == [] and r.json()["groups"] == ["group:finance"]
+        ev = await pool.fetch(
+            "SELECT detail FROM auth_events WHERE kind = 'groups_changed' AND principal_id = $1"
+            " ORDER BY id DESC LIMIT 2",
+            emp,
+        )
+        d_lost, d_gained = (json.loads(e["detail"]) for e in ev)
+        assert (
+            d_lost["automatic_lost"] == ["group:finance-leadership"]
+            and d_lost["automatic_gained"] == []
+        )
+        assert d_gained["automatic_gained"] == ["group:finance-leadership"]
+
         # a publish that keeps failing after the commit is a 503 with a clear code, not a bare 500
         real_publish = redis.publish
 

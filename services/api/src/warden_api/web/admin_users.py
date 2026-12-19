@@ -90,14 +90,17 @@ def _attrs(raw: object) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _view(row: asyncpg.Record) -> dict[str, Any]:
+def _view(row: asyncpg.Record, rules: dict[str, list[str]]) -> dict[str, Any]:
+    """`groups` are the groups an admin sets; `automatic_groups` follow from a rule (group_rules) and
+    are shown with the groups they require. Neither can be set through the API."""
     a = _attrs(row["attributes"])
     return {
         "id": row["id"],
         "name": row["name"],
         "email": a.get("email", ""),
         "roles": sorted(parse_roles(a.get("roles"))),
-        "groups": list(row["groups"]),
+        "groups": [g for g in row["groups"] if g not in rules],
+        "automatic_groups": [{"id": g, "requires": rules[g]} for g in row["groups"] if g in rules],
         "disabled": row["disabled_at"] is not None,
     }
 
@@ -110,9 +113,28 @@ _SELECT = (
 )
 
 
+async def _rules(conn: Db) -> dict[str, list[str]]:
+    """Rule-based groups: id -> the groups they require (migration 20261222000004_group_rules.sql)."""
+    return {
+        r["group_id"]: list(r["requires"])
+        for r in await conn.fetch("SELECT group_id, requires FROM group_rules ORDER BY group_id")
+    }
+
+
+async def _automatic_of(conn: Db, uid: str) -> list[str]:
+    return [
+        r["group_id"]
+        for r in await conn.fetch(
+            "SELECT gm.group_id FROM group_members gm JOIN group_rules gr ON gr.group_id = gm.group_id"
+            " WHERE gm.member_id = $1 ORDER BY gm.group_id",
+            uid,
+        )
+    ]
+
+
 async def _one(conn: Db, uid: str) -> dict[str, Any] | None:
     row = await conn.fetchrow(_SELECT.replace("__WHERE__", "AND p.id = $1"), uid)
-    return _view(row) if row else None
+    return _view(row, await _rules(conn)) if row else None
 
 
 async def _publish_labels(request: Request) -> None:
@@ -143,10 +165,20 @@ async def _check_groups(conn: Db, groups: list[str]) -> None:
     missing = sorted(set(groups) - {r["id"] for r in found})
     if missing:
         raise WardenError("UNKNOWN_GROUP", f"no such group: {missing[0]}", 422)
+    automatic = sorted(set(groups) & set(await _rules(conn)))
+    if automatic:  # membership follows from the rule; ticking it is refused, never silently ignored
+        raise WardenError(
+            "AUTOMATIC_GROUP", f"{automatic[0]} is automatic: it follows from its rule", 422
+        )
 
 
 async def _set_groups(conn: Db, uid: str, groups: list[str]) -> None:
-    await conn.execute("DELETE FROM group_members WHERE member_id = $1", uid)
+    # only the groups an admin sets: the automatic rows are the database's to keep in step
+    await conn.execute(
+        "DELETE FROM group_members WHERE member_id = $1"
+        " AND group_id NOT IN (SELECT group_id FROM group_rules)",
+        uid,
+    )
     for g in groups:
         await conn.execute(
             "INSERT INTO group_members (group_id, member_id) VALUES ($1, $2)", g, uid
@@ -155,8 +187,10 @@ async def _set_groups(conn: Db, uid: str, groups: list[str]) -> None:
 
 @router.get("")
 async def list_users(request: Request, _: Admin) -> dict[str, Any]:
-    rows = await (await pool_of(request)).fetch(_SELECT.replace("__WHERE__", ""))
-    return {"users": [_view(r) for r in rows]}
+    pool = await pool_of(request)
+    rows = await pool.fetch(_SELECT.replace("__WHERE__", ""))
+    rules = await _rules(pool)
+    return {"users": [_view(r, rules) for r in rows]}
 
 
 @router.post("", status_code=201)
@@ -189,7 +223,11 @@ async def create_user(request: Request, body: CreateBody, admin: Admin) -> dict[
             body.id,
             admin.principal_id,
             _ip(request),
-            {"roles": roles, "groups": groups},
+            {
+                "roles": roles,
+                "groups": groups,
+                "automatic_gained": await _automatic_of(conn, body.id),
+            },
         )
         out = await _one(conn, body.id)
     await _publish_labels(request)
@@ -251,23 +289,32 @@ async def patch_user(
             changed = revoke = True
         if body.groups is not None:
             new_groups = sorted(set(body.groups))
+            await _check_groups(conn, new_groups)
+            auto_before = await _automatic_of(conn, user_id)
             old_groups = [
                 r["group_id"]
                 for r in await conn.fetch(
-                    "SELECT group_id FROM group_members WHERE member_id = $1 ORDER BY group_id",
+                    "SELECT group_id FROM group_members WHERE member_id = $1"
+                    " AND group_id NOT IN (SELECT group_id FROM group_rules) ORDER BY group_id",
                     user_id,
                 )
             ]
             if new_groups != old_groups:
-                await _check_groups(conn, new_groups)
                 await _set_groups(conn, user_id, new_groups)
+                auto_after = await _automatic_of(conn, user_id)
+                # the audit log shows what the change gave or took away through rules (ids only)
                 await record_auth_event(
                     conn,
                     ev.GROUPS_CHANGED,
                     user_id,
                     admin.principal_id,
                     ip,
-                    {"from": old_groups, "to": new_groups},
+                    {
+                        "from": old_groups,
+                        "to": new_groups,
+                        "automatic_gained": sorted(set(auto_after) - set(auto_before)),
+                        "automatic_lost": sorted(set(auto_before) - set(auto_after)),
+                    },
                 )
                 changed = revoke = True
         if now_disabled != was_disabled:

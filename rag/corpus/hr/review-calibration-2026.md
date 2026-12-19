@@ -2,7 +2,7 @@
 title: "Performance review calibration 2026"
 source: drive
 confidentiality: restricted
-readers: [group:hr, maya]
+readers: [group:hr, group:ceo]
 integrity: trusted
 owner: People
 effective: "2026-11-20"
