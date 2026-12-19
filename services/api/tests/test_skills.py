@@ -3,11 +3,13 @@ import re
 from pathlib import Path
 from typing import Any
 
+import jsonschema
 import pytest
 import yaml
 from mcp.client import Client
 from warden_api import rag_defs
 from warden_api.plan.validate import Catalog, CatalogTool, validate
+from warden_api.planner import response_schema
 from warden_api.skills import (
     Skill,
     SkillIndex,
@@ -75,6 +77,11 @@ async def test_skill_files_load_and_examples_validate(catalog: Catalog) -> None:
             assert skill.name in [s.name for s in sel.skills], query
             narrowed = Catalog({n: t for n, t in catalog.tools.items() if n in sel.tools})
             assert validate(plan, narrowed, set(sel.tools)) == []
+            # the local decoder's schema accepts every example (it is never narrower than the guides)
+            local = response_schema(
+                sorted(sel.tools), scalar_literals=True, tools=list(narrowed.tools.values())
+            )
+            jsonschema.validate(plan, local)
             for step in _calls(plan["steps"]):
                 props = set(catalog.tools[step["tool"]].input_schema.get("properties", {}))
                 assert set(step["args"]) <= props, (skill.name, step["tool"], step["args"])

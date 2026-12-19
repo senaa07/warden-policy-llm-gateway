@@ -2,7 +2,7 @@
 name: directory
 description: "Find a colleague's work contact details: title, department, work email and work phone."
 tools: [directory.find_colleague]
-triggers: [colleague, colleagues, directory, "work email", "work phone", "who is", "contact details", department]
+triggers: [colleague, colleagues, directory, "work email", "work phone", "who is", "contact details", department, "phone number", "email address", "who works", extension, "reach out to"]
 ---
 ## Colleague directory
 
@@ -28,7 +28,7 @@ Request: "What is Alice Whitfield's work email?"
    "args": {"name": {"literal": "Alice Whitfield"}}, "out": "col"},
   {"id": "s2", "op": "extract", "from": ["$col"],
    "schema": {"type": "object", "properties": {"email": {"type": "string"}},
-              "required": ["email"]},
+              "required": ["email"], "additionalProperties": false},
    "instruction": "Return the colleague's work email.", "out": "mail"},
   {"id": "s3", "op": "answer",
    "parts": [{"literal": "Work email: "}, {"ref": "$mail", "field": "email"}]}

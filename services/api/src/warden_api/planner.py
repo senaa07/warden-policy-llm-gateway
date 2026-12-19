@@ -20,7 +20,7 @@ from warden_common.tracing import llm_trace_meta
 
 from warden_api.firewall_client import ValueMeta
 from warden_api.gateway_chat import Transport, complete
-from warden_api.plan.validate import Catalog
+from warden_api.plan.validate import Catalog, CatalogTool
 from warden_api.skills import Skill
 from warden_api.value_table import build_value_table
 
@@ -49,10 +49,13 @@ extract whose schema is an enum; cases must cover every value)
 VALUE is {"literal": <data>}, {"ref": "$name"} or {"ref": "$name","field": "<field>"}.
 How to plan:
 1. A question about data: call a tool to read, extract the answer, then answer with that value \
-(read, extract, answer). The extract schema is almost always \
+(read, extract, answer). The extract schema is {"type":"string"} (or number, integer, boolean), \
+{"enum":[...]}, a flat object such as \
 {"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],\
-"additionalProperties":false}; answer with {"ref":"$name","field":"answer"}. If the user only \
-asks to show or list something, skip the extract and answer with the tool result itself.
+"additionalProperties":false}, or {"type":"array","items":<one of these>}. For a question use the \
+"answer" object and answer with {"ref":"$name","field":"answer"}; name another field (iban, id) \
+when a later step needs that value. If the user only asks to show or list something, skip the \
+extract and answer with the tool result itself.
 2. Do not use for_each or if_enum unless the request asks for a loop or a condition.
 3. A literal never states a fact. You know no fact, so an answer to a question contains a ref. \
 After an action (send, post, create, transfer, comment) a literal confirmation is fine.
@@ -119,19 +122,156 @@ def _decoder_safe(node: Any) -> Any:
 
 _SCALAR = {"anyOf": [{"type": "string"}, {"type": "number"}, {"type": "boolean"}]}
 
+# Decode-time forms (local planner only; the validator stays the authority and is not relaxed).
+# Ollama enforces anyOf, const, enum, additionalProperties:false and string lengths (checked by hand
+# against the gateway), so these shapes cannot be left: an extract schema is a scalar type, a short
+# enum, a flat object of those or a list of one of those, and `instruction` can never land inside it.
+_SCALAR_T = {
+    "type": "object",
+    "properties": {"type": {"enum": ["string", "number", "integer", "boolean"]}},
+    "required": ["type"],
+    "additionalProperties": False,
+}
+_ENUM_T = {
+    "type": "object",
+    "properties": {
+        "enum": {
+            "type": "array",
+            "items": {"type": "string", "maxLength": 40},
+            "minItems": 1,
+            "maxItems": 20,
+        }
+    },
+    "required": ["enum"],
+    "additionalProperties": False,
+}
+_FIELD_T = {"anyOf": [{"$ref": "#/$defs/x_scalar"}, {"$ref": "#/$defs/x_enum"}]}
+_FLAT_OBJECT = {
+    "type": "object",
+    "properties": {
+        "type": {"const": "object"},
+        "properties": {"type": "object", "additionalProperties": _FIELD_T},
+        "required": {"type": "array", "items": {"type": "string", "maxLength": 40}, "maxItems": 12},
+        "additionalProperties": {"const": False},
+    },
+    "required": ["type", "properties", "required", "additionalProperties"],
+    "additionalProperties": False,
+}
+_LIST_T = {
+    "type": "object",
+    "properties": {
+        "type": {"const": "array"},
+        "items": {
+            "anyOf": [
+                {"$ref": "#/$defs/x_scalar"},
+                {"$ref": "#/$defs/x_enum"},
+                {"$ref": "#/$defs/x_object"},
+            ]
+        },
+        "maxItems": {"type": "integer"},
+    },
+    "required": ["type", "items"],
+    "additionalProperties": False,
+}
+_REF_VALUE = {
+    "type": "object",
+    "properties": {
+        "ref": {"type": "string", "minLength": 2, "maxLength": 65},
+        "field": {"type": "string", "minLength": 1, "maxLength": 64},
+    },
+    "required": ["ref"],
+    "additionalProperties": False,
+}
 
-def response_schema(tool_names: Sequence[str], scalar_literals: bool = False) -> dict[str, Any]:
+
+def _literal_form(p: Any) -> dict[str, Any]:
+    """The literal a tool argument may take, from its pinned input schema (scalars and lists)."""
+    if not isinstance(p, dict):
+        return {"anyOf": [*_SCALAR["anyOf"], {"type": "array", "items": _SCALAR}]}
+    if "anyOf" in p and isinstance(p["anyOf"], list):
+        return {"anyOf": [_literal_form(x) for x in p["anyOf"]]}
+    t = p.get("type")
+    if t == "string":
+        return {"type": "string"}  # no maxLength: Ollama answers 500 for it on a literal
+    if t in ("number", "integer", "boolean", "null"):
+        return {"type": t}
+    if t == "array":
+        return {"type": "array", "items": _literal_form(p.get("items")), "maxItems": 50}
+    return {"anyOf": [*_SCALAR["anyOf"], {"type": "array", "items": _SCALAR}]}
+
+
+def _call_form(tool: CatalogTool) -> dict[str, Any]:
+    """One tool's call step: its real argument names, each a literal of its type or a ref."""
+    schema = tool.input_schema
+    props = schema.get("properties", {}) if isinstance(schema, dict) else {}
+    args = {
+        name: {
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {"literal": _literal_form(p)},
+                    "required": ["literal"],
+                    "additionalProperties": False,
+                },
+                {"$ref": "#/$defs/x_ref"},
+            ]
+        }
+        for name, p in props.items()
+    }
+    need = [r for r in schema.get("required", []) if r in args] if isinstance(schema, dict) else []
+    return {
+        "type": "object",
+        "properties": {
+            "id": {"$ref": "#/$defs/stepid"},
+            "op": {"const": "call"},
+            "tool": {"const": tool.name},
+            "args": {
+                "type": "object",
+                "properties": args,
+                "required": need,
+                "additionalProperties": False,
+            },
+            "out": {"$ref": "#/$defs/name"},
+        },
+        "required": ["id", "op", "tool", "args", "out"],
+        "additionalProperties": False,
+    }
+
+
+def response_schema(
+    tool_names: Sequence[str],
+    scalar_literals: bool = False,
+    tools: Sequence[CatalogTool] = (),
+) -> dict[str, Any]:
     """The plan schema with every `call.tool` limited to the selected tools (an enum).
 
-    `scalar_literals` (decode-time only) limits `literal` to a string, number, boolean or a list of
-    those. An unconstrained `literal` let the local decoder emit `{}` or `{"text": ...}` for a
-    string argument, so the plan failed ARGS_INVALID on every request that needs a literal."""
+    `scalar_literals` (decode-time only, the local planner) also narrows what the decoder may write:
+    a `literal` is a string, number, boolean or a list of those (an unconstrained one let the
+    decoder emit `{}`), an extract `schema` has one of a few plain forms, and with `tools` each call
+    has exactly its tool's argument names and literal types. The validator checks the same rules
+    and more; nothing here is looser than it."""
     schema = copy.deepcopy(_plan_schema())
-    schema["$defs"]["call"]["properties"]["tool"] = {"type": "string", "enum": sorted(tool_names)}
+    defs = schema["$defs"]
+    defs["call"]["properties"]["tool"] = {"type": "string", "enum": sorted(tool_names)}
     if scalar_literals:
-        schema["$defs"]["value"]["oneOf"][0]["properties"]["literal"] = {
+        defs["value"]["oneOf"][0]["properties"]["literal"] = {
             "anyOf": [*_SCALAR["anyOf"], {"type": "array", "items": _SCALAR}]
         }
+        defs.update(
+            x_scalar=_SCALAR_T,
+            x_enum=_ENUM_T,
+            x_object=_FLAT_OBJECT,
+            x_list=_LIST_T,
+            x_ref=_REF_VALUE,
+        )
+        defs["extract"]["properties"]["schema"] = {
+            "anyOf": [{"$ref": f"#/$defs/x_{k}"} for k in ("scalar", "enum", "object", "list")]
+        }
+        # No loops or branches for the local model: its loops and if_enum plans were the largest
+        # group of invalid plans. The validator still accepts them (a Claude planner may write them).
+        defs["step"] = {"oneOf": [{"$ref": f"#/$defs/{k}"} for k in ("call", "extract", "answer")]}
+        if tools:
+            defs["call"] = {"anyOf": [_call_form(t) for t in sorted(tools, key=lambda t: t.name)]}
     safe: dict[str, Any] = _decoder_safe(schema)
     return safe
 
@@ -227,7 +367,11 @@ async def plan(
             "type": "json_schema",
             "json_schema": {
                 "name": "warden_plan",
-                "schema": response_schema(sorted(catalog.tools), scalar_literals=True),
+                "schema": response_schema(
+                    sorted(catalog.tools),
+                    scalar_literals=True,
+                    tools=list(catalog.tools.values()),
+                ),
             },
         }
     metadata: dict[str, Any] = {"max_conf": MAX_CONF}
@@ -270,7 +414,15 @@ async def plan(
                 },
             ]
         raw = await complete(
-            base, key, model, messages, metadata, transport, response_format=response_format
+            base,
+            key,
+            model,
+            messages,
+            metadata,
+            transport,
+            response_format=response_format,
+            # a plan is about 200 tokens; a decoder that loops must not hold the local model
+            max_tokens=1200 if response_format else None,
         )
         if (out := _parse(raw)) is not None:
             return out

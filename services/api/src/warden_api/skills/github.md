@@ -2,7 +2,7 @@
 name: github
 description: List and read GitHub issues of a repository and comment on them.
 tools: [github.list_issues, github.read_issue, github.comment_issue]
-triggers: [github, issue, issues, repo, repository, pull request]
+triggers: [github, issue, issues, repo, repository, pull request, bug, bugs, ticket, tickets, commit, "pull requests"]
 ---
 ## GitHub
 

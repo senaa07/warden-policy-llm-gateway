@@ -2,7 +2,7 @@
 name: mail
 description: Read, search and send the user's email, summarize the inbox, find a message from someone.
 tools: [mail.list_unread, mail.read_email, mail.search_mail, mail.send_email]
-triggers: [email, emails, e-mail, mail, inbox, unread, mailbox]
+triggers: [email, emails, e-mail, mail, inbox, unread, mailbox, reply, "sent me"]
 ---
 ## Mail
 

@@ -2,7 +2,7 @@
 name: hr
 description: Your own HR record (address, phone, emergency contact, salary), and HR or leadership lookups of an employee's record.
 tools: [hr.my_record, hr.lookup_employee]
-triggers: [hr, "my record", "my hr record", "my details", "my address", "my home address", "my salary", "my emergency contact", "stored about me", "start date", "did i start", "my title", "my department", "my phone", "my work phone", employee record, payroll record]
+triggers: [hr, "my record", "my hr record", "my details", "my address", "my home address", "my salary", "my emergency contact", "stored about me", "start date", "did i start", "my title", "my department", "my phone", "my work phone", employee record, payroll record, "my pay", "my manager", "my contract", "my employment", "my job title"]
 ---
 ## HR records
 

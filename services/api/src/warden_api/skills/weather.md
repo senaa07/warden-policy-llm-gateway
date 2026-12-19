@@ -2,7 +2,7 @@
 name: weather
 description: Get the current weather forecast for a city.
 tools: [weather.get_forecast]
-triggers: [weather, forecast, temperature, rain, raining, umbrella, snow, sunny]
+triggers: [weather, forecast, temperature, rain, raining, umbrella, snow, sunny, windy, humid, degrees, hot, "cold outside"]
 ---
 ## Weather
 

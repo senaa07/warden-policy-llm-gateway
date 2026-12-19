@@ -2,7 +2,7 @@
 name: slack
 description: Read Slack channels and post messages to a channel.
 tools: [slack.list_channels, slack.read_channel, slack.post_message]
-triggers: [slack, channel, channels, "#"]
+triggers: [slack, channel, channels, "#", announce, "channel message"]
 ---
 ## Slack
 

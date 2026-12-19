@@ -11,7 +11,7 @@ import pytest
 from warden_api import catalog as catalog_mod
 from warden_api.catalog import catalog_from_rows, load_catalog
 from warden_api.firewall_client import FirewallClient, ValueMeta
-from warden_api.planner import SYSTEM_PROMPT, plan, today_text
+from warden_api.planner import SYSTEM_PROMPT, plan, response_schema, today_text
 from warden_api.skills import Skill
 from warden_api.value_table import build_value_table
 from warden_common.errors import WardenError
@@ -371,8 +371,10 @@ SKILL = Skill("mail", "d", ("mail.search",), ("mail",), "MAIL GUIDE: use literal
 
 
 def _enum_of(schema: dict[str, Any]) -> list[str]:
-    tool: dict[str, Any] = schema["$defs"]["call"]["properties"]["tool"]
-    return list(tool["enum"])
+    call = schema["$defs"]["call"]
+    if "anyOf" in call:  # the local decoder: one form per tool, with its real argument names
+        return [f["properties"]["tool"]["const"] for f in call["anyOf"]]
+    return list(call["properties"]["tool"]["enum"])
 
 
 async def test_embed_through_the_gateway_embedder_key() -> None:
@@ -439,3 +441,52 @@ def test_sent_schema_and_decoder_schema() -> None:
         "properties"
     ]["literal"]
     assert [b.get("type") for b in lit["anyOf"]] == ["string", "number", "boolean", "array"]
+
+
+def test_local_decode_schema_limits_extract_schema_and_call_args() -> None:
+    import jsonschema
+
+    cat = catalog_from_rows(
+        [
+            {
+                "tool_name": "calendar.create_event",
+                "description": "d",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "attendees": {"anyOf": [{"type": "array", "items": {"type": "string"}}]},
+                    },
+                    "required": ["title"],
+                },
+                "risk": "medium",
+            }
+        ]
+    )
+    schema = response_schema(
+        ["calendar.create_event"], scalar_literals=True, tools=list(cat.tools.values())
+    )
+
+    def call(args: dict[str, Any]) -> dict[str, Any]:
+        step = {"id": "s1", "op": "call", "tool": "calendar.create_event", "args": args, "out": "r"}
+        return {"steps": [step, {"id": "s2", "op": "answer", "parts": [{"ref": "$r"}]}]}
+
+    def ok(plan: dict[str, Any]) -> bool:
+        return jsonschema.Draft202012Validator(schema).is_valid(plan)
+
+    title = {"literal": "x"}
+    assert ok(call({"title": title, "attendees": {"literal": ["a@b.co"]}}))
+    assert not ok(call({"title": title, "attendees": {"literal": "a@b.co"}}))  # a list, not text
+    assert not ok(call({"title": title, "guests": title}))  # only the tool's argument names
+    assert not ok(call({"attendees": {"literal": ["a@b.co"]}}))  # a required argument
+    extract = {
+        "id": "s2", "op": "extract", "from": ["$r"], "instruction": "i", "out": "e",
+        "schema": {"type": "array", "items": {"type": "object", "properties": {}}},
+    }  # fmt: skip
+    answer = {"id": "s3", "op": "answer", "parts": [{"ref": "$e"}]}
+    first = call({"title": title})["steps"][0]
+    assert not ok({"steps": [first, extract, answer]})  # a flat object needs its closed form
+    extract["schema"] = {"type": "string", "instruction": "inside the schema"}
+    assert not ok({"steps": [first, extract, answer]})  # nothing else can land inside the schema
+    extract["schema"] = {"type": "string"}
+    assert ok({"steps": [first, extract, answer]})

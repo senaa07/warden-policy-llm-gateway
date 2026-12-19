@@ -21,14 +21,17 @@ async def complete(
     transport: Transport | None = None,
     timeout: float = 120,
     response_format: dict[str, Any] | None = None,
+    max_tokens: int | None = None,
 ) -> str:
-    body = {
+    body: dict[str, Any] = {
         "model": model,
         "temperature": 0,
         "messages": messages,
         "response_format": response_format or {"type": "json_object"},
         "metadata": metadata,
     }
+    if max_tokens:
+        body["max_tokens"] = max_tokens
     try:
         async with httpx.AsyncClient(timeout=timeout, transport=transport) as c:
             r = await c.post(

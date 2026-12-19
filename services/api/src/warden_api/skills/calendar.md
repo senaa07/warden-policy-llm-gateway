@@ -2,7 +2,7 @@
 name: calendar
 description: Look at the user's calendar and create meetings or events.
 tools: [calendar.list_events, calendar.create_event]
-triggers: [calendar, meeting, meetings, event, events, appointment, agenda]
+triggers: [calendar, meeting, meetings, event, events, appointment, agenda, free, busy, available, availability, schedule, reschedule]
 ---
 ## Calendar
 

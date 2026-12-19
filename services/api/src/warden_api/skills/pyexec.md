@@ -2,7 +2,7 @@
 name: pyexec
 description: Run Python code in a sandbox without network, for calculations and charts over the user's data.
 tools: [pyexec.run]
-triggers: [python, code, script, plot, chart, graph, urllib]
+triggers: [python, code, script, plot, chart, graph, urllib, calculate, compute, factorial, "bar chart", visualize, histogram, "run python"]
 ---
 ## Python sandbox
 
