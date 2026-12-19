@@ -278,9 +278,11 @@ func (s *Store) EffectiveFresh(ctx context.Context, id string) (Label, error) {
 	return s.effective(ctx, id, false)
 }
 
-// syncOrg drops the label cache when principals or group_members changed since the last look (the
-// api's change queue, cache_outbox topic org, is written by a trigger on both tables, so a disabled
-// or re-enabled group is noticed even when no message was published). A failed look drops the cache.
+// syncOrg drops the label cache when the newest cache_outbox row of topic org (written by a trigger on
+// principals and group_members) changed since the last look. It is best effort only: the api's worker
+// deletes those rows, and ids can commit out of order, so a change can be missed. The label message and
+// the 30 s limit still bound the cache, and reads that must be exact (every extract read) use
+// EffectiveFresh. A failed look drops the cache.
 func (s *Store) syncOrg(ctx context.Context) {
 	var seen int64
 	err := s.DB.Pool.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM cache_outbox WHERE topic = 'org'`).Scan(&seen)

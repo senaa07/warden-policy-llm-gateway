@@ -60,12 +60,9 @@ func (p *Pipeline) CheckContentUse(ctx context.Context, valueID, purpose, runID 
 	if runID == "" || runID != m.RunID {
 		return "", fmt.Errorf("content read for a value outside run %q", runID)
 	}
-	// A declared read decides on the membership of this moment: no label cache.
-	read := p.Values.Effective
-	if declared {
-		read = p.Values.EffectiveFresh
-	}
-	eff, err := read(ctx, valueID)
+	// Every extract read decides on the membership of this moment: the label cache can miss a
+	// change (the change queue is pruned by another worker and ids may commit out of order).
+	eff, err := p.Values.EffectiveFresh(ctx, valueID)
 	if err != nil {
 		return "", err
 	}

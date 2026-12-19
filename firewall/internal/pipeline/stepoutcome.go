@@ -81,6 +81,17 @@ func (p *Pipeline) StepOutcome(ctx context.Context, runID string, step int) (Ste
 		if pick == nil {
 			return nil
 		}
+		// Every other call of this step that never left `decided` is closed too: it can never start
+		// later, and it must not block the step for a repeat.
+		for _, c := range list {
+			if c.Status != "decided" || c.ID == pick.ID {
+				continue
+			}
+			if _, err := tx.Exec(ctx, `UPDATE tool_calls SET status = 'failed', error_code = $2, finished_at = now() WHERE id = $1 AND status = 'decided'`,
+				c.ID, CodeNotExecutable); err != nil {
+				return fmt.Errorf("close decided call: %w", err)
+			}
+		}
 		res.Changes = pick.Changes
 		switch {
 		case pick.Status == "succeeded":
