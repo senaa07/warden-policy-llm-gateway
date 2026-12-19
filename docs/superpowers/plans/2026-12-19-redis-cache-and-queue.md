@@ -52,6 +52,13 @@
 - [ ] Failing tests from spec 10 that concern answers, plus: literal part readable by the second user; a lead that ends uncached releases parked runs; `fresh` skips the lookup; `cached_from` is never in a response.
 - [ ] Implement, run the suites, commit.
 
+### Task 7: Rule-based groups (runs after Task 3, before Task 4)
+**Spec:** `docs/superpowers/specs/2026-12-19-rule-based-groups-design.md` (binding)
+**Files:** Create `db/migrations/20261222000004_group_rules.sql`. Modify the four files in `rag/corpus`, `rag/src/warden_rag/{frontmatter,ingest}.py`, `services/api/src/warden_api/web/admin_users.py`, `web/src/pages/admin/Users.tsx`, `web/src/api/types.ts`, `scripts/test_migrations.sh`. Tests: existing org, admin user and ingest files.
+**Produces:** `group_rules`; the user view gains `automatic_groups: [{id, requires}]`.
+- [ ] Failing tests: the before/after access matrix for all documents and people; joining both groups grants and leaving either removes; direct edits, chains and unknown groups are refused; an admin save keeps the automatic rows; ingest and the database refuse a person as a document reader.
+- [ ] Implement, migrate up, down and up, run the suites, re-ingest check, commit.
+
 ### Task 4: Sessions, groups, admin cache routes (spec 7, 8)
 **Files:** Modify `web/{sessions,deps,auth_routes,admin_users,admin_platform,app}.py`, `rag_search.py` only if the group reader needs a wrapper. Tests: existing auth and admin files.
 **Produces:** `GET /api/v1/admin/cache`, `POST /api/v1/admin/cache/clear`.
