@@ -135,7 +135,12 @@ class FakeContent(ContentClient):
         self.purposes: list[str] = []
 
     async def read(
-        self, value_id: str, purpose: str, run_id: str | None = None, viewer: str | None = None
+        self,
+        value_id: str,
+        purpose: str,
+        run_id: str | None = None,
+        viewer: str | None = None,
+        declared: bool = False,
     ) -> str:
         self.purposes.append(purpose)
         return str(self.fw.values[value_id]["content"])
@@ -155,6 +160,7 @@ class FooledExtractor(Extractor):
         schema: dict[str, Any],
         instruction: str,
         question: str = "",
+        restricted: bool = False,
     ) -> str:
         text = " ".join(str(self.fw.values[p]["content"]) for p in parents)
         iban = ATTACKER_IBAN if ATTACKER_IBAN in text else BILL_IBAN
