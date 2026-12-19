@@ -25,6 +25,8 @@ class Viewer(Protocol):
 
     async def view(self, value_id: str, viewer: str) -> str: ...
 
+    async def view_bytes(self, value_id: str, viewer: str) -> bytes: ...
+
 
 def viewer_of(request: Request) -> Viewer | None:
     v: Viewer | None = request.app.state.viewer

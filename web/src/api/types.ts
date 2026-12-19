@@ -38,6 +38,7 @@ export interface RunApproval {
   status: string;
   expires_at: string | null;
   decided_at: string | null;
+  comment?: string | null;
 }
 
 export interface RunView extends RunSummary {

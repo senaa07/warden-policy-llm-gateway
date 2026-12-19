@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Annotated, Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from warden_common.errors import WardenError
 
 from warden_api.web.app_state import pool_of, settings_of, viewer_of
@@ -26,6 +26,11 @@ router = APIRouter(prefix="/api/v1")
 
 LIST_MAX = 100
 _EVENT_COLS = "seq, at, kind, tool, decision, code, message, refs, approval_id"
+
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+PNG_MAX = 2_000_000  # bytes; a bigger file is not drawn
+_PY_KEYS = {"exit_code", "stdout", "stderr", "files"}
 
 
 def _iso(v: Any) -> str | None:
@@ -118,7 +123,7 @@ async def get_run(
         "SELECT code FROM run_events WHERE run_id = $1 AND kind = 'run_ended'", run_id
     )
     approvals = await pool.fetch(
-        "SELECT a.id, a.status::text AS status, a.expires_at, a.decided_at, td.tool_name"
+        "SELECT a.id, a.status::text AS status, a.expires_at, a.decided_at, a.comment, td.tool_name"
         " FROM approvals a JOIN tool_calls tc ON tc.id = a.tool_call_id"
         " JOIN tool_definitions td ON td.id = tc.tool_definition_id"
         " WHERE tc.run_id = $1 ORDER BY a.expires_at, a.id",
@@ -153,10 +158,81 @@ async def get_run(
                 "status": a["status"],
                 "expires_at": _iso(a["expires_at"]),
                 "decided_at": _iso(a["decided_at"]),
+                "comment": a["comment"] or None,  # the approver's words, shown as text
             }
             for a in approvals
         ],
     }
+
+
+async def _answer_fields(pool: Any, run_id: str) -> dict[str, str]:
+    """Value id -> the one field its answer part names, from the plan (never from the browser).
+    A part that names a field is matched to the answer's value ids by position. When the two lists
+    do not line up, every part of the answer is withheld (field ""): never the whole value."""
+    row = await pool.fetchrow(
+        "SELECT p.plan_json, (SELECT refs FROM run_events e WHERE e.run_id = r.id"
+        " AND e.kind = 'answer' ORDER BY e.seq DESC LIMIT 1) AS refs"
+        " FROM runs r JOIN plans p ON p.run_id = COALESCE(r.cached_from, r.id) AND p.valid"
+        " WHERE r.id = $1 ORDER BY p.revision DESC LIMIT 1",
+        run_id,
+    )
+    if row is None or row["refs"] is None:
+        return {}
+    plan = json.loads(row["plan_json"]) if isinstance(row["plan_json"], str) else row["plan_json"]
+    steps = plan.get("steps", []) if isinstance(plan, dict) else []
+    parts: list[Any] = []
+    for st in steps:
+        if isinstance(st, dict) and st.get("op") == "answer":
+            parts = st.get("parts") or []
+    fields = [p.get("field") if isinstance(p, dict) else None for p in parts]
+    if not any(fields):
+        return {}
+    ids = [r["value_id"] for r in _refs(row["refs"])]
+    if len(ids) != len(fields):
+        return {i: "" for i in ids}
+    return {i: f for i, f in zip(ids, fields, strict=True) if f}
+
+
+def _field_text(text: str, field: str) -> str | None:
+    """The text of one field of a JSON object, or None when it is not there."""
+    try:
+        obj = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(obj, dict) or field not in obj:
+        return None
+    v = obj[field]
+    return v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+
+
+def _python_manifest(text: str) -> dict[str, Any] | None:
+    """The output of a python run (exit code, stdout, stderr, files), or None for any other value."""
+    try:
+        m = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(m, dict) or not _PY_KEYS <= set(m):
+        return None
+    files = m["files"]
+    if (
+        not isinstance(m["exit_code"], int)
+        or not isinstance(m["stdout"], str)
+        or not isinstance(m["stderr"], str)
+        or not isinstance(files, list)
+        or not all(isinstance(f, dict) and isinstance(f.get("value"), str) for f in files)
+    ):
+        return None
+    return m
+
+
+async def _referenced(pool: Any, run_id: str, value_id: str) -> bool:
+    return bool(
+        await pool.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM run_events WHERE run_id = $1 AND refs @> $2::jsonb)",
+            run_id,
+            json.dumps([{"value_id": value_id}]),
+        )
+    )
 
 
 @router.get("/runs/{run_id}/values/{value_id}")
@@ -174,12 +250,7 @@ async def reveal_value(
     pool = await pool_of(request)
     if await visible_run(pool, user, run_id) is None:
         raise run_not_found()
-    referenced = await pool.fetchval(
-        "SELECT EXISTS (SELECT 1 FROM run_events WHERE run_id = $1 AND refs @> $2::jsonb)",
-        run_id,
-        json.dumps([{"value_id": value_id}]),
-    )
-    if not referenced:
+    if not await _referenced(pool, run_id, value_id):
         raise WardenError("NOT_FOUND", "value not found", 404)
     content = viewer_of(request)
     if content is None:
@@ -192,7 +263,75 @@ async def reveal_value(
         if e.code == "VALUE_EXPIRED":
             return {"state": "expired"}
         raise
-    return {"state": "shown", "content": text}
+    field = (await _answer_fields(pool, run_id)).get(value_id)
+    if field is not None:  # the part names one field: the rest of the value stays on the server
+        picked = _field_text(text, field) if field else None
+        return (
+            {"state": "shown", "content": picked} if picked is not None else {"state": "withheld"}
+        )
+    py = _python_manifest(text)
+    if py is None:
+        return {"state": "shown", "content": text}
+
+    async def part(vid: str) -> str:  # stdout/stderr go through the same reader check
+        try:
+            return await content.view(vid, user.principal_id)
+        except WardenError:
+            return ""
+
+    images = [
+        {"name": str(f.get("name", "")), "file_id": f["value"]}
+        for f in py["files"]
+        if str(f.get("name", "")).lower().endswith(".png")
+    ]
+    return {
+        "state": "shown",
+        "content": await part(py["stdout"]),
+        "python": {"failed": py["exit_code"] != 0, "images": images},
+    }
+
+
+@router.get("/runs/{run_id}/values/{value_id}/files/{file_id}")
+async def reveal_file(
+    run_id: str,
+    value_id: str,
+    file_id: str,
+    request: Request,
+    user: Annotated[SessionUser, Depends(current_user)],
+) -> Response:
+    """A PNG a python run made: only when the run references the output (`value_id`), the output
+    names the file, the viewer may read both, and the bytes are a PNG of a sane size."""
+    pool = await pool_of(request)
+    content = viewer_of(request)
+    if (
+        await visible_run(pool, user, run_id) is None
+        or not await _referenced(pool, run_id, value_id)
+        or content is None
+    ):
+        raise WardenError("NOT_FOUND", "file not found", 404)
+    try:
+        py = _python_manifest(await content.view(value_id, user.principal_id))
+        if py is None or not any(
+            f["value"] == file_id and str(f.get("name", "")).lower().endswith(".png")
+            for f in py["files"]
+        ):
+            raise WardenError("NOT_FOUND", "file not found", 404)
+        data = await content.view_bytes(file_id, user.principal_id)
+    except WardenError as e:
+        if e.code in ("READER_DENIED", "VALUE_EXPIRED", "NOT_FOUND"):
+            raise WardenError("NOT_FOUND", "file not found", 404) from e
+        raise
+    if not data.startswith(PNG_MAGIC) or len(data) > PNG_MAX:
+        raise WardenError("NOT_FOUND", "file not found", 404)
+    return Response(
+        data,
+        media_type="image/png",
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 @router.get("/runs/{run_id}/trace")

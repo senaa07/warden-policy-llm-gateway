@@ -34,6 +34,19 @@ class ContentClient:
         viewer: str | None = None,
         declared: bool = False,
     ) -> str:
+        """The content as text (bytes that are not UTF-8 are replaced). See `read_bytes`."""
+        return (await self.read_bytes(value_id, purpose, run_id, viewer, declared)).decode(
+            "utf-8", errors="replace"
+        )
+
+    async def read_bytes(
+        self,
+        value_id: str,
+        purpose: Purpose,
+        run_id: str | None = None,
+        viewer: str | None = None,
+        declared: bool = False,
+    ) -> bytes:
         """GET /v1/values/{id}/content?purpose=...; a refusal raises WardenError with its code.
         `answer` and `control` reads name the run (the firewall checks the run's user is a reader
         of the value: READER_DENIED otherwise). `view` names the viewer instead: a session user's
@@ -70,7 +83,7 @@ class ContentClient:
             except (ValueError, KeyError, TypeError):
                 code, message = "FIREWALL_ERROR", f"firewall returned {r.status_code}"
             raise WardenError(code, message, r.status_code)
-        return r.content.decode("utf-8", errors="replace")
+        return r.content
 
 
 class ContentViewer:
@@ -83,3 +96,6 @@ class ContentViewer:
 
     async def view(self, value_id: str, viewer: str) -> str:
         return await self._content.read(value_id, "view", viewer=viewer)
+
+    async def view_bytes(self, value_id: str, viewer: str) -> bytes:
+        return await self._content.read_bytes(value_id, "view", viewer=viewer)

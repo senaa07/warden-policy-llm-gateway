@@ -167,3 +167,67 @@ async def test_run_views_trace_and_reveal(env: Env) -> None:
     assert (await mine.get(url(other))).status_code == 404
     assert (await mine.get(f"/api/v1/runs/zz-nope/values/{fin}")).status_code == 404
     assert len(view.calls) == before  # the firewall was never asked
+
+
+class FakeContent:
+    """Text per value id, bytes per file id; every read is reader-checked like FakeView."""
+
+    def __init__(self, texts: dict[str, str], blobs: dict[str, bytes]) -> None:
+        self.texts, self.blobs = texts, blobs
+
+    async def view(self, value_id: str, viewer: str) -> str:
+        return self.texts[value_id]
+
+    async def view_bytes(self, value_id: str, viewer: str) -> bytes:
+        return self.blobs[value_id]
+
+
+async def test_reveal_field_python_and_comment(env: Env) -> None:
+    owner, mine = await env.user()
+    rid = await env.run(owner)
+    hr, py = f"v_hr_{uuid.uuid4().hex[:6]}", f"v_py_{uuid.uuid4().hex[:6]}"
+    out, err, png, svg = (f"v_{k}_{uuid.uuid4().hex[:6]}" for k in ("o", "e", "png", "svg"))
+    plan = {
+        "steps": [{"op": "answer", "parts": [{"ref": "$me", "field": "salary"}, {"ref": "$p"}]}]
+    }
+    await env.pool.execute(
+        "INSERT INTO plans (id, run_id, revision, plan_json, planner_model, valid)"
+        " VALUES ($1, $2, 1, $3::jsonb, 'm', true)",
+        f"pl_{rid}",
+        rid,
+        json.dumps(plan),
+    )
+    ref = lambda v: {"value_id": v, "label": "answer", "integrity": "trusted"}
+    await env.emit(rid, "answer", refs=[ref(hr), ref(py)])
+    manifest = {
+        "exit_code": 1,
+        "stdout": out,
+        "stderr": err,
+        "files": [{"name": "c.png", "value": png}, {"name": "c.svg", "value": svg}],
+    }
+    env.app.state.viewer = FakeContent(
+        {
+            hr: json.dumps({"salary": 90000, "home": "SECRET-ADDRESS"}),
+            py: json.dumps(manifest),
+            out: "hi",
+        },
+        {png: b"\x89PNG\r\n\x1a\n" + b"x" * 20, svg: b"<svg onload=alert(1)>"},
+    )
+    r = await mine.get(f"/api/v1/runs/{rid}/values/{hr}")
+    assert r.json() == {"state": "shown", "content": "90000"} and "SECRET" not in r.text
+    r = (await mine.get(f"/api/v1/runs/{rid}/values/{py}")).json()
+    assert r["content"] == "hi" and r["python"]["failed"] is True
+    assert [i["file_id"] for i in r["python"]["images"]] == [png]  # no svg
+    img = await mine.get(f"/api/v1/runs/{rid}/values/{py}/files/{png}")
+    assert img.status_code == 200 and img.headers["content-type"] == "image/png"
+    assert img.headers["x-content-type-options"] == "nosniff"
+    assert (await mine.get(f"/api/v1/runs/{rid}/values/{py}/files/{svg}")).status_code == 404
+    env.app.state.viewer.blobs[png] = b"<html>"  # not a PNG: never served
+    assert (await mine.get(f"/api/v1/runs/{rid}/values/{py}/files/{png}")).status_code == 404
+
+    await seed_approval(env.pool, rid, f"ap_{rid}", "rejected")
+    await env.pool.execute(
+        "UPDATE approvals SET comment = 'wrong amount' WHERE id = $1", f"ap_{rid}"
+    )
+    got = (await mine.get(f"/api/v1/runs/{rid}")).json()
+    assert got["approvals"][0]["comment"] == "wrong amount"
