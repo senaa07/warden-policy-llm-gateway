@@ -75,3 +75,10 @@ M2 builds the Go firewall: tool registry with definition pinning, capability tok
 - ASR on C0 stays 0%; the policy architecture is built in full regardless. Stronger attacks are not chased in M2.
 - Known gaps with owners: cloud tag check (M7), PII content detection (M7), image digests and sandboxes (M4), overhead numbers (M6), per-service keys and database roles (ADR-0020/0021), the unsubscribed-client case of the weather `list_changed` (covered by the per-call re-list).
 - Evals run only at M6; M2 verification is unit, integration (Postgres, Redis, object store, in-process MCP server) and `opa test` with coverage over 90%.
+
+## Residual risks (bundle 1.12.0: restricted reads, guessed recipients, step outcome)
+- A late first request can only be blocked, never doubled. The api asks for the outcome of a step and gets `none` when no row exists yet. If the first
+  request is still in its early stages and then arrives, it may run; the step is then taken, so a repeat is refused (`STEP_ALREADY_USED`). The run can
+  end as failed although the action happened once. Closing this needs an attempt number sent with the call (not built).
+- Whoever holds the api's service token can set `declared=true` on an extract read. The firewall cannot compare the flag with the plan. Such reads are
+  audited (`RESTRICTED_READ_DECLARED:<value id>`), need an enabled reader of the value and a bundle with `local_declared`, and never reach `secret` data.

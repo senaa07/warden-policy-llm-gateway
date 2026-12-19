@@ -284,6 +284,16 @@ func (r *rig) newRun() *run {
 	if _, err := r.db.Pool.Exec(ctx, `UPDATE principals SET attributes = attributes || jsonb_build_object('email', $2::text) WHERE id=$1`, user, userEmail); err != nil {
 		r.t.Fatal(err)
 	}
+	// the run's own question names the recipients these tests send to
+	qid, err := r.vals.Create(ctx, values.NewValue{RunID: id, ProducerKind: "user_query", ValueType: "text",
+		Label:   values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}},
+		Content: []byte("mail alice@acme.test and bob@ext.test")})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if _, err := r.db.Pool.Exec(ctx, `UPDATE runs SET query_value_id=$2 WHERE id=$1`, id, qid); err != nil {
+		r.t.Fatal(err)
+	}
 	cons, _ := r.bund.Data["constraints"].(map[string]any)
 	var tools []string
 	for _, names := range r.bund.Data["risk_tiers"].(map[string]any) {

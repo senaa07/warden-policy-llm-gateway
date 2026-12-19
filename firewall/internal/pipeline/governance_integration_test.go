@@ -977,12 +977,20 @@ func TestGuessedRecipientsNeedApproval(t *testing.T) {
 	if out := send(lit("alice@acme.test")); out.Status != StatusPendingApproval {
 		t.Fatalf("no question: %+v", out)
 	}
-	// IBAN matches without spaces; slack channels with or without #
-	q := "pay DE02 1203 0000 0000 2020 51 and post in general"
-	words := requestTokens(q)
-	if !inRequest(recipient{norm: "DE02120300000000202051"}, words, q) || !inRequest(recipient{norm: "#general"}, words, q) ||
-		inRequest(recipient{norm: "DE0212030000000020205"}, words, q) || inRequest(recipient{norm: "#gener"}, words, q) {
-		t.Fatal("request matching")
+	// matching rules: whole tokens only; # and @ stay apart; a bare channel name needs the word channel; IBAN as a whole
+	q := "pay DE02 1203 0000 0000 2020 51 and post in the finance channel, mail o'brien@acme.test. A general summary of @sam and DE89 3704 0044 0532 01 30 00"
+	words := requestWords(q)
+	for norm, want := range map[string]bool{
+		"DE02120300000000202051": true, "#finance": true, "o'brien@acme.test": true, "@sam": true,
+		"DE0212030000000020205": false, "#general": false, "#sam": false, "@finance": false, "brien@acme.test": false,
+		"DE8937040044053201": false, "DE89370400440532013000": true, "#gener": false,
+	} {
+		if got := inRequest(recipient{norm: norm}, words, q); got != want {
+			t.Errorf("%q in the request: %v, want %v", norm, got, want)
+		}
+	}
+	if !inRequest(recipient{norm: "#general"}, requestWords("post to channel general"), "") || inRequest(recipient{norm: "#general"}, requestWords("a general summary"), "") {
+		t.Error("bare channel names")
 	}
 }
 
@@ -1162,5 +1170,124 @@ func TestApprovedUnusedIsPending(t *testing.T) {
 	r, err := x.pipe.StepOutcome(context.Background(), x.run, 90)
 	if err != nil || r.Outcome != "pending_approval" || r.ApprovalID != out.ApprovalID {
 		t.Fatalf("%+v %v", r, err)
+	}
+}
+
+// A disabled user's run stops at its next call, whatever its token says.
+func TestDisabledUserStopsAtNextCall(t *testing.T) {
+	x := newGovEnv(t)
+	body := x.derived("hello", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+	if out := x.call("send_email", mailArgs(lit("alice@acme.test"), ref(body))); out.Status != StatusAllowed {
+		t.Fatalf("setup: %+v", out)
+	}
+	x.q(`UPDATE principals SET disabled_at = now() WHERE id=$1 RETURNING id`, x.user)
+	if out := x.call("send_email", mailArgs(lit("alice@acme.test"), ref(body))); out.Status != StatusBlocked || out.Code != "CAPABILITY_REVOKED" {
+		t.Fatalf("disabled user: %+v", out)
+	}
+}
+
+// Only enabled groups give read access, in the reader check (also a group named directly), in the
+// reader expansion, and the label cache notices a group being disabled or enabled.
+func TestDisabledGroupsGiveNoAccess(t *testing.T) {
+	x := newGovEnv(t)
+	ctx := context.Background()
+	grp, outer := "group:dg-"+x.run, "group:dgo-"+x.run
+	x.q(`INSERT INTO principals (id, kind, name) VALUES ($1,'group','dg') RETURNING id`, grp)
+	x.q(`INSERT INTO principals (id, kind, name) VALUES ($1,'group','dgo') RETURNING id`, outer)
+	x.q(`INSERT INTO group_members (group_id, member_id) VALUES ($1,$2) RETURNING group_id`, grp, x.user)
+	x.q(`INSERT INTO group_members (group_id, member_id) VALUES ($1,$2) RETURNING group_id`, outer, grp)
+	t.Cleanup(func() {
+		for _, q := range []string{`DELETE FROM group_members WHERE group_id IN ($1,$2)`, `DELETE FROM principals WHERE id IN ($1,$2)`} {
+			_, _ = x.db.Pool.Exec(ctx, q, grp, outer)
+		}
+	})
+	restricted := x.derived("pay table", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfRestricted, Readers: []string{grp}})
+	nested := x.derived("nested", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{outer}})
+	check := func(id string, declared bool) string {
+		t.Helper()
+		code, err := x.pipe.CheckContentUse(ctx, id, PurposeExtract, x.run, declared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return code
+	}
+	if check(restricted, true) != "" || check(nested, false) != "" {
+		t.Fatal("members of enabled groups refused")
+	}
+	// disable the direct group: the cached nested read and the fresh declared read both stop at once
+	x.q(`UPDATE principals SET disabled_at = now() WHERE id=$1 RETURNING id`, grp)
+	if check(restricted, true) != CodeReaderDenied {
+		t.Fatal("a disabled group still reads (named directly)")
+	}
+	if check(nested, false) != CodeReaderDenied {
+		t.Fatal("a disabled inner group still reads, or the label cache missed the change")
+	}
+	if ids, err := x.vals.ExpandReaders(ctx, nil, []string{grp, outer}); err != nil || len(ids) != 0 {
+		t.Fatalf("expansion through a disabled group: %v %v", ids, err)
+	}
+	x.q(`UPDATE principals SET disabled_at = NULL WHERE id=$1 RETURNING id`, grp)
+	if check(restricted, true) != "" || check(nested, false) != "" {
+		t.Fatal("an enabled group does not read again")
+	}
+	x.q(`UPDATE principals SET disabled_at = now() WHERE id=$1 RETURNING id`, outer)
+	if check(nested, false) != CodeReaderDenied {
+		t.Fatal("a disabled outer group still reads")
+	}
+}
+
+// A recipient that arrives as a reference must be in the question, or stand in the output of an
+// approved tool with trusted integrity (not pyexec); computed, extracted or composed values do not prove themselves.
+func TestReferencedRecipientsNeedProof(t *testing.T) {
+	x := newGovEnv(t)
+	ctx := context.Background()
+	pub := values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}}
+	body := x.derived("hello", pub)
+	if out := x.call("send_email", mailArgs(lit("alice@acme.test"), ref(body))); out.Status != StatusAllowed {
+		t.Fatalf("setup: %+v", out)
+	}
+	tc := x.q(`SELECT id FROM tool_calls WHERE run_id=$1 ORDER BY created_at LIMIT 1`, x.run) // an approved tool's call row
+	toolOut := func(content string, integrity string) string {
+		l := pub
+		l.Integrity = integrity
+		id, err := x.vals.Create(ctx, values.NewValue{RunID: x.run, ProducerKind: "tool_output", ProducerRef: tc, ValueType: "text", Label: l, Content: []byte(content)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	reasons := func() string {
+		return x.q(`SELECT array_to_string(reasons, ',') FROM policy_decisions WHERE run_id=$1 ORDER BY id DESC LIMIT 1`, x.run)
+	}
+	send := func(id string) Outcome { return x.call("send_email", mailArgs(ref(id), ref(body))) }
+	dir := toolOut("dir@acme.test", values.Trusted)
+	if out := send(dir); out.Status != StatusAllowed {
+		t.Fatalf("an address from a trusted tool output: %+v", out)
+	}
+	// computed from the directory value, with the same address: the ancestor proves it
+	same, err := x.vals.Create(ctx, values.NewValue{RunID: x.run, ProducerKind: "composed", ValueType: "text", Label: pub, Content: []byte("dir@acme.test"), Parents: []string{dir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := send(same); out.Status != StatusAllowed {
+		t.Fatalf("an address in the ancestor's content: %+v", out)
+	}
+	// an invented address, whatever the label says
+	invented, err := x.vals.Create(ctx, values.NewValue{RunID: x.run, ProducerKind: "extractor", ValueType: "text", Label: pub, Content: []byte("zed@acme.test"), Parents: []string{dir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := send(invented); out.Status != StatusPendingApproval || reasons() != "RECIPIENT_NOT_IN_REQUEST" {
+		t.Fatalf("invented address: %+v %s", out, reasons())
+	}
+	// an address in untrusted tool output is no proof
+	if out := send(toolOut("web@acme.test", values.Untrusted)); out.Status == StatusAllowed {
+		t.Fatalf("untrusted output proved an address: %+v", out)
+	}
+	// pyexec output is no proof
+	was := x.pipe.ServerExecutor
+	x.pipe.ServerExecutor = func(string) string { return "pyexec" }
+	defer func() { x.pipe.ServerExecutor = was }()
+	if out := send(toolOut("py@acme.test", values.Trusted)); out.Status != StatusPendingApproval {
+		t.Fatalf("pyexec output proved an address: %+v", out)
 	}
 }
