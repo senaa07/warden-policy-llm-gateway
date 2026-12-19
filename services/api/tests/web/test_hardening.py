@@ -246,12 +246,16 @@ def test_every_code_a_user_can_meet_has_a_sentence() -> None:
             re.findall(r'RunStop\(\s*"(?:failed|halted)",\s*(?:\w+\.?\w*\s*or\s*)?"([A-Z_]+)"', t)
         )
         codes |= set(re.findall(r'status, code = "\w+", "([A-Z_]+)"', t))
+        codes |= set(re.findall(r"'([A-Z]+(?:_[A-Z]+)+)'", t))  # codes written inside SQL strings
     codes |= set(
         re.findall(r'= "([A-Z_]+)"', (root / "firewall/internal/pipeline/codes.go").read_text())
     )
     codes |= set(
         re.findall(r'"([A-Z]+_[A-Z_]+)"', (root / "policies/rego/toolcall.rego").read_text())
     )
+    for f in (root / "scripts").glob("*.sh"):
+        codes |= set(re.findall(r"'([A-Z]+(?:_[A-Z]+)+)'", f.read_text()))
+    codes = {c for c in codes if not c.endswith("_PORT")}  # settings, not codes
     have = set(
         re.findall(r"^\s+([A-Z_]+):", (root / "web/src/runs/format.ts").read_text(), re.MULTILINE)
     )

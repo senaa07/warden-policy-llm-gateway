@@ -27,12 +27,12 @@ function Labels({ r }: { r: Ref }) {
 
 // Content only ever comes from the reveal route; a withheld or expired part is said plainly.
 // Sources sort to the bottom of the card (order-last); everything is a React text node.
-function Part({ runId, r }: { runId: string; r: Ref }) {
+function Part({ runId, r, index }: { runId: string; r: Ref; index: number }) {
   const q = useQuery({
-    queryKey: ["run", runId, "value", r.value_id],
+    queryKey: ["run", runId, "value", r.value_id, index],
     queryFn: ({ signal }) =>
       api<ValueReveal>(
-        `/api/v1/runs/${encodeURIComponent(runId)}/values/${encodeURIComponent(r.value_id)}`,
+        `/api/v1/runs/${encodeURIComponent(runId)}/values/${encodeURIComponent(r.value_id)}?part=${index}`,
         { signal },
       ),
     staleTime: Infinity,
@@ -129,8 +129,8 @@ export function Answer({ runId, parts }: { runId: string; parts: Ref[] }) {
   if (parts.length === 0) return null;
   return (
     <div className="flex flex-col gap-4">
-      {parts.map((r) => (
-        <Part key={r.value_id} runId={runId} r={r} />
+      {parts.map((r, i) => (
+        <Part key={i} runId={runId} r={r} index={i} />
       ))}
     </div>
   );

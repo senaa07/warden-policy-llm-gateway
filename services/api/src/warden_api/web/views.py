@@ -165,10 +165,9 @@ async def get_run(
     }
 
 
-async def _answer_fields(pool: Any, run_id: str) -> dict[str, str]:
-    """Value id -> the one field its answer part names, from the plan (never from the browser).
-    A part that names a field is matched to the answer's value ids by position. When the two lists
-    do not line up, every part of the answer is withheld (field ""): never the whole value."""
+async def _answer_fields(pool: Any, run_id: str) -> tuple[list[str], list[str | None]]:
+    """The answer's value ids and, by position, the field each part names (from the plan, never
+    from the browser). When the two lists do not line up every field is "" (withheld)."""
     row = await pool.fetchrow(
         "SELECT p.plan_json, (SELECT refs FROM run_events e WHERE e.run_id = r.id"
         " AND e.kind = 'answer' ORDER BY e.seq DESC LIMIT 1) AS refs"
@@ -177,7 +176,7 @@ async def _answer_fields(pool: Any, run_id: str) -> dict[str, str]:
         run_id,
     )
     if row is None or row["refs"] is None:
-        return {}
+        return [], []
     plan = json.loads(row["plan_json"]) if isinstance(row["plan_json"], str) else row["plan_json"]
     steps = plan.get("steps", []) if isinstance(plan, dict) else []
     parts: list[Any] = []
@@ -185,12 +184,22 @@ async def _answer_fields(pool: Any, run_id: str) -> dict[str, str]:
         if isinstance(st, dict) and st.get("op") == "answer":
             parts = st.get("parts") or []
     fields = [p.get("field") if isinstance(p, dict) else None for p in parts]
-    if not any(fields):
-        return {}
     ids = [r["value_id"] for r in _refs(row["refs"])]
-    if len(ids) != len(fields):
-        return {i: "" for i in ids}
-    return {i: f for i, f in zip(ids, fields, strict=True) if f}
+    if not any(fields):
+        return ids, [None] * len(ids)
+    return ids, fields if len(ids) == len(fields) else [""] * len(ids)
+
+
+def _field_for(
+    ids: list[str], fields: list[str | None], value_id: str, part: int | None
+) -> str | None:
+    """The field to show for this value: None = the whole value. The browser names the position;
+    the value id there must be the requested one. Without a right position, a value that has any
+    named field is withheld (""), never shown whole."""
+    if part is not None and 0 <= part < len(ids) and ids[part] == value_id:
+        return fields[part]
+    named = [f for i, f in zip(ids, fields, strict=True) if i == value_id and f is not None]
+    return "" if named else None
 
 
 def _field_text(text: str, field: str) -> str | None:
@@ -241,6 +250,7 @@ async def reveal_value(
     value_id: str,
     request: Request,
     user: Annotated[SessionUser, Depends(current_user)],
+    part: Annotated[int | None, Query(ge=0, le=1000)] = None,
 ) -> dict[str, Any]:
     """Reveal one value the run references (in its events), to the session user as viewer.
 
@@ -263,7 +273,7 @@ async def reveal_value(
         if e.code == "VALUE_EXPIRED":
             return {"state": "expired"}
         raise
-    field = (await _answer_fields(pool, run_id)).get(value_id)
+    field = _field_for(*await _answer_fields(pool, run_id), value_id, part)
     if field is not None:  # the part names one field: the rest of the value stays on the server
         picked = _field_text(text, field) if field else None
         return (
@@ -273,7 +283,7 @@ async def reveal_value(
     if py is None:
         return {"state": "shown", "content": text}
 
-    async def part(vid: str) -> str:  # stdout/stderr go through the same reader check
+    async def stream(vid: str) -> str:  # stdout/stderr go through the same reader check
         try:
             return await content.view(vid, user.principal_id)
         except WardenError:
@@ -286,7 +296,7 @@ async def reveal_value(
     ]
     return {
         "state": "shown",
-        "content": await part(py["stdout"]),
+        "content": await stream(py["stdout"]),
         "python": {"failed": py["exit_code"] != 0, "images": images},
     }
 

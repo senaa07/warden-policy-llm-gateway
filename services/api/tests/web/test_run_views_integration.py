@@ -188,7 +188,16 @@ async def test_reveal_field_python_and_comment(env: Env) -> None:
     hr, py = f"v_hr_{uuid.uuid4().hex[:6]}", f"v_py_{uuid.uuid4().hex[:6]}"
     out, err, png, svg = (f"v_{k}_{uuid.uuid4().hex[:6]}" for k in ("o", "e", "png", "svg"))
     plan = {
-        "steps": [{"op": "answer", "parts": [{"ref": "$me", "field": "salary"}, {"ref": "$p"}]}]
+        "steps": [
+            {
+                "op": "answer",
+                "parts": [
+                    {"ref": "$me", "field": "salary"},
+                    {"ref": "$me", "field": "home"},
+                    {"ref": "$p"},
+                ],
+            }
+        ]
     }
     await env.pool.execute(
         "INSERT INTO plans (id, run_id, revision, plan_json, planner_model, valid)"
@@ -198,7 +207,7 @@ async def test_reveal_field_python_and_comment(env: Env) -> None:
         json.dumps(plan),
     )
     ref = lambda v: {"value_id": v, "label": "answer", "integrity": "trusted"}
-    await env.emit(rid, "answer", refs=[ref(hr), ref(py)])
+    await env.emit(rid, "answer", refs=[ref(hr), ref(hr), ref(py)])
     manifest = {
         "exit_code": 1,
         "stdout": out,
@@ -213,9 +222,14 @@ async def test_reveal_field_python_and_comment(env: Env) -> None:
         },
         {png: b"\x89PNG\r\n\x1a\n" + b"x" * 20, svg: b"<svg onload=alert(1)>"},
     )
-    r = await mine.get(f"/api/v1/runs/{rid}/values/{hr}")
-    assert r.json() == {"state": "shown", "content": "90000"} and "SECRET" not in r.text
-    r = (await mine.get(f"/api/v1/runs/{rid}/values/{py}")).json()
+    url = f"/api/v1/runs/{rid}/values/{hr}"
+    one, two = await mine.get(url, params={"part": 0}), await mine.get(url, params={"part": 1})
+    assert one.json()["content"] == "90000" and two.json()["content"] == "SECRET-ADDRESS"
+    assert "SECRET" not in one.text
+    for q in ({}, {"part": 2}, {"part": 99}):  # no or wrong position: withheld, never whole
+        w = await mine.get(url, params=q)
+        assert w.json() == {"state": "withheld"} and "SECRET" not in w.text
+    r = (await mine.get(f"/api/v1/runs/{rid}/values/{py}", params={"part": 2})).json()
     assert r["content"] == "hi" and r["python"]["failed"] is True
     assert [i["file_id"] for i in r["python"]["images"]] == [png]  # no svg
     img = await mine.get(f"/api/v1/runs/{rid}/values/{py}/files/{png}")
