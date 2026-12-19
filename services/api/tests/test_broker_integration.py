@@ -10,9 +10,11 @@ from typing import Any
 import asyncpg
 import pytest
 import redis.asyncio as aioredis
+from warden_api.admission import Admission
 from warden_api.broker import Broker
 from warden_api.run_steps import Claim, RunSteps
 from warden_api.stages import Budget, Busy, Limit, StageRunner
+from warden_common.errors import WardenError
 
 pytestmark = pytest.mark.integration
 
@@ -29,6 +31,11 @@ CREATE TABLE run_steps (
   ended_at timestamptz, started_at timestamptz, finished_at timestamptz,
   PRIMARY KEY (run_id, seq));
 CREATE UNIQUE INDEX run_steps_one_live ON run_steps (run_id) WHERE status IN ('ready','working');
+CREATE TYPE run_status AS ENUM ('queued','running','waiting_approval','completed','failed','halted');
+CREATE TABLE runs (
+  id text PRIMARY KEY, agent_id text, user_id text, policy_bundle_sha bytea, mode text, source text,
+  status run_status NOT NULL DEFAULT 'running', queued_query bytea, queued_at timestamptz,
+  started_at timestamptz, ended_at timestamptz, error text);
 """
 
 
@@ -503,3 +510,39 @@ async def test_utilisation_uses_the_time_since_start(rig: Rig) -> None:
     runner._spans["extract"].append([1000.0, 1010.0])
     t[0] = 1010.0
     assert (await runner.stats())["extract"]["utilisation"] == pytest.approx(1.0)
+
+
+async def _enqueue(adm: Admission, run_id: str, user: str) -> None:
+    await adm.enqueue(run_id, "agent:x", user, b"sha", b"sealed")
+
+
+async def test_admission_fair_order_room_limits_and_expiry(pool: asyncpg.Pool) -> None:
+    cap = [2]
+    adm = Admission(pool, lambda: cap[0], max_wait_s=3600, max_total=5, max_per_user=3)
+    for rid, user in (("a1", "ann"), ("a2", "ann"), ("b1", "bob"), ("a3", "ann")):
+        await _enqueue(adm, rid, user)
+    with pytest.raises(WardenError) as e:
+        await _enqueue(adm, "a4", "ann")
+    assert e.value.code == "QUEUE_USER_LIMIT"
+    await _enqueue(adm, "c1", "cy")
+    with pytest.raises(WardenError) as e:
+        await _enqueue(adm, "d1", "dee")
+    assert e.value.code == "QUEUE_FULL"
+    # the oldest question first; once ann has a run in flight, the others go before her next one
+    assert await adm.candidates() == ["a1"]
+    assert await adm.claim("a1") is not None
+    assert (await adm.candidates(skip=["b1"]))[0] == "c1"
+    assert (await adm.candidates())[0] == "b1"
+    assert await adm.claim("a1") is None  # not waiting any more
+    both = await asyncio.gather(adm.claim("b1"), adm.claim("c1"))
+    assert sum(x is not None for x in both) == 1  # room for two in all
+    assert await adm.in_flight() == 2
+    assert await pool.fetchval("SELECT count(*) FROM run_steps WHERE stage = 'control'") == 2
+    await pool.execute("UPDATE runs SET status = 'waiting_approval' WHERE id = 'a1'")
+    assert await adm.claim("a2") is not None  # a paused run is not in flight
+    await pool.execute("UPDATE runs SET queued_at = now() - interval '2 hours' WHERE id = 'a3'")
+    cap[0] = 9
+    got = await adm.claim("a3")
+    assert got is not None and got.expired
+    assert await pool.fetchval("SELECT error FROM runs WHERE id = 'a3'") == "RUN_EXPIRED"
+    assert await pool.fetchval("SELECT count(*) FROM run_steps WHERE run_id = 'a3'") == 0
