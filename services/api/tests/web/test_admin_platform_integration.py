@@ -230,11 +230,21 @@ async def test_admin_cache_routes(
         body = r.json()
         assert r.status_code == 200 and set(body) == {
             "enabled", "worker_healthy", "outbox_rows", "entries", "memory_bytes", "hits",
-            "misses", "running", "waiting", "parked", "limits",
+            "misses", "answers", "running", "waiting", "parked", "limits",
         }  # fmt: skip
         assert body["enabled"] and body["worker_healthy"] is True
         assert body["entries"] >= 1 and body["memory_bytes"] > 0  # the sessions just cached
         assert body["running"] is None  # this app has no run service
+        # answer numbers are only about saved answers: a session hit (and the sessions, groups and
+        # generations in the cache) changes none of them
+        assert body["answers"] == {"saved": 0, "hits": 0, "misses": 0}
+        assert (await ca.get("/api/v1/session")).status_code == 200  # served from the session cache
+        snap = await cache.snapshot(TOPICS)
+        assert snap is not None and await cache.put("ans:test", b"x", snap, 60)
+        cache.answer_hits, cache.answer_misses = 2, 1
+        b2 = (await ca.get(f"{A}/cache")).json()
+        assert b2["answers"] == {"saved": 1, "hits": 2, "misses": 1}
+        assert b2["entries"] > b2["answers"]["saved"]  # every key, not only answers
         assert set(body["limits"]) == {
             "run_limit", "run_window_s", "run_concurrency", "queue_max", "answer_ttl_s",
         }  # fmt: skip

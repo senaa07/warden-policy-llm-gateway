@@ -60,7 +60,13 @@ export function MyRuns() {
               </TableCell>
               <TableCell>
                 <span className="flex flex-wrap items-center gap-1">
-                  {r.status === "queued" ? <Badge variant="outline">queued</Badge> : r.status}
+                  {r.status === "queued" ? (
+                    <Badge variant="outline">queued</Badge>
+                  ) : r.cancelled ? (
+                    "cancelled"
+                  ) : (
+                    r.status
+                  )}
                   {r.cached && <Badge variant="secondary">saved answer</Badge>}
                 </span>
               </TableCell>

@@ -26,6 +26,7 @@ export interface RunSummary {
   started_at: string | null;
   ended_at: string | null;
   cached?: boolean;
+  cancelled?: boolean;
 }
 export interface RunList {
   runs: RunSummary[];
@@ -60,6 +61,7 @@ export interface CacheStats {
   misses: number;
   running: number | null;
   waiting: number | null;
+  answers: { saved: number | null; hits: number; misses: number };
   parked: number | null;
   limits: {
     run_limit: number;

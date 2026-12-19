@@ -147,7 +147,7 @@ function CacheCard() {
     onSettled: () => void qc.invalidateQueries({ queryKey: ["admin", "cache"] }),
   });
   const d = q.data;
-  const asked = d ? d.hits + d.misses : 0;
+  const asked = d ? d.answers.hits + d.answers.misses : 0;
   const redisDown = d?.enabled === true && d.worker_healthy === null;
   const line = (label: string, value: string) => (
     <p>
@@ -171,11 +171,11 @@ function CacheCard() {
         {d && d.enabled && !redisDown && (
           <>
             {line("Cache", d.worker_healthy ? "working" : "not working (answers are not reused)")}
-            {line("Saved answers", String(d.entries ?? 0))}
+            {line("Saved answers kept (some may be outdated)", d.answers.saved === null ? "unknown" : String(d.answers.saved))}
             {line("Memory used", d.memory_bytes === null ? "unknown" : mb(d.memory_bytes))}
             {line(
-              "Answers reused since the api started",
-              asked === 0 ? "no questions yet" : `${Math.round((d.hits / asked) * 100)}% (${d.hits} of ${asked})`,
+              "Questions answered from a saved answer since the api started",
+              asked === 0 ? "no questions yet" : `${Math.round((d.answers.hits / asked) * 100)}% (${d.answers.hits} of ${asked})`,
             )}
           </>
         )}

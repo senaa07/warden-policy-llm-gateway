@@ -64,7 +64,7 @@ async def list_runs(
     every run, everyone else their own."""
     rows = await (await pool_of(request)).fetch(
         "SELECT id, user_id, status::text AS status, source, started_at, ended_at,"
-        " cached_from IS NOT NULL AS cached FROM runs"
+        " cached_from IS NOT NULL AS cached, error = 'RUN_CANCELLED' AS cancelled FROM runs"
         " WHERE ($1 OR user_id = $2) AND ($3::timestamptz IS NULL OR started_at < $3"
         " OR ($5::text IS NOT NULL AND started_at = $3 AND id < $5))"
         " ORDER BY started_at DESC, id DESC LIMIT $4",
@@ -84,6 +84,7 @@ async def list_runs(
                 "started_at": _iso(r["started_at"]),
                 "ended_at": _iso(r["ended_at"]),
                 "cached": r["cached"],
+                "cancelled": bool(r["cancelled"]),
             }
             for r in rows
         ]

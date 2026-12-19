@@ -73,7 +73,7 @@ M2 shipped with M3, and M4 with M5, so there is no `v0.2.0` or `v0.4.0`.
 - Forbidden fields are removed even when a tool returns JSON inside text. Results that cannot be checked are refused.
 - The Tools page shows the full definition, labels and changes before approval.
 - One Langfuse trace per run, with the user, each step, the model used, and the reason when something is stopped.
-- Policy bundle `ops-assistant` 1.10.0.
+- Policy bundle `ops-assistant` 1.11.0.
 
 ### Not released yet: saved answers and run queue
 

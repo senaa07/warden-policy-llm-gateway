@@ -44,6 +44,8 @@ export function RunView({ runId, onAskAgain }: { runId: string; onAskAgain?: () 
   const queued = r?.status === "queued";
   const statusText = cancelled ? "cancelled" : r?.status;
   const errText = codeText(r?.error_code);
+  // the timeline may already show the firewall's own message for this code: say it once
+  const saidInTimeline = errText !== undefined && events.some((e) => e.message === errText);
   return (
     <div className="flex flex-col gap-4">
       {error && (
@@ -96,26 +98,34 @@ export function RunView({ runId, onAskAgain }: { runId: string; onAskAgain?: () 
           )}
           {r && !queued && (
             <>
-              <p>
-                Planner model:{" "}
-                <span className="font-mono">{r.planner_model ?? "not planned yet"}</span>
-              </p>
-              <div>
-                <p className="font-medium">Plan</p>
-                {r.plan_tools.length === 0 ? (
-                  <p className="text-muted-foreground">No plan yet.</p>
-                ) : (
-                  <ol className="list-decimal pl-5">
-                    {r.plan_tools.map((t, i) => (
-                      <li key={`${i}-${t}`} className="font-mono">
-                        {t}
-                      </li>
-                    ))}
-                  </ol>
-                )}
-              </div>
+              {r.cached ? (
+                <p>Answered from a saved answer, so no new plan was needed.</p>
+              ) : (
+                !cancelled && (
+                  <>
+                    <p>
+                      Planner model:{" "}
+                      <span className="font-mono">{r.planner_model ?? "not planned yet"}</span>
+                    </p>
+                    <div>
+                      <p className="font-medium">Plan</p>
+                      {r.plan_tools.length === 0 ? (
+                        <p className="text-muted-foreground">No plan yet.</p>
+                      ) : (
+                        <ol className="list-decimal pl-5">
+                          {r.plan_tools.map((t, i) => (
+                            <li key={`${i}-${t}`} className="font-mono">
+                              {t}
+                            </li>
+                          ))}
+                        </ol>
+                      )}
+                    </div>
+                  </>
+                )
+              )}
               {r.error_code && cancelled && <p>{errText}</p>}
-              {r.error_code && !cancelled && (
+              {r.error_code && !cancelled && !saidInTimeline && (
                 <p className="text-destructive">
                   {errText ? `${errText} ` : "Ended with "}
                   <span className="font-mono text-xs">{errText ? `(${r.error_code})` : r.error_code}</span>

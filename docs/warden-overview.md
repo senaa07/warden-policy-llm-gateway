@@ -84,7 +84,7 @@ An all-Python design was considered and rejected; see the design spec, section "
 1. **Login, then the run starts.** The api checks the session. The firewall then:
    - creates the run;
    - issues an **EdDSA capability token**, which lists the allowed tools, sets a budget of 40 calls, and expires;
-   - **pins policy bundle 1.10.0** to the run.
+   - **pins policy bundle 1.11.0** to the run.
 2. **Planning.** The planner matches a skill (by trigger, or by embedding similarity ≥ 0.55; no match means it fails closed). It writes a plan of references: `rag.search → extract → mail.send_email`.
 3. **Each tool call goes through the firewall pipeline:**
 
@@ -125,9 +125,9 @@ An all-Python design was considered and rejected; see the design spec, section "
 - `policies/bundles/ops-assistant.yaml`: the settings.
 - `policies/rego/toolcall.rego`: the rules.
 
-**Bundles:** 3 (`ops-assistant` 1.10.0, `agentdojo-banking`, `agentdojo-slack`).
+**Bundles:** 3 (`ops-assistant` 1.11.0, `agentdojo-banking`, `agentdojo-slack`).
 
-**Rules (measured):** 19 deny rules, 7 approval rules and 1 redaction rule. They are covered by 135 Rego tests with 100% coverage.
+**Rules (measured):** 21 deny rules, 7 approval rules and 1 redaction rule. They are covered by 165 Rego tests with 100% coverage.
 
 **Bundle settings:**
 - **Risk tiers:** 22 tools in total.
@@ -281,7 +281,7 @@ The 0% baseline ASR means the stock attacks didn't fool these models. By decisio
 | Embedder `nomic-embed-text` p95 | 21 ms, recall@5 1.00 |
 | Extractor `llama3.1` p95 | 833 ms; exact match 0.885 (bar 0.88); schema-valid 1.000 |
 | Local planner `llama3.1` | TTFT p95 154 ms; 47.6 tokens/s; 4-way p95 10.3 s; 5.2 GB RAM |
-| Tests | 368 unit · 103 Python integration · 135 Rego · Go integration suite · 19 Vitest · 8 Playwright e2e |
+| Tests | 368 unit · 103 Python integration · 165 Rego · Go integration suite · 19 Vitest · 8 Playwright e2e |
 | Images / containers | 40 / 29 |
 
 **Targets from the spec:**

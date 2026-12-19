@@ -245,6 +245,11 @@ async def cache_status(request: Request, _: Admin) -> dict[str, Any]:
         "memory_bytes": st.get("used_memory") if asked else None,
         "hits": st.get("hits"),  # this process, since start
         "misses": st.get("misses"),
+        "answers": {  # saved answers only: not sessions, groups, generations or leads
+            "saved": st.get("answers_saved") if asked else None,  # may include outdated entries
+            "hits": st.get("answer_hits", 0),
+            "misses": st.get("answer_misses", 0),
+        },
         "running": wr.worker.active() if wr else None,
         "waiting": (await wr.queue.counts())["waiting"] if wr else None,
         "parked": len(wr.queue.parked) if wr else None,

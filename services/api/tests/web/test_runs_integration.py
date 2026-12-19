@@ -530,6 +530,8 @@ async def test_queue_order_limit_and_reconcile(
         assert (await a.post(f"/api/v1/runs/{a2}/cancel", headers=await csrf(a))).status_code == 200
         assert await q.reconcile(pool) == 3  # a1, b1, a3 are queued rows again; a2 is not
         assert (await q.counts())["waiting"] == 3
+        listed = {x["run_id"]: x["cancelled"] for x in (await a.get("/api/v1/runs")).json()["runs"]}
+        assert listed[a2] is True and listed[a1] is False  # My Runs shows it as cancelled
 
         # Redis down: 503 QUEUE_UNAVAILABLE, the row is ended, nothing is left to be started
         good = q._r

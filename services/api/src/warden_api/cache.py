@@ -102,6 +102,8 @@ class Cache:
         self._bump = self._r.register_script(_BUMP) if self._r is not None else None
         self._hits = 0
         self._misses = 0
+        self.answer_hits = 0  # saved answers served / not served, counted where the lookup decides
+        self.answer_misses = 0
 
     @property
     def enabled(self) -> bool:
@@ -204,6 +206,23 @@ class Cache:
         if self._r is not None:
             await self._r.set(LIVE_KEY, b"1", ex=LIVE_TTL_S)
 
+    async def count_prefix(self, prefix: str, max_calls: int = 200) -> int | None:
+        """Keys that start with `prefix` (expired ones are already gone), by a bounded SCAN: never
+        KEYS. None when Redis does not answer. A scan cut short by the bound gives the count so far."""
+        if self._r is None:
+            return None
+        n, cursor = 0, 0
+        try:
+            for _ in range(max_calls):
+                cursor, keys = await self._r.scan(cursor, match=prefix + "*", count=500)
+                n += len(keys)
+                if cursor == 0:
+                    break
+        except Exception as e:  # noqa: BLE001
+            self._failed("scan", e)
+            return None
+        return n
+
     async def stats(self) -> dict[str, Any]:
         """Counters and state for the admin page: no keys, no values."""
         out: dict[str, Any] = {
@@ -211,6 +230,8 @@ class Cache:
             "live": False,
             "hits": self._hits,
             "misses": self._misses,
+            "answer_hits": self.answer_hits,
+            "answer_misses": self.answer_misses,
         }
         if self._r is None:
             return out
@@ -221,6 +242,7 @@ class Cache:
             out["seeded"] = all(g is not None for g in gens)
             out["entries"] = max(0, int(await self._r.dbsize()) - len(TOPICS) - 1)
             out["used_memory"] = int(info.get("used_memory", 0))
+            out["answers_saved"] = await self.count_prefix("ans:")
         except Exception as e:  # noqa: BLE001
             self._failed("stats", e)
             out["live"] = False

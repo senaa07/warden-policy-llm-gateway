@@ -492,6 +492,11 @@ class WebRuns:
             except TimeoutError:
                 log.warning("saved answer timed out: the run goes on normally")
                 finish = None
+            # a refused reader check or a failed hit is a miss
+            if finish is not None:
+                self.answers.cache.answer_hits += 1
+            else:
+                self.answers.cache.answer_misses += 1
             if finish is not None:
                 await finish()
                 return True
