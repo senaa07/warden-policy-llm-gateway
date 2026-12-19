@@ -49,7 +49,7 @@ data: Postgres+pgvector · Redis · object store       observability: Langfuse (
 | **egress** | Go proxy | The only way out for tool sandboxes. Asks the firewall to authorise each sandbox and reports every connection attempt. |
 | **notifier** | Python | Sends approval notices to fake Slack. |
 | **Postgres + pgvector** | — | Runs, values, decisions, the audit chain, the tool registry, users and groups, and document vectors. |
-| **Redis** | — | Revoked agents (kill switch), call budgets, the registry reload signal (pins stay in each service's memory), gateway usage-cap counters, login throttling, live run events, and the run queue (run ids and turn order only). |
+| **Redis** | — | Revoked agents (kill switch), call budgets, the registry reload signal (pins stay in each service's memory), gateway usage-cap counters, login throttling, live run events, and the step streams (a message holds only a run id and a step number; Postgres decides, so a lost or doubled message is harmless). |
 | **cache-redis** | — | Saved answers (encrypted), cached sessions and group lists, change counters and a worker heartbeat. Used only by the api, needs a password, keeps nothing on disk and drops the least recently used entries at 128 MB. |
 | **object store** (SeaweedFS, S3 API) | — | Value contents and large blobs, encrypted and addressed by hash. |
 | **Langfuse** (+ClickHouse, Redis) | — | Self-hosted tracing, never the cloud service. |
@@ -113,7 +113,7 @@ An all-Python design was considered and rejected; see the design spec, section "
 ## 3a. Saved answers, queue and groups (not released yet)
 
 - **Saved answers.** A document question that only searched documents is saved for 5 hours. The key covers the question, the asker's groups and the skill and planner code, and the stored value is encrypted. A hit is still a recorded run, and the firewall checks that the asker may read each part. A change to users, groups, documents, policy, tools or models drops the saved answers at once. A reworded question is served from a saved answer of the same groups only when the embedding score is at least 0.75 and fixed word rules agree: every word that is not filler, every number and every symbol must be equal and in the same order, with no AI check; a missed match is only a normal run. "Ask again" skips the saved answer.
-- **Run queue.** A run waits in Postgres with its question sealed. Four workers take runs in turn between users, so one user cannot fill the line. At 100 waiting, new runs get `QUEUE_FULL`. A waiting user sees a place in the line and can cancel. The same question asked at once runs once and the others wait for the saved answer.
+- **Run steps and waiting line.** A run waits in Postgres with its question sealed, and starts when there is room (the stage limits added up, plus two), the user with the fewest runs in flight first. At 100 waiting, new runs get `QUEUE_FULL`. A waiting user sees "Waiting to start", never a place in the line, and can cancel. Once started, every step of a run (control, plan, extract, tool) is a message in a Redis stream, and each stage has its own limit, so a run that waits for the planner does not hold a tool slot. The same question asked at once runs once and the others wait for the saved answer.
 - **Rule-based groups.** A group can mean "in all of these groups" (for example `finance-leadership`). Documents name groups, never people.
 - **Group limits on single items.** `slack.read_channel` checks the group of each channel in the firewall. An item the user may not read and an item that does not exist give the same answer.
 
@@ -217,7 +217,7 @@ An all-Python design was considered and rejected; see the design spec, section "
   - the registry reload signal (the pins themselves are in memory, not in Redis);
   - the gateway usage cap;
   - live events for the UI;
-  - the run queue: run ids and turn order. The question waits in Postgres, sealed;
+  - the step streams: run id and step number only. The waiting question stays in Postgres, sealed;
   - no authentication yet: it is reachable only on the internal network and through localhost.
 - **cache-redis:** a second server, api only, with a password and no disk. It holds saved answers, cached sessions and group lists. Every cache error counts as a miss, so a failure makes Warden slower, never wrong.
 - **Egress proxy:** every outbound connection from a tool sandbox needs an allowlisted host and a running run. Hosts such as `evil-io` are blocked at the network layer whatever the code does, and a policy denial stops the run.

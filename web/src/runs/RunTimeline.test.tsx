@@ -121,10 +121,8 @@ describe("tool definition view helpers", () => {
 });
 
 describe("queue and saved answer texts", () => {
-  it("queue line, with and without a number", () => {
-    expect(queueText(3)).toBe("You are number 3 in the queue.");
-    expect(queueText(null)).not.toMatch(/\d/);
-    expect(queueText(0)).not.toMatch(/\d/);
+  it("a waiting run shows no place in line", () => {
+    expect(queueText()).toBe("Waiting to start.");
   });
 
   it("age of a saved answer, also with a clock that is off", () => {
@@ -136,7 +134,7 @@ describe("queue and saved answer texts", () => {
   });
 
   it("plain words for the codes, suffix ignored", () => {
-    for (const c of ["QUEUE_FULL", "QUEUE_UNAVAILABLE", "QUEUE_USER_LIMIT", "RUN_CANCELLED", "RUN_EXPIRED", "RUN_LIMIT", "USER_DISABLED", "QUESTION_UNREADABLE"])
+    for (const c of ["QUEUE_FULL", "QUEUE_USER_LIMIT", "RUN_CANCELLED", "RUN_EXPIRED", "RUN_LIMIT", "USER_DISABLED", "QUESTION_UNREADABLE"])
       expect(codeText(c)).toBeTruthy();
     expect(codeText("RESOURCE_GROUP_REQUIRED:slack.read_channel")).toContain("can't read");
     expect(codeText("SOMETHING_ELSE")).toBeUndefined();

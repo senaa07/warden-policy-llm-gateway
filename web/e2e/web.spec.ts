@@ -216,20 +216,18 @@ test("queued run shows its place and can be cancelled; saved answer is marked", 
     started_at: "2026-12-19T10:00:00Z", ended_at: null, error_code: null, answer_parts: [],
     approvals: [], cached: false, cached_at: null,
   };
-  let state: object = { ...base, status: "queued", queue_position: 2 };
+  let state: object = { ...base, status: "queued" };
   await page.route("**/api/v1/runs/run-mock/events", (r) =>
     r.fulfill({ status: 200, contentType: "text/event-stream", body: ": ok\n\n" }),
   );
   await page.route("**/api/v1/runs/run-mock/cancel", (r) => {
-    state = { ...base, status: "failed", queue_position: null, error_code: "RUN_CANCELLED",
+    state = { ...base, status: "failed", error_code: "RUN_CANCELLED",
       ended_at: "2026-12-19T10:01:00Z" };
     return r.fulfill({ json: { run_id: "run-mock", status: "failed", error_code: "RUN_CANCELLED" } });
   });
   await page.route("**/api/v1/runs/run-mock", (r) => r.fulfill({ json: state }));
   await page.goto("/runs/run-mock");
-  await expect(page.getByText("You are number 2 in the queue.")).toBeVisible();
-  state = { ...base, status: "queued", queue_position: null };
-  await expect(page.getByText("Your run is waiting to start.")).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText("Waiting to start.")).toBeVisible();
   await page.getByRole("button", { name: "Cancel" }).click();
   await expect(page.getByText("This run was cancelled before it started.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Cancel" })).toHaveCount(0);

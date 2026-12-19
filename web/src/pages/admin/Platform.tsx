@@ -184,8 +184,17 @@ function CacheCard() {
           <>
             {line("Runs working now", d.running === null ? "unknown" : String(d.running))}
             {line("Runs waiting", d.waiting === null ? "unknown" : `${d.waiting}${d.parked ? `, ${d.parked} of them held behind the same question` : ""}`)}
+            {d.stages &&
+              Object.entries(d.stages).map(([name, st]) =>
+                line(
+                  `Stage ${name}`,
+                  `${st.working} of ${st.limit} working, ${st.waiting} waiting` +
+                    (st.waiting > 0 ? `, oldest ${Math.round(st.oldest_wait_ms / 1000)} s` : "") +
+                    `, ${Math.round(st.utilisation * 100)}% busy, ${st.retries} retries, ${st.dead} failed`,
+                ),
+              )}
             <p className="text-muted-foreground">
-              Limits: {d.limits.run_concurrency} runs at once, {d.limits.queue_max} waiting, {d.limits.run_limit} new runs per
+              Limits: {d.limits.in_flight_max} runs in flight at most, {d.limits.queue_max} waiting, {d.limits.run_limit} new runs per
               user every {Math.round(d.limits.run_window_s / 60)} min, answers kept {Math.round(d.limits.answer_ttl_s / 3600)} h.
             </p>
           </>

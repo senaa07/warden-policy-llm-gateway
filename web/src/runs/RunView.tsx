@@ -71,7 +71,7 @@ export function RunView({ runId, onAskAgain }: { runId: string; onAskAgain?: () 
           {run.isError && <p className="text-destructive">The run could not be loaded.</p>}
           {queued && r && (
             <div className="flex flex-col gap-2">
-              <p role="status">{queueText(r.queue_position)}</p>
+              <p role="status">{queueText()}</p>
               <Button
                 variant="outline"
                 size="sm"

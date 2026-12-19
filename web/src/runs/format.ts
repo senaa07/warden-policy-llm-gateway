@@ -61,7 +61,6 @@ export function classifyRevealed(content: string): Revealed {
 // part before ":" picks the text. Unknown codes are shown as they are by the caller.
 const CODE_TEXT: Record<string, string> = {
   QUEUE_FULL: "Too many runs are waiting right now. Try again in a minute.",
-  QUEUE_UNAVAILABLE: "The waiting line is not available right now. Try again shortly.",
   QUEUE_USER_LIMIT: "You already have several questions waiting. Let one finish or cancel one.",
   RUN_CANCELLED: "This run was cancelled before it started.",
   RUN_EXPIRED: "This question waited too long, so it was not run. Ask it again.",
@@ -87,10 +86,7 @@ export function agoText(iso: string | null | undefined, now: number = Date.now()
   return plural(Math.floor(s / 86400), "day");
 }
 
-// The waiting line for a queued run. A null position (parked behind the same question, or no
-// number from Redis) gets a plain line without a number.
-export function queueText(position: number | null | undefined): string {
-  return typeof position === "number" && position > 0
-    ? `You are number ${position} in the queue.`
-    : "Your run is waiting to start.";
+// A queued run shows no place in line: the number would be a promise the stages cannot keep.
+export function queueText(): string {
+  return "Waiting to start.";
 }

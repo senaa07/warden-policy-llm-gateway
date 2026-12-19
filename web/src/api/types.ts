@@ -46,7 +46,6 @@ export interface RunView extends RunSummary {
   error_code: string | null;
   answer_parts: Ref[];
   approvals: RunApproval[];
-  queue_position: number | null;
   cached: boolean;
   cached_at: string | null;
 }
@@ -63,13 +62,24 @@ export interface CacheStats {
   waiting: number | null;
   answers: { saved: number | null; hits: number; misses: number; similar: number };
   parked: number | null;
+  stages: Record<string, StageStats> | null;
   limits: {
     run_limit: number;
     run_window_s: number;
-    run_concurrency: number;
+    in_flight_max: number;
     queue_max: number;
     answer_ttl_s: number;
   };
+}
+
+export interface StageStats {
+  waiting: number;
+  working: number;
+  limit: number;
+  utilisation: number;
+  oldest_wait_ms: number;
+  retries: number;
+  dead: number;
 }
 
 export type ValueReveal =

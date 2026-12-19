@@ -81,9 +81,9 @@ On the branch `feature/redis-cache-queue`. No version has been cut.
 
 - A second Redis (`cache-redis`) for saved answers, cached sessions and group lists.
 - Saved answers for document questions, 5 hours, with "Ask again". A reworded question is answered from a saved answer when the local embedding model (cosine at least 0.75, `WARDEN_ANSWER_MIN_SIMILARITY`) and fixed word rules both say it is the same question.
-- A run queue with turn order between users, a place in the line, and cancel.
+- Every run step is a message in a Redis stream (`run_steps` in Postgres decides who runs it; lease 30 s, 3 tries). Fair waiting line in Postgres without a place number, cancel, a limit per stage, and a step per approval. After a crash a step is tried again; a tool that changes something is never sent twice (the firewall's record of the call is asked first, and an unknown result ends the run with `TOOL_OUTCOME_UNKNOWN`).
 - Rule-based groups, and group limits on single documents and Slack channels.
-- Web app: queue place, cancel, saved-answer badge, and a "Cache and queue" card on the admin Platform page.
+- Web app: "Waiting to start", cancel, saved-answer badge, and a "Cache and queue" card on the admin Platform page.
 - Measured: a repeated document question took 23.8 s, then 0.1 s. A session check took 2.23 ms, then 0.96 ms.
 - The 200 golden cases for M6 are written. They have not been run.
 

@@ -19,6 +19,11 @@ services:
 
   redis:
     image: redis:7-alpine
+    # The run steps wait here as messages. Postgres is the truth (a lost message is published again
+    # by the reconciler), the log only keeps the sessions and the rest through a restart. Before the
+    # first start with these flags run `CONFIG SET appendonly yes` on the running redis: a start with
+    # the flag and no log would begin empty (docs/runbooks/message-broker.md).
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
     volumes:
       - redisdata:/data
     networks: [core]
@@ -199,7 +204,12 @@ services:
       WARDEN_UI_ORIGIN: ${WARDEN_UI_ORIGIN:-http://localhost:${WEB_HOST_PORT:-18000},http://127.0.0.1:${WEB_HOST_PORT:-18000}}
       WARDEN_UI_RUN_LIMIT: ${WARDEN_UI_RUN_LIMIT:-10}
       WARDEN_UI_RUN_WINDOW_S: ${WARDEN_UI_RUN_WINDOW_S:-600}
-      WARDEN_RUN_WORKERS: ${WARDEN_RUN_WORKERS:-4}
+      # steps running at once per stage; the model slots are shared by plan and extract
+      WARDEN_LIMIT_CONTROL: ${WARDEN_LIMIT_CONTROL:-8}
+      WARDEN_LIMIT_PLAN: ${WARDEN_LIMIT_PLAN:-1}
+      WARDEN_LIMIT_EXTRACT: ${WARDEN_LIMIT_EXTRACT:-2}
+      WARDEN_LIMIT_TOOL: ${WARDEN_LIMIT_TOOL:-8}
+      WARDEN_LIMIT_MODEL: ${WARDEN_LIMIT_MODEL:-2}
       WARDEN_QUEUE_MAX: ${WARDEN_QUEUE_MAX:-100}
       WARDEN_QUEUE_MAX_PER_USER: ${WARDEN_QUEUE_MAX_PER_USER:-10}
       WARDEN_QUEUE_MAX_WAIT_S: ${WARDEN_QUEUE_MAX_WAIT_S:-3600}

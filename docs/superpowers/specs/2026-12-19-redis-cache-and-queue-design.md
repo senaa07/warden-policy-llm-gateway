@@ -3,6 +3,10 @@
 Date: 2026-12-19. Branch: `feature/redis-cache-queue` (from `dev`). The user asked for design and
 implementation in one go, with a final check by them before any merge or push.
 
+> **Update, 2026-12-22:** the run queue part of this spec (Redis queue, place in line, four whole-run
+> workers) is replaced by `2026-12-19-message-broker-design.md`: waiting runs are rows in Postgres,
+> every step is a message in a Redis stream, and users see no place in line. The cache part stands.
+
 ## 1. Why
 
 Repeat questions should be fast, many people at once must not overload the firewall and the local
