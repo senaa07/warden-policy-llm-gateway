@@ -2645,6 +2645,9 @@ wheels = [
 binary = [
     { name = "psycopg-binary", marker = "implementation_name != 'pypy'" },
 ]
+pool = [
+    { name = "psycopg-pool" },
+]
 
 [[package]]
 name = "psycopg-binary"
@@ -3734,7 +3737,7 @@ dependencies = [
     { name = "langchain-openai" },
     { name = "langgraph" },
     { name = "langgraph-checkpoint-postgres" },
-    { name = "psycopg", extra = ["binary"] },
+    { name = "psycopg", extra = ["binary", "pool"] },
     { name = "pyyaml" },
     { name = "redis" },
     { name = "uvicorn" },
@@ -3757,7 +3760,7 @@ requires-dist = [
     { name = "langchain-openai", specifier = ">=1.8.10" },
     { name = "langgraph", specifier = ">=1.3.3" },
     { name = "langgraph-checkpoint-postgres", specifier = ">=3.3.0" },
-    { name = "psycopg", extras = ["binary"], specifier = ">=3.3.10" },
+    { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.3.10" },
     { name = "pyyaml", specifier = ">=6.0.5" },
     { name = "redis", specifier = ">=8.2.1" },
     { name = "uvicorn", specifier = ">=0.57.0" },

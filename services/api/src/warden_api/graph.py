@@ -37,6 +37,9 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.errors import GraphBubbleUp, GraphInterrupt
 from langgraph.graph import END, StateGraph
 from langgraph.types import Command, interrupt
+from psycopg import AsyncConnection
+from psycopg.rows import DictRow, dict_row
+from psycopg_pool import AsyncConnectionPool
 from warden_common.errors import WardenError
 from warden_common.tracing import tracing_enabled
 
@@ -875,7 +878,18 @@ async def _cas_status(deps: Deps, run_id: str, expect: tuple[str, ...], new: str
 
 @asynccontextmanager
 async def postgres_checkpointer(url: str) -> AsyncIterator[AsyncPostgresSaver]:
-    """Checkpointer in the `warden` database (creates its tables on first use)."""
-    async with AsyncPostgresSaver.from_conn_string(url) as saver:
+    """Checkpointer in the `warden` database (creates its tables on first use). A pool that checks a
+    connection before handing it out: one permanent connection would stay dead after a Postgres
+    restart, and every run would fail until the api restarted."""
+    async with AsyncConnectionPool(
+        url,
+        connection_class=AsyncConnection[DictRow],
+        min_size=1,
+        max_size=4,
+        open=False,
+        check=AsyncConnectionPool.check_connection,
+        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+    ) as pool:
+        saver = AsyncPostgresSaver(pool)
         await saver.setup()
         yield saver

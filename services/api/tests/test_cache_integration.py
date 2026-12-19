@@ -8,11 +8,13 @@ import asyncio
 import os
 import uuid
 from collections.abc import AsyncIterator, Iterable
+from typing import Any
 
 import asyncpg
 import pytest
 import redis.asyncio as aioredis
 from warden_api.cache import TOPICS, Cache, OutboxWorker, Sealer
+from warden_api.graph import postgres_checkpointer
 
 pytestmark = pytest.mark.integration
 
@@ -332,3 +334,17 @@ async def test_answer_entry_is_strict_and_a_poisoned_one_is_deleted(
     assert await ac.lead_holder(key) == "run_a"
     await ac.release_lead(key, "run_a")
     assert await ac.lead_holder(key) is None
+
+
+async def test_checkpoints_survive_a_database_restart(pool: asyncpg.Pool) -> None:
+    """Every connection of the checkpointer is cut, as a Postgres restart does: the next run works."""
+    name = f"ckpt-{uuid.uuid4().hex[:8]}"
+    async with postgres_checkpointer(f"{db_url()}&application_name={name}") as saver:
+        cfg: Any = {"configurable": {"thread_id": name}}
+        assert await saver.aget_tuple(cfg) is None
+        cut = await pool.fetch(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1",
+            name,
+        )
+        assert cut
+        assert await saver.aget_tuple(cfg) is None
