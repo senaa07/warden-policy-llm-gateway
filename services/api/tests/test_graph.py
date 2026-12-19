@@ -1508,7 +1508,7 @@ async def test_an_id_with_path_tricks_builds_no_request() -> None:
 
     t = httpx.MockTransport(boom)
     fw, content = FirewallClient("http://fw", "s", transport=t), ContentClient("http://fw", "s")
-    content._transport = t  # type: ignore[attr-defined]
+    content._transport = t
     for bad in ("../runs/run_other/steps/3/outcome#", "a/b", "v_x?y=1", "", "a" * 101, "v%2f"):
         with pytest.raises(WardenError) as e:
             await fw.value_meta(bad)
@@ -1554,7 +1554,9 @@ async def test_an_extract_over_nothing_fits_its_schema_and_never_feeds_a_call() 
     tool = SimpleNamespace(
         input_schema={"type": "object"}, risk="high", name="mail.send", sinks=[], reads=[]
     )
-    ex = Executor(Fw(none), cast(Any, Content()), none, {"mail.send": tool}, lambda _r: "c", "r1")
+    ex = Executor(
+        Fw(none), cast(Any, Content()), none, cast(Any, {"mail.send": tool}), lambda _r: "c", "r1"
+    )
     step = {"tool": "mail.send", "args": {"body": {"ref": "$e", "field": "answer"}}, "out": "m"}
     state = {"run_id": "r1", "step_no": 1, "executed": 0}
     with pytest.raises(RunStop) as e:  # the words are not an argument of a call
