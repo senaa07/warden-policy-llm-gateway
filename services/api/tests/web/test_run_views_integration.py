@@ -225,6 +225,43 @@ async def test_reveal_field_python_and_comment(env: Env) -> None:
         },
         {png: b"\x89PNG\r\n\x1a\n" + b"x" * 20, svg: b"<svg onload=alert(1)>"},
     )
+    fake, evil = f"v_fake_{uuid.uuid4().hex[:6]}", f"v_evil_{uuid.uuid4().hex[:6]}"
+    # the firewall's records: pyexec.run's output and what it stored for it (a lookalike has none)
+    await env.pool.execute(
+        "INSERT INTO tool_servers (id, name, transport, image_digest, sandbox_profile_id, owner_id)"
+        " VALUES ('zz-web-srv', 'zz-web-srv', 'streamable_http', 'sha256:x', 'tool-readonly', 'sec')"
+        " ON CONFLICT DO NOTHING"
+    )
+    await env.pool.execute(
+        "INSERT INTO tool_definitions (id, server_id, tool_name, version, description, input_schema,"
+        " definition_sha256, risk) VALUES ('zz-web-pydef', 'zz-web-srv', 'pyexec.run', 1, 'd', '{}',"
+        " '\\x02', 'high') ON CONFLICT DO NOTHING"
+    )
+    tc = f"tc_py_{uuid.uuid4().hex[:8]}"
+    await env.pool.execute(
+        "INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status,"
+        " output_value_id) VALUES ($1, $2, 1, 'zz-web-pydef', '{}', 'succeeded', NULL)",
+        tc,
+        rid,
+    )
+    for vid, ref_ in (
+        (py, tc),
+        (out, f"{tc}:stdout"),
+        (err, f"{tc}:stderr"),
+        (png, f"{tc}:file:c.png"),
+        (svg, f"{tc}:file:c.svg"),
+        (fake, "mail.read#other"),
+    ):
+        await env.pool.execute(
+            'INSERT INTO "values" (id, run_id, producer_kind, producer_ref, integrity, confidentiality,'
+            " readers, value_type, inline_content, content_sha256, content_len, expires_at) VALUES ($1, $2,"
+            " 'tool_output', $3, 'trusted', 'internal', '{}', 'text', '\\x00', '\\x00', 1,"
+            " now() + interval '1 day')",
+            vid,
+            rid,
+            ref_ if vid == fake else f"pyexec.run#{ref_}",
+        )
+    await env.pool.execute("UPDATE tool_calls SET output_value_id = $2 WHERE id = $1", tc, py)
     url = f"/api/v1/runs/{rid}/values/{hr}"
     one, two = await mine.get(url, params={"part": 0}), await mine.get(url, params={"part": 1})
     assert one.json()["content"] == "90000" and two.json()["content"] == "SECRET-ADDRESS"
@@ -235,6 +272,18 @@ async def test_reveal_field_python_and_comment(env: Env) -> None:
     r = (await mine.get(f"/api/v1/runs/{rid}/values/{py}", params={"part": 2})).json()
     assert r["content"] == "hi" and r["python"]["failed"] is True
     assert [i["file_id"] for i in r["python"]["images"]] == [png]  # no svg
+    # a lookalike manifest from another tool is plain text: its ids reach no URL and no file route
+    env.app.state.viewer.texts[fake] = json.dumps(
+        {
+            **manifest,
+            "stdout": "../runs/run_other/steps/3/outcome#",
+            "files": [{"name": "a.png", "value": evil}],
+        }
+    )
+    await env.emit(rid, "step_result", refs=[ref(fake)])
+    lk = (await mine.get(f"/api/v1/runs/{rid}/values/{fake}")).json()
+    assert lk["state"] == "shown" and "python" not in lk and "../runs" in lk["content"]
+    assert (await mine.get(f"/api/v1/runs/{rid}/values/{fake}/files/{evil}")).status_code == 404
     img = await mine.get(f"/api/v1/runs/{rid}/values/{py}/files/{png}")
     assert img.status_code == 200 and img.headers["content-type"] == "image/png"
     assert img.headers["x-content-type-options"] == "nosniff"

@@ -244,6 +244,42 @@ async def _referenced(pool: Any, run_id: str, value_id: str) -> bool:
     )
 
 
+PYEXEC_TOOL = "pyexec.run"
+
+
+async def _pyexec_call(pool: Any, run_id: str, value_id: str) -> tuple[str, list[str]] | None:
+    """(tool call id, runs to look in) when `value_id` is the output of a pyexec.run call of this run
+    (or of the run a saved answer came from): judged from the database, never from the content."""
+    runs = [
+        r
+        for r in (run_id, await pool.fetchval("SELECT cached_from FROM runs WHERE id = $1", run_id))
+        if r
+    ]
+    tc = await pool.fetchval(
+        "SELECT tc.id FROM tool_calls tc JOIN tool_definitions td ON td.id = tc.tool_definition_id"
+        " WHERE tc.run_id = ANY($1::text[]) AND tc.output_value_id = $2 AND td.tool_name = $3"
+        " AND tc.status IN ('succeeded', 'failed') LIMIT 1",
+        runs,
+        value_id,
+        PYEXEC_TOOL,
+    )
+    return (tc, runs) if tc else None
+
+
+async def _pyexec_child(pool: Any, call: tuple[str, list[str]], value_id: str) -> bool:
+    """A stdout, stderr or file value that this call made (the firewall named it so when it stored it)."""
+    tc, runs = call
+    return bool(
+        await pool.fetchval(
+            'SELECT EXISTS (SELECT 1 FROM "values" v WHERE v.id = $1 AND v.run_id = ANY($2::text[])'
+            " AND starts_with(v.producer_ref, $3))",
+            value_id,
+            runs,
+            f"{PYEXEC_TOOL}#{tc}:",
+        )
+    )
+
+
 @router.get("/runs/{run_id}/values/{value_id}")
 async def reveal_value(
     run_id: str,
@@ -280,8 +316,12 @@ async def reveal_value(
             {"state": "shown", "content": picked} if picked is not None else {"state": "withheld"}
         )
     py = _python_manifest(text)
-    if py is None:
+    call = await _pyexec_call(pool, run_id, value_id) if py is not None else None
+    if py is None or call is None:  # a lookalike from any other tool is plain text
         return {"state": "shown", "content": text}
+    if not await _pyexec_child(pool, call, py["stdout"]):
+        return {"state": "withheld"}
+    py["files"] = [f for f in py["files"] if await _pyexec_child(pool, call, f["value"])]
 
     async def stream(vid: str) -> str:  # stdout/stderr go through the same reader check
         try:
@@ -321,9 +361,15 @@ async def reveal_file(
         raise WardenError("NOT_FOUND", "file not found", 404)
     try:
         py = _python_manifest(await content.view(value_id, user.principal_id))
-        if py is None or not any(
-            f["value"] == file_id and str(f.get("name", "")).lower().endswith(".png")
-            for f in py["files"]
+        call = await _pyexec_call(pool, run_id, value_id) if py is not None else None
+        if (
+            py is None
+            or call is None
+            or not await _pyexec_child(pool, call, file_id)
+            or not any(
+                f["value"] == file_id and str(f.get("name", "")).lower().endswith(".png")
+                for f in py["files"]
+            )
         ):
             raise WardenError("NOT_FOUND", "file not found", 404)
         data = await content.view_bytes(file_id, user.principal_id)

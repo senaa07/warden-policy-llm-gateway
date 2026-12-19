@@ -3,6 +3,7 @@ import json
 from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any, cast
+from urllib.parse import quote
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
@@ -1495,3 +1496,30 @@ async def test_empty_inputs_make_no_model_call_and_a_failed_program_ends_the_run
     assert await ex._all_empty(["v_empty", "v_empty"])
     assert not await ex._all_empty(["v_empty", "v_full"]) and not await ex._all_empty([])
     assert await ex._python_failed("v_py") and not await ex._python_failed("v_full")
+
+
+async def test_an_id_with_path_tricks_builds_no_request() -> None:
+    import httpx
+    from warden_api.content import ContentClient
+
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"a request went out: {request.url}")
+
+    t = httpx.MockTransport(boom)
+    fw, content = FirewallClient("http://fw", "s", transport=t), ContentClient("http://fw", "s")
+    content._transport = t  # type: ignore[attr-defined]
+    for bad in ("../runs/run_other/steps/3/outcome#", "a/b", "v_x?y=1", "", "a" * 101, "v%2f"):
+        with pytest.raises(WardenError) as e:
+            await fw.value_meta(bad)
+        assert e.value.code == "BAD_REQUEST"
+        for call in (
+            fw.call_outcome(bad, 1),
+            fw.end_run(bad),
+            fw.reissue_capability(bad, "a", "u"),
+            content.read(bad, "view", viewer="u"),
+        ):
+            with pytest.raises(WardenError):
+                await call
+        if len(bad) <= 100:  # a caller's quoted id: a `/`, `?`, `#` or `%` stays inside it
+            with pytest.raises(WardenError):
+                await fw.approvals_call("GET", f"/v1/approvals/{quote(bad, safe='')}", "p")

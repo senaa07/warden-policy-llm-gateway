@@ -15,6 +15,8 @@ from warden_common.errors import WardenError
 from warden_common.service_token import mint
 from warden_common.tracing import traceparent_headers
 
+from warden_api.ids import path_id
+
 Purpose = Literal["extract", "answer", "control", "view"]
 
 
@@ -57,6 +59,9 @@ class ContentClient:
             raise WardenError("BAD_REQUEST", f"run_id is required for purpose {purpose}", 400)
         if purpose == "view" and not viewer:
             raise WardenError("BAD_REQUEST", "viewer is required for purpose view", 400)
+        path_id(value_id)
+        if run_id:
+            path_id(run_id)
         headers = {
             "Authorization": f"Bearer {mint(self._secret, 'api', 'firewall')}",
             **traceparent_headers(),  # inside a run, the firewall's span joins its trace
