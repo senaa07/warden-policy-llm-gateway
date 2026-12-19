@@ -190,9 +190,19 @@ class Executor:
                     input={"from": len(step["from"]), "sources": sources},
                     output={"fields": len((step["schema"] or {}).get("properties") or {})},
                 )
+                inputs = [env[r[1:]] for r in step["from"]]
+                if await self._all_empty(inputs):  # nothing to read: no model call, no new information
+                    vid = await self._fw.derive(
+                        inputs, "Nothing found.", "text", "composed", state["run_id"]
+                    )
+                    env[step["out"]] = vid
+                    return StepOutcome(
+                        "continue",
+                        {"todo": rest, "env": env, "executed": state["executed"] + 1},
+                    )
                 vid = await self._extractor.extract(
                     state["run_id"],
-                    [env[r[1:]] for r in step["from"]],
+                    inputs,
                     step["schema"],
                     step["instruction"],
                     state.get("query", ""),
@@ -227,6 +237,28 @@ class Executor:
             body = [{"t": "step", "step": b} for b in case]
             return StepOutcome("continue", {"todo": [*body, *rest]})
         return await self._answer(step, rest, env, state)
+
+    async def _python_failed(self, vid: str) -> bool:
+        """A python run whose program exited with an error (exit_code other than 0)."""
+        try:
+            m = json.loads(await self._content.read(vid, "control", self._run_id))
+        except Exception:  # noqa: BLE001 - not a manifest: nothing to say
+            return False
+        return isinstance(m, dict) and isinstance(m.get("exit_code"), int) and m["exit_code"] != 0
+
+    async def _all_empty(self, vids: list[str]) -> bool:
+        """True when every input is an empty result (`[]`). The answer then names the same parents, so
+        it carries their labels and reveals no more than the empty result itself."""
+        if not vids:
+            return False
+        for vid in vids:
+            try:
+                raw = await self._content.read(vid, "control", self._run_id)
+                if json.loads(raw) != []:
+                    return False
+            except Exception:  # noqa: BLE001 - not JSON or unreadable: the extractor decides
+                return False
+        return True
 
     def _sources(self, refs: list[str]) -> list[str]:
         """The tools that produced the references an extract reads (a closed set: catalog tools),
@@ -410,6 +442,8 @@ class Executor:
                 await self._emit(
                     "step_result", [("output", out_id)], tool=step["tool"], decision="succeeded"
                 )
+            if step["tool"] == PYTHON_TOOL and await self._python_failed(out_id):
+                raise RunStop("failed", "PYTHON_FAILED", n)  # its output stays visible in the trace
             return StepOutcome(
                 "continue",
                 {
@@ -609,6 +643,7 @@ class Executor:
         )
 
 
+PYTHON_TOOL = "pyexec.run"
 NOT_FOUND = "Not found in the documents you can read."
 
 

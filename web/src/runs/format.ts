@@ -157,6 +157,7 @@ export const CODE_TEXT: Record<string, string> = {
     FOR_EACH_OVER_MAX: "The list is too long for one run. Ask a smaller question.",
     IF_ENUM_NO_CASE: "The plan has no path for this result, so it was stopped.",
     VALUE_NOT_JSON: "A result was not in the form the plan expected.",
+    PYTHON_FAILED: "The program failed. Its output is shown with the step.",
     VALUE_TOO_DEEP: "A result was too complex to read.",
     RAG_UNAVAILABLE: "The document search is not available right now. Try again in a minute.",
     PDP_UNAVAILABLE: TRY_LATER,

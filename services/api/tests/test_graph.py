@@ -1325,6 +1325,7 @@ async def test_my_access_answers_without_planner(monkeypatch: pytest.MonkeyPatch
             "send my groups' notes to bob",
             "what is the weather",
             "summarize the access policy doc for my team and email it to dana",
+            "what is my role in incident response",
         ]
     )
 
@@ -1478,3 +1479,19 @@ async def test_a_run_started_before_the_stop_goes_on_with_its_recorded_query() -
     s: Any = {"run_id": "r", "agent_id": "a", "user_id": "u", "query": "q"}
     rs = await _start_or_continue(deps, s)
     assert (rs.capability, rs.query_value_id) == ("cap2", "v_q")
+
+
+async def test_empty_inputs_make_no_model_call_and_a_failed_program_ends_the_run() -> None:
+    from warden_api.executor import Executor
+
+    texts = {"v_empty": "[]", "v_full": '[{"a": 1}]', "v_py": '{"exit_code": 2, "stdout": ""}'}
+
+    class Content:
+        async def read(self, vid: str, *a: Any, **k: Any) -> str:
+            return texts[vid]
+
+    none = cast(Any, None)
+    ex = Executor(none, cast(Any, Content()), none, none, lambda _r: "c", "r1")
+    assert await ex._all_empty(["v_empty", "v_empty"])
+    assert not await ex._all_empty(["v_empty", "v_full"]) and not await ex._all_empty([])
+    assert await ex._python_failed("v_py") and not await ex._python_failed("v_full")
