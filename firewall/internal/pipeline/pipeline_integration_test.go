@@ -584,10 +584,15 @@ func TestConcurrentDecisionsChainGapFree(t *testing.T) {
 	t.Run("fifty_decisions", func(t *testing.T) {
 		e := newEnv(t, envOpts{maxCalls: 100})
 		var wg sync.WaitGroup
+		// 8 in flight: 50 at once under -race on a small CI machine overruns policy.EvalTimeout
+		// (50 ms), which correctly denies PDP_UNAVAILABLE and is not what this test is about.
+		slots := make(chan struct{}, 8)
 		for i := 0; i < 50; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				slots <- struct{}{}
+				defer func() { <-slots }()
 				if out := e.call("fetch", fetchOK); out.Status != StatusAllowed {
 					t.Errorf("%+v", out)
 				}
