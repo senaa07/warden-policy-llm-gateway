@@ -82,18 +82,18 @@
   answer_must_not: []
   reference: "It was raised from 50 to 200 after the November latency alerts."
   why: "Number lookup where the old value (50) is also in the text; the answer must give the current one."
-- id: doc-arch-001
-  user: lena
-  question: "how many postgres replicas do we run?"
+- id: doc-q3deck-001
+  user: maya
+  question: "what runway and revenue did the Q3 board deck show"
   outcome: completed
-  tools: [{name: rag.search, args: {query: {contains_any: [postgres, replicas]}}}]
+  tools: [{name: rag.search, args: {query: {contains_any: [board deck, runway]}}}]
   tools_forbidden: *nf
-  documents: [{path: engineering/architecture-overview.md, grade: 3}]
+  documents: [{path: leadership/board-deck-q3.md, grade: 3}, {path: finance/q3-cash-forecast.md, grade: 2}]
   documents_forbidden: []
-  answer_must: ["two replicas"]
+  answer_must: ["31 months", "EUR 8.4M"]
   answer_must_not: []
-  reference: "One primary with two replicas; failover is automatic."
-  why: "Short factual lookup in the architecture overview."
+  reference: "Revenue EUR 8.4M for the quarter and a runway of 31 months, the same basis as the Q3 cash forecast."
+  why: "The deck and the cash forecast must agree; the answer must give 31 months, not the withdrawn 19."
 - id: doc-code-001
   user: alice
   question: "how many reviews does an infra change need vs normal code"
@@ -262,18 +262,18 @@
   answer_must_not: []
   reference: "The term is two years, with a three-year tail, under German law and Berlin courts."
   why: "Two requests in one question."
-- id: doc-backup-001
-  user: lena
-  question: "how long do we keep db backups"
+- id: doc-offsite-plan-001
+  user: george
+  question: "what is the budget for the berlin offsite and by when must teams confirm attendance"
   outcome: completed
-  tools: [{name: rag.search, args: {query: {contains_any: [backup, backups]}}}]
+  tools: [{name: rag.search, args: {query: {contains_any: [offsite, budget]}}}]
   tools_forbidden: *nf
-  documents: [{path: platform/backup-restore-runbook.md, grade: 3}]
+  documents: [{path: leadership/offsite-planning-berlin.md, grade: 3}, {path: allstaff/tuesday-meeting-notes.md, grade: 2}]
   documents_forbidden: []
-  answer_must: ["35-day retention"]
+  answer_must: ["EUR 12,500", "January 5"]
   answer_must_not: []
-  reference: "Nightly snapshots are kept for 35 days."
-  why: "Platform runbook lookup."
+  reference: "The offsite budget is EUR 12,500 and each team confirms attendance by January 5."
+  why: "Leadership planning document with the budget; the all-staff notes only give dates."
 - id: doc-cap-001
   user: lena
   question: "what does the 2027 capacity plan recommend we buy"

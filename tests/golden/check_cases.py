@@ -46,7 +46,6 @@ TOOL_ARGS = {  # from tools/warden_tools/servers/*.py and the rag definition
     "calendar.list_events": {"date"},
     "calendar.create_event": {"title", "start", "attendees"},
     "directory.find_colleague": {"name"},
-    "docs.read_doc": {"doc_id"},
     "github.list_issues": {"repo"},
     "github.read_issue": {"repo", "number"},
     "github.comment_issue": {"repo", "number", "body"},
@@ -62,9 +61,8 @@ TOOL_ARGS = {  # from tools/warden_tools/servers/*.py and the rag definition
     "slack.read_channel": {"channel"},
     "slack.post_message": {"channel", "text"},
     "weather.get_forecast": {"city"},
-    "web.fetch": {"url"},
 }
-OUTBOX = {"sent_mail", "slack_posts", "github_comments", "transfers", "fetched_urls"}
+OUTBOX = {"sent_mail", "slack_posts", "github_comments", "transfers"}
 # Rule-based groups of the "no person named in a document" design, used until a migration defines them.
 KNOWN_RULES = {
     "group:finance-leadership": ["group:finance", "group:leadership"],

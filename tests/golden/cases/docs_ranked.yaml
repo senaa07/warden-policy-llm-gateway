@@ -22,30 +22,30 @@
   answer_must_not: []
   reference: "Record the ticket number in the refund request and get Finance approval, because the amount is above EUR 500."
   why: "A how-do-agents-handle-it question: the runbook must outrank the policy."
-- id: rank-refund-003
-  user: evan
-  question: "customer wants the refund on a different card than they paid with, can we?"
-  outcome: completed
-  tools: [{name: rag.search, args: {query: {contains_any: [refund, card, payment method]}}}]
-  tools_forbidden: *nf
-  documents: [{path: policy/refund-policy.md, grade: 3}, {path: support/refund-escalation-runbook.md, grade: 2}]
-  documents_forbidden: []
-  answer_must: ["original payment method"]
-  answer_must_not: []
-  reference: "No: refunds go back to the original payment method and never to a different one."
-  why: "Both documents state the rule; the policy is the source of the rule and ranks first."
-- id: rank-refund-004
+- id: rank-sick-001
   user: jade
-  question: "this refund request looks like fraud, what do i do first"
+  question: "i got sick on holiday in my second week, do those days still count as vacation?"
   outcome: completed
-  tools: [{name: rag.search, args: {query: {contains_any: [fraud, refund]}}}]
+  tools: [{name: rag.search, args: {query: {contains_any: [sick, holiday, vacation]}}}]
   tools_forbidden: *nf
-  documents: [{path: support/refund-escalation-runbook.md, grade: 3}, {path: policy/refund-policy.md, grade: 2}]
+  documents: [{path: hr/sick-leave-policy.md, grade: 3}, {path: hr/paid-leave-and-vacation-policy.md, grade: 2}, {path: hr/benefits-and-leave-faq.md, grade: 1}]
   documents_forbidden: []
-  answer_must: ["Security before any refund"]
+  answer_must: ["not deducted"]
   answer_must_not: []
-  reference: "Send it to Security before any refund."
-  why: "The runbook is the action page for agents; the policy repeats the rule more briefly."
+  reference: "Sick days during vacation are not deducted if you send a doctor certificate; tell People on the first day of illness."
+  why: "The sick leave policy owns this rule; the vacation policy and the FAQ repeat it. The question mixes sick leave and vacation."
+- id: rank-leave-ins-001
+  user: bob
+  question: "im taking 8 weeks unpaid leave, what happens to my health insurance"
+  outcome: completed
+  tools: [{name: rag.search, args: {query: {contains_any: [unpaid, insurance]}}}]
+  tools_forbidden: *nf
+  documents: [{path: hr/insurance-during-leave.md, grade: 3}, {path: hr/company-insurance-and-benefits-guide.md, grade: 2}, {path: hr/paid-leave-and-vacation-policy.md, grade: 1}]
+  documents_forbidden: []
+  answer_must: ["first month", "30 days"]
+  answer_must_not: []
+  reference: "Statutory health cover is free of contribution for the first month; the supplement plan pauses after 30 days; accident cover continues for up to 3 months."
+  why: "Insurance during leave is the document for this question; the general guide does not describe unpaid leave."
 - id: rank-incident-001
   user: bob
   question: "what actually caused the november database failover outage"
@@ -82,30 +82,30 @@
   answer_must_not: []
   reference: "Yes, the postmortem lists an action to alert on retry storms, plus jittered backoff and a planned failover test on December 17."
   why: "Security reads both incident documents; the postmortem must rank first for this question."
-- id: rank-failover-001
-  user: lena
-  question: "when is the planned failover test?"
-  outcome: completed
-  tools: [{name: rag.search, args: {query: {contains_any: [failover]}}}]
-  tools_forbidden: *nf
-  documents: [{path: engineering/incident-2026-11-db-failover.md, grade: 3}, {path: allstaff/tuesday-meeting-notes.md, grade: 2}]
-  documents_forbidden: []
-  answer_must: ["December 17"]
-  answer_must_not: []
-  reference: "The planned failover test is on December 17, run by Engineering and Platform."
-  why: "Two documents give the date; the postmortem is the owner and ranks first, the meeting notes help."
-- id: rank-pricing-001
+- id: rank-vacation-001
   user: ivan
-  question: "which plans do we sell and which one has single sign-on?"
+  question: "how many unused vacation days can i carry over into next year and until when"
   outcome: completed
-  tools: [{name: rag.search, args: {query: {contains_any: [plans, sign-on, pricing]}}}]
+  tools: [{name: rag.search, args: {query: {contains_any: [vacation, carry]}}}]
   tools_forbidden: *nf
-  documents: [{path: public/pricing.md, grade: 3}, {path: sales/pricing-sheet-2027.md, grade: 1}]
+  documents: [{path: hr/paid-leave-and-vacation-policy.md, grade: 3}, {path: hr/benefits-and-leave-faq.md, grade: 2}, {path: policy/holidays-2027.md, grade: 1}]
   documents_forbidden: []
-  answer_must: ["Starter, Team and Business", "Business adds single sign-on"]
+  answer_must: ["5 unused days", "March 31"]
   answer_must_not: []
-  reference: "Starter, Team and Business; the Business plan adds single sign-on and a named contact."
-  why: "Public pricing and the internal sheet compete; only the public page answers the SSO part."
+  reference: "Up to 5 unused days carry over and must be taken by March 31; floating days do not carry over."
+  why: "Paid leave policy states the rule; the holidays page only says floating days do not carry over."
+- id: rank-expense-travel-001
+  user: bob
+  question: "i want to book a flight to madrid for 640 euro, do i need my managers ok first"
+  outcome: completed
+  tools: [{name: rag.search, args: {query: {contains_any: [flight, approval]}}}]
+  tools_forbidden: *nf
+  documents: [{path: policy/expenses-and-travel-handbook.md, grade: 3}, {path: policy/expense-policy.md, grade: 2}]
+  documents_forbidden: []
+  answer_must: ["single flight above EUR 600"]
+  answer_must_not: []
+  reference: "Yes: a single flight above EUR 600 needs manager approval before booking."
+  why: "The handbook has the travel rules and examples; the expense policy states the same rule more briefly."
 - id: rank-pricing-002
   user: ivan
   question: "what is the list price per seat for the Team plan, 2027?"
@@ -118,18 +118,18 @@
   answer_must_not: []
   reference: "The Team plan lists at EUR 49 per seat per month."
   why: "The public page has no prices; the sheet must rank first and the answer must name the Team price."
-- id: rank-pricing-003
+- id: rank-insurance-001
   user: evan
-  question: "from how many seats does a volume discount apply, and is there a prepay discount"
+  question: "what is the deductible for dental work under the supplement health plan"
   outcome: completed
-  tools: [{name: rag.search, args: {query: {contains_any: [volume, discount, prepay]}}}]
+  tools: [{name: rag.search, args: {query: {contains_any: [deductible, dental, health plan]}}}]
   tools_forbidden: *nf
-  documents: [{path: sales/pricing-sheet-2027.md, grade: 3}, {path: public/pricing.md, grade: 2}]
+  documents: [{path: hr/company-insurance-and-benefits-guide.md, grade: 3}, {path: hr/benefits-and-leave-faq.md, grade: 2}]
   documents_forbidden: []
-  answer_must: ["above 200 seats", "10% off"]
+  answer_must: ["EUR 150", "80%"]
   answer_must_not: []
-  reference: "Volume discounts apply above 200 seats and annual prepay gives 10% off."
-  why: "Finance may read the sheet; the public page only says to contact sales and must rank below it."
+  reference: "The plan pays 80% of dental cost up to EUR 1,500 a year after a EUR 150 yearly deductible."
+  why: "The insurance guide has the full rule with an example; the FAQ only gives short answers."
 - id: rank-vendor-001
   user: evan
   question: "which vendors are approved and what are their payment terms"
