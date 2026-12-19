@@ -10,6 +10,7 @@ from typing import Any
 import asyncpg
 import httpx
 import pytest
+import redis.asyncio as aioredis
 from langgraph.checkpoint.memory import InMemorySaver
 from run_fakes import (
     MAIL,
@@ -43,6 +44,7 @@ from warden_api.runtime import Runtime
 from warden_api.web.app import WebSettings, create_browser_app
 from warden_api.web.notices import ApprovalNotices
 from warden_api.web.run_events import RunEvents
+from warden_common.errors import WardenError
 
 pytestmark = pytest.mark.integration
 AGENT = "agent:zz-web-test"
@@ -486,10 +488,16 @@ async def test_queue_order_limit_and_reconcile(
             " AND error = 'QUEUE_FULL'"
         )
         assert refused is not None and refused["s"] == "failed" and refused["queued_query"] is None
+        assert await h.kinds(
+            await pool.fetchval(
+                "SELECT id FROM runs WHERE user_id = 'zz-run-b' AND error = 'QUEUE_FULL'"
+                " ORDER BY started_at DESC LIMIT 1"
+            )
+        ) == ["run_ended"]  # the refused run's stream ends too
 
         q = wr.queue
         assert [await q.position(r) for r in (a1, a2, a3, b1)] == [1, 3, 4, 2]
-        await redis.flushall()  # Redis lost everything (not the other tests' keys: they re-create)
+        await redis.flushdb()  # Redis lost everything (not the other tests' keys: they re-create)
         assert await q.dequeue() is None
         assert (
             await q.reconcile(pool) == 0
@@ -507,9 +515,25 @@ async def test_queue_order_limit_and_reconcile(
         assert await q.reconcile(pool) == 3  # a1, b1, a3 are queued rows again; a2 is not
         assert (await q.counts())["waiting"] == 3
 
+        # Redis down: 503 QUEUE_UNAVAILABLE, the row is ended, nothing is left to be started
+        good = q._r
+        q._r = aioredis.from_url("redis://127.0.0.1:1/0")
+        try:
+            down = await h.post(b)
+        finally:
+            await q._r.aclose()
+            q._r = good
+        assert down.status_code == 503 and down.json()["code"] == "QUEUE_UNAVAILABLE"
+        assert (
+            await pool.fetchval(
+                "SELECT count(*) FROM runs WHERE status = 'queued' AND user_id = 'zz-run-b'"
+            )
+            == 1
+        )  # only b1
+
 
 async def test_claims_start_once_and_are_judged_at_start(
-    h: Harness, pool: asyncpg.Pool, agent: str, pw_hash: str
+    h: Harness, pool: asyncpg.Pool, agent: str, pw_hash: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """12 parallel claims start a run once and wipe the question; a user disabled, an agent
     suspended or a question that cannot be opened while waiting ends the run with a code and a
@@ -518,7 +542,9 @@ async def test_claims_start_once_and_are_judged_at_start(
     wr = web.state.web_runs
     h.plans[:] = [{"steps": [answer({"literal": "ok"})]}]
     async with logged_in(h, pool, pw_hash, "zz-run-a") as c:
-        ok, off, susp, bad = [(await h.post(c, f"question {i}")).json()["run_id"] for i in range(4)]
+        ok, off, susp, bad, moved, held, stuck = [
+            (await h.post(c, f"question {i}")).json()["run_id"] for i in range(7)
+        ]
         assert (await row_of(pool, ok))["queued_query"] is not None  # sealed, never plain
         assert b"question" not in bytes((await row_of(pool, ok))["queued_query"])
         await asyncio.gather(*(wr.run_one(ok) for _ in range(12)))
@@ -548,6 +574,40 @@ async def test_claims_start_once_and_are_judged_at_start(
             assert (r["s"], r["error"], r["queued_query"]) == ("failed", code, None)
             assert h.fw.ended.count(rid) == 1
             assert await h.kinds(rid) == ["run_ended"]
+        # the bundle changed while the run waited: it starts under the one in force now
+        await pool.execute("UPDATE policy_bundles SET sha256 = '\\x07' WHERE id = $1", BUNDLE)
+        try:
+            await wr.run_one(moved)
+            assert (
+                await pool.fetchval("SELECT policy_bundle_sha FROM runs WHERE id=$1", moved)
+                == b"\x07"
+            )
+        finally:
+            await pool.execute("UPDATE policy_bundles SET sha256 = '\\x00' WHERE id = $1", BUNDLE)
+        # Postgres fails while a claimed run is being ended: it is remembered and ended on the next round
+        await pool.execute(
+            "UPDATE runs SET queued_query = '\\x00' || queued_query WHERE id = $1", stuck
+        )
+
+        async def lost(*a: Any, **k: Any) -> dict[str, Any]:
+            return {}  # like abort_run when its own UPDATE fails: it swallows the error
+
+        with monkeypatch.context() as m:
+            m.setattr("warden_api.web.worker.abort_run", lost)
+            await wr.run_one(stuck)
+            assert (await row_of(pool, stuck))["s"] == "running" and stuck in wr._unended
+        await wr._retry_ends()
+        r = await row_of(pool, stuck)
+        assert (r["s"], r["error"]) == ("failed", "INTERNAL_ERROR") and not wr._unended
+        # the firewall is down: nothing is claimed or failed, the run stays queued (and so do the rest)
+        h.fw.up = False
+        try:
+            with pytest.raises(WardenError):
+                await h.app.state.run_service.preflight()
+        finally:
+            h.fw.up = True
+        assert (await row_of(pool, held))["s"] == "queued"
+        await h.app.state.run_service.preflight()
         await wr.run_one(off)  # a second claim of an ended run does nothing
         assert await h.kinds(off) == ["run_ended"]
 
@@ -603,11 +663,14 @@ async def test_worker_survives_failures_and_idles() -> None:
             self.dequeues = 0
             self.waits = 0
 
-        async def dequeue(self) -> str | None:
-            self.dequeues += 1
+        async def waiting(self) -> int:
             if self.fail:
                 self.fail -= 1
                 raise ConnectionError("redis down")
+            return len(self.items)
+
+        async def dequeue(self) -> str | None:
+            self.dequeues += 1
             return self.items.pop(0) if self.items else None
 
         async def wait(self) -> None:
@@ -622,9 +685,17 @@ async def test_worker_survives_failures_and_idles() -> None:
             raise RuntimeError("x")
 
     q = Q()
+    waiting_at_check: list[int] = []
+
+    async def precheck() -> None:  # the firewall is down for the first look
+        waiting_at_check.append(len(q.items))
+        if len(waiting_at_check) == 1:
+            raise WardenError("FIREWALL_UNAVAILABLE", "down", 503)
+
     w = RunWorker(1)
-    w.start(q, run_one)  # type: ignore[arg-type]
-    await asyncio.sleep(1.5)
+    w.start(q, run_one, None, precheck)  # type: ignore[arg-type]
+    await asyncio.sleep(3.5)
+    assert waiting_at_check[:2] == [2, 2]  # nothing was taken from the queue while it failed
     assert seen == ["boom", "ok"] and q.waits >= 1
     n = q.dequeues
     await asyncio.sleep(0.5)

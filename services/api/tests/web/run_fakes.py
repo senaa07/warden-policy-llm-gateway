@@ -47,6 +47,10 @@ class FakeFW(FirewallClient):
         self.reissue_error: WardenError | None = None  # the firewall's refusal
         self.ended: list[str] = []
         self.derived: list[tuple[list[str], str, str, str, str | None]] = []
+        self.up = True  # what ready() says (a firewall outage in the queue tests)
+
+    async def ready(self) -> bool:
+        return self.up
 
     async def reissue_capability(self, run_id: str, agent_id: str, user_id: str) -> str:
         if self.reissue_error is not None:

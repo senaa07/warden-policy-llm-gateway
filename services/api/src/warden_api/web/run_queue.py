@@ -14,6 +14,7 @@ Nothing here is logged beyond exception classes; no question ever reaches Redis.
 """
 
 import logging
+from collections.abc import Collection
 from typing import Any
 
 import asyncpg
@@ -24,7 +25,6 @@ log = logging.getLogger(__name__)
 OWNER = "warden:q:owner"
 USERS = "warden:q:users"
 WAKE = "warden:q:wake"
-WAKE_MAX = 1000
 DEFAULT_MAX = 100
 
 
@@ -89,9 +89,10 @@ def _unavailable(e: Exception) -> WardenError:
 
 
 class RunQueue:
-    def __init__(self, redis: Any, max_waiting: int = DEFAULT_MAX) -> None:
+    def __init__(self, redis: Any, max_waiting: int = DEFAULT_MAX, workers: int = 4) -> None:
         self._r = redis
         self.max_waiting = max_waiting
+        self.workers = workers  # wake tokens beyond one per worker are never useful
 
     async def enqueue(self, user: str, run_id: str) -> None:
         """QUEUE_FULL (503) at the limit, QUEUE_UNAVAILABLE (503) when Redis fails. Idempotent."""
@@ -106,7 +107,7 @@ class RunQueue:
                 run_id,
                 self.max_waiting,
                 user_key(user),
-                WAKE_MAX,
+                self.workers,
             )
         except Exception as e:
             raise _unavailable(e) from e
@@ -121,6 +122,10 @@ class RunQueue:
         if not got:
             return None
         return got.decode() if isinstance(got, bytes) else str(got)
+
+    async def waiting(self) -> int:
+        """How many ids wait in Redis (errors propagate: the worker backs off)."""
+        return int(await self._r.hlen(OWNER))
 
     async def wait(self, timeout_s: int = 2) -> None:
         """Sleep until an enqueue (or the timeout). One token per enqueue: a worker that finds the
@@ -154,11 +159,16 @@ class RunQueue:
             log.warning("queue counts unavailable: %s", type(e).__name__)
             return {"waiting": 0, "users": 0}
 
-    async def reconcile(self, pool: asyncpg.Pool) -> int:
+    async def reconcile(self, pool: asyncpg.Pool, skip: Collection[str] = ()) -> int:
         """Push back queued rows that Redis lost, oldest first. Idempotent and safe beside an enqueue:
         a row already in `warden:q:owner` is skipped by the script itself, and one that is claimed or
         cancelled meanwhile is a harmless id (the claim refuses it, and dequeue then drops it). Rows
-        newer than a few seconds are left to their own enqueue. Returns how many were pushed."""
+        newer than a few seconds are left to their own enqueue; `skip` holds runs this process is
+        still ending (refused by the queue). Returns how many were pushed.
+
+        Known limit: the bound counts ids in Redis. After a Redis flush, rows lost from it plus new
+        posts before the next reconcile can make up to about twice the limit wait, and the newer
+        ones run first. Temporary, and nothing is lost or run twice."""
         rows = await pool.fetch(
             "SELECT id, user_id FROM runs WHERE status = 'queued' AND queued_query IS NOT NULL"
             " AND ended_at IS NULL AND queued_at < now() - interval '3 seconds'"
@@ -167,6 +177,8 @@ class RunQueue:
         )
         pushed = 0
         for r in rows:
+            if r["id"] in skip:
+                continue
             try:
                 if await self._r.hexists(OWNER, r["id"]):
                     continue

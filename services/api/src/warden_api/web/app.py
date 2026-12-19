@@ -127,7 +127,7 @@ def create_browser_app(
         WebRuns(
             run_service,
             RunWorker(settings.run_concurrency),
-            RunQueue(redis, settings.queue_max),
+            RunQueue(redis, settings.queue_max, settings.run_concurrency),
             sealer,  # type: ignore[arg-type]  # checked above
         )
         if run_service

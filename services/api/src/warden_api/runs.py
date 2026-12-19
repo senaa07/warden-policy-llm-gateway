@@ -128,6 +128,15 @@ class WardenRuns:
         assert self._get_runtime is not None
         return await self._get_runtime()
 
+    async def preflight(self) -> None:
+        """Whether a waiting run can start now: the skills check of a new run and the firewall
+        ready. Raises when not; the runs then stay queued (nothing is claimed and failed)."""
+        if self._ensure_skills is None:
+            raise WardenError("MODE_NOT_AVAILABLE", "warden mode is not configured", 503)
+        await self._ensure_skills()
+        if not await (await self.runtime()).deps.firewall.ready():
+            raise WardenError("FIREWALL_UNAVAILABLE", "firewall not ready", 503)
+
     async def record_queued(self, user: str, seal: Callable[[str], bytes]) -> str:
         """A web run that waits for a worker: the row exists as `queued` with its question sealed
         (`seal(run_id)`, the run id is the associated data) before the id goes anywhere else. The

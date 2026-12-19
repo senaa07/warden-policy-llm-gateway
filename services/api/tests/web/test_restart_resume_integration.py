@@ -212,7 +212,7 @@ async def test_restart_keeps_queued_runs_and_fails_running_ones(
     async with logged_in(h, pool, pw_hash, "zz-run-a") as c:
         waiting = (await h.post(c)).json()["run_id"]
     running = await orphan(pool, agent, "running")
-    await redis.flushall()  # the queue lived in the old Redis state
+    await redis.flushdb()  # the queue lived in the old Redis state
     await pool.execute(
         "UPDATE runs SET queued_at = queued_at - interval '10 s' WHERE id = $1", waiting
     )
