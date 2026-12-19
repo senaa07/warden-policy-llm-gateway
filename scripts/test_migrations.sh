@@ -21,6 +21,11 @@ docker run -d --name "$pg" --network "$net" -e POSTGRES_PASSWORD=migtest -e POST
 dbmate() { docker run --rm --network "$net" -v "$PWD/db:/db:ro" -e DATABASE_URL="$url" ghcr.io/amacneil/dbmate:2.39.0 --no-dump-schema "$@"; }
 psql() { docker exec -i "$pg" psql -U postgres -d warden -v ON_ERROR_STOP=1 -At "$@"; }
 
+# roll back every migration newer than group_rules_hardening, whatever their number
+newer_down() {
+	while [ "$(psql -c 'SELECT max(version) FROM schema_migrations')" != 20261222000005 ]; do dbmate down; done
+}
+
 # the compose `migrate` service only checks: pending migrations make it exit 1, none make it exit 0
 rc=0; dbmate --wait status --exit-code >/dev/null 2>&1 || rc=$?
 [ "$rc" = 1 ] || { echo "dbmate status --exit-code must exit 1 with migrations pending, got $rc" >&2; exit 1; }
@@ -38,7 +43,7 @@ SQL
 # Rule-based groups: roll the migration back, put the four documents back with the people they named
 # (and a chunk), then migrate. A person as reader of any other document stops it with a clear message;
 # without it the four are rewritten to groups, down restores the people, and up again.
-dbmate down; dbmate down # group_rules_hardening, group_rules
+newer_down; dbmate down; dbmate down # group_rules_hardening, group_rules
 psql <<'SQL'
 INSERT INTO documents (id, source, uri, title, confidentiality, readers, integrity, sha256, path) VALUES
  ('mig-d1', 'wiki', 'rag://d1', 't', 'internal', '{dana,maya}', 'trusted', '\x00', 'finance/payroll-totals-2026.md'),
@@ -68,7 +73,7 @@ dbmate up
 if psql -c "UPDATE documents SET readers = '{public,group:hr}' WHERE id = 'mig-d4'" >/dev/null 2>&1; then echo "public mixed with others must be refused" >&2; exit 1; fi
 # down is refused when a document's readers changed after the up (no guessing), and when other rules exist
 psql -c "UPDATE documents SET readers = '{group:ceo}' WHERE id = 'mig-d2'"
-dbmate down # hardening
+newer_down; dbmate down # hardening
 out=$(dbmate down 2>&1) && { echo "down must refuse changed readers" >&2; exit 1; }
 echo "$out" | grep -q "cannot roll back: readers of leadership/ma-pipeline.md" || { echo "down must say why: $out" >&2; exit 1; }
 psql -c "UPDATE documents SET readers = '{group:finance-leadership,group:legal-leadership,group:ceo}' WHERE id = 'mig-d2'"
@@ -111,7 +116,7 @@ sleep 1
 [ "$(ls "$bk" | wc -l | tr -d ' ')" = 1 ] || { echo "make migrate must leave exactly one dump" >&2; exit 1; }
 ./scripts/migrate.sh | grep -q "no pending migrations"
 [ "$(ls "$bk" | wc -l | tr -d ' ')" = 1 ] || { echo "no pending migrations must not dump" >&2; exit 1; }
-# make db-restore: back to the dump (taken with 8 migrations pending) in a recreated database, so what the
+# make db-restore: back to the dump (taken with 14 migrations pending) in a recreated database, so what the
 # migration added is gone; then migrate forward again. A safety dump of the current database is kept.
 export MIGRATE_ADMIN_PSQL="docker exec -i $pg psql -U postgres -d postgres -v ON_ERROR_STOP=1"
 export MIGRATE_RESTORE="docker exec -i $pg pg_restore -U postgres -d warden --single-transaction --exit-on-error"
@@ -119,13 +124,13 @@ export MIGRATE_DB_OWNER=postgres
 dump=$(ls "$bk"/warden-2*.dump)
 ./scripts/db_restore.sh "$dump" >/dev/null
 ls "$bk"/warden-prerestore-*.dump >/dev/null
-[ "$(dbmate status | sed -n 's/^Pending: *//p')" = 8 ] || { echo "after db-restore the dump's migration must be pending again" >&2; exit 1; }
+[ "$(dbmate status | sed -n 's/^Pending: *//p')" = 14 ] || { echo "after db-restore the dump's migration must be pending again" >&2; exit 1; }
 [ "$(psql -c "SELECT to_regclass('run_events') IS NULL")" = t ] || { echo "db-restore left the table the migration added" >&2; exit 1; }
 ./scripts/migrate.sh >/dev/null
 dbmate status --exit-code >/dev/null
-# A dump taken while the api runs can hold waiting runs with their sealed questions. After a restore they
-# must not start again (they may have run already): they end failed, the question is wiped, an ended or
-# running row is left alone. A dump from before the column existed (the one restored above) has nothing to do.
+# A dump taken while the api runs can hold open runs: waiting (with a sealed question), in the middle of a
+# step, or at an approval. After a restore they must not go on (they may have finished since): they end
+# failed, the question is wiped, the live step is dead, an ended row is left alone. A dump from before the column existed (the one restored above) has nothing to do.
 psql <<'SQL'
 INSERT INTO principals (id, kind, name) VALUES ('mig-u', 'user', 'u'), ('mig-a', 'agent', 'a');
 INSERT INTO policy_bundles (id, name, version, rego_uri, data_json, sha256, created_by) VALUES ('mig-b', 'mig', '1', 'x', '{}', '\x00', 'mig-u');
@@ -133,14 +138,18 @@ INSERT INTO agents (id, owner_id, purpose, policy_bundle_id, gateway_key_alias) 
 INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, status, queued_query, queued_at)
 VALUES ('mig-q1', 'mig-a', 'mig-u', '\x00', 'queued', '\x0102', now()), ('mig-q2', 'mig-a', 'mig-u', '\x00', 'queued', '\x03', now());
 INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, status, ended_at)
-VALUES ('mig-done', 'mig-a', 'mig-u', '\x00', 'completed', now());
+VALUES ('mig-done', 'mig-a', 'mig-u', '\x00', 'completed', now()), ('mig-q3', 'mig-a', 'mig-u', '\x00', 'running', NULL),
+ ('mig-q4', 'mig-a', 'mig-u', '\x00', 'waiting_approval', NULL);
+INSERT INTO run_steps (run_id, seq, stage, status) VALUES ('mig-q3', 1, 'control', 'done'), ('mig-q3', 2, 'tool', 'ready');
 SQL
 docker exec -i "$pg" pg_dump -U postgres -Fc warden >"$bk/with-queued.dump"
-psql -c "DELETE FROM runs WHERE id LIKE 'mig-%'" -c "DELETE FROM agents WHERE id = 'mig-a'" -c "DELETE FROM policy_bundles WHERE id = 'mig-b'" -c "DELETE FROM principals WHERE id LIKE 'mig-%'"
+psql -c "DELETE FROM run_steps WHERE run_id LIKE 'mig-%'" -c "DELETE FROM runs WHERE id LIKE 'mig-%'" -c "DELETE FROM agents WHERE id = 'mig-a'" -c "DELETE FROM policy_bundles WHERE id = 'mig-b'" -c "DELETE FROM principals WHERE id LIKE 'mig-%'"
 export MIGRATE_PSQL="docker exec -i $pg psql -U postgres -d warden"
 ./scripts/db_restore.sh "$bk/with-queued.dump" >/dev/null
-[ "$(psql -c "SELECT string_agg(id || ':' || status::text || ':' || coalesce(error, '-') || ':' || (queued_query IS NULL)::text || ':' || (ended_at IS NOT NULL)::text, ',' ORDER BY id) FROM runs WHERE id LIKE 'mig-%'")" = "mig-done:completed:-:true:true,mig-q1:failed:RUN_INTERRUPTED:true:true,mig-q2:failed:RUN_INTERRUPTED:true:true" ] \
-	|| { echo "db-restore must end waiting runs as RUN_INTERRUPTED and wipe their questions" >&2; exit 1; }
+[ "$(psql -c "SELECT string_agg(id || ':' || status::text || ':' || coalesce(error, '-') || ':' || (queued_query IS NULL)::text || ':' || (ended_at IS NOT NULL)::text, ',' ORDER BY id) FROM runs WHERE id LIKE 'mig-%'")" = "mig-done:completed:-:true:true,mig-q1:failed:RUN_INTERRUPTED:true:true,mig-q2:failed:RUN_INTERRUPTED:true:true,mig-q3:failed:RUN_INTERRUPTED:true:true,mig-q4:failed:RUN_INTERRUPTED:true:true" ] \
+	|| { echo "db-restore must end every open run as RUN_INTERRUPTED and wipe the questions" >&2; exit 1; }
+[ "$(psql -c "SELECT string_agg(seq || ':' || status, ',' ORDER BY seq) FROM run_steps WHERE run_id = 'mig-q3'")" = "1:done,2:dead" ] \
+	|| { echo "db-restore must end the live step of an open run" >&2; exit 1; }
 # a failure of that step is loud and says what to do (never leave waiting runs behind silently)
 rc=0; out=$(MIGRATE_PSQL="docker exec -i $pg psql -U postgres -d no_such_db" ./scripts/db_restore.sh "$bk/with-queued.dump" 2>&1) || rc=$?
 [ "$rc" != 0 ] && echo "$out" | grep -q "do NOT run make up" || { echo "a failed end of waiting runs must exit non-zero and say not to run make up: rc=$rc $out" >&2; exit 1; }
