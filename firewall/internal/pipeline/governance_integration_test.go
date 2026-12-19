@@ -978,12 +978,13 @@ func TestGuessedRecipientsNeedApproval(t *testing.T) {
 		t.Fatalf("no question: %+v", out)
 	}
 	// matching rules: whole tokens only; # and @ stay apart; a bare channel name needs the word channel; IBAN as a whole
-	q := "pay DE02 1203 0000 0000 2020 51 and post in the finance channel, mail o'brien@acme.test. A general summary of @sam and DE89 3704 0044 0532 01 30 00"
+	q := "pay DE02 1203 0000 0000 2020 51 and post in the finance channel, mail o\u2019brien@acme.test. A general summary of @sam and DE89 3704\u00a00044\t0532 01-30 00 which channel ops uses? !eve@acme.test"
 	words := requestWords(q)
 	for norm, want := range map[string]bool{
 		"DE02120300000000202051": true, "#finance": true, "o'brien@acme.test": true, "@sam": true,
 		"DE0212030000000020205": false, "#general": false, "#sam": false, "@finance": false, "brien@acme.test": false,
 		"DE8937040044053201": false, "DE89370400440532013000": true, "#gener": false,
+		"eve@acme.test": false, "!eve@acme.test": true, "#ops": false,
 	} {
 		if got := inRequest(recipient{norm: norm}, words, q); got != want {
 			t.Errorf("%q in the request: %v, want %v", norm, got, want)
@@ -1289,5 +1290,76 @@ func TestReferencedRecipientsNeedProof(t *testing.T) {
 	defer func() { x.pipe.ServerExecutor = was }()
 	if out := send(toolOut("py@acme.test", values.Trusted)); out.Status != StatusPendingApproval {
 		t.Fatalf("pyexec output proved an address: %+v", out)
+	}
+}
+
+// A call that the old firewall left executing (no started_at) is unknown after the sweep, and its step
+// never sends again; a reading call left in decided does not block its step.
+func TestOldExecutingCallIsUnknownAndReadingRepeats(t *testing.T) {
+	x := newGovEnv(t)
+	ctx := context.Background()
+	body := x.derived("hello", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+	send := func(step int) Outcome {
+		return x.pipe.Decide(ctx, Request{RunID: x.run, Step: step, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), ref(body)), Executor: "sandbox"}, x.token)
+	}
+	if o := send(60); o.Status != StatusAllowed {
+		t.Fatalf("%+v", o)
+	}
+	x.q(`UPDATE tool_calls SET status='executing', started_at=NULL, error_code=NULL, output_value_id=NULL WHERE run_id=$1 AND step_index=60 RETURNING id`, x.run)
+	if n, err := x.x.RecoverInterrupted(ctx); err != nil || n < 1 {
+		t.Fatalf("recover n=%d %v", n, err)
+	}
+	if r, err := x.pipe.StepOutcome(ctx, x.run, 60); err != nil || r.Outcome != "unknown" || !r.Changes {
+		t.Fatalf("old executing call: %+v %v", r, err)
+	}
+	if o := send(60); o.Status != StatusBlocked || o.Code != CodeStepAlreadyUsed {
+		t.Fatalf("a swept sending call may not run again: %+v", o)
+	}
+	// reading call: failed after its start, then a repeat left in decided: the outcome closes the decided
+	// row and the step can be used again
+	read := func(step int) Outcome {
+		return x.pipe.Decide(ctx, Request{RunID: x.run, Step: step, Tool: x.tool("lookup_employee"), Args: map[string]ArgSpec{"name": lit("priya")}, Executor: "sandbox"}, x.token)
+	}
+	if o := read(61); o.Status != StatusAllowed {
+		t.Fatalf("%+v", o)
+	}
+	x.q(`UPDATE tool_calls SET status='failed', error_code=$2 WHERE run_id=$1 AND step_index=61 RETURNING id`, x.run, CodeSandboxTimeout)
+	x.q(`INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status, executor)
+		SELECT 'tc_dec61' || run_id, run_id, 61, tool_definition_id, '{}', 'decided', 'sandbox' FROM tool_calls WHERE run_id=$1 AND step_index=61 LIMIT 1 RETURNING id`, x.run)
+	if o := read(61); o.Status != StatusBlocked {
+		t.Fatalf("a decided call blocks until the outcome closes it: %+v", o)
+	}
+	if r, err := x.pipe.StepOutcome(ctx, x.run, 61); err != nil || r.Outcome != "unknown" || r.Changes {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if st := x.q(`SELECT status FROM tool_calls WHERE id = 'tc_dec61' || $1`, x.run); st != "failed" {
+		t.Fatalf("decided row not closed: %s", st)
+	}
+	if o := read(61); o.Status != StatusAllowed {
+		t.Fatalf("a reading call may use its step again: %+v", o)
+	}
+}
+
+// Every extract read decides on the membership of this moment, even when the label cache and the change
+// queue both miss the change.
+func TestExtractReadIgnoresStaleLabelCache(t *testing.T) {
+	x := newGovEnv(t)
+	ctx := context.Background()
+	grp := "group:stale-" + x.run
+	x.q(`INSERT INTO principals (id, kind, name) VALUES ($1,'group','stale') RETURNING id`, grp)
+	x.q(`INSERT INTO group_members (group_id, member_id) VALUES ($1,$2) RETURNING group_id`, grp, x.user)
+	t.Cleanup(func() {
+		_, _ = x.db.Pool.Exec(ctx, `DELETE FROM group_members WHERE group_id=$1`, grp)
+		_, _ = x.db.Pool.Exec(ctx, `DELETE FROM principals WHERE id=$1`, grp)
+	})
+	v := x.derived("doc", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{grp}})
+	if l, err := x.vals.Effective(ctx, v); err != nil || !slices.Contains(l.Readers, grp) {
+		t.Fatalf("warm cache: %+v %v", l, err)
+	}
+	before := x.q(`SELECT coalesce(max(id),0)::text FROM cache_outbox WHERE topic='org'`)
+	x.q(`UPDATE principals SET disabled_at = now() WHERE id=$1 RETURNING id`, grp)
+	x.q(`WITH d AS (DELETE FROM cache_outbox WHERE topic='org' AND id > $1::bigint RETURNING 1) SELECT count(*)::text FROM d`, before) // the worker pruned the change
+	if code, err := x.pipe.CheckContentUse(ctx, v, PurposeExtract, x.run, false); err != nil || code != CodeReaderDenied {
+		t.Fatalf("a plain extract read used a stale label: %q %v", code, err)
 	}
 }

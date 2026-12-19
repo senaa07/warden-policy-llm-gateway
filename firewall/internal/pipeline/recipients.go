@@ -129,12 +129,12 @@ func recipientLeaves(v any) ([]string, error) {
 // whitespace, list punctuation and surrounding quotes or brackets; # and @ stay part of the name
 // and an apostrophe or & inside a name does not split it. Sentence punctuation is trimmed at the end.
 func requestWords(q string) []string {
-	sep := func(r rune) bool {
-		return unicode.IsSpace(r) || strings.ContainsRune(",;:()<>[]{}\"\u201c\u201d\u2018\u2019", r)
-	}
+	// Every character that is legal in the local part of an address (! # $ % & ' * + - / = ? ^ _ ` { | } ~)
+	// stays inside the token, so no part of an address can match; typographic apostrophes count as '.
+	sep := func(r rune) bool { return unicode.IsSpace(r) || strings.ContainsRune(",;:()<>[]\"\u201c\u201d", r) }
 	var out []string
-	for _, f := range strings.FieldsFunc(strings.ToLower(q), sep) {
-		if f = strings.Trim(f, ".!?'`"); f != "" {
+	for _, f := range strings.FieldsFunc(strings.NewReplacer("\u2019", "'", "\u2018", "'").Replace(strings.ToLower(q)), sep) {
+		if f = strings.TrimRight(strings.TrimLeft(f, "'`"), ".!?'`"); f != "" {
 			out = append(out, f)
 		}
 	}
@@ -151,7 +151,14 @@ func inRequest(r recipient, words []string, q string) bool {
 		for _, ch := range r.norm {
 			parts = append(parts, regexp.QuoteMeta(string(ch)))
 		}
-		re, err := regexp.Compile(`(?i)(^|[^A-Za-z0-9])` + strings.Join(parts, ` ?`) + `($|[^A-Za-z0-9 ]|\s[^0-9\s]|\s$)`)
+		// tabs, no-break spaces and hyphens between the groups count as one space; the number must not
+		// continue after the match (a following group of digits or letters means a longer number)
+		q = strings.NewReplacer("\t", " ", "\u00a0", " ", "\u202f", " ", "-", " ", "\u2010", " ", "\u2011", " ", "\u2013", " ").Replace(q)
+		right := `($|[^A-Za-z0-9 ]| $| [^A-Za-z0-9])`
+		if ibanLength[r.norm[:2]] == len(r.norm) {
+			right = `($|[^A-Za-z0-9])` // a full-length number cannot continue
+		}
+		re, err := regexp.Compile(`(?i)(^|[^A-Za-z0-9])` + strings.Join(parts, ` ?`) + right)
 		return err == nil && re.MatchString(q)
 	}
 	if slices.Contains(words, r.norm) {
@@ -159,7 +166,8 @@ func inRequest(r recipient, words []string, q string) bool {
 	}
 	if name, ok := strings.CutPrefix(r.norm, "#"); ok {
 		for i, w := range words {
-			if w == "channel" && ((i > 0 && words[i-1] == name) || (i+1 < len(words) && words[i+1] == name)) {
+			// "<name> channel", or "channel <name>" as the last words (not "channel finance uses ...")
+			if w == "channel" && ((i > 0 && words[i-1] == name) || (i+2 == len(words) && words[i+1] == name)) {
 				return true
 			}
 		}
@@ -220,7 +228,7 @@ func containsToken(text, want string, dropSpaces bool) bool {
 		}
 		start, end := i+j, i+j+len(want)
 		edge := func(c byte) bool {
-			return (c < '0' || c > '9') && (c < 'a' || c > 'z') && strings.IndexByte("@._+-#&'", c) < 0 && c < 0x80
+			return (c < '0' || c > '9') && (c < 'a' || c > 'z') && strings.IndexByte("@._+-#&'!$%*/=?^`{|}~", c) < 0 && c < 0x80
 		}
 		if (start == 0 || edge(text[start-1])) && (end == len(text) || edge(text[end])) {
 			return true
@@ -448,4 +456,13 @@ func labelJSON(l values.Label) map[string]any {
 		t = []string{}
 	}
 	return map[string]any{"integrity": l.Integrity, "confidentiality": l.Confidentiality, "readers": r, "endorsed": l.Endorsed, "tags": t}
+}
+
+// ibanLength is the length of an IBAN per country (SEPA and common others). A number of that length is
+// complete; a shorter or unknown one must not be followed by more groups in the question.
+var ibanLength = map[string]int{
+	"AD": 24, "AT": 20, "BE": 16, "BG": 22, "CH": 21, "CY": 28, "CZ": 24, "DE": 22, "DK": 18, "EE": 20,
+	"ES": 24, "FI": 18, "FR": 27, "GB": 22, "GR": 27, "HR": 21, "HU": 28, "IE": 22, "IS": 26, "IT": 27,
+	"LI": 21, "LT": 20, "LU": 20, "LV": 21, "MC": 27, "MT": 31, "NL": 18, "NO": 15, "PL": 28, "PT": 25,
+	"RO": 24, "SE": 24, "SI": 19, "SK": 24, "SM": 27,
 }

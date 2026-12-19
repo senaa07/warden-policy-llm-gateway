@@ -82,3 +82,10 @@ M2 builds the Go firewall: tool registry with definition pinning, capability tok
   end as failed although the action happened once. Closing this needs an attempt number sent with the call (not built).
 - Whoever holds the api's service token can set `declared=true` on an extract read. The firewall cannot compare the flag with the plan. Such reads are
   audited (`RESTRICTED_READ_DECLARED:<value id>`), need an enabled reader of the value and a bundle with `local_declared`, and never reach `secret` data.
+- An external tool that changes something needs its own "started" state before it may be added: today only calls the firewall marks `executing` (sandbox and
+  pyexec-free MCP calls) carry `started_at`; `rag.search` is external and only reads, so its `decided` row is closed and a late result refused. A changing external
+  tool would be answered `none` or `failed` after it ran.
+- Lock order: the outcome route and the call path lock `tool_calls` rows and the `runs` row in that order (run, then calls); the reissue locks run, then the principal.
+  A transaction that disables a user must not lock `runs` before `principals`, or it can deadlock with the reissue.
+- The label cache is best effort: the change queue is pruned by another worker and ids can commit out of order, so a membership change can be missed until the
+  label message or the 30 s limit. Every extract read therefore reads the label fresh; other reads (answer, control, view) may be up to 30 s old after a lost change.
