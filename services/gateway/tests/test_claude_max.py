@@ -26,10 +26,10 @@ TOOLS = [
 ]
 
 
-def result(inp: int = 7, out: int = 3) -> ResultMessage:
+def result(inp: int = 7, out: int = 3, **extra: Any) -> ResultMessage:
     return ResultMessage(
         subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1,
-        session_id="s", usage={"input_tokens": inp, "output_tokens": out},
+        session_id="s", usage={"input_tokens": inp, "output_tokens": out, **extra},
     )  # fmt: skip
 
 
@@ -98,6 +98,24 @@ async def test_envelope_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (r.usage.prompt_tokens, r.usage.completion_tokens) == (7, 3)
     assert fake.options[0].model == "claude-sonnet-5-5"
     assert "sys" in fake.options[0].system_prompt
+    assert (r.usage.cache_creation_input_tokens, r.usage.cache_read_input_tokens) == (0, 0)
+
+    # cache tokens: reported, summed over attempts; missing or malformed count as 0
+    fake = Fake(
+        [assistant(TextBlock(text="nope")), result(2, 1, cache_creation_input_tokens=1500)],
+        [
+            assistant(TextBlock(text='{"content": "ok"}')),
+            result(1, 1, cache_creation_input_tokens="x", cache_read_input_tokens=500),
+        ],
+    )
+    monkeypatch.setattr(claude_max, "query", fake)
+    r = await call(tools=TOOLS)
+    assert (r.usage.cache_creation_input_tokens, r.usage.cache_read_input_tokens) == (1500, 500)
+    assert (r.usage.prompt_tokens, r.usage.total_tokens) == (2003, 2005)
+    assert r.usage.prompt_tokens_details.cached_tokens == 500
+    # identical input: identical system prompt bytes, the temp dir is only the cwd
+    assert fake.options[0].system_prompt == fake.options[1].system_prompt
+    assert "warden-claude-" not in fake.options[0].system_prompt
 
     # was test_bad_envelope_twice
     bad = [assistant(TextBlock(text="nope")), result()]
