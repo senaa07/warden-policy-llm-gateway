@@ -51,7 +51,7 @@ The firewall decision and the tool call stay one step: the firewall runs the too
 - **The old run queue is removed** (user decision, 2026-12-19): `run_queue.py`, its Redis keys `warden:q:*` and the whole-run workers go away. A new question
   is a `queued` row in Postgres, as today, and the broker lets it in. The next run is chosen from Postgres: the user with the fewest runs in
   work first, then that user's oldest question, so one user cannot block the others. A run enters while fewer runs are in flight than the stages can use.
-  Cancel, place in line, at most 10 waiting per user and 100 in total, and the one hour expiry stay, all decided in Postgres.
+  The user sees no place in line (user decision), only a plain "Waiting to start". Cancel, at most 10 waiting per user and 100 in total, and the one hour expiry stay, all decided in Postgres.
 - **Running one step:** the LangGraph graph stays the only state machine. A consumer runs exactly one node
   (`interrupt_after`), the checkpoint is saved in Postgres, then the next message is published. The next stage is always derived from the
   checkpoint, never from the message.
