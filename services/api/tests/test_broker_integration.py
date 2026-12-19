@@ -586,3 +586,37 @@ async def test_run_time_limits_count_failed_tries_and_leave_out_approval_waits(r
     assert await rig.status("t_wait", 2) == "ready"
     await runner.reconcile()
     assert len(rig.ended) == 2  # ended once
+
+
+async def test_checkpoint_write_is_fenced_in_the_saver(pool: asyncpg.Pool, steps: RunSteps) -> None:
+    """A worker that lost its claim cannot write a checkpoint (real Postgres saver): the claim check
+    and the write are one transaction. Without a claim only an explicit UNFENCED write goes through."""
+    from warden_api.graph import CLAIM, UNFENCED, LostClaim, postgres_checkpointer
+
+    schema = await pool.fetchval("SELECT current_schema()")
+    assert await steps.create("rf", 1, "control")
+    a = await steps.claim("rf", 1)
+    assert a is not None
+    cfg: Any = {"configurable": {"thread_id": "rf", "checkpoint_ns": ""}}
+    ckpt: Any = {"v": 4, "id": "1", "ts": "t", "channel_values": {}, "channel_versions": {},
+                 "versions_seen": {}}
+    async with postgres_checkpointer(f"{db_url()}&options=-csearch_path%3D{schema}") as saver:
+        with pytest.raises(LostClaim):  # no claim and not said to be unfenced
+            await saver.aput(cfg, ckpt, {}, {})
+        tok = CLAIM.set(("rf", 1, a.owner))
+        try:
+            cfg = await saver.aput(cfg, ckpt, {}, {})  # ours: written
+            await asyncio.sleep(0.4)  # the lease ends, B takes over
+            b = await steps.claim("rf", 1)
+            assert b is not None
+            with pytest.raises(LostClaim):
+                await saver.aput_writes(cfg, [("c", 1)], "t1")
+            with pytest.raises(LostClaim):
+                await saver.aput({**cfg}, {**ckpt, "id": "2"}, {}, {})
+        finally:
+            CLAIM.reset(tok)
+        u = UNFENCED.set(True)
+        try:
+            await saver.aput_writes(cfg, [("c", 1)], "t1")  # service runs and the eval say so
+        finally:
+            UNFENCED.reset(u)

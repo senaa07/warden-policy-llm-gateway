@@ -19,6 +19,7 @@ from langgraph.types import Command
 from warden_api.approval_watch import APPROVAL_SQL, decision_of
 from warden_api.graph import (
     ATTEMPT,
+    CLAIM,
     FENCE,
     Decision,
     LostClaim,
@@ -89,6 +90,7 @@ class StepDriver:
                 await self.settled(claim.run_id, out)
             return None
         token, step_token = FENCE.set(mine), STEP.set(claim.seq)
+        claim_token = CLAIM.set((claim.run_id, claim.seq, claim.owner))
         attempt_token = ATTEMPT.set(claim.attempt)
         try:
             async with asyncio.timeout(STAGE_TIMEOUT_S[stage]):
@@ -102,6 +104,7 @@ class StepDriver:
             raise
         finally:
             FENCE.reset(token)
+            CLAIM.reset(claim_token)
             STEP.reset(step_token)
             ATTEMPT.reset(attempt_token)
         if nxt and nxt[0] is None and self.settled is not None:

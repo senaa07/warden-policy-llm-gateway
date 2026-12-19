@@ -96,6 +96,15 @@ def _busy(e: WardenError) -> None:
         raise Busy() from None
 
 
+# The claim (run_id, seq, owner) whose row the checkpoint saver locks while it writes (set per step by
+# `driver.StepDriver`). A write with neither a claim nor UNFENCED is refused: running without a
+# claim is a choice (service runs, the eval) that says so, never an accident.
+CLAIM: contextvars.ContextVar[tuple[str, int, Any] | None] = contextvars.ContextVar(
+    "warden_claim", default=None
+)
+UNFENCED: contextvars.ContextVar[bool] = contextvars.ContextVar("warden_unfenced", default=False)
+
+
 async def fence() -> None:
     """Before any write outside the checkpoint: raise LostClaim when the claim is not ours."""
     check = FENCE.get()
@@ -904,7 +913,18 @@ RUN_TIMEOUT_S = 300.0
 
 async def _execute(deps: Deps, run_id: str, work: Awaitable[Any], timeout: float) -> dict[str, Any]:
     """Await a graph invocation under the run timeout. Whatever goes wrong inside it ends the run
-    (abort_run); the caller must be the one that owns the execution."""
+    (abort_run); the caller must be the one that owns the execution. Runs in process, without a
+    broker claim: its checkpoint writes are explicitly unfenced."""
+    token = UNFENCED.set(True)
+    try:
+        return await _execute_run(deps, run_id, work, timeout)
+    finally:
+        UNFENCED.reset(token)
+
+
+async def _execute_run(
+    deps: Deps, run_id: str, work: Awaitable[Any], timeout: float
+) -> dict[str, Any]:
     try:
         async with asyncio.timeout(timeout):
             result = await work
@@ -1018,6 +1038,38 @@ async def _cas_status(deps: Deps, run_id: str, expect: tuple[str, ...], new: str
     return got is not None
 
 
+class FencedSaver(AsyncPostgresSaver):
+    """A checkpoint is written only while the step's claim is ours: the claim check and the write
+    run in ONE transaction that locks the claim's `run_steps` row, so a takeover, a renewal or a
+    finish waits for the write and nothing slips in between. Without a claim a write is refused
+    unless the caller said so (`UNFENCED`)."""
+
+    async def aput(self, config: Any, checkpoint: Any, metadata: Any, new_versions: Any) -> Any:
+        return await self._fenced("aput", config, checkpoint, metadata, new_versions)
+
+    async def aput_writes(
+        self, config: Any, writes: Any, task_id: str, task_path: str = ""
+    ) -> None:
+        await self._fenced("aput_writes", config, writes, task_id, task_path)
+
+    async def _fenced(self, op: str, *args: Any) -> Any:
+        claim = CLAIM.get()
+        if claim is None:
+            if UNFENCED.get():
+                return await getattr(super(), op)(*args)
+            raise LostClaim()
+        run_id, seq, owner = claim
+        async with self.conn.connection() as conn, conn.transaction():  # type: ignore[union-attr]
+            cur = await conn.execute(
+                "SELECT 1 FROM run_steps WHERE run_id = %s AND seq = %s AND owner = %s"
+                " AND status = 'working' FOR UPDATE",
+                (run_id, seq, owner),
+            )
+            if await cur.fetchone() is None:
+                raise LostClaim()
+            return await getattr(AsyncPostgresSaver(conn, serde=self.serde), op)(*args)
+
+
 @asynccontextmanager
 async def postgres_checkpointer(url: str) -> AsyncIterator[AsyncPostgresSaver]:
     """Checkpointer in the `warden` database (creates its tables on first use). A pool that checks a
@@ -1032,6 +1084,6 @@ async def postgres_checkpointer(url: str) -> AsyncIterator[AsyncPostgresSaver]:
         check=AsyncConnectionPool.check_connection,
         kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
     ) as pool:
-        saver = AsyncPostgresSaver(pool)
+        saver = FencedSaver(pool)
         await saver.setup()
         yield saver

@@ -286,13 +286,19 @@ class StageRunner:
         await self.broker.ack(msg)
 
     async def _renew(self, claim: Claim, handler: asyncio.Future[Any], lost: asyncio.Event) -> None:
+        last_ok = time.monotonic()
         while True:
             await asyncio.sleep(self.steps.lease_s / 3)
             try:
                 ok = await self.steps.renew(claim)
             except Exception as e:  # noqa: BLE001 - try again before the lease ends
                 log.warning("renew %s/%s: %s", claim.run_id, claim.seq, type(e).__name__)
+                if time.monotonic() - last_ok >= self.steps.lease_s:  # the lease is over unseen
+                    lost.set()
+                    handler.cancel()
+                    return
                 continue
+            last_ok = time.monotonic()
             if not ok:
                 lost.set()
                 handler.cancel()
