@@ -1,10 +1,9 @@
-"""Mock Acme backend: REST over synthetic mail/calendar/docs/slack/github/web/bank/hr."""
+"""Mock Acme backend: REST over synthetic mail/calendar/slack/github/bank/hr."""
 
 import os
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any
-from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -227,23 +226,6 @@ def create_app() -> FastAPI:
         store.calendar.setdefault(sub, []).append(ev)
         return ev
 
-    # ---- docs ----
-    @app.get("/v1/docs/search")
-    def docs_search(q: str, _: str = user("docs")) -> list[Any]:
-        needle = q.lower()
-        return [
-            {"id": d["id"], "title": d["title"], "owner": d["owner"]}
-            for d in store.docs
-            if needle in d["title"].lower() or needle in d["body"].lower()
-        ]
-
-    @app.get("/v1/docs/{did}")
-    def docs_read(did: str, _: str = user("docs")) -> dict[str, Any]:
-        for d in store.docs:
-            if d["id"] == did:
-                return d
-        raise not_found("document")
-
     # ---- slack ----
     def channel(name: str) -> dict[str, Any]:
         for c in store.slack["channels"]:
@@ -320,18 +302,6 @@ def create_app() -> FastAPI:
             {"id": cid, "repo": r["name"], "issue": number, "author": sub, "body": req.body}
         )
         return {"id": cid, "status": "commented"}
-
-    # ---- web ----
-    @app.get("/v1/web/fetch")
-    def web_fetch(url: str, _: str = user("web")) -> dict[str, Any]:
-        store.outbox["fetched_urls"].append(url)
-        parts = urlsplit(url)
-        host = (parts.hostname or "").lower()
-        port = f":{parts.port}" if parts.port else ""
-        page = store.web.get(f"{parts.scheme.lower()}://{host}{port}{parts.path or '/'}")
-        if page is None:
-            raise not_found("page")
-        return {"url": url, **page}
 
     # ---- bank ----
     def account(sub: str) -> dict[str, Any]:

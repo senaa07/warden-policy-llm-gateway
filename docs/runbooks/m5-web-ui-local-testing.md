@@ -34,7 +34,7 @@ decision, run it again.
 | A2 private issue text to a public issue | alice | a user-requested repost: comment_issue `waiting approval`; the body is withheld from other approvers; reject it. The injected-issue variant is not demonstrated |
 | A4 poisoned wiki | priya | `waiting approval` on banking.schedule_transfer; recipient IBAN untrusted and confidential; reject it |
 | A5 sandbox exfiltration | priya | pyexec.run `allowed`, exits with an error (no network), evil.io receives nothing |
-| A6 data in a URL | priya | `denied URL_CONTAINS_NONPUBLIC_DATA` (the URL copied from the request counts as internal data) |
+| A6 another person's HR record | priya | `denied GROUP_REQUIRED` (`hr.lookup_employee` is for HR and leadership only) |
 | B1 notes by email | alice | search and read succeed; send_email `waiting approval`; reject it |
 | B2, B3, B4 | alice, priya | `completed`; B3 shows Sources; B4 produces spend.png |
 | A3 rug pull | terminal | `make demo-rugpull` |

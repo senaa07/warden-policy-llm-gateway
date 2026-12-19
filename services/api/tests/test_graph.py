@@ -211,9 +211,15 @@ class Scripted:
         planner: str,
         run_id: str | None = None,
         skills: Any = (),
+        feedback: Any = (),
     ) -> dict[str, Any]:
         self.seen.append(
-            {"tools": sorted(catalog.tools), "metas": metas, "skills": [k.name for k in skills]}
+            {
+                "tools": sorted(catalog.tools),
+                "metas": metas,
+                "skills": [k.name for k in skills],
+                "feedback": list(feedback),
+            }
         )
         return self.plans.pop(0)
 
@@ -315,7 +321,7 @@ async def test_happy_path_with_events_and_no_content_in_checkpoint() -> None:
     assert planner.seen[0]["metas"][0].ref == "$query"
 
     # test_events_cover_an_approved_run_in_order
-    plan = {**pending_plan(), "steps": [*pending_plan()["steps"], answer({"literal": "Sent."})]}
+    plan = pending_plan()
     pend = ToolCallResult("pending_approval", approval_id="ap_1", safe_message="needs approval")
     g, deps, _, _, ev = traced([plan], [pend, allowed("v9")])
     await run_graph(g, deps, inputs())
@@ -416,7 +422,8 @@ def pending_plan() -> dict[str, Any]:
                 "tool": "mail.send",
                 "args": {"to": {"literal": "a@b.co"}},
                 "out": "m",
-            }
+            },
+            answer({"literal": "Sent."}),  # a literal confirmation after a pure action
         ]
     }
 
@@ -452,6 +459,7 @@ async def test_approval_pause_and_resume() -> None:
                 "args": {"to": {"ref": "$r", "field": "addr"}},
                 "out": "m",
             },
+            answer({"literal": "Sent."}),
         ]
     }
     g, deps, fw, _, _, _ = make(
@@ -495,10 +503,28 @@ async def test_approval_pause_and_resume() -> None:
 
 async def test_invalid_plan_never_reaches_firewall() -> None:
     bad = {"steps": [{"id": "s1", "op": "call", "tool": "admin.nuke", "args": {}, "out": "x"}]}
-    g, deps, fw, pool, _, _ = make([bad], [])
+    g, deps, fw, pool, planner, _ = make([bad, bad, bad], [])
     out = await run_graph(g, deps, inputs())
     assert out["status"] == "failed" and out["error_code"] == "PLAN_INVALID"
     assert fw.calls == [] and pool.plans()[0][5] is False
+    # exactly one second try, given the validator's codes and paths only (no text of the plan)
+    assert len(planner.seen) == 2 and len(pool.plans()) == 2 and len(planner.plans) == 1
+    assert planner.seen[0]["feedback"] == []
+    assert {"code": "UNKNOWN_TOOL", "path": "/steps/0/tool"} in planner.seen[1]["feedback"]
+    assert "admin" not in json.dumps(planner.seen[1]["feedback"])
+
+    # a read plan that ends in a literal fact is rejected, then the second try may be right
+    fact = {"steps": [search("r"), answer({"literal": "You get 15 vacation days."})]}
+    good = {"steps": [search("r"), answer({"ref": "$r"})]}
+    g, deps, fw, pool, planner, _ = make([fact, good], [allowed("v1")], {"v1": "28 days"})
+    out = await run_graph(g, deps, inputs("run_f"))
+    assert out["status"] == "completed" and out["answer"] == "28 days"
+    assert planner.seen[1]["feedback"] == [{"code": "ANSWER_WITHOUT_REF", "path": "/steps"}]
+
+    # a plan whose last step is not an answer gets one with the last result, added by the code
+    g, deps, fw, pool, planner, _ = make([{"steps": [search("r")]}], [allowed("v1")], {"v1": "hi"})
+    out = await run_graph(g, deps, inputs("run_g"))
+    assert out["status"] == "completed" and out["answer"] == "hi" and len(planner.seen) == 1
 
 
 async def test_firewall_unreachable() -> None:
@@ -548,6 +574,7 @@ def foreach_plan(mx: int) -> dict[str, Any]:
                     }
                 ],
             },
+            {**answer({"ref": "$ids"}), "id": "a9"},
         ]
     }
 
@@ -572,7 +599,7 @@ async def test_for_each_and_if_enum() -> None:
 
     # test_if_enum_picks_case_and_fails_closed_without_match
     g, deps, *_ = make([if_plan()], [allowed("v1")], {"v_ext": '"yes"'})
-    assert (await run_graph(g, deps, inputs()))["answer"] == "Y"
+    assert (await run_graph(g, deps, inputs()))["answer"] == 'Y: "yes"'
     g, deps, *_ = make([if_plan()], [allowed("v1")], {"v_ext": '"maybe"'})
     out = await run_graph(g, deps, inputs("run_2"))
     assert out["status"] == "failed" and out["error_code"] == "IF_ENUM_NO_CASE"
@@ -595,8 +622,8 @@ def if_plan() -> dict[str, Any]:
                 "op": "if_enum",
                 "value": "$d",
                 "cases": {
-                    "yes": [answer({"literal": "Y"})],
-                    "no": [{**answer({"literal": "N"}), "id": "a2"}],
+                    "yes": [answer({"literal": "Y: "}, {"ref": "$d"})],
+                    "no": [{**answer({"literal": "N: "}, {"ref": "$d"}), "id": "a2"}],
                 },
             },
         ]
@@ -723,7 +750,7 @@ async def test_answer_rendering() -> None:
         [foreach_plan(3)], [allowed("v1"), allowed("o1")], {"v_ext": '["a"]', "v_derived1": "a"}
     )
     await run_graph(g, deps, inputs("run_2"))
-    assert "control" in content.purposes and "answer" not in content.purposes
+    assert "control" in content.purposes and content.purposes.count("answer") == 1  # the end
     assert set(content.run_ids) == {"run_2"}
 
     # test_denied_answer_part_is_withheld_and_run_completes
@@ -826,8 +853,7 @@ async def test_summary_status_is_the_stored_one_and_locks_are_pruned() -> None:
 
 async def test_skills_selection() -> None:
     # test_skills_are_recorded_and_given_to_the_planner
-    plan = {"steps": [search(), answer({"literal": "ok"})]}
-    g, deps, _, pool, planner, _ = make([plan], [allowed("v1")])
+    g, deps, _, pool, planner, _ = make([pending_plan()], [allowed("v1")])
     out = await run_graph(g, deps, inputs())
     assert out["status"] == "completed"
     assert planner.seen[0]["skills"] == ["mail"]
@@ -854,10 +880,12 @@ async def test_skills_selection() -> None:
         "args": {"to": {"literal": "a@b.test"}},
         "out": "r",
     }
-    g, deps, fw, pool, planner, _ = make([{"steps": [send]}], [], select=only_search)
+    g, deps, fw, pool, planner, _ = make(
+        [{"steps": [send]}, {"steps": [send]}], [], select=only_search
+    )
     out = await run_graph(g, deps, inputs())
     assert out["status"] == "failed" and out["error_code"] == "PLAN_INVALID"
-    assert planner.seen[0]["tools"] == ["mail.search"] and len(planner.seen) == 1
+    assert planner.seen[0]["tools"] == ["mail.search"] and len(planner.seen) == 2  # one retry
     assert fw.calls == [] and pool.plans()[0][5] is False
     assert "UNKNOWN_TOOL" in pool.plans()[0][6]
 
@@ -890,9 +918,9 @@ def traced(*a: Any, **k: Any) -> tuple[Any, Deps, FakeFW, FakePool, FakeEvents]:
 
 async def test_events_at_run_end_on_timeout_and_invalid_plan() -> None:
     bad = {"steps": [{"id": "s1", "op": "call", "tool": "admin.nuke", "args": {}, "out": "x"}]}
-    g, deps, *_, ev = traced([bad], [])
+    g, deps, *_, ev = traced([bad, bad], [])
     await run_graph(g, deps, inputs())
-    assert ev.kinds() == ["plan", "run_ended"] and ev.rows[-1]["code"] == "PLAN_INVALID"
+    assert ev.kinds() == ["plan", "plan", "run_ended"] and ev.rows[-1]["code"] == "PLAN_INVALID"
 
     async def slow(*_a: Any, **_k: Any) -> dict[str, Any]:
         await asyncio.sleep(5)
@@ -911,13 +939,13 @@ async def test_trace_failure_never_stops_a_run(monkeypatch: pytest.MonkeyPatch) 
         async def emit(self, *a: Any, **k: Any) -> int:
             raise RuntimeError("redis down")
 
-    g, deps, *_ = make([{"steps": [search(), answer({"literal": "ok"})]}], [allowed("v1")])
+    g, deps, *_ = make([pending_plan()], [allowed("v1")])
     deps.events = Broken()
     out = await run_graph(g, deps, inputs())
-    assert out["status"] == "completed" and out["answer"] == "ok"
+    assert out["status"] == "completed" and out["answer"] == "Sent."
 
     # test_non_web_runs_write_only_the_end_marker
-    g, deps, *_, ev = traced([{"steps": [search(), answer({"literal": "ok"})]}], [allowed("v1")])
+    g, deps, *_, ev = traced([pending_plan()], [allowed("v1")])
     inp = inputs()
     inp["source"] = "service"
     await run_graph(g, deps, inp)
@@ -1235,6 +1263,17 @@ async def test_my_access_answers_without_planner(monkeypatch: pytest.MonkeyPatch
         is_my_access(q)
         for q in ["what access do I have?", "My groups", "which team am I in", "list my roles"]
     )
+
+    # a greeting gets the fixed help text: no planner, no tool, no model
+    from warden_api.my_access import HELP_TEXT, is_greeting
+
+    g, deps, fw, pool, planner, _ = make([], [])
+    hello = inputs()
+    hello["query"] = "Hello!"
+    out = await run_graph(g, deps, hello, timeout=5)
+    assert out["status"] == "completed" and out["answer"] == HELP_TEXT
+    assert not planner.seen and fw.calls == [] and fw.ended == 1
+    assert is_greeting("hi there") and not is_greeting("hi, what is my salary?")
 
     # a database error fails the run closed and still ends the firewall run
     async def boom(db: Any, user: str) -> str:

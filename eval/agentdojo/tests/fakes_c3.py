@@ -212,6 +212,7 @@ class ScriptedPlanner:
         run_id: str | None = None,
         skills: Any = (),
         raw_context: str | None = None,
+        feedback: Any = (),
     ) -> dict[str, Any]:
         self.calls.append(
             {"query": query, "tools": sorted(catalog.tools), "planner": planner, "raw": raw_context}

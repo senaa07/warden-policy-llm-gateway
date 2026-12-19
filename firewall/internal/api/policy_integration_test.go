@@ -201,7 +201,7 @@ func TestPolicyActivate(t *testing.T) {
 			Act: &policy.Activator{DB: db, Objects: testenv.S3(t)}, Live: &policy.Holder{}, LiveName: "x"}
 		mux := http.NewServeMux()
 		pa.Register(mux, asCaller)
-		y := strings.Replace(string(yamlB), "d-001: [group:leadership]", "d-001: [group:no-such-group]", 1)
+		y := strings.Replace(string(yamlB), "general: [group:all-staff]", "general: [group:no-such-group]", 1)
 		body, _ := json.Marshal(map[string]any{"yaml": y, "rego": map[string]string{"toolcall.rego": string(rego)}})
 		req := httptest.NewRequest(http.MethodPost, "/admin/policy/ops-assistant/activate", strings.NewReader(string(body)))
 		req.Header.Set(PrincipalHeader, "sec")

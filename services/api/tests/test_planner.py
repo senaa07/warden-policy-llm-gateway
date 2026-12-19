@@ -1,15 +1,17 @@
 import json
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
 from warden_api import catalog as catalog_mod
 from warden_api.catalog import catalog_from_rows, load_catalog
 from warden_api.firewall_client import FirewallClient, ValueMeta
-from warden_api.planner import plan
+from warden_api.planner import SYSTEM_PROMPT, plan, today_text
 from warden_api.skills import Skill
 from warden_api.value_table import build_value_table
 from warden_common.errors import WardenError
@@ -231,6 +233,36 @@ async def test_local_and_claude_request_shape() -> None:
     prompt = seen_3[0]["messages"][1]["content"]
     assert '["mail.search"]' in prompt and '"enum":["mail.search"]' in prompt
     assert prompt.index("MAIL GUIDE") < prompt.index("User request:")
+
+
+async def test_date_lines_and_second_try_feedback() -> None:
+    # the date is in the user prompt, not in the system constant (the saved-answer key must not change
+    # every day); the next 7 days are named so "next Tuesday" is exact
+    now = datetime(2026, 12, 19, 10, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+    assert "2026" not in SYSTEM_PROMPT
+    text = today_text(now)
+    assert text.startswith("Today is Saturday 2026-12-19 (Europe/Berlin).")
+    assert "Tuesday 2026-12-22" in text and "Saturday 2026-12-26" in text
+    seen: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content))
+        return chat('{"steps": []}')
+
+    fb = [{"code": "ANSWER_WITHOUT_REF", "path": "/steps"}]
+    await plan(
+        "q",
+        CATALOG,
+        [],
+        "local",
+        key="k",
+        transport=httpx.MockTransport(handler),
+        now=now,
+        feedback=fb,
+    )
+    assert text in seen[0]["messages"][1]["content"]
+    note = seen[0]["messages"][2]["content"]  # the validator's codes and paths, nothing else
+    assert "ANSWER_WITHOUT_REF at /steps" in note
 
 
 async def test_retry_and_failure_codes(monkeypatch: pytest.MonkeyPatch) -> None:

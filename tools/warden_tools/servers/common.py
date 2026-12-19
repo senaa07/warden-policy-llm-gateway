@@ -24,10 +24,8 @@ from warden_tools.creds import CredentialError, scope_of
 SERVERS = (
     "mail",
     "calendar",
-    "docs",
     "slack",
     "github",
-    "web",
     "banking",
     "weather",
     "hr",

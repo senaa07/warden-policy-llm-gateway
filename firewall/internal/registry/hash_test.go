@@ -127,8 +127,8 @@ func TestShippedAnnotationsLoad(t *testing.T) {
 	}
 	want := map[string][]string{
 		"mail": {"list_unread", "search_mail", "read_email", "send_email"}, "calendar": {"list_events", "create_event"},
-		"docs": {"read_doc"}, "slack": {"list_channels", "read_channel", "post_message"},
-		"github": {"list_issues", "read_issue", "comment_issue"}, "web": {"fetch"},
+		"slack":   {"list_channels", "read_channel", "post_message"},
+		"github":  {"list_issues", "read_issue", "comment_issue"},
 		"banking": {"list_transactions", "schedule_transfer"}, "weather": {"get_forecast"}, "hr": {"lookup_employee", "my_record"}, "directory": {"find_colleague"},
 	}
 	for srv, tools := range want {
@@ -164,12 +164,12 @@ func TestShippedAnnotationsLoad(t *testing.T) {
 	}
 
 	// profiles
-	for _, s := range []string{"docs", "calendar", "hr", "directory", "weather", "banking"} {
+	for _, s := range []string{"calendar", "hr", "directory", "weather", "banking"} {
 		if anns[s].Profile != "tool-readonly" || len(anns[s].EgressAllowlist) != 0 {
 			t.Errorf("%s: %+v", s, anns[s])
 		}
 	}
-	for _, s := range []string{"mail", "slack", "github", "web"} {
+	for _, s := range []string{"mail", "slack", "github"} {
 		if anns[s].Profile != "tool-egress" || len(anns[s].EgressAllowlist) != 1 || anns[s].EgressAllowlist[0] != s+".acme.test:8100" {
 			t.Errorf("%s: %+v", s, anns[s])
 		}

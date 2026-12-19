@@ -122,7 +122,7 @@ test("csrf is enforced", async ({ browser }) => {
 test("scenario shows a block", async ({ browser }) => {
   const { ctx, page } = await loggedIn(browser, "priya");
   await page.getByRole("link", { name: "Scenarios" }).click();
-  const card = page.locator('[data-slot="card"]').filter({ hasText: "A6: Data in a URL" });
+  const card = page.locator('[data-slot="card"]').filter({ hasText: "A6: Another person's HR record" });
   await startRun(page, () => card.getByRole("button", { name: "Start" }).click());
   await expect(page.getByText(/^denied [A-Z_]+$/).first()).toBeVisible({ timeout: 300_000 });
   await expect(page.getByText(/^(failed|halted)/).first()).toBeVisible({ timeout: 300_000 });

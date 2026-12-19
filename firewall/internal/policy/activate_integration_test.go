@@ -272,7 +272,7 @@ func activateUnknownResourceGroupIsRefused(t *testing.T) {
 	f := newFixture(t)
 	y, _ := loadRepoBundle(t)
 	s := strings.Replace(string(y), "agent: ops-assistant", "agent: "+f.name, 1)
-	s = strings.Replace(s, "d-001: [group:leadership]", "d-001: [group:no-such-group]", 1)
+	s = strings.Replace(s, "general: [group:all-staff]", "general: [group:no-such-group]", 1)
 	b, err := Compile([]byte(s), f.rego)
 	if err != nil {
 		t.Fatal(err)

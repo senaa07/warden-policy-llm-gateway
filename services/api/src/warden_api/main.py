@@ -20,6 +20,7 @@ from warden_api.cache import Cache, OutboxWorker, Sealer, main_redis
 from warden_api.catalog import load_catalog
 from warden_api.content import ContentClient, ContentViewer
 from warden_api.firewall_client import FirewallClient
+from warden_api.gateway_chat import Embed
 from warden_api.gateway_chat import embed as gateway_embed
 from warden_api.graph import PlanFn, build_graph, postgres_checkpointer
 from warden_api.rag_defs import serve_defs, stop_defs
@@ -27,11 +28,9 @@ from warden_api.rag_search import PoolRagSearch
 from warden_api.runs import BASELINE_AGENT, AgentFactory, WardenRuns, build_router
 from warden_api.runtime import Extractor, Runtime, make_deps
 from warden_api.skills import (
-    Embed,
     Selection,
     Skill,
     SkillIndex,
-    build_index,
     check_skills,
     load_skills,
     select_skills,
@@ -175,7 +174,7 @@ def create_app(
     async def select_fn(
         query: str, capability: Collection[str], approved: Collection[str]
     ) -> Selection:
-        return await select_skills(query, app.state.skill_index, capability, approved, embed_fn())
+        return await select_skills(query, app.state.skill_index, capability, approved)
 
     events_box: list[RunEvents] = []
 
@@ -217,8 +216,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
-        # descriptions are embedded once; an embedder that is down leaves keyword-only selection
-        app_.state.skill_index = await build_index(skills, embed_fn())
+        app_.state.skill_index = SkillIndex(skills)
         try:  # runs of a previous process: paused ones survive, mid-step ones are failed
             kept: dict[str, str] = {}
 
@@ -314,9 +312,7 @@ def create_app(
         if not await firewall.ready():
             raise WardenError("FIREWALL_UNAVAILABLE", "firewall not ready", 503)
         await ensure_skills()
-        # degraded, not failed: without vectors a query without a trigger ends NO_SKILL_MATCH
-        fallback = "on" if app.state.skill_index.vectors is not None else "off"
-        return {"status": "ready", "skill_fallback": fallback}
+        return {"status": "ready"}
 
     @app.post("/v1/debug/trace")
     async def debug_trace() -> dict[str, str]:

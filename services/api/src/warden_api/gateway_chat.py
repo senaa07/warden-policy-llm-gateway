@@ -1,5 +1,6 @@
 """One chat-completion call to the LLM gateway (the only HTTP the planner path makes)."""
 
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -8,6 +9,7 @@ from warden_common.errors import WardenError
 from warden_common.tracing import llm_trace_meta
 
 Transport = httpx.AsyncBaseTransport
+Embed = Callable[[list[str]], Awaitable[list[list[float]]]]  # texts -> vectors
 
 
 async def complete(

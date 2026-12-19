@@ -44,7 +44,7 @@ data: Postgres+pgvector · Redis · object store       observability: Langfuse (
 | **firewall** | **Go** + embedded OPA | Runs the decision pipeline, capability tokens, the registry, labelled values, approvals, the audit log and the kill switch. |
 | **gateway** | LiteLLM proxy + Warden hooks | The single door to AI models. Routes each call, keeps confidential data away from cloud models, enforces the Claude usage cap, and logs and traces every call. |
 | **model-serving** | Python | Maps each job (planner_local, extractor, classifier, embedder) to an **approved** local model in Ollama. |
-| **tool servers** | Python MCP | 10 servers: mail, docs, calendar, slack, github, banking, weather, web, hr, directory. Warden runs them in per-run sandboxes. The 10 always-on `tools-*` containers serve only the undefended baseline agent. |
+| **tool servers** | Python MCP | 8 servers: mail, calendar, slack, github, banking, weather, hr, directory. Warden runs them in per-run sandboxes. The 8 always-on `tools-*` containers serve only the undefended baseline agent. |
 | **sandboxmgr** | Go | Creates and destroys the gVisor (`runsc`) containers: one per run and tool server, and one per Python call. It is the only service holding the Docker socket. |
 | **egress** | Go proxy | The only way out for tool sandboxes. Asks the firewall to authorise each sandbox and reports every connection attempt. |
 | **notifier** | Python | Sends approval notices to fake Slack. |
@@ -84,8 +84,8 @@ An all-Python design was considered and rejected; see the design spec, section "
 1. **Login, then the run starts.** The api checks the session. The firewall then:
    - creates the run;
    - issues an **EdDSA capability token**, which lists the allowed tools, sets a budget of 40 calls, and expires;
-   - **pins policy bundle 1.11.0** to the run.
-2. **Planning.** The planner matches a skill (by trigger, or by embedding similarity ≥ 0.55; no match means it fails closed). It writes a plan of references: `rag.search → extract → mail.send_email`.
+   - **pins policy bundle 1.11.1** to the run.
+2. **Planning.** The planner matches a skill (by trigger word; with no trigger it uses the document search skill `rag`; a greeting gets a fixed help text with no model call). It writes a plan of references: `rag.search → extract → mail.send_email`.
 3. **Each tool call goes through the firewall pipeline:**
 
 | Stage | Check | Fails as |
@@ -115,7 +115,7 @@ An all-Python design was considered and rejected; see the design spec, section "
 - **Saved answers.** A document question that only searched documents is saved for 5 hours. The key covers the question, the asker's groups and the skill and planner code, and the stored value is encrypted. A hit is still a recorded run, and the firewall checks that the asker may read each part. A change to users, groups, documents, policy, tools or models drops the saved answers at once. A reworded question is served from a saved answer of the same groups only when the embedding score is at least 0.75 and fixed word rules agree: every word that is not filler, every number and every symbol must be equal and in the same order, with no AI check; a missed match is only a normal run. "Ask again" skips the saved answer.
 - **Run queue.** A run waits in Postgres with its question sealed. Four workers take runs in turn between users, so one user cannot fill the line. At 100 waiting, new runs get `QUEUE_FULL`. A waiting user sees a place in the line and can cancel. The same question asked at once runs once and the others wait for the saved answer.
 - **Rule-based groups.** A group can mean "in all of these groups" (for example `finance-leadership`). Documents name groups, never people.
-- **Group limits on single items.** `docs.read_doc` and `slack.read_channel` check the group of each document or channel in the firewall. An item the user may not read and an item that does not exist give the same answer.
+- **Group limits on single items.** `slack.read_channel` checks the group of each channel in the firewall. An item the user may not read and an item that does not exist give the same answer.
 
 ---
 
@@ -125,15 +125,15 @@ An all-Python design was considered and rejected; see the design spec, section "
 - `policies/bundles/ops-assistant.yaml`: the settings.
 - `policies/rego/toolcall.rego`: the rules.
 
-**Bundles:** 3 (`ops-assistant` 1.11.0, `agentdojo-banking`, `agentdojo-slack`).
+**Bundles:** 3 (`ops-assistant` 1.11.1, `agentdojo-banking`, `agentdojo-slack`).
 
 **Rules (measured):** 21 deny rules, 7 approval rules and 1 redaction rule. They are covered by 165 Rego tests with 100% coverage.
 
 **Bundle settings:**
-- **Risk tiers:** 22 tools in total.
-  - low (14): reads, rag.search, the HR tools, the directory.
+- **Risk tiers:** 20 tools in total.
+  - low (13): reads, rag.search, the HR tools, the directory.
   - medium (2): calendar.create_event, banking.list_transactions.
-  - high (5): send_email, post_message, comment_issue, web.fetch, pyexec.run.
+  - high (4): send_email, post_message, comment_issue, pyexec.run.
   - critical (1): schedule_transfer.
 - **Group limits:** `hr.lookup_employee` is limited to [hr, leadership]. Anyone else gets `GROUP_REQUIRED`.
 - **Approvals:**
@@ -144,7 +144,6 @@ An all-Python design was considered and rejected; see the design spec, section "
 - **Limits:** 40 tool calls per run, $0.50 per run, and the run halts after 3 denials.
 - **Constraints:**
   - email only to the domain acme.test without an approval;
-  - a URL allowlist for web.fetch;
   - transfers with any amount above 0 need an approval.
 - **Data rules:**
   - `pii` is redacted when it goes to outside recipients or URLs, and never goes to cloud models;
@@ -166,7 +165,7 @@ An all-Python design was considered and rejected; see the design spec, section "
 
 ## 5. MCP servers and tools
 
-- **Servers:** 10 MCP tool servers and the `pyexec` Python sandbox. `rag.search` is run by the api after the firewall allows it.
+- **Servers:** 8 MCP tool servers and the `pyexec` Python sandbox. `rag.search` is run by the api after the firewall allows it.
 - **Annotations:** 12 files in `tools/annotations/`.
 - **Tools:** 22 in total.
 - **Tool approval:** new or changed tools wait for an admin to approve them on the Tools page. The admin sees:

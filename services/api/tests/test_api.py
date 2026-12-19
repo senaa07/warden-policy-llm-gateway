@@ -90,11 +90,3 @@ async def test_readyz_skills_invalid_names_the_skill(respx_mock: respx.MockRoute
         r = await c.get("/readyz")
     assert r.status_code == 503
     assert r.json()["code"] == "SKILLS_INVALID" and "skill mail" in r.json()["message"]
-
-
-async def test_readyz_reports_the_skill_fallback_state(
-    client: httpx.AsyncClient, respx_mock: respx.MockRouter
-) -> None:
-    respx_mock.get(f"{FW}/readyz").respond(200)
-    r = await client.get("/readyz")
-    assert r.json()["skill_fallback"] == "off"  # no startup embedding ran: keyword-only

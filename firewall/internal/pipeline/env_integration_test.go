@@ -219,8 +219,13 @@ func newEnv(t testing.TB, o envOpts) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ys := strings.NewReplacer("docs.read_doc", e.tool("lookup_employee"), "mail.send_email", e.tool("send_email"), "web.fetch", e.tool("fetch"),
+	ys := strings.NewReplacer("mail.send_email", e.tool("send_email"),
 		"banking.schedule_transfer", e.tool("schedule_transfer")).Replace(string(y))
+	// Two stand-in tools the real bundle no longer lists: a low-risk employee lookup and a high-risk,
+	// url-sink fetch with a url allowlist (the generic URL rules are tested with this synthetic tool).
+	ys = strings.Replace(ys, "  low:\n", "  low:\n    - "+e.tool("lookup_employee")+"\n", 1)
+	ys = strings.Replace(ys, "  high:\n", "  high:\n    - "+e.tool("fetch")+"\n", 1)
+	ys = strings.Replace(ys, "constraints:\n", "constraints:\n  "+e.tool("fetch")+":\n    url_allowlist: [\"https://docs.acme.test/*\", \"https://status.acme.test/*\"]\n", 1)
 	// The stand-in tool names above do not take part in the group limits of single items, which have
 	// their own test (TestResourceGroups) with its own tools.
 	ys = regexp.MustCompile(`(?s)resource_groups:\n.*?\n(approval:)`).ReplaceAllString(ys, "$1")

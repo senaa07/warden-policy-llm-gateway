@@ -514,18 +514,12 @@ services:
   tools-calendar:
     <<: *tool-server
     command: ["serve", "calendar"]
-  tools-docs:
-    <<: *tool-server
-    command: ["serve", "docs"]
   tools-slack:
     <<: *tool-server
     command: ["serve", "slack"]
   tools-github:
     <<: *tool-server
     command: ["serve", "github"]
-  tools-web:
-    <<: *tool-server
-    command: ["serve", "web"]
   tools-banking:
     <<: *tool-server
     command: ["serve", "banking"]

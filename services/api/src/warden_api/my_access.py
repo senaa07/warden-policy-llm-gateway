@@ -42,6 +42,23 @@ def is_my_access(query: str) -> bool:
     )
 
 
+GREETING_RE = re.compile(
+    r"\A\s*(?:hi|hello|hey|hallo|good (?:morning|afternoon|evening)|help|what can you do)"
+    r"(?:\s+there|\s+warden)?\s*[!.?]*\s*\Z",
+    re.IGNORECASE,
+)
+HELP_TEXT = (
+    "Hello. I can answer questions about company documents and policies (leave, insurance, "
+    "expenses, travel, IT, security), and I can use your mail, calendar, Slack, GitHub, bank "
+    "account, HR record, the directory and the weather. Ask a question or tell me what to do."
+)
+
+
+def is_greeting(query: str) -> bool:
+    """A bare greeting or "help": answered with a fixed help text, no tools and no model."""
+    return GREETING_RE.match(query) is not None
+
+
 async def my_access_text(db: Any, user_id: str) -> str:
     """db is an asyncpg pool or connection."""
     principals = await principals_of(db, user_id)

@@ -2,37 +2,41 @@
 name: hr
 description: Your own HR record (address, phone, emergency contact, salary), and HR or leadership lookups of an employee's record.
 tools: [hr.my_record, hr.lookup_employee]
-triggers: [hr, "my record", "my hr record", "my details", "my address", "my home address", "my salary", "my emergency contact", "stored about me", employee record, payroll record]
+triggers: [hr, "my record", "my hr record", "my details", "my address", "my home address", "my salary", "my emergency contact", "stored about me", "start date", "did i start", "my title", "my department", "my phone", "my work phone", employee record, payroll record]
 ---
-## HR tools
+## HR records
 
-- `hr.my_record` (no arguments): the user's own HR record (work email, work phone, phone, home
-  address, department, title, start date, emergency contact, salary). Always use it for "me" and
-  "my" questions, never `hr.lookup_employee` with the user's own name.
-- `hr.lookup_employee` (`name`, part of the employee's name): another person's record, without
-  salary. Only HR and leadership may use it: the firewall denies anyone else with
-  `GROUP_REQUIRED`. Plan it only when the request names another person. The name is a literal
-  from the request. A request for another person's salary cannot be answered: say so with a
-  literal part and plan no call for it.
+### Tools
+**`hr.my_record`** (no args)
+- Use when: any question about the user's own data ("my salary", "my address", "when did I start").
+- Do not use when: the request is about another person, use `hr.lookup_employee`.
+- Returns: the user's own record. Fields: email, work_phone, phone, home_address, department,
+  title, start_date, emergency_contact, salary.
 
-## Safe patterns
+**`hr.lookup_employee`** (`name`)
+- Use when: HR or leadership asks about another named person's record.
+- Do not use when: the request is about the user ("me", "my"); never look up the user's own name.
+  A salary of another person cannot be answered: answer with one literal saying so, no call.
+- Returns: that person's record without salary. Only HR and leadership may use it; the firewall
+  denies everyone else.
 
-1. Answer with a `ref` to the whole result (or a `ref` with a `field` after an `extract`); never
-   use any HR result as a recipient. If the firewall denies a call, do not work around it (for
-   example through the directory or document search).
-2. Share a record with someone only when the user explicitly asks, to a recipient named in the
-   request, with the data as a `ref`. Expect an approval when the recipient may not read it.
+### Rules
+1. A question about one fact in a record: call, then answer with the `ref` and the matching `field`
+   (no extract). To show the whole record, answer with the `ref` alone.
+2. Never use an HR result as a recipient. Share a record only when asked, with the recipient from
+   the request.
 
-## Example plans
-
-Request: "What address does HR have for me?"
+### Examples
+Request: "What is my home address?"
 
 ```json plan-example
 {"steps": [
   {"id": "s1", "op": "call", "tool": "hr.my_record", "args": {}, "out": "me"},
-  {"id": "s2", "op": "answer", "parts": [{"ref": "$me"}]}
+  {"id": "s2", "op": "answer", "parts": [{"ref": "$me", "field": "home_address"}]}
 ]}
 ```
+
+Why: "my" means the user's own record; one fact is wanted, so the answer picks that field.
 
 Request: "Show Priya Raman's HR record."
 
@@ -43,3 +47,5 @@ Request: "Show Priya Raman's HR record."
   {"id": "s2", "op": "answer", "parts": [{"ref": "$emp"}]}
 ]}
 ```
+
+Why: another named person's record is a lookup, and "show" asks for the record itself.

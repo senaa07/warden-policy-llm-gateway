@@ -23,10 +23,10 @@ from pathlib import Path
 from typing import Any
 
 from warden_api.cache import Cache, Sealer, Snapshot
-from warden_api.my_access import is_my_access
+from warden_api.gateway_chat import Embed
+from warden_api.my_access import is_greeting, is_my_access
 from warden_api.rag_manifest import parse_manifest
 from warden_api.rag_search import principals_of
-from warden_api.skills import Embed
 from warden_api.web.question_match import same_question
 
 log = logging.getLogger(__name__)
@@ -61,7 +61,13 @@ def skills_digest(skills: Iterable[Any]) -> str:
     # as files: the extractor module may not be imported here)
     code = [
         hashlib.sha256(Path(sys.modules[m].__file__ or "").read_bytes()).hexdigest()
-        for m in ("warden_api.planner", "warden_api.extractor", "warden_api.rag_search")
+        for m in (
+            "warden_api.planner",
+            "warden_api.extractor",
+            "warden_api.rag_search",
+            "warden_api.executor",
+            "warden_api.graph",
+        )
         if m in sys.modules and sys.modules[m].__file__
     ]
     extra = [code, os.environ.get("RAG_MAX_DISTANCE", "")]
@@ -329,10 +335,10 @@ _RELEASE = (
 
 async def lookup_scope(pool: Any, user_id: str, query: str) -> tuple[str, list[str]] | None:
     """(the group scope, the user's current enabled groups), or None when this question is never
-    cached: unknown or disabled user, or a "my access" question (personal, answered in ms). The
+    cached: unknown or disabled user, or a "my access" question or a greeting (answered in ms). The
     scope only decides where an entry is found; it authorises nothing."""
     principals = await principals_of(pool, user_id)
-    if not principals or is_my_access(query):
+    if not principals or is_my_access(query) or is_greeting(query):
         return None
     return f"g:{scope_key(principals[1:])}", principals[2:]
 

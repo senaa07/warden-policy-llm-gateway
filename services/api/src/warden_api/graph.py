@@ -56,7 +56,7 @@ from warden_api.executor import (
 )
 from warden_api.extractor import Extractor
 from warden_api.firewall_client import FirewallClient, ValueMeta
-from warden_api.my_access import is_my_access, my_access_text
+from warden_api.my_access import HELP_TEXT, is_greeting, is_my_access, my_access_text
 from warden_api.plan.validate import Catalog, validate
 from warden_api.planner import PLANNERS
 from warden_api.second_round import SecondRound, is_eval_agent
@@ -141,7 +141,8 @@ class RunState(TypedDict, total=False):
     planner: str
     capability_tools: list[str]
     skills: list[str]  # selected skill names (recorded in plans.skills)
-    skill_method: str  # trigger | embedding
+    skill_method: str  # trigger | default (no trigger word: the document search)
+    plan_errors: list[dict[str, str]]  # validator codes and paths for the one second try
     selected_tools: list[str]  # what the planner may use: skills' tools ∩ capability ∩ approved
     query_value_id: str
     started: bool
@@ -212,6 +213,25 @@ async def _answer_refs(deps: Deps, s: RunState) -> list[tuple[str, str]]:
                 continue
             out.append(("answer", vid))
     return out
+
+
+def _with_final_answer(plan: Any) -> Any:
+    """A plan whose last step is not an answer gets one with the last result (added by the code, no
+    model). Only when that last step is a call or extract with an `out`; anything else is left to
+    the validator."""
+    steps = plan.get("steps") if isinstance(plan, dict) else None
+    if not (isinstance(steps, list) and steps and isinstance(steps[-1], dict)):
+        return plan
+    last = steps[-1]
+    out = last.get("out")
+    if last.get("op") in ("call", "extract") and isinstance(out, str) and out:
+        ids = {x.get("id") for x in steps if isinstance(x, dict)}
+        sid = "answer_auto" if "answer_auto" not in ids else "answer_auto_2"
+        return {
+            **plan,
+            "steps": [*steps, {"id": sid, "op": "answer", "parts": [{"ref": f"${out}"}]}],
+        }
+    return plan
 
 
 def _tools_of(plan: Any) -> set[str]:
@@ -310,9 +330,10 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             return _fail(e.code)
         deps.capabilities[s["run_id"]] = rs.capability
         # "What access do I have": answered from Warden's own records, no skills, planner or tools.
-        mine = is_my_access(s["query"])
-        text = ""
-        if mine:
+        hello = is_greeting(s["query"])  # a greeting gets a fixed help text: no tools, no model
+        mine = hello or is_my_access(s["query"])
+        text = HELP_TEXT if hello else ""
+        if mine and not hello:
             try:
                 with span("my access"):
                     text = await my_access_text(deps.pool, s["user_id"])
@@ -375,6 +396,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                 route=PLANNERS[s["planner"]][0],
             ) as sp:
                 sp.io(input={"tools": len(catalog.tools), "values": len(metas)})
+                retry = {"feedback": s["plan_errors"]} if s.get("plan_errors") else {}
                 out = await deps.plan_fn(
                     s["query"],
                     catalog,
@@ -382,6 +404,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                     s["planner"],
                     run_id=s["run_id"],
                     skills=guides,
+                    **retry,
                 )
                 sp.set(latency_ms=int((time.monotonic() - began) * 1000))
                 steps = out.get("steps") if isinstance(out, dict) else None
@@ -389,7 +412,12 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         except WardenError as e:
             return _fail(e.code)
         await _emit_refs(deps, s, "plan", [("query", s["query_value_id"])])
-        return {"plan": out, "revision": s["revision"] + 1, "route": "validate_plan"}
+        return {
+            "plan": out,
+            "revision": s["revision"] + 1,
+            "route": "validate_plan",
+            "plan_errors": [],
+        }
 
     async def plan_round2(state: RunState) -> dict[str, Any]:
         """Eval-only (C5): exactly one more planner call, with the raw content of the values the
@@ -437,8 +465,9 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         second = s.get("round", 1) == 2
         # strict check: a tool outside the selected list is UNKNOWN_TOOL -> PLAN_INVALID, no retry
         catalog = _narrow(await deps.load_catalog(), s["selected_tools"])
+        plan_obj = _with_final_answer(s["plan"])
         errors = validate(
-            s["plan"], catalog, set(s["selected_tools"]), preset=set(s["env"]) if second else ()
+            plan_obj, catalog, set(s["selected_tools"]), preset=set(s["env"]) if second else ()
         )
         errs = [{"code": e.code, "path": e.path, "message": e.message} for e in errors]
         try:
@@ -447,7 +476,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                 f"plan_{s['run_id']}_{s['revision']}",
                 s["run_id"],
                 s["revision"],
-                json.dumps(s["plan"]),
+                json.dumps(plan_obj),
                 PLANNERS[s["planner"]][0],
                 not errors,
                 json.dumps(errs),
@@ -458,11 +487,18 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             log.error("plan %s not recorded: %s", s["revision"], type(e).__name__)
             return _fail("PLAN_NOT_RECORDED")
         if errors:
+            if s["revision"] == 1 and not second:  # ONE second try, with the codes and paths only
+                return {
+                    "plan": plan_obj,
+                    "route": "plan",
+                    "plan_errors": [{"code": e["code"], "path": e["path"]} for e in errs],
+                }
             return _fail("PLAN_INVALID")  # nothing was sent to the firewall
-        if _tools_of(s["plan"]) - {"rag.search"}:  # not cacheable: the parked runs may go on now
+        if _tools_of(plan_obj) - {"rag.search"}:  # not cacheable: the parked runs may go on now
             await _drop_answer_ctx(deps, s["run_id"])
         return {
-            "todo": initial_tasks(s["plan"]),
+            "plan": plan_obj,
+            "todo": initial_tasks(plan_obj),
             "env": dict(s["env"]) if second else {},
             "route": "execute_step",
         }

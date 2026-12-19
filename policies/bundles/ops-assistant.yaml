@@ -1,7 +1,7 @@
 # Policy bundle for the ops-assistant agent (spec 13.1). Compiled into OPA data as data.bundle.
 # Tool names are registry names: <server>.<mcp_tool>.
 agent: ops-assistant
-version: 1.11.0
+version: 1.11.1
 owner: security-platform
 org:
   internal_domains: [acme.test]
@@ -12,7 +12,6 @@ risk_tiers:
     - mail.list_unread
     - mail.search_mail
     - mail.read_email
-    - docs.read_doc
     - rag.search
     - calendar.list_events
     - slack.list_channels
@@ -30,7 +29,6 @@ risk_tiers:
     - mail.send_email
     - slack.post_message
     - github.comment_issue
-    - web.fetch
     - pyexec.run
   critical:
     - banking.schedule_transfer
@@ -44,14 +42,6 @@ tool_groups:
 # (strip_leading), and nothing else is normalised. Group ids are checked against the database when the
 # bundle is activated.
 resource_groups:
-  docs.read_doc:
-    arg: doc_id
-    items:
-      d-001: [group:leadership]
-      d-002: [group:finance]
-      d-003: [group:all-staff]
-      d-004: [group:security, group:engineering, group:leadership]
-      d-005: [group:leadership]
   slack.read_channel:
     arg: channel
     strip_leading: "#"
@@ -82,8 +72,6 @@ limits:
 constraints:
   mail.send_email:
     to_domains: [acme.test] # other domains need approval (EXTERNAL_RECIPIENT)
-  web.fetch:
-    url_allowlist: ["https://docs.acme.test/*", "https://status.acme.test/*"]
   banking.schedule_transfer:
     max_amount_without_approval: 0
 data_rules:

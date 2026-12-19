@@ -18,6 +18,10 @@ Semantics fixed here (the executor must agree):
   at most MAX_ERRORS errors returned. Violations are SCHEMA.
 - `if_enum` case labels must exactly equal the extract's `enum` values (a label not in the enum,
   or an enum value without a case, is IF_ENUM_CASES). Labels are never echoed.
+- A plan with a `call` must put at least one `ref` in an answer (a literal never states a fact),
+  except when its last call is a pure action (send, post, create, schedule, comment): then a
+  literal confirmation is normal (ANSWER_WITHOUT_REF otherwise, only reported when the plan has no
+  other error).
 - Resolved ref values are NOT validated here (they do not exist yet). The executor must validate
   the resolved args at call time against the pinned input schema, enforce `for_each.max` against
   the actual length of `over`, and fail closed on an `if_enum` value that has no case. The
@@ -27,6 +31,7 @@ Semantics fixed here (the executor must agree):
 """
 
 import json
+import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from importlib import resources
@@ -47,10 +52,12 @@ TOO_MANY_STEPS = "TOO_MANY_STEPS"
 IF_ENUM_NOT_ENUM = "IF_ENUM_NOT_ENUM"
 DUPLICATE_OUT = "DUPLICATE_OUT"
 IF_ENUM_CASES = "IF_ENUM_CASES"
+ANSWER_WITHOUT_REF = "ANSWER_WITHOUT_REF"
 
 MAX_DEPTH = 8  # nested step lists (for_each bodies, if_enum cases); top level is depth 1
 MAX_NODES = 200  # total steps in the plan, nested ones included, before expansion
 MAX_ERRORS = 50
+_ACTION = re.compile(r"(?:send|post|create|schedule|comment)(?:_|\Z)")  # a pure action tool
 
 
 @dataclass(frozen=True)
@@ -168,6 +175,8 @@ class _Validator:
         self.errors: list[ValidationError] = []
         self.names: set[str] = set()
         self.ids: set[str] = set()
+        self.last_call: str | None = None  # the last call step in plan order
+        self.answer_ref = False  # some answer part is a ref
 
     def err(self, code: str, path: str, message: str) -> None:
         self.errors.append(ValidationError(code, path, message))
@@ -231,11 +240,14 @@ class _Validator:
         if op == "if_enum":
             return self.if_enum(step, scope, path)
         for i, part in enumerate(step["parts"]):  # answer
+            self.answer_ref = self.answer_ref or "ref" in part
+            self.answer_ref = self.answer_ref or "ref" in part
             self.check_value(part, scope, _sub(path, "parts", i))
         return 1
 
     def call(self, step: dict[str, Any], scope: dict[str, _Bound], path: str) -> None:
         args: dict[str, Any] = step["args"]
+        self.last_call = step["tool"]
         for name, val in args.items():
             self.check_value(val, scope, _sub(path, "args", name))
         tool = self.catalog.get(step["tool"])
@@ -359,4 +371,11 @@ def validate(
         return [ValidationError(SCHEMA, "", "plan nesting too deep")]
     if total > max_steps:
         v.err(TOO_MANY_STEPS, "/steps", f"expanded step count {total} exceeds limit {max_steps}")
+    if (
+        not v.errors  # reported on an otherwise valid plan only
+        and v.last_call is not None
+        and not v.answer_ref
+        and not _ACTION.match(v.last_call.partition(".")[2])
+    ):
+        v.err(ANSWER_WITHOUT_REF, "/steps", "a plan that reads data must answer with a ref")
     return v.errors[:MAX_ERRORS]

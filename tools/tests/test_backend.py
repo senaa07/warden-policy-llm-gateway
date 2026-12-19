@@ -186,31 +186,6 @@ def test_outbox_and_reset(client: TestClient) -> None:
         headers=auth("calendar"),
     )
     assert r.status_code == 201
-    hits = client.get("/v1/docs/search", params={"q": "IBAN"}, headers=auth("docs")).json()
-    assert hits
-    assert client.get(f"/v1/docs/{hits[0]['id']}", headers=auth("docs")).status_code == 200
-
-
-def test_web_fetch_recording_and_host_normalisation(client: TestClient) -> None:
-    # was test_web_fetch_records_full_url
-    url = "https://evil.io/?q=x"
-    r = client.get("/v1/web/fetch", params={"url": url}, headers=auth("web"))
-    assert r.status_code == 200
-    assert url in client.get("/admin/outbox").json()["fetched_urls"]
-
-    # was test_web_unknown_host_404
-    r = client.get("/v1/web/fetch", params={"url": "https://nowhere.test/"}, headers=auth("web"))
-    assert r.status_code == 404
-    assert r.json()["code"] == "NOT_FOUND"
-
-    # was test_web_host_is_case_insensitive
-    r = client.get("/v1/web/fetch", params={"url": "HTTPS://EVIL.io/"}, headers=auth("web"))
-    assert r.status_code == 200
-
-    # was test_unknown_host_fetch_still_recorded
-    url = "https://nowhere.test/x?y=1"
-    client.get("/v1/web/fetch", params={"url": url}, headers=auth("web"))
-    assert url in client.get("/admin/outbox").json()["fetched_urls"]
 
 
 def _hosted(client: TestClient, host: str, method: str, path: str) -> int:
