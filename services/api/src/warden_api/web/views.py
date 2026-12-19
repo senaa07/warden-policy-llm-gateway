@@ -165,21 +165,48 @@ async def get_run(
     }
 
 
+def _answer_steps(node: Any) -> list[dict[str, Any]]:
+    """Every answer step of a plan, also inside branches and loops."""
+    if isinstance(node, list):
+        return [a for x in node for a in _answer_steps(x)]
+    if not isinstance(node, dict):
+        return []
+    if node.get("op") == "answer":
+        return [node]
+    return [a for x in node.values() for a in _answer_steps(x)]
+
+
+def _legacy_fields(plan: Any, n: int) -> list[str | None]:
+    """The fields of an answer made before its event recorded them: from the plan, when that is
+    certain (no part names a field, or one answer step with as many parts). Otherwise withheld."""
+    answers = _answer_steps(plan.get("steps") if isinstance(plan, dict) else None)
+    parts = [p if isinstance(p, dict) else {} for a in answers for p in a.get("parts") or []]
+    if answers and not any("field" in p for p in parts):
+        return [None] * n
+    if len(answers) == 1 and len(parts) == n:
+        return [p.get("field") for p in parts]
+    return [""] * n
+
+
 async def _answer_fields(pool: Any, run_id: str) -> tuple[list[str], list[str | None]]:
     """The answer's value ids and, by position, the field each part shows. The field was recorded
-    with the part when the answer was made (the event's reference); a part without one is withheld
-    (""), never shown whole. None: the part shows the whole value."""
-    refs = await pool.fetchval(
-        "SELECT refs::text FROM run_events WHERE run_id = $1 AND kind = 'answer'"
-        " ORDER BY seq DESC LIMIT 1",
+    with the part when the answer was made (the event's reference); an older event has none, see
+    `_legacy_fields`. "": withheld, never shown whole. None: the part shows the whole value."""
+    row = await pool.fetchrow(
+        "SELECT e.refs::text AS refs, (SELECT p.plan_json::text FROM plans p"
+        " WHERE p.run_id = COALESCE(r.cached_from, r.id) AND p.valid"
+        " ORDER BY p.revision DESC LIMIT 1) AS plan"
+        " FROM run_events e JOIN runs r ON r.id = e.run_id"
+        " WHERE e.run_id = $1 AND e.kind = 'answer' ORDER BY e.seq DESC LIMIT 1",
         run_id,
     )
-    if refs is None:
+    if row is None or row["refs"] is None:
         return [], []
-    items = _refs(refs)
+    items = _refs(row["refs"])
     ids = [r["value_id"] for r in items]
-    fields = [r.get("field", "") for r in items]
-    return ids, fields
+    if items and all("field" not in r for r in items):
+        return ids, _legacy_fields(json.loads(row["plan"]) if row["plan"] else None, len(ids))
+    return ids, [r.get("field", "") for r in items]
 
 
 def _field_for(

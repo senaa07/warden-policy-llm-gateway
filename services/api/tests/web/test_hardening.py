@@ -268,3 +268,19 @@ def test_my_access_matches_the_whole_question() -> None:
 
     assert is_my_access("What is my role?") and is_my_access("please list my groups")
     assert not is_my_access("what is my role in incident response")
+
+
+def test_old_answers_take_their_fields_from_the_plan_only_when_certain() -> None:
+    """An answer event from before fields were recorded: shown, limited to its field, or withheld."""
+    from warden_api.web.views import _legacy_fields
+
+    def ans(*parts: dict[str, str]) -> dict[str, object]:
+        return {"op": "answer", "parts": list(parts)}
+
+    whole, named = {"ref": "$a"}, {"ref": "$a", "field": "x"}
+    assert _legacy_fields({"steps": [ans(whole)]}, 1) == [None]
+    assert _legacy_fields({"steps": [ans(named, whole)]}, 2) == ["x", None]
+    assert _legacy_fields({"steps": [ans(named)]}, 2) == ["", ""]  # parts do not line up
+    branch = {"op": "if_enum", "cases": {"a": [ans(named)], "b": [ans(whole)]}}
+    assert _legacy_fields({"steps": [branch]}, 1) == [""]  # which branch ran is unknown
+    assert _legacy_fields(None, 1) == [""]
