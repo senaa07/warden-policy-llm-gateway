@@ -1077,6 +1077,9 @@ func TestStepOutcomeAndSingleStep(t *testing.T) {
 	if r := outcome(54); r.Outcome != "none" {
 		t.Fatalf("decided: %+v", r)
 	}
+	if r := outcome(54); r.Outcome != "none" { // asked again (a second crash): the call never started
+		t.Fatalf("decided, asked twice: %+v", r)
+	}
 	if st := x.q(`SELECT status || ':' || error_code FROM tool_calls WHERE id = 'tc_seed54'`); st != "failed:"+CodeNotExecutable {
 		t.Fatalf("decided row not closed: %s", st)
 	}

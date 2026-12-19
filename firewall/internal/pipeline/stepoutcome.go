@@ -70,6 +70,8 @@ func (p *Pipeline) StepOutcome(ctx context.Context, runID string, step int) (Ste
 				return 4
 			case c.Status == "decided":
 				return 3
+			case c.Status == "failed" && !c.Started && c.Code == CodeNotExecutable:
+				return 2 // closed by an earlier question; above the denials of repeated sends
 			}
 			return 1
 		}
@@ -110,6 +112,8 @@ func (p *Pipeline) StepOutcome(ctx context.Context, runID string, step int) (Ste
 				return errors.New("close decided call: row changed under the lock")
 			}
 			res.Outcome, res.Changes = "none", true
+		case pick.Status == "failed" && !pick.Started && pick.Code == CodeNotExecutable:
+			res.Outcome, res.Changes = "none", true // closed by an earlier question: it never started
 		default: // failed before it started, or blocked
 			res.Outcome, res.Code = "failed", pick.Code
 			if res.Code == "" {
