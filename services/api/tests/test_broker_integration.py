@@ -4,14 +4,15 @@ prefix). Leases are short (0.3 s); nothing sleeps long."""
 import asyncio
 import os
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import asyncpg
 import pytest
 import redis.asyncio as aioredis
 from warden_api.broker import Broker
-from warden_api.run_steps import RunSteps
+from warden_api.run_steps import Claim, RunSteps
+from warden_api.stages import Budget, Busy, Limit, StageRunner
 
 pytestmark = pytest.mark.integration
 
@@ -160,3 +161,216 @@ async def test_broker_bad_message_and_flushed_keys(rds: tuple[Any, str]) -> None
     assert await bk.read("plan", 1, block_ms=10) == []
     await bk.publish("plan", "again", 1)
     assert [m.run_id for m in await bk.read("plan", 1, block_ms=100)] == ["again"]
+
+
+async def until(cond: Callable[[], Awaitable[bool]], timeout: float = 5) -> None:
+    end = asyncio.get_running_loop().time() + timeout
+    while not await cond():
+        assert asyncio.get_running_loop().time() < end, "condition not reached"
+        await asyncio.sleep(0.02)
+
+
+class Rig:
+    def __init__(self, pool: asyncpg.Pool, steps: RunSteps, rds: tuple[Any, str]) -> None:
+        self.pool, self.steps, (self.r, self.prefix) = pool, steps, rds
+        self.ended: list[tuple[str, str]] = []
+        self.limit = Limit(2)
+        self.runner: StageRunner | None = None
+
+    def runner_for(self, handlers: dict[str, Any], name: str = "w1") -> StageRunner:
+        async def end_run(run_id: str, code: str) -> None:
+            self.ended.append((run_id, code))
+
+        broker = Broker(self.r, name, self.prefix)
+        limits = {s: self.limit for s in handlers}
+        self.runner = StageRunner(
+            broker, self.steps, handlers, limits, Budget(4), end_run, reconcile_s=0.1
+        )
+        self.runner.start()
+        return self.runner
+
+    async def status(self, run_id: str, seq: int) -> str | None:
+        got: str | None = await self.pool.fetchval(
+            "SELECT status FROM run_steps WHERE run_id=$1 AND seq=$2", run_id, seq
+        )
+        return got
+
+
+@pytest.fixture
+async def rig(pool: asyncpg.Pool, steps: RunSteps, rds: tuple[Any, str]) -> AsyncIterator[Rig]:
+    g = Rig(pool, steps, rds)
+    yield g
+    if g.runner is not None:
+        await g.runner.stop(1)
+
+
+async def test_runner_takeover_duplicates_and_chain(rig: Rig) -> None:
+    ran: list[tuple[str, int]] = []
+
+    async def extract(c: Claim) -> str | None:
+        ran.append((c.run_id, c.seq))
+        await asyncio.sleep(0.1)
+        return "plan"
+
+    async def plan(c: Claim) -> str | None:
+        ran.append((c.run_id, c.seq))
+        return None
+
+    # a crashed worker: it claimed the step and vanished (no renewal, no message acknowledged)
+    await rig.steps.create("t1", 1, "extract")
+    assert await rig.steps.claim("t1", 1) is not None
+    # the same message twice for another run
+    await rig.steps.create("t2", 1, "extract")
+    b = Broker(rig.r, "pub", rig.prefix)
+    await b.publish("extract", "t2", 1)
+    await b.publish("extract", "t2", 1)
+    rig.runner_for({"extract": extract, "plan": plan})
+    await until(lambda: _done(rig, "t1", 2))
+    await until(lambda: _done(rig, "t2", 2))
+    assert sorted(ran) == [("t1", 1), ("t1", 2), ("t2", 1), ("t2", 2)]  # t2 ran once
+
+
+async def _done(rig: Rig, run_id: str, seq: int) -> bool:
+    return await rig.status(run_id, seq) == "done"
+
+
+async def test_lost_lease_writes_nothing(rig: Rig) -> None:
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def slow(c: Claim) -> str | None:
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return "plan"
+
+    await rig.steps.create("l1", 1, "extract")
+    await Broker(rig.r, "pub", rig.prefix).publish("extract", "l1", 1)
+    rig.runner_for({"extract": slow})
+    await asyncio.wait_for(started.wait(), 3)
+    await rig.pool.execute("UPDATE run_steps SET owner=$1 WHERE run_id='l1'", uuid.uuid4())
+    await asyncio.wait_for(cancelled.wait(), 3)
+    assert await rig.status("l1", 1) == "working" and await rig.status("l1", 2) is None
+
+
+async def test_crash_between_finish_and_publish_and_flushed_keys(rig: Rig) -> None:
+    ran: list[str] = []
+
+    async def plan(c: Claim) -> str | None:
+        ran.append(c.run_id)
+        return None
+
+    rig.runner_for({"plan": plan})
+    await asyncio.sleep(0.2)
+    # the keys of this test vanish while the runner reads (a flush)
+    keys = [k async for k in rig.r.scan_iter(match=f"{rig.prefix}*")]
+    if keys:
+        await rig.r.delete(*keys)
+    await rig.steps.create("c1", 1, "extract")
+    c = await rig.steps.claim("c1", 1)
+    assert (
+        c is not None and await rig.steps.finish(c, "plan") == 2
+    )  # ... and the publish never came
+    await until(lambda: _done(rig, "c1", 2), timeout=8)
+    assert ran == ["c1"]
+
+
+async def test_dead_after_three_attempts_ends_run_once(rig: Rig) -> None:
+    async def boom(c: Claim) -> str | None:
+        raise RuntimeError("model failed")
+
+    await rig.steps.create("d1", 1, "extract")
+    await Broker(rig.r, "pub", rig.prefix).publish("extract", "d1", 1)
+    rig.runner_for({"extract": boom}, "w1")
+    await until(lambda: _is(rig, "d1", "dead"), timeout=10)
+    await asyncio.sleep(0.4)
+    assert rig.ended == [("d1", "STEP_FAILED")]
+    st = await rig.runner.stats()  # type: ignore[union-attr]
+    assert st["extract"]["dead"] == 1
+
+
+async def _is(rig: Rig, run_id: str, status: str) -> bool:
+    return await rig.status(run_id, 1) == status
+
+
+async def test_busy_gives_attempt_back_and_halves_limit(rig: Rig) -> None:
+    calls = 0
+
+    async def flaky(c: Claim) -> str | None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise Busy
+        return None
+
+    rig.limit = Limit(4)
+    await rig.steps.create("b1", 1, "extract")
+    await Broker(rig.r, "pub", rig.prefix).publish("extract", "b1", 1)
+    rig.runner_for({"extract": flaky})
+    await until(lambda: _is(rig, "b1", "done"))
+    assert rig.limit.current == 2
+    assert await rig.pool.fetchval("SELECT attempts FROM run_steps WHERE run_id='b1'") == 1
+
+
+async def test_stop_gives_work_back(rig: Rig) -> None:
+    started = asyncio.Event()
+
+    async def hang(c: Claim) -> str | None:
+        started.set()
+        await asyncio.sleep(30)
+        return None
+
+    await rig.steps.create("s1", 1, "extract")
+    await Broker(rig.r, "pub", rig.prefix).publish("extract", "s1", 1)
+    runner = rig.runner_for({"extract": hang})
+    await asyncio.wait_for(started.wait(), 3)
+    await runner.stop(0.1)
+    row = await rig.pool.fetchrow("SELECT status, attempts FROM run_steps WHERE run_id='s1'")
+    assert row is not None and (row["status"], row["attempts"]) == ("ready", 0)
+
+
+async def test_budget_does_not_starve_and_cancel_loses_no_slot() -> None:
+    b = Budget(1, ("extract", "plan"))
+    await b.acquire("extract")  # the one slot is taken
+    order: list[str] = []
+
+    async def want(stage: str) -> None:
+        await b.acquire(stage)
+        order.append(stage)
+
+    tasks = [asyncio.create_task(want("extract")) for _ in range(6)]
+    tasks += [asyncio.create_task(want("plan"))]
+    await asyncio.sleep(0.05)
+    gone = asyncio.create_task(want("plan"))
+    await asyncio.sleep(0.01)
+    gone.cancel()
+    for _ in range(7):
+        b.release()
+        await asyncio.sleep(0.01)
+    assert order.index("plan") <= 3  # after 3 in a row, the other stage gets one
+    assert order.count("plan") == 1 and len(order) == 7 and b.in_use == 1
+    await asyncio.gather(*tasks)
+
+
+def test_limit_halves_and_returns_with_a_fake_clock() -> None:
+    t = [100.0]
+    lim = Limit(8, clock=lambda: t[0])
+    lim.busy()
+    assert lim.current == 4
+    lim.busy()  # within 5 s: no second halving
+    assert lim.current == 4
+    t[0] += 6
+    lim.busy()
+    assert lim.current == 2
+    t[0] += 29
+    lim.ok()
+    assert lim.current == 2
+    for _ in range(10):
+        t[0] += 31
+        lim.ok()
+    assert lim.current == 8
+    lim.set(3)
+    assert (lim.current, lim.configured) == (3, 3)
