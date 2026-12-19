@@ -73,6 +73,7 @@ func Middleware(next http.Handler) http.Handler {
 		ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 		op := &operation{}
 		ctx = context.WithValue(ctx, opKey{}, op)
+		root := !trace.SpanContextFromContext(ctx).IsValid() // no incoming trace: this span starts one
 		ctx, span := otel.Tracer(tracerName).Start(ctx, r.Method+" "+r.URL.Path,
 			trace.WithSpanKind(trace.SpanKindServer),
 			trace.WithAttributes(
@@ -82,7 +83,11 @@ func Middleware(next http.Handler) http.Handler {
 		defer span.End()
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(sw, r.WithContext(ctx))
-		span.SetName(SpanName(r.Method, r.URL.Path, op.detail)) // by operation, never by id
+		name := SpanName(r.Method, r.URL.Path, op.detail) // by operation, never by id
+		span.SetName(name)
+		if root {
+			span.SetAttributes(attribute.String("langfuse.trace.name", name)) // else the trace shows as "Unknown"
+		}
 		span.SetAttributes(attribute.Int("http.response.status_code", sw.status))
 		if op.user != "" {
 			span.SetAttributes(RunAttrs(op.user, op.session)...)

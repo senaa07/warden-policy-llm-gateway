@@ -15,7 +15,13 @@ from fastapi import APIRouter, Depends, Header
 from pydantic import BaseModel
 from warden_common import service_token
 from warden_common.errors import Unauthenticated, WardenError
-from warden_common.tracing import add_trace_tags, flag_trace, run_trace, set_trace_metadata
+from warden_common.tracing import (
+    add_trace_tags,
+    flag_trace,
+    run_trace,
+    score_outcome,
+    set_trace_metadata,
+)
 
 from warden_api.approval_watch import APPROVAL_SQL, ApprovalWatcher, decision_of
 from warden_api.baseline import Agent, ToolCall
@@ -24,6 +30,7 @@ from warden_api.runtime import Runtime
 from warden_api.spans import flag_message, outcome_of, run_tags
 
 log = logging.getLogger(__name__)
+_BACKGROUND: set[asyncio.Task[None]] = set()
 _TRACE_ID = re.compile(r"[0-9a-f]{32}")
 
 RUN_TIMEOUT_S = 300.0
@@ -398,15 +405,16 @@ async def _finish_trace(pool: asyncpg.Pool, span: Any, run_id: str, out: dict[st
         )
         safe = next((b.get("safe_message") for b in out.get("blocked") or []), "")
         if outcome in ("blocked", "failed"):
-            flag_trace(span, "ERROR", flag_message(code, safe), outcome)
+            flag_trace(span, "ERROR", flag_message(code, safe))
         elif outcome == "approval":
             pending = [r for e, rs in effects if e == "require_approval" for r in rs]
             codes = ",".join(dict.fromkeys(r.split(":", 1)[0] for r in pending))
-            flag_trace(span, "WARNING", flag_message("approval required", codes), outcome)
+            flag_trace(span, "WARNING", flag_message("approval required", codes))
         elif n.get("allow_redacted"):
-            flag_trace(span, "WARNING", "redactions applied", outcome)
-        else:
-            flag_trace(span, "DEFAULT", "", outcome)
+            flag_trace(span, "WARNING", "redactions applied")
+        task = asyncio.create_task(score_outcome(span.trace_id, outcome))  # never awaited: a slow
+        _BACKGROUND.add(task)  # Langfuse must not delay the run's response
+        task.add_done_callback(_BACKGROUND.discard)
     except Exception as e:  # noqa: BLE001 - tracing never changes a run
         log.debug("trace summary of %s failed: %s", run_id, type(e).__name__)
 

@@ -989,7 +989,7 @@ async def test_trace_failure_never_stops_a_run(monkeypatch: pytest.MonkeyPatch) 
     # test_a_denied_call_is_flagged_and_leaks_no_value  (the canary is the body and the planner's
     # instruction; neither a span name, attribute, input nor output may carry it or the address)
     from warden_api.spans import outcome_of, run_tags
-    from warden_common.tracing import flag_trace, set_trace_metadata
+    from warden_common.tracing import flag_trace, score_outcome, set_trace_metadata
 
     mem.clear()
     two = {
@@ -1039,13 +1039,10 @@ async def test_trace_failure_never_stops_a_run(monkeypatch: pytest.MonkeyPatch) 
         def update(self, **kw: Any) -> None:
             self.calls.append(kw)
 
-        def score_trace(self, **kw: Any) -> None:
-            self.calls.append(kw)
-
     r = Root()
-    flag_trace(r, "ERROR", "GROUP_REQUIRED: msg", "blocked")
-    assert r.calls[0]["level"] == "ERROR"
-    assert r.calls[1] == {"name": "policy_outcome", "value": "blocked", "data_type": "CATEGORICAL"}
+    flag_trace(r, "ERROR", "GROUP_REQUIRED: msg")
+    assert r.calls == [{"level": "ERROR", "status_message": "GROUP_REQUIRED: msg"}]
+    await score_outcome("0" * 32, "blocked")  # Langfuse off or all-zero id: nothing is sent
     assert outcome_of("failed", "GROUP_REQUIRED", [{"code": "GROUP_REQUIRED"}]) == "blocked"
     assert outcome_of("failed", "NO_SKILL_MATCH", []) == "blocked"
     assert outcome_of("failed", "PLANNER_FAILED", []) == "failed"

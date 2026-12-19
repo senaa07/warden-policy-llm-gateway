@@ -3,13 +3,16 @@
 import contextlib
 import logging
 import re
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
 from langfuse import Langfuse, propagate_attributes
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -205,11 +208,42 @@ def set_trace_metadata(span: Any, meta: dict[str, Any]) -> None:
             span._otel_span.set_attribute(_TRACE_META + k[:50], str(v)[:200])
 
 
-def flag_trace(span: Any, level: str, message: str, outcome: str) -> None:
-    """Mark the run's root observation (WARNING / ERROR with a status message) and score the
-    trace `policy_outcome` (categorical). Best effort: Langfuse down or slow changes nothing."""
+def flag_trace(span: Any, level: str, message: str) -> None:
+    """Mark the run's root observation WARNING or ERROR with a status message. Best effort."""
     with contextlib.suppress(Exception):
         if level in ("WARNING", "ERROR"):
             span.update(level=level, status_message=message[:200])
+
+
+async def score_outcome(trace_id: str, outcome: str) -> None:
+    """Score the trace `policy_outcome` (categorical: allowed | approval | blocked | failed).
+
+    Posted to the ingestion API directly: the SDK's own score call uses an endpoint shape the
+    pinned self-hosted server (3.x) rejects. Local host only (never the cloud), short timeout, and
+    every failure is swallowed: Langfuse being down or slow changes nothing."""
     with contextlib.suppress(Exception):
-        span.score_trace(name="policy_outcome", value=outcome, data_type="CATEGORICAL")
+        cfg = LangfuseSettings()
+        if not cfg.configured or set(trace_id) == {"0"}:
+            return
+        body = {
+            "batch": [
+                {
+                    "id": uuid.uuid4().hex,
+                    "type": "score-create",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "body": {
+                        "id": uuid.uuid4().hex,
+                        "traceId": trace_id,
+                        "name": "policy_outcome",
+                        "value": outcome,
+                        "dataType": "CATEGORICAL",
+                    },
+                }
+            ]
+        }
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            await client.post(
+                cfg.host.rstrip("/") + "/api/public/ingestion",
+                json=body,
+                auth=(cfg.public_key, cfg.secret_key),
+            )

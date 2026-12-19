@@ -128,8 +128,10 @@ func (p *Pipeline) traceDecision(ctx context.Context, c *Call, effect, code, sta
 	}
 	redactions := []string{}
 	if effect == policy.EffectAllow {
-		for _, r := range c.Decision.Redactions {
-			redactions = append(redactions, telemetry.Clean(strings.SplitN(r, ":", 2)[0], 30)) // tag only
+		for _, r := range c.RedactedReasons { // "TAG_REDACTED:<tag>:<param>": the tag only
+			if parts := strings.SplitN(r, ":", 3); len(parts) == 3 {
+				redactions = append(redactions, telemetry.Clean(parts[1], 30))
+			}
 		}
 	}
 	slices.Sort(redactions)
