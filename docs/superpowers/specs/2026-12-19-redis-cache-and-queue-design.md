@@ -91,27 +91,24 @@ topic right after commit (best effort). The outbox row remains the guarantee.
 planner setting, digest of the skill files, schema version. The HMAC key and the AES key come from the api's
 service secret by HKDF with distinct labels. No readable question in Redis.
 
-**Scope:** sorted enabled group ids plus `public`. For "my access" questions: the user id.
+**Scope:** sorted enabled group ids plus `public`. Always groups, never a person (user decision
+2026-12-19).
 
 **Value:** AES-256-GCM (key name as associated data) of `{origin_run, created_at, parts}`. A part is
 a value id, or the planner's literal text. No document text.
 
 **Topics:** `org`, `documents`, `policy`, `tools`, `models`.
 
-**Saved only if all hold:** web run; `completed`; non-empty answer; no approval; every executed tool
-is `rag.search` (or the run is "my access", which has none); the asker is an effective reader of every
-referenced value. Anything unclear: not saved.
+**Saved only if all hold:** web run; `completed`; non-empty answer; no approval; at least one
+`rag.search` ran and no other tool did; no referenced value is readable by the asker alone. Anything
+unclear: not saved. "My access" answers are personal and need no model (about 20 ms), so they are
+never saved.
 
-**Which scope it is saved under** (amended 2026-12-19). The firewall expands groups to user ids when an
-answer joins chunks with different readers, so effective readers are often `{dana, evan, priya}` and
-name no group. The save therefore does not require a group in the label:
-- any referenced value readable by the asker alone: saved under the asker's user id;
-- otherwise: saved under the group scope.
-
-A lookup tries the group scope, then the user id. This grants nothing by itself: the key decides only
-where an entry is found. Whether it may be served is decided on each hit by the firewall's live effective
-readers of every referenced value, which must contain the viewer (by id, current group or public). If
-one does not, the lookup is a miss and a normal run follows. No label or firewall rule changes.
+**The scope finds, the firewall authorises** (amended 2026-12-19). The firewall expands groups to
+user ids when an answer joins chunks with different readers, so effective readers may name no group. The
+key scope therefore only locates an entry. On each hit the live effective readers of every
+referenced value must contain the viewer (by id, current group or public); if one does not, the lookup is a
+miss and a normal run follows. No label or firewall rule changes.
 
 **Hit:** still a recorded run. New `runs` row with `cached_from = <origin run>`; `firewall.start_run`
 (checks agent, bundle, stores the question); each referenced value's live effective readers must contain
