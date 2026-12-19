@@ -175,6 +175,11 @@ class WebRuns:
         # lead again, so a leader that ends uncached releases them all at once.
         self._parked: dict[str, tuple[str, str, float]] = {}
         self._nopark: set[str] = set()
+        # Answer keys whose run is still deciding (cache lookup, lead): key -> run id. Taken
+        # synchronously in `_parked_behind_lead`, so two identical questions asked at the same instant
+        # cannot both pass the check before either holds the lead. Held only until the decision
+        # (served, took the lead, or runs without one), never for the whole run.
+        self._deciding: dict[str, str] = {}
         self._unpark = asyncio.Event()
         self._unparker: asyncio.Task[None] | None = None
         self.service = service
@@ -336,6 +341,9 @@ class WebRuns:
             log.error("web run %s failed outside the graph: %s", run_id, type(e).__name__)
             await self._settle(rt, run_id, "INTERNAL_ERROR", unstarted=not claimed)
         finally:
+            self._release_slot(
+                run_id
+            )  # backstop: claim refused, expired, cancelled, error, shutdown
             if not parked:
                 self._nopark.discard(run_id)  # whichever way the run left: never kept
 
@@ -345,6 +353,14 @@ class WebRuns:
         if not opened or opened[:1] not in (b"0", b"1") or len(opened) < 2:
             return None
         return opened[1:].decode(errors="replace"), opened[:1] == b"1"
+
+    def _release_slot(self, run_id: str) -> None:
+        """Give back the deciding slot of this run (if it holds one) and wake the parked runs."""
+        gone = [k for k, r in self._deciding.items() if r == run_id]
+        for k in gone:
+            del self._deciding[k]
+        if gone:
+            self._unpark.set()
 
     async def _parked_behind_lead(self, pool: Any, run_id: str) -> bool:
         """Park a queued run whose answer key is led by another run (same question, same group
@@ -368,10 +384,15 @@ class WebRuns:
                 self.sealer, q[0], f"{row['agent_id']}|{scope[0]}",
                 await read_chat_planner(pool), skills_digest(rt.deps.skills.values()),
             )  # fmt: skip
-            if not await self._lead_live(pool, key):
-                return False
+            # no await between this check and the set: one run per key decides at a time
+            if self._deciding.get(key, run_id) == run_id:
+                self._deciding[key] = run_id
+                if not await self._lead_live(pool, key):
+                    return False  # runs on, still holding the slot until its decision
+                self._release_slot(run_id)
         except Exception as e:  # noqa: BLE001 - doubt: do not park
             log.warning("park check failed: %s", type(e).__name__)
+            self._release_slot(run_id)
             return False
         self._parked[run_id] = (row["user_id"], key, time.monotonic() + LEAD_TTL_S)
         self.queue.parked[run_id] = row["user_id"]
@@ -409,7 +430,7 @@ class WebRuns:
                     pool = await self.service.pool()
                     if (
                         time.monotonic() < deadline
-                        and await self._lead_live(pool, key)
+                        and (key in self._deciding or await self._lead_live(pool, key))
                         and not await self._expired(pool, run_id)
                     ):
                         continue
@@ -510,6 +531,7 @@ class WebRuns:
                 state["planner"], state["query"], skills_digest(rt.deps.skills.values()),
             )  # fmt: skip
             if ctx is None:
+                self._release_slot(run_id)
                 return False
             ctx.on_release = self._unpark_now
             rt.deps.answers[run_id] = ctx
@@ -538,6 +560,7 @@ class WebRuns:
             else:
                 self.answers.cache.answer_misses += 1
             if finish is not None:
+                self._release_slot(run_id)  # decided: the next identical question is served at once
                 await finish()
                 return True
             if run_id not in self._nopark:
@@ -546,6 +569,8 @@ class WebRuns:
             raise
         except Exception as e:  # noqa: BLE001 - every cache doubt is a normal run
             log.warning("saved answer unavailable: %s", type(e).__name__)
+        finally:
+            self._release_slot(run_id)  # after the lead is taken (or not): then parked runs look
         return False
 
     async def _serve(

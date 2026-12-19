@@ -1074,7 +1074,9 @@ async def test_saved_answers(
         await pool.execute("DELETE FROM principals WHERE id LIKE 'group:zz-g%'")
 
 
-async def test_same_question_shares_one_run(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:
+async def test_same_question_shares_one_run(
+    h: Harness, pool: asyncpg.Pool, pw_hash: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The same question at the same time: one leader, the other run parks (queued, no worker, counted
     in the limit, cancellable, no queue position) and is then served; a leader that ends without a
     saved answer (a tool other than rag.search) releases the parked run at once, which runs normally."""
@@ -1209,6 +1211,87 @@ async def test_same_question_shares_one_run(h: Harness, pool: asyncpg.Pool, pw_h
             assert third["run_id"] in h.planners and third["run_id"] not in wr._parked
             h.gate.set()
             await h.idle()
+
+            # the same question at the same instant, free workers: it runs once (the first to decide
+            # holds the key), the other is a saved answer; other groups run normally; no slot is left
+            await make_user(pool, pw_hash, "zz-pd")  # in no group: another scope
+            q4 = "asked at the same instant"
+            h.plans[:] = [RAG_PLAN]
+            h.fw.results = [rag_ok] * 5
+            await settle(pool)
+            h.gate.clear()
+            async with logged_in(h, pool, pw_hash, "zz-pd") as d:
+                hdrs = [await csrf(x) for x in (a, b, d)]
+                both = await asyncio.gather(
+                    *(
+                        x.post("/api/v1/runs", json={"query": q4}, headers=hd)
+                        for x, hd in zip((a, b, d), hdrs, strict=True)
+                    )
+                )
+                ids = [r.json()["run_id"] for r in both]
+                for _ in range(100):
+                    if ids[2] in h.planners and any(i in h.planners for i in ids[:2]):
+                        break
+                    await asyncio.sleep(0.05)
+                await asyncio.sleep(0.5)  # the second run would have reached the planner by now
+                assert sum(i in h.planners for i in ids[:2]) == 1 and ids[2] in h.planners
+                h.gate.set()
+                await h.idle()
+                for _ in range(100):
+                    states = [(await row(pool, i))["s"] for i in ids]
+                    if states == ["completed"] * 3:
+                        break
+                    await asyncio.sleep(0.05)
+                first, second = sorted(ids[:2], key=lambda i: i not in h.planners)
+                assert (await row(pool, second))[
+                    "cached_from"
+                ] == first and second not in h.planners
+                assert (await row(pool, ids[2]))["cached_from"] is None
+                assert not wr._deciding and not wr._parked
+
+                # a leader cancelled while it decides gives the slot back; the parked run then runs
+                q5 = "leader cancelled while deciding"
+                h.plans[:] = [{"steps": [answer({"literal": "plain"})]}]
+                with monkeypatch.context() as m:
+                    real_get = wr.answers.get
+                    hung: list[int] = []
+
+                    async def stuck(*a_: Any, **k: Any) -> Any:
+                        if not hung:  # only the first lookup (the leader's) hangs
+                            hung.append(1)
+                            await asyncio.sleep(60)
+                        return await real_get(*a_, **k)
+
+                    m.setattr(wr.answers, "get", stuck)
+                    lead5 = (
+                        await a.post("/api/v1/runs", json={"query": q5}, headers=await csrf(a))
+                    ).json()
+                    for _ in range(100):
+                        if wr._deciding:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert list(wr._deciding.values()) == [lead5["run_id"]]
+                    follower = (
+                        await b.post("/api/v1/runs", json={"query": q5}, headers=await csrf(b))
+                    ).json()
+                    for _ in range(100):
+                        if follower["run_id"] in wr._parked:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert follower["run_id"] in wr._parked
+                    for t in list(wr.worker._tasks):
+                        t.cancel()
+                    for _ in range(100):
+                        if not wr._deciding:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert not wr._deciding
+                for _ in range(200):
+                    if (await row(pool, follower["run_id"]))["s"] == "completed":
+                        break
+                    await asyncio.sleep(0.05)
+                assert (await row(pool, follower["run_id"]))["s"] == "completed"
+                assert not wr._deciding and not wr._parked
     finally:
         await pool.execute("DELETE FROM group_members WHERE group_id LIKE 'group:zz-g%'")
         await pool.execute("DELETE FROM principals WHERE id LIKE 'group:zz-g%'")

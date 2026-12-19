@@ -153,7 +153,9 @@ Others with the same key are parked only while the run named in the lead is `run
 of a dead process is released, not obeyed): still `queued`, holding no worker, counted in the limit. When the
 leader ends, or its plan contains a tool other than `rag.search`, the lead is released (compare and
 delete): parked runs look in the cache, and are served or join the queue. A `fresh` run never parks.
-A restart turns parked runs into ordinary queued runs.
+Two identical questions at the same instant: the key is taken in process, without an await between check and
+set, by the first run to reach it; it holds it only until its decision (served, took the lead, or runs without
+one), and the other run parks meanwhile. A restart turns parked runs into ordinary queued runs.
 
 **Position.** `GET /api/v1/runs/{id}` returns `queue_position` (1-based, following the turn order)
 while queued and only to those who may see the run.
