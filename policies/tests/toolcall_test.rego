@@ -190,6 +190,78 @@ capability_cases := {
 	),
 }
 
+# ---------- resource groups: one document or channel per group list ----------
+
+rg_bundle := object.union(bundle, {"resource_groups": {
+	"docs.read_doc": {"arg": "doc_id", "items": {
+		"d-001": ["group:leadership"],
+		"d-004": ["group:security", "group:engineering", "group:leadership"],
+	}},
+	"slack.read_channel": {"arg": "channel", "strip_leading": "#", "items": {
+		"general": ["group:all-staff"],
+		"leadership": ["group:leadership"],
+	}},
+}})
+
+rg_deny(tool) := {"deny": {sprintf("RESOURCE_GROUP_REQUIRED:%s", [tool])}}
+
+rg_input(tool, args, groups) := {
+	"tool": {"name": tool, "risk": "low", "annotated": true, "sinks": []},
+	"capability": {"tools": [tool], "constraints": {}},
+	"run": {"groups": groups},
+	"args": args,
+	"recipients": {"external": false, "domains": [], "uncovered": []},
+}
+
+rg_doc(v, groups) := rg_input("docs.read_doc", {"doc_id": {"label": trusted, "literal": v}}, groups)
+
+rg_chan(v, groups) := rg_input("slack.read_channel", {"channel": {"label": trusted, "literal": v}}, groups)
+
+test_resource_groups[name] if {
+	some name, k in resource_group_cases
+	check(k)
+}
+
+resource_group_cases := {
+	"doc_member_allowed": cb(rg_doc("d-001", ["group:leadership"]), rg_bundle, {"effect": "allow", "reasons": []}),
+	"doc_any_of_listed_groups": cb(rg_doc("d-004", ["group:engineering"]), rg_bundle, {"effect": "allow", "reasons": []}),
+	"doc_non_member_denied": cb(rg_doc("d-001", ["group:all-staff", "group:contractors"]), rg_bundle, rg_deny("docs.read_doc")),
+	"doc_unlisted_denied": cb(rg_doc("d-999", ["group:leadership"]), rg_bundle, rg_deny("docs.read_doc")),
+	"doc_no_hash_stripping": cb(rg_doc("#d-001", ["group:leadership"]), rg_bundle, rg_deny("docs.read_doc")),
+	"chan_one_hash_allowed": cb(rg_chan("#leadership", ["group:leadership"]), rg_bundle, {"effect": "allow", "reasons": []}),
+	"chan_many_hashes_allowed": cb(rg_chan("###general", ["group:all-staff"]), rg_bundle, {"effect": "allow", "reasons": []}),
+	"chan_bare_allowed": cb(rg_chan("general", ["group:all-staff"]), rg_bundle, {"effect": "allow", "reasons": []}),
+	"chan_non_member_denied": cb(rg_chan("#leadership", ["group:contractors"]), rg_bundle, rg_deny("slack.read_channel")),
+	"chan_upper_case_denied": cb(rg_chan("#General", ["group:all-staff"]), rg_bundle, rg_deny("slack.read_channel")),
+	"chan_space_denied": cb(rg_chan("#general ", ["group:all-staff"]), rg_bundle, rg_deny("slack.read_channel")),
+	"chan_inner_hash_denied": cb(rg_chan("gen#eral", ["group:all-staff"]), rg_bundle, rg_deny("slack.read_channel")),
+	"chan_percent_encoded_denied": cb(rg_chan("%23general", ["group:all-staff"]), rg_bundle, rg_deny("slack.read_channel")),
+	"chan_lookalike_denied": cb(rg_chan("#gener\u0430l", ["group:all-staff"]), rg_bundle, rg_deny("slack.read_channel")),
+	"chan_slash_dot_denied": cb(rg_chan("../general", ["group:all-staff"]), rg_bundle, rg_deny("slack.read_channel")),
+	"chan_only_hashes_denied": cb(rg_chan("###", ["group:all-staff"]), rg_bundle, rg_deny("slack.read_channel")),
+	"arg_list_denied": cb(rg_input("docs.read_doc", {"doc_id": {"label": trusted, "literal": ["d-001"]}}, ["group:leadership"]), rg_bundle, rg_deny("docs.read_doc")),
+	"arg_number_denied": cb(rg_input("docs.read_doc", {"doc_id": {"label": trusted, "literal": 1}}, ["group:leadership"]), rg_bundle, rg_deny("docs.read_doc")),
+	"arg_object_denied": cb(rg_input("docs.read_doc", {"doc_id": {"label": trusted, "literal": {"id": "d-001"}}}, ["group:leadership"]), rg_bundle, rg_deny("docs.read_doc")),
+	"arg_null_denied": cb(rg_input("docs.read_doc", {"doc_id": {"label": trusted, "literal": null}}, ["group:leadership"]), rg_bundle, rg_deny("docs.read_doc")),
+	"arg_missing_literal_denied": cb(rg_input("docs.read_doc", {"doc_id": {"label": trusted}}, ["group:leadership"]), rg_bundle, rg_deny("docs.read_doc")),
+	"arg_missing_denied": cb(rg_input("docs.read_doc", {}, ["group:leadership"]), rg_bundle, rg_deny("docs.read_doc")),
+	"arg_extra_denied": cb(rg_input("docs.read_doc", {"doc_id": {"label": trusted, "literal": "d-001"}, "id": {"label": trusted, "literal": "d-003"}}, ["group:leadership"]), rg_bundle, rg_deny("docs.read_doc")),
+	"groups_missing_denied": cb(object.remove(rg_doc("d-001", []), ["run"]), rg_bundle, rg_deny("docs.read_doc")),
+	"groups_wrong_type_denied": cb(rg_doc("d-001", "group:leadership"), rg_bundle, rg_deny("docs.read_doc")),
+	"item_without_groups_denied": cb(rg_doc("d-001", ["group:leadership"]), object.union(bundle, {"resource_groups": {"docs.read_doc": {"arg": "doc_id", "items": {"d-001": []}}}}), rg_deny("docs.read_doc")),
+	"redaction_of_the_item_denied": cb(
+		object.union(rg_doc("d-001", ["group:leadership"]), {
+			"tool": {"sinks": [{"param": "doc_id", "kind": "data"}]},
+			"args": {"doc_id": {"label": object.union(trusted, {"tags": ["pii"]}), "literal": "d-001"}},
+		}),
+		object.union(rg_bundle, {"data_rules": {"tags": [{"tag": "pii", "redact_sinks": ["any"]}]}}),
+		{"has": ["RESOURCE_GROUP_REQUIRED:docs.read_doc"]},
+	),
+	"bundle_without_section_unchanged": cb(rg_doc("d-001", []), bundle, {"effect": "allow", "reasons": []}),
+	"other_tool_unaffected": cb(rg_input("rag.search", {"query": {"label": trusted, "literal": "d-001"}}, []), rg_bundle, {"effect": "allow", "reasons": []}),
+	"keeps_other_denies": cb(object.union(rg_doc("d-001", []), {"capability": {"tools": [], "constraints": {}}}), rg_bundle, {"deny": {"TOOL_NOT_IN_CAPABILITY", "RESOURCE_GROUP_REQUIRED:docs.read_doc"}}),
+}
+
 # ---------- sink integrity (deny tier) and untrusted-in-sink approval ----------
 
 test_sink_integrity[name] if {

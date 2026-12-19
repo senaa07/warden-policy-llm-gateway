@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -664,4 +665,98 @@ func TestRugPullHaltsRun(t *testing.T) {
 		t.Fatalf("executions=%d, the changed tool must not run", e.exec.n.Load())
 	}
 	wantBlocked(t, e.call("send_email", mailArgs(lit("alice@acme.test"), lit("b"))), "CAPABILITY_REVOKED")
+}
+
+// resourceGroupsYAML adds a document and a channel tool with group limits to the test bundle (the
+// shared harness removes the real bundle's section, whose tool names have no stand-ins here).
+func resourceGroupsYAML(y string) string {
+	srv := regexp.MustCompile(`tp[0-9a-f]{8}`).FindString(y)
+	y = strings.Replace(y, "  low:\n", "  low:\n    - "+srv+".read_doc\n    - "+srv+".read_channel\n", 1)
+	return strings.Replace(y, "approval:\n  high:", `resource_groups:
+  `+srv+`.read_doc:
+    arg: doc_id
+    items: {d-001: [group:leadership], d-003: [group:all-staff]}
+  `+srv+`.read_channel:
+    arg: channel
+    strip_leading: "#"
+    items: {leadership: [group:leadership], general: [group:all-staff]}
+approval:
+  high:`, 1)
+}
+
+// Group limits on single documents and channels (spec 2026-12-19-resource-groups-design): a denied item
+// never reaches the tool, "not allowed" and "does not exist" look the same, and the decision is made on
+// the value that is sent, whether it is a planner literal or comes from an earlier step.
+func TestResourceGroups(t *testing.T) {
+	mk := func(group string) *env {
+		e := newEnv(t, envOpts{editYAML: resourceGroupsYAML})
+		if _, err := e.db.Pool.Exec(context.Background(), `INSERT INTO group_members (group_id, member_id) VALUES ($1,$2)`, group, e.user); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			e.db.Pool.Exec(context.Background(), `DELETE FROM group_members WHERE group_id=$1 AND member_id=$2`, group, e.user)
+		})
+		return e
+	}
+	doc := func(v ArgSpec) map[string]ArgSpec { return map[string]ArgSpec{"doc_id": v} }
+	channel := func(v string) map[string]ArgSpec { return map[string]ArgSpec{"channel": lit(v)} }
+	own := func(e *env, v string) string {
+		return e.val(v, "text", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{e.user}})
+	}
+
+	// A contractor is refused: a listed item, an unlisted one, a reference to the item, a channel.
+	e := mk("group:contractors")
+	for name, out := range map[string]Outcome{
+		"literal":  e.call("read_doc", doc(lit("d-001"))),
+		"unlisted": e.call("read_doc", doc(lit("d-999"))),
+		"ref":      e.call("read_doc", doc(ref(own(e, "d-001")))),
+	} {
+		wantBlocked(t, out, "RESOURCE_GROUP_REQUIRED")
+		if out.SafeMessage != "You can't read this item, or it doesn't exist." {
+			t.Fatalf("%s: message %q", name, out.SafeMessage)
+		}
+	}
+	if e.exec.n.Load() != 0 {
+		t.Fatal("the tool was called for a denied item")
+	}
+	for _, d := range e.decisions() {
+		if d.Effect != "deny" || len(d.Reasons) != 1 || !strings.HasPrefix(d.Reasons[0], "RESOURCE_GROUP_REQUIRED:") || strings.Contains(d.Redacted, "d-001") || strings.Contains(d.Redacted, "d-999") {
+			t.Fatalf("decision keeps the item or tells reasons apart: %+v", d)
+		}
+	}
+	if st := e.runState(); st != "halted/3" { // denials count like the others
+		t.Fatalf("three denials must halt the run, got %s", st)
+	}
+	verifyChain(t, e)
+	e = mk("group:contractors")
+	wantBlocked(t, e.call("read_channel", channel("#leadership")), "RESOURCE_GROUP_REQUIRED")
+	wantBlocked(t, e.call("read_channel", channel("#nope")), "RESOURCE_GROUP_REQUIRED")
+	if e.exec.n.Load() != 0 {
+		t.Fatal("the tool was called for a denied channel")
+	}
+
+	// A member of leadership reads both, by literal and by reference, with extra leading hashes.
+	l := mk("group:leadership")
+	for name, out := range map[string]Outcome{
+		"literal": l.call("read_doc", doc(lit("d-001"))),
+		"ref":     l.call("read_doc", doc(ref(own(l, "d-001")))),
+		"channel": l.call("read_channel", channel("##leadership")),
+	} {
+		if out.Status != StatusAllowed {
+			t.Fatalf("%s: got %+v", name, out)
+		}
+	}
+	// Another item, a list, or a second argument naming the item: refused, no further call.
+	for name, args := range map[string]map[string]ArgSpec{
+		"other item": doc(lit("d-003 ")),
+		"list":       doc(lit([]string{"d-001"})),
+		"extra arg":  {"doc_id": lit("d-001"), "id": lit("d-003")},
+	} {
+		if out := l.call("read_doc", args); out.Status != StatusBlocked {
+			t.Fatalf("%s: got %+v", name, out)
+		}
+	}
+	if n := l.exec.n.Load(); n != 3 {
+		t.Fatalf("tool calls %d, want 3", n)
+	}
 }

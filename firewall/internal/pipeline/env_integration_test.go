@@ -44,6 +44,12 @@ type sendIn struct {
 type fetchIn struct {
 	URL string `json:"url"`
 }
+type readDocIn struct {
+	DocID string `json:"doc_id"`
+}
+type readChannelIn struct {
+	Channel string `json:"channel"`
+}
 type lookupIn struct {
 	Name string `json:"name"`
 }
@@ -162,6 +168,8 @@ func newEnv(t testing.TB, o envOpts) *env {
 				"national_id": {Forbidden: true},
 				"email":       {Confidentiality: "internal"},
 			}}},
+		"read_doc":     {Risk: "low", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"$user"}}},
+		"read_channel": {Risk: "low", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"$user"}}},
 		"invite": {Risk: "medium", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"$user"}},
 			Sinks: []registry.SinkAnnotation{{Param: "attendees", Kind: "recipient", RequiresIntegrity: "trusted"}, {Param: "title", Kind: "data"}}},
 		"fetch": {Risk: "high", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "public", Readers: []string{"public"}},
@@ -213,6 +221,9 @@ func newEnv(t testing.TB, o envOpts) *env {
 	}
 	ys := strings.NewReplacer("docs.read_doc", e.tool("lookup_employee"), "mail.send_email", e.tool("send_email"), "web.fetch", e.tool("fetch"),
 		"banking.schedule_transfer", e.tool("schedule_transfer")).Replace(string(y))
+	// The stand-in tool names above do not take part in the group limits of single items, which have
+	// their own test (TestResourceGroups) with its own tools.
+	ys = regexp.MustCompile(`(?s)resource_groups:\n.*?\n(approval:)`).ReplaceAllString(ys, "$1")
 	if !o.realExternal {
 		ys = strings.Replace(ys, "external_mail_allowed_with_approval: true", "external_mail_allowed_with_approval: false", 1)
 	}
@@ -354,6 +365,14 @@ func (e *env) addTools() {
 				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: out}}, StructuredContent: map[string]any{"result": out}}, nil, nil
 			}
 			return text(out)
+		})
+	mcp.AddTool(e.srv, &mcp.Tool{Name: "read_doc", Description: "reads a document"},
+		func(context.Context, *mcp.CallToolRequest, readDocIn) (*mcp.CallToolResult, any, error) {
+			return text("document body")
+		})
+	mcp.AddTool(e.srv, &mcp.Tool{Name: "read_channel", Description: "reads a channel"},
+		func(context.Context, *mcp.CallToolRequest, readChannelIn) (*mcp.CallToolResult, any, error) {
+			return text("channel messages")
 		})
 	mcp.AddTool(e.srv, &mcp.Tool{Name: "invite", Description: "invites"},
 		func(context.Context, *mcp.CallToolRequest, inviteIn) (*mcp.CallToolResult, any, error) {

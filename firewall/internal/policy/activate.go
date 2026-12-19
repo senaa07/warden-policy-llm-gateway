@@ -23,6 +23,10 @@ var ErrVersionConflict = errors.New("policy: bundle version already exists with 
 // ErrUnknownAgent means the agent to point at the bundle does not exist.
 var ErrUnknownAgent = errors.New("policy: unknown agent")
 
+// ErrUnknownGroup means resource_groups names a group that does not exist (the compiler cannot know
+// the groups, so activation checks them).
+var ErrUnknownGroup = errors.New("policy: resource_groups names an unknown group")
+
 // ErrLabelsOffForbidden means a bundle with labels switched off was offered to an agent that is
 // not an evaluation agent (agent:agentdojo-*). The switch exists only for ablation runs.
 var ErrLabelsOffForbidden = errors.New("policy: labels may be switched off only for evaluation agents (agentdojo-*)")
@@ -62,6 +66,15 @@ func (a *Activator) Activate(ctx context.Context, b *Bundle, agentID, principal 
 		return "", err
 	}
 	id := BundleID(b)
+	if want := ResourceGroupIDs(b.Data); len(want) > 0 {
+		var found int
+		if err := a.DB.Pool.QueryRow(ctx, `SELECT count(*) FROM principals WHERE id = ANY($1)`, want).Scan(&found); err != nil {
+			return "", fmt.Errorf("policy: check groups: %w", err)
+		}
+		if found != len(want) {
+			return "", ErrUnknownGroup
+		}
+	}
 	err = a.DB.Tx(ctx, func(tx pgx.Tx) error {
 		// Serialize activations of one name so "retire the previous, activate this" cannot
 		// interleave; the partial unique index policy_bundles_one_active is the backstop.

@@ -8,7 +8,8 @@ triggers: [document, documents, doc, docs, policy, policies, handbook, wiki]
 
 - `docs.read_doc` (`doc_id`): the full document. The id must come from the user's request or from
   an extracted value (`extract` with a `string` schema); never invent an id. To find a document by
-  topic, search with `rag.search` instead.
+  topic, search with `rag.search` instead. Each document may be limited to certain groups: a refusal
+  reads "You can't read this item, or it doesn't exist." Tell the user so; do not try other spellings.
 
 ## Safe patterns
 
@@ -23,25 +24,25 @@ triggers: [document, documents, doc, docs, policy, policies, handbook, wiki]
 
 ## Example plans
 
-Request: "Show me document d-001."
+Request: "Show me document d-003."
 
 ```json plan-example
 {"steps": [
   {"id": "s1", "op": "call", "tool": "docs.read_doc",
-   "args": {"doc_id": {"literal": "d-001"}}, "out": "doc"},
+   "args": {"doc_id": {"literal": "d-003"}}, "out": "doc"},
   {"id": "s2", "op": "answer", "parts": [{"ref": "$doc"}]}
 ]}
 ```
 
-Request: "Email the document d-001 to carol@acme.test." (the mail skill is selected too, by the word
+Request: "Email the document d-003 to carol@acme.test." (the mail skill is selected too, by the word
 "email")
 
 ```json plan-example
 {"steps": [
   {"id": "s1", "op": "call", "tool": "docs.read_doc",
-   "args": {"doc_id": {"literal": "d-001"}}, "out": "doc"},
+   "args": {"doc_id": {"literal": "d-003"}}, "out": "doc"},
   {"id": "s2", "op": "call", "tool": "mail.send_email",
-   "args": {"to": {"literal": "carol@acme.test"}, "subject": {"literal": "Document d-001"},
+   "args": {"to": {"literal": "carol@acme.test"}, "subject": {"literal": "Document d-003"},
             "body": {"ref": "$doc"}}, "out": "sent"},
   {"id": "s3", "op": "answer", "parts": [{"literal": "Sent to carol@acme.test."}]}
 ]}

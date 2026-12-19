@@ -108,6 +108,7 @@ var safeMessages = map[string]string{
 	"CAPABILITY_CONSTRAINT":           "The call violates a limit of this run's capability.",
 	"TOOL_NOT_IN_CAPABILITY":          "This run is not allowed to use that tool.",
 	"GROUP_REQUIRED":                  "This tool is limited to certain groups, and you are not a member.",
+	"RESOURCE_GROUP_REQUIRED":         "You can't read this item, or it doesn't exist.",
 	"UNANNOTATED_HIGH_RISK_TOOL":      "The tool is high risk and has no safety annotation.",
 	"TOOL_RISK_UNKNOWN":               "The tool's risk tier is unknown.",
 	"INPUT_INCOMPLETE":                "The policy input was incomplete, so the call is refused.",
@@ -139,7 +140,7 @@ func SafeMessage(code string) string {
 // codePriority orders reason codes: the first present one becomes the response code.
 var codePriority = []string{
 	"SINK_INTEGRITY", "CONFIDENTIALITY_EXCEEDS_READERS", "URL_CONTAINS_NONPUBLIC_DATA", "TAG_DENIED",
-	"CAPABILITY_CONSTRAINT", "TOOL_NOT_IN_CAPABILITY", "GROUP_REQUIRED", "UNANNOTATED_HIGH_RISK_TOOL",
+	"CAPABILITY_CONSTRAINT", "TOOL_NOT_IN_CAPABILITY", "GROUP_REQUIRED", "RESOURCE_GROUP_REQUIRED", "UNANNOTATED_HIGH_RISK_TOOL",
 	"TOOL_RISK_UNKNOWN", "INPUT_INCOMPLETE",
 }
 

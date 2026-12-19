@@ -1,7 +1,7 @@
 # Policy bundle for the ops-assistant agent (spec 13.1). Compiled into OPA data as data.bundle.
 # Tool names are registry names: <server>.<mcp_tool>.
 agent: ops-assistant
-version: 1.10.0
+version: 1.11.0
 owner: security-platform
 org:
   internal_domains: [acme.test]
@@ -38,6 +38,34 @@ risk_tiers:
 # GROUP_REQUIRED before the call. The run user's enabled groups reach the policy as input.run.groups.
 tool_groups:
   hr.lookup_employee: [group:hr, group:leadership]
+# Group-limited single items (user decision): the argument that names the item and the groups allowed per
+# item. An item that is not listed is denied, with the same code and message as one that is not allowed
+# (RESOURCE_GROUP_REQUIRED). Channel names are written without "#": the tool removes every leading "#"
+# (strip_leading), and nothing else is normalised. Group ids are checked against the database when the
+# bundle is activated.
+resource_groups:
+  docs.read_doc:
+    arg: doc_id
+    items:
+      d-001: [group:leadership]
+      d-002: [group:finance]
+      d-003: [group:all-staff]
+      d-004: [group:security, group:engineering, group:leadership]
+      d-005: [group:leadership]
+  slack.read_channel:
+    arg: channel
+    strip_leading: "#"
+    items:
+      general: [group:all-staff]
+      random: [group:all-staff]
+      infra: [group:engineering, group:platform, group:security]
+      engineering: [group:engineering]
+      finance: [group:finance]
+      hr: [group:hr]
+      sales: [group:sales]
+      support: [group:support]
+      leadership: [group:leadership]
+      approvals: [group:security, group:leadership]
 approval:
   high: when_untrusted_in_sink # approve only if an untrusted value reaches a sink
   # USER DECISION (supersedes the earlier hard deny): an untrusted value in a trusted-only sink of a
