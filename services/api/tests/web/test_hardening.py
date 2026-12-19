@@ -225,3 +225,35 @@ def test_question_rules_refuse_every_different_pair_and_accept_the_listed_reword
         p for p in DIFFERENT + ADVERSARIAL if same_question(*p) or same_question(*p[::-1])
     ] == []
     assert [p for p in ACCEPTED if not same_question(*p)] == []
+
+
+def test_every_code_a_user_can_meet_has_a_sentence() -> None:
+    """Codes a run can end with or a policy can give, read from the code; each needs a line in
+    web/src/runs/format.ts. A new code without text fails here."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[4]
+    codes = {  # named by the spec, whatever the regexes below find
+        "RECIPIENT_NOT_IN_REQUEST", "TOOL_OUTCOME_UNKNOWN", "READER_DENIED", "RUN_TIMEOUT",
+        "STEP_FAILED", "STEP_ALREADY_USED", "CAPABILITY_REVOKED", "PLAN_INVALID",
+        "NO_SKILL_MATCH", "PLANNER_FAILED", "EXTRACTION_FAILED", "LLM_CONFIDENTIALITY_EXCEEDED",
+        "TOOL_ERROR", "MODEL_BUSY", "APPROVAL_REJECTED", "APPROVAL_TIMEOUT",
+    }  # fmt: skip
+    for f in (root / "services/api/src/warden_api").rglob("*.py"):
+        t = f.read_text()
+        codes |= set(
+            re.findall(r'RunStop\(\s*"(?:failed|halted)",\s*(?:\w+\.?\w*\s*or\s*)?"([A-Z_]+)"', t)
+        )
+        codes |= set(re.findall(r'status, code = "\w+", "([A-Z_]+)"', t))
+    codes |= set(
+        re.findall(r'= "([A-Z_]+)"', (root / "firewall/internal/pipeline/codes.go").read_text())
+    )
+    codes |= set(
+        re.findall(r'"([A-Z]+_[A-Z_]+)"', (root / "policies/rego/toolcall.rego").read_text())
+    )
+    have = set(
+        re.findall(r"^\s+([A-Z_]+):", (root / "web/src/runs/format.ts").read_text(), re.MULTILINE)
+    )
+    assert len(codes) > 40
+    assert sorted(codes - have) == []

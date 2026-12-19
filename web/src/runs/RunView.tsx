@@ -143,6 +143,7 @@ export function RunView({ runId, onAskAgain }: { runId: string; onAskAgain?: () 
                       <li key={a.approval_id} className="flex items-center gap-2">
                         <span className="font-mono">{a.tool}</span>
                         <Badge variant="outline">{a.status}</Badge>
+                        {a.comment && <span className="whitespace-pre-wrap break-words">Approver: {a.comment}</span>}
                       </li>
                     ))}
                   </ul>

@@ -125,6 +125,22 @@ describe("queue and saved answer texts", () => {
     expect(queueText()).toBe("Waiting to start.");
   });
 
+  it("a list of records is a table with text cells, one record is a field list", () => {
+    const c = classifyRevealed('[{"id":"m-1","subject":"<b>Hi</b>"},{"id":"m-2","from":"a@x.test"}]');
+    expect(c).toEqual({
+      kind: "table",
+      columns: ["id", "subject", "from"],
+      rows: [["m-1", "<b>Hi</b>", ""], ["m-2", "", "a@x.test"]],
+    });
+    expect(classifyRevealed('{"a":1,"b":"x"}').kind).toBe("fields");
+  });
+
+  it("the codes named in the spec have a sentence", () => {
+    for (const c of ["RECIPIENT_NOT_IN_REQUEST", "TOOL_OUTCOME_UNKNOWN", "READER_DENIED", "RUN_TIMEOUT", "STEP_FAILED", "STEP_ALREADY_USED", "CAPABILITY_REVOKED"])
+      expect(codeText(c)).toBeTruthy();
+    expect(codeText("RECIPIENT_NOT_IN_REQUEST")).toBe("The address was not in your question, so someone must approve it first.");
+  });
+
   it("age of a saved answer, also with a clock that is off", () => {
     const now = Date.parse("2026-12-19T12:00:00Z");
     expect(agoText("2026-12-19T11:48:00Z", now)).toBe("12 minutes ago");

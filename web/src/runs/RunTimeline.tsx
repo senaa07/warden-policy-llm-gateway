@@ -1,5 +1,6 @@
 import { Badge } from "@/components/ui/badge";
 import { badgeFor } from "@/runs/events";
+import { codeText } from "@/runs/format";
 import type { Ref, RunEvent } from "@/runs/events";
 
 export function RefBadges({ r }: { r: Ref }) {
@@ -30,6 +31,7 @@ export function RunTimeline({ events: all }: { events: RunEvent[] }) {
               <Badge variant={b.variant}>{b.text}</Badge>
               <span className="text-xs text-muted-foreground">{e.at}</span>
             </div>
+            {codeText(e.code) && <p>{codeText(e.code)}</p>}
             {e.message !== null && <p className="whitespace-pre-wrap">{e.message}</p>}
             {e.refs.length > 0 && (
               <div className="flex flex-col gap-1">

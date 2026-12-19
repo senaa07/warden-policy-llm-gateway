@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import type { ValueReveal } from "@/api/types";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 import type { Ref } from "@/runs/events";
 import { classifyRevealed, sourceLabel } from "@/runs/format";
@@ -42,7 +43,47 @@ function Part({ runId, r }: { runId: string; r: Ref }) {
   else if (q.isError) body = <p className="text-sm text-destructive">This part could not be loaded.</p>;
   else if (q.data.state === "shown") {
     const c = classifyRevealed(q.data.content);
-    if (c.kind === "sources") {
+    const py = q.data.python;
+    if (py) {
+      const base = `/api/v1/runs/${encodeURIComponent(runId)}/values/${encodeURIComponent(r.value_id)}/files/`;
+      body = (
+        <div className="flex flex-col gap-2">
+          {py.failed && <p className="text-sm text-destructive">The program failed.</p>}
+          {q.data.content !== "" && <pre className="whitespace-pre-wrap break-words text-sm">{q.data.content}</pre>}
+          {py.images.map((im) => (
+            <img
+              key={im.file_id}
+              src={base + encodeURIComponent(im.file_id)}
+              alt="Chart made by the program"
+              className="max-w-full"
+            />
+          ))}
+        </div>
+      );
+    } else if (c.kind === "table") {
+      body = (
+        <Table>
+          <TableHeader>
+            <TableRow>
+              {c.columns.map((h) => (
+                <TableHead key={h}>{h}</TableHead>
+              ))}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {c.rows.map((row, i) => (
+              <TableRow key={i}>
+                {row.map((v, j) => (
+                  <TableCell key={j} className="whitespace-pre-wrap break-words">
+                    {v}
+                  </TableCell>
+                ))}
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      );
+    } else if (c.kind === "sources") {
       last = true;
       body = (
         <div className="flex flex-col gap-1">

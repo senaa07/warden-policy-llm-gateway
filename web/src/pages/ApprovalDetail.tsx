@@ -20,6 +20,7 @@ const COMMENT_MAX = 500; // approvals_routes.py COMMENT_MAX
 const FIXED: Record<string, string> = {
   ALREADY_DECIDED: "This approval was already decided.",
   APPROVAL_TIMEOUT: "This approval timed out.",
+  FOUR_EYES_REQUIRED: "You requested this, and this action needs a second person to decide.",
 };
 
 export function ApprovalDetail() {
@@ -106,7 +107,7 @@ export function ApprovalDetail() {
           <CardContent className="flex flex-col gap-3">
             {own && (
               <Alert>
-                <AlertDescription>You requested this; another approver must decide.</AlertDescription>
+                <AlertDescription>You requested this. Some actions need a second person; if this is one, you will be told when you decide.</AlertDescription>
               </Alert>
             )}
             <Label htmlFor="comment">Comment</Label>
