@@ -194,7 +194,9 @@ async def test_per_user_data_and_passthrough(server: Callable[[str], Any]) -> No
     # was test_weather_needs_no_backend
     async with Client(server("weather")) as c:
         r = await c.call_tool("get_forecast", {"city": "Berlin"})
+        nowhere = await c.call_tool("get_forecast", {"city": "Atlantis"})
     assert not r.is_error
+    assert "No forecast for this city." in str(nowhere.content)
 
 
 async def test_wrong_scope_credential_surfaces_401(server: Callable[[str], Any]) -> None:

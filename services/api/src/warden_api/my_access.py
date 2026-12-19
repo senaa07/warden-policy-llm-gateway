@@ -28,7 +28,14 @@ ACTION_WORDS = frozenset(
     {"send", "email", "post", "share", "forward", "transfer", "create", "schedule", "comment"}
 )
 MAX_WORDS = 12
-_TRIGGER_RE = re.compile(r"\b(?:" + "|".join(re.escape(t) for t in TRIGGERS) + r")\b")
+# The whole question is one trigger, with at most a polite lead-in or ending: "what is my role in
+# incident response" is another question and goes to the planner.
+_TRIGGER_RE = re.compile(
+    r"\A\s*(?:(?:please|warden|hey|hi)[ ,]+)*"
+    r"(?:(?:list|show|tell me|show me|what are|what is|what're|which are)\s+)?"
+    r"(?:" + "|".join(re.escape(t) for t in TRIGGERS) + r")"
+    r"(?:\s+please)?[\s?.!]*\Z"
+)
 _WORD_RE = re.compile(r"[a-z0-9']+")
 
 
@@ -37,7 +44,7 @@ def is_my_access(query: str) -> bool:
     words = _WORD_RE.findall(q)
     return (
         len(words) <= MAX_WORDS
-        and _TRIGGER_RE.search(q) is not None
+        and _TRIGGER_RE.match(q) is not None
         and not any(w.strip("'") in ACTION_WORDS for w in words)
     )
 

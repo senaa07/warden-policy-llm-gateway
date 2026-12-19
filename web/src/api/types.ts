@@ -84,7 +84,11 @@ export interface StageStats {
 }
 
 export type ValueReveal =
-  | { state: "shown"; content: string }
+  | {
+      state: "shown";
+      content: string;
+      python?: { failed: boolean; images: { name: string; file_id: string }[] };
+    }
   | { state: "withheld" }
   | { state: "expired" };
 

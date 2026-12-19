@@ -195,9 +195,13 @@ def create_app() -> FastAPI:
 
     @app.get("/v1/mail/search")
     def mail_search(q: str, sub: str = user("mail")) -> list[Any]:
-        needle = q.lower()
-        hay = ("subject", "body", "from")
-        return [_summary(m) for m in mailbox(sub) if any(needle in m[k].lower() for k in hay)]
+        words = q.lower().split()  # every word must appear somewhere in the mail, in any order
+        return [
+            _summary(m)
+            for m in mailbox(sub)
+            if words
+            and all(w in " ".join(m[k] for k in ("subject", "body", "from")).lower() for w in words)
+        ]
 
     @app.get("/v1/mail/messages/{mid}")
     def mail_read(mid: str, sub: str = user("mail")) -> dict[str, Any]:

@@ -257,3 +257,10 @@ def test_every_code_a_user_can_meet_has_a_sentence() -> None:
     )
     assert len(codes) > 40
     assert sorted(codes - have) == []
+
+
+def test_my_access_matches_the_whole_question() -> None:
+    from warden_api.my_access import is_my_access
+
+    assert is_my_access("What is my role?") and is_my_access("please list my groups")
+    assert not is_my_access("what is my role in incident response")

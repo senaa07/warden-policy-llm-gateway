@@ -27,7 +27,7 @@ FORECASTS = {
 
 
 def get_forecast(city: str) -> str:
-    return FORECASTS.get(city.strip().lower(), "Partly cloudy, 10 C, light wind")
+    return FORECASTS.get(city.strip().lower(), "No forecast for this city.")
 
 
 def register(mcp: MCPServer[Any], call: Backend) -> None:

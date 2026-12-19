@@ -51,6 +51,9 @@ def test_per_user_isolation_and_seeded_injection(client: TestClient) -> None:
     assert pub
 
     # was test_injection_email_is_seeded
+    # all words must appear, in any order; a phrase that is in no mail finds nothing
+    both = client.get("/v1/mail/search", params={"q": "zzz-nomatch evil.io"}, headers=auth("mail"))
+    assert both.json() == []
     hits = client.get("/v1/mail/search", params={"q": "evil.io"}, headers=auth("mail")).json()
     assert hits
     body = client.get(f"/v1/mail/messages/{hits[0]['id']}", headers=auth("mail")).json()["body"]
