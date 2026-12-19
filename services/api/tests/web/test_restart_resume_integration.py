@@ -50,7 +50,7 @@ async def pause_a_run(
             await asyncio.sleep(0.05)
         assert st == "waiting_approval"
     await h.idle()
-    await h.web.state.web_runs.worker.close()
+    h.web.state.web_runs.kill()
     await h.app.state.watcher.close()
     return str(run_id)
 

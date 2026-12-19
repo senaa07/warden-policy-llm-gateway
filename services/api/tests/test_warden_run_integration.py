@@ -172,6 +172,7 @@ class ScriptedExtractor(Extractor):
         schema: dict[str, Any],
         instruction: str,
         question: str = "",
+        restricted: bool = False,
     ) -> str:
         return await self._fw_values.derive(
             parents, json.dumps({"recipient": self._recipient}), "json", "extractor", run_id=run_id

@@ -14,6 +14,7 @@ RUN_INTERRUPTED.
 """
 
 import asyncio
+import contextvars
 import functools
 import logging
 import os
@@ -79,7 +80,7 @@ class ApprovalWatcher:
         task = self._tasks.get(run_id)
         if task is not None and not task.done():
             return
-        task = asyncio.create_task(self._watch(run_id, resume))
+        task = asyncio.create_task(self._watch(run_id, resume), context=contextvars.Context())
         self._tasks[run_id] = task
         task.add_done_callback(functools.partial(self._forget, run_id))
 

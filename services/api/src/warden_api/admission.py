@@ -16,6 +16,11 @@ from typing import Any
 
 from warden_common.errors import WardenError
 
+# In flight: a running run with a live step. A run left `running` by an old process has none.
+IN_FLIGHT = (
+    "SELECT count(*) FROM runs r WHERE r.status = 'running' AND r.ended_at IS NULL"
+    " AND EXISTS (SELECT 1 FROM run_steps s WHERE s.run_id = r.id AND s.status IN ('ready','working'))"
+)
 LOCK_KEY = 7264401  # pg_advisory_xact_lock: admission and enqueue decide one after the other
 DEFAULT_MAX = 100
 DEFAULT_USER_MAX = 10
@@ -47,11 +52,7 @@ class Admission:
         self.wake.set()
 
     async def in_flight(self) -> int:
-        return int(
-            await self._pool.fetchval(
-                "SELECT count(*) FROM runs WHERE status = 'running' AND ended_at IS NULL"
-            )
-        )
+        return int(await self._pool.fetchval(IN_FLIGHT))
 
     async def waiting(self) -> tuple[int, float]:
         """(all waiting, oldest wait in seconds): the admin page only, never shown to a user."""
@@ -65,7 +66,9 @@ class Admission:
         rows = await self._pool.fetch(
             "SELECT r.id FROM runs r WHERE r.status = 'queued' AND r.ended_at IS NULL"
             " AND r.id <> ALL($1::text[]) ORDER BY (SELECT count(*) FROM runs f"
-            " WHERE f.user_id = r.user_id AND f.status = 'running' AND f.ended_at IS NULL),"
+            " WHERE f.user_id = r.user_id AND f.status = 'running' AND f.ended_at IS NULL"
+            " AND EXISTS (SELECT 1 FROM run_steps s WHERE s.run_id = f.id"
+            " AND s.status IN ('ready','working'))),"
             " r.queued_at, r.id LIMIT $2",
             list(skip),
             limit,
@@ -77,9 +80,7 @@ class Admission:
         longer than the limit (database clock) ends `RUN_EXPIRED` here and gets no step."""
         async with self._pool.acquire() as conn, conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1)", LOCK_KEY)
-            running = await conn.fetchval(
-                "SELECT count(*) FROM runs WHERE status = 'running' AND ended_at IS NULL"
-            )
+            running = await conn.fetchval(IN_FLIGHT)
             if running >= self._capacity():
                 return None
             row = await conn.fetchrow(
@@ -131,3 +132,16 @@ class Admission:
                 sealed,
             )
         self.kick()
+
+
+async def cancel_waiting(conn: Any, user_id: str) -> list[str]:
+    """In the caller's transaction: end every waiting run of the user (RUN_CANCELLED, question wiped).
+    Returns their ids; `WebRuns.end_cancelled` then takes them off the parked set and writes the
+    event. Used when the user's sessions are revoked by a password change or the account is
+    disabled: what the user asked before must not run on."""
+    rows = await conn.fetch(
+        "UPDATE runs SET status = 'failed', error = 'RUN_CANCELLED', ended_at = now(),"
+        " queued_query = NULL WHERE user_id = $1 AND status = 'queued' RETURNING id",
+        user_id,
+    )
+    return [r["id"] for r in rows]

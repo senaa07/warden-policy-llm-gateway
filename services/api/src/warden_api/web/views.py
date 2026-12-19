@@ -129,7 +129,6 @@ async def get_run(
         " ORDER BY revision DESC LIMIT 1",
         run_id,
     )
-    wr = request.app.state.web_runs
     # when the saved answer was made (the origin run's end); the origin run itself is never returned
     cached_at = await pool.fetchval(
         "SELECT o.ended_at FROM runs r JOIN runs o ON o.id = r.cached_from WHERE r.id = $1", run_id
@@ -138,9 +137,6 @@ async def get_run(
         "run_id": run["id"],
         "user_id": run["user_id"],
         "status": run["status"],
-        "queue_position": (
-            await wr.queue.position(run_id) if run["status"] == "queued" and wr else None
-        ),
         "planner_model": plan["planner_model"] if plan else None,
         "plan_tools": _plan_tools(plan["plan_json"]) if plan else [],
         "source": run["source"],

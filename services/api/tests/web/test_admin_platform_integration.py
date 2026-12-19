@@ -230,7 +230,7 @@ async def test_admin_cache_routes(
         body = r.json()
         assert r.status_code == 200 and set(body) == {
             "enabled", "worker_healthy", "outbox_rows", "entries", "memory_bytes", "hits",
-            "misses", "answers", "running", "waiting", "parked", "limits",
+            "misses", "answers", "running", "waiting", "parked", "stages", "limits",
         }  # fmt: skip
         assert body["enabled"] and body["worker_healthy"] is True
         assert body["entries"] >= 1 and body["memory_bytes"] > 0  # the sessions just cached
@@ -246,7 +246,7 @@ async def test_admin_cache_routes(
         assert b2["answers"] == {"saved": 1, "hits": 2, "misses": 1, "similar": 0}
         assert b2["entries"] > b2["answers"]["saved"]  # every key, not only answers
         assert set(body["limits"]) == {
-            "run_limit", "run_window_s", "run_concurrency", "queue_max", "answer_ttl_s",
+            "run_limit", "run_window_s", "in_flight_max", "queue_max", "answer_ttl_s",
         }  # fmt: skip
         for word in (admin, emp, "sess:", "gen:"):
             assert word not in r.text  # no key names or user ids

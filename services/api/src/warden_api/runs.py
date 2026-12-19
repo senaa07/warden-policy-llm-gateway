@@ -137,21 +137,14 @@ class WardenRuns:
         if not await (await self.runtime()).deps.firewall.ready():
             raise WardenError("FIREWALL_UNAVAILABLE", "firewall not ready", 503)
 
-    async def record_queued(self, user: str, seal: Callable[[str], bytes]) -> str:
-        """A web run that waits for a worker: the row exists as `queued` with its question sealed
-        (`seal(run_id)`, the run id is the associated data) before the id goes anywhere else. The
-        bundle sha is the one in force now; the claim updates it to the one in force at the start."""
-        pool, bundle, _ = await self._validate(user)
+    async def record_queued(self, user: str, seal: Callable[[str], bytes], admission: Any) -> str:
+        """A web run that waits for its turn: the row exists as `queued` with its question sealed
+        (`seal(run_id)`, the run id is the associated data), the limits decided in the same
+        transaction (`Admission.enqueue`). The bundle sha is the one in force now; the start updates
+        it to the one in force then."""
+        _, bundle, _ = await self._validate(user)
         run_id = f"run_{uuid.uuid4().hex[:16]}"
-        await pool.execute(
-            "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode, source, status,"
-            " queued_query, queued_at) VALUES ($1, $2, $3, $4, 'warden', 'web', 'queued', $5, now())",
-            run_id,
-            self._agent_id,
-            user,
-            bundle["sha256"],
-            seal(run_id),
-        )
+        await admission.enqueue(run_id, self._agent_id, user, bundle["sha256"], seal(run_id))
         return run_id
 
     async def prepare(
@@ -255,7 +248,10 @@ class WardenRuns:
             if cached:  # served from a saved answer: no planner, extractor or tool ran
                 add_trace_tags(span, ["cached"])
             out = _response(summary)
-            await _finish_trace(pool, span, run_id, out)
+            if out["status"] != "running":  # a step in the middle of a run has no outcome yet
+                await _finish_trace(pool, span, run_id, out)
+        if out["status"] == "running":
+            return out
         if out["status"] == "waiting_approval" and out["approvals"]:
             if self._watcher is not None:  # auto-resume once the firewall's record is decided
                 self._watcher.start(run_id, out["approvals"][0]["approval_id"], self.resume_run)

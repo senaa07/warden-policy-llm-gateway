@@ -9,12 +9,12 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from warden_common.errors import WardenError
 
+from warden_api.admission import cancel_waiting
 from warden_api.web import auth_events as ev
 from warden_api.web.app_state import pool_of
 from warden_api.web.auth_events import record_auth_event
 from warden_api.web.deps import cached_user, check_same_origin, csrf_checked
 from warden_api.web.passwords import DUMMY_HASH, MIN_PASSWORD_LEN, hash_password, verify_password
-from warden_api.web.run_queue import cancel_waiting
 from warden_api.web.session_cache import bump, display_groups
 from warden_api.web.sessions import (
     ABSOLUTE_SECONDS,

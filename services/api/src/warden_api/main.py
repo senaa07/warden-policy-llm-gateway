@@ -120,7 +120,7 @@ def create_app(
             # Run workers hold a connection only per statement (no nested acquire anywhere), so
             # there is no deadlock, but each worker plus requests, streams and the watcher queue on
             # it: room for every worker beyond the 4 the pool had with the default of 4 workers.
-            size = 4 + int(os.environ.get("WARDEN_RUN_WORKERS") or 4)
+            size = 24  # the stage limits plus the web handlers (all stages may be busy)
             pools.append(
                 await asyncpg.create_pool(settings.database_url, min_size=1, max_size=size)
             )

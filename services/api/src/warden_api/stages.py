@@ -327,6 +327,13 @@ class StageRunner:
                 t.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
 
+    def kill(self) -> None:
+        """Stop at once, from sync code (a restart in a test, or a process that is going away): every
+        loop and running step is cancelled; a step given back is picked up again after its lease."""
+        self._stopping = True
+        for t in [*self._loops, *self._delayed, *self._tasks]:
+            t.cancel()
+
     async def stats(self) -> dict[str, dict[str, Any]]:
         now = self._clock()
         out: dict[str, dict[str, Any]] = {}

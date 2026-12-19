@@ -28,6 +28,21 @@ from warden_api.plan.validate import Catalog
 from warden_api.rag_manifest import chunk_values_of, parse_manifest
 from warden_api.spans import Span, flag_message, label, span, tool_outcome
 
+
+class StepRetry(Exception):
+    """The firewall's record of an interrupted call could not be read: nothing is sent and the run
+    does not end here. The step is left to its next attempt (and ended after the last one).
+    Outside the broker (no next attempt) the run ends with `code`, the firewall's own failure."""
+
+    def __init__(self, code: str = "FIREWALL_UNAVAILABLE") -> None:
+        super().__init__(code)
+        self.code = code
+
+
+UNKNOWN_TEXT = (
+    "Warden stopped while this action was running, so it may or may not have happened. "
+    "Check before you try again."
+)
 MAX_EXECUTED = 20  # calls + extracts + answers actually run (same bound as the validator)
 # A denial with one of these codes ends the run: the firewall refuses everything after it.
 STOP_CODES = frozenset(
@@ -111,7 +126,9 @@ class Executor:
         external: ExternalTools | None = None,
         rag: RagSearcher | None = None,
         emit: Callable[..., Awaitable[None]] | None = None,
+        attempt: int = 1,
     ) -> None:
+        self._attempt = attempt  # above 1: this step was tried before (a stop, a lost lease)
         self._metas: dict[str, Any] = {}  # value id -> ValueMeta of the args this step resolved
         self._plan: dict[str, Any] = {}
         self._emit = emit  # (kind, [(name, value id)], **fields): the web run trace, or None
@@ -134,7 +151,7 @@ class Executor:
             return StepOutcome("done")
         try:
             return await self._run(todo, state, approval_id)
-        except RunStop:
+        except (RunStop, StepRetry):
             raise
         except (
             ExtractionFailed
@@ -175,6 +192,7 @@ class Executor:
                     step["schema"],
                     step["instruction"],
                     state.get("query", ""),
+                    restricted=step.get("restricted") is True,
                 )
             env[step["out"]] = vid
             return StepOutcome(
@@ -352,14 +370,8 @@ class Executor:
             n_args=len(fw_args),
         ) as sp:
             sp.io(input={"tool": label(step["tool"]), "args": self._arg_summary(tool, fw_args)})
-            res: ToolCallResult = await self._fw.toolcall(
-                state["run_id"],
-                n,
-                step["tool"],
-                fw_args,
-                self._capability_for(state["run_id"]),
-                executor="external" if ext else "sandbox",
-                approval_id=approval_id or None,
+            res: ToolCallResult = await self._send_call(
+                state["run_id"], n, step["tool"], fw_args, ext, approval_id, tool
             )
             sp.set(
                 decision=res.status,
@@ -409,6 +421,62 @@ class Executor:
         # blocked (a firewall denial) or failed (a tool/sandbox failure): one plan, so the run ends
         # with the firewall's code. If the firewall halted the run, finalize keeps `halted`.
         raise RunStop("failed", res.code, n, res.safe_message)
+
+    async def _send_call(
+        self,
+        run_id: str,
+        n: int,
+        tool_name: str,
+        fw_args: dict[str, dict[str, Any]],
+        ext: bool,
+        approval_id: str | None,
+        tool: Any,
+    ) -> ToolCallResult:
+        """The one place that sends a call to the firewall. A call that may have been sent (this step
+        was tried before, or the answer never came) is never simply sent again: the firewall's
+        record says what became of it first (`call_outcome`). A tool that changes something is
+        never run twice."""
+
+        async def send(step_no: int) -> ToolCallResult:
+            return await self._fw.toolcall(
+                run_id,
+                step_no,
+                tool_name,
+                fw_args,
+                self._capability_for(run_id),
+                executor="external" if ext else "sandbox",
+                approval_id=approval_id or None,
+            )
+
+        async def after_a_stop() -> ToolCallResult | None:
+            try:
+                out = await self._fw.call_outcome(run_id, n)
+            except WardenError as e:
+                raise StepRetry(e.code) from None
+            if out.outcome == "none":
+                return None  # never started, and closed so that it can never start later
+            if out.outcome == "failed":
+                raise RunStop("failed", out.code or "TOOL_ERROR", n)
+            if out.outcome == "pending_approval":
+                return ToolCallResult("pending_approval", approval_id=out.approval_id)
+            if out.outcome == "done" and not ext:
+                return ToolCallResult("allowed", output_value_id=out.output_value_id)
+            if out.changes:  # unknown (or a done call whose result post was lost): may have run
+                raise RunStop("failed", "TOOL_OUTCOME_UNKNOWN", n, UNKNOWN_TEXT)
+            # a tool that only reads: again, under a step number of its own (the old one is used)
+            return await send(n + 1_000_000 * max(1, self._attempt))
+
+        if self._attempt > 1 and not approval_id:
+            found = await after_a_stop()
+            if found is not None:
+                return found
+        try:
+            return await send(n)
+        except WardenError as e:
+            if e.code != "FIREWALL_UNAVAILABLE":
+                raise
+        found = await after_a_stop()  # no answer: it may have run
+        return found if found is not None else await send(n)
 
     async def _trace_decided(
         self, tool: str, res: ToolCallResult, fw_args: dict[str, dict[str, Any]], resubmit: bool

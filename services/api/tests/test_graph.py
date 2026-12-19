@@ -131,7 +131,12 @@ class FakeContent(ContentClient):
         self.denied: set[str] = set()  # value ids the run's user may not read
 
     async def read(
-        self, value_id: str, purpose: str, run_id: str | None = None, viewer: str | None = None
+        self,
+        value_id: str,
+        purpose: str,
+        run_id: str | None = None,
+        viewer: str | None = None,
+        declared: bool = False,
     ) -> str:
         self.purposes.append(purpose)
         self.run_ids.append(run_id)
@@ -152,6 +157,7 @@ class FakeExtractor(Extractor):
         schema: dict[str, Any],
         instruction: str,
         question: str = "",
+        restricted: bool = False,
     ) -> str:
         self.questions.append(question)
         if self.error:

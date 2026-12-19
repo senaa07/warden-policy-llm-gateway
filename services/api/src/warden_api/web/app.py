@@ -22,12 +22,11 @@ from warden_api.web.app_state import Viewer
 from warden_api.web.approvals_routes import router as approvals_router
 from warden_api.web.auth_routes import router as auth_router
 from warden_api.web.hardening import install_hardening
-from warden_api.web.run_queue import RunQueue
 from warden_api.web.runs_routes import router as runs_router
 from warden_api.web.sse import StreamCounter
 from warden_api.web.sse import router as sse_router
 from warden_api.web.views import router as views_router
-from warden_api.web.worker import RunWorker, WebRuns
+from warden_api.web.worker import WebRuns
 
 GetPool = Callable[[], Awaitable[asyncpg.Pool]]
 
@@ -83,8 +82,11 @@ class WebSettings:
     ui_origins: tuple[str, ...]
     run_limit: int = 10  # WARDEN_UI_RUN_LIMIT: runs per user per window
     run_window_s: int = 600  # WARDEN_UI_RUN_WINDOW_S
-    run_concurrency: int = 4  # WARDEN_RUN_WORKERS: runs executing at once in this process
-    queue_max: int = 100  # WARDEN_QUEUE_MAX: runs waiting for a worker
+    queue_max: int = 100  # WARDEN_QUEUE_MAX: runs waiting to start
+    # runs in a stage at once (WARDEN_LIMIT_<STAGE>); `model` is the budget the model stages share
+    stage_limits: dict[str, int] = field(
+        default_factory=lambda: {"control": 8, "plan": 1, "extract": 2, "tool": 8, "model": 2}
+    )
     queue_max_per_user: int = (
         10  # WARDEN_QUEUE_MAX_PER_USER: waiting runs of one user (parked count)
     )
@@ -108,7 +110,6 @@ class WebSettings:
             min(
                 self.run_limit,
                 self.run_window_s,
-                self.run_concurrency,
                 self.queue_max,
                 self.queue_max_per_user,
                 self.queue_max_wait_s,
@@ -147,16 +148,16 @@ def create_browser_app(
     web_runs = (
         WebRuns(
             run_service,
-            RunWorker(settings.run_concurrency),
-            RunQueue(
-                redis, settings.queue_max, settings.run_concurrency, settings.queue_max_per_user
-            ),
+            redis,
             sealer,  # type: ignore[arg-type]  # checked above
             cache,
             settings.answer_ttl_s,
             settings.queue_max_wait_s,
             embedder,
             settings.answer_min_similarity,
+            settings.stage_limits,
+            settings.queue_max,
+            settings.queue_max_per_user,
         )
         if run_service
         else None

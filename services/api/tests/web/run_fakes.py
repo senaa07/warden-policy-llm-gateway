@@ -180,6 +180,7 @@ class FakeContent(ContentClient):
         purpose: str,
         run_id: str | None = None,
         viewer: str | None = None,
+        declared: bool = False,
     ) -> str:
         if purpose == "view" and value_id in self.expired:
             raise WardenError("VALUE_EXPIRED", "content expired", 410)

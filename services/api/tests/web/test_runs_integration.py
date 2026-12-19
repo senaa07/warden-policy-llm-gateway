@@ -130,12 +130,34 @@ class Harness:
         wr = self.web.state.web_runs
         calm = 0
         for _ in range(400):
-            quiet = wr.worker.active() == 0 and (await wr.queue.counts())["waiting"] == 0
+            quiet = (
+                wr.admission is not None
+                and await wr.admission.in_flight() == 0
+                and (await wr.admission.waiting())[0] == len(wr._parked)
+                and await self.pool.fetchval(
+                    "SELECT count(*) FROM run_steps WHERE status IN ('ready','working')"
+                )
+                == 0
+            )
             calm = calm + 1 if quiet else 0
             if calm >= 3:
                 return
             await asyncio.sleep(0.05)
-        raise AssertionError("worker did not go idle")
+        state = (
+            await wr.admission.in_flight(),
+            await wr.admission.waiting(),
+            sorted(wr._parked),
+            (
+                wr.runner._inflight,
+                sorted(wr.runner._active),
+                wr.runner.budget.in_use,
+                [t.done() for t in wr.runner._loops],
+            ),
+            await self.pool.fetch(
+                "SELECT run_id, seq, stage, status FROM run_steps WHERE status IN ('ready','working')"
+            ),
+        )
+        raise AssertionError(f"worker did not go idle: {state}")
 
     async def kinds(self, run_id: str) -> list[str]:
         rows = await self.pool.fetch(
@@ -145,7 +167,7 @@ class Harness:
 
 
 async def clean_queue(pool: asyncpg.Pool, redis: Any) -> None:
-    for key in await redis.keys("warden:q:*"):
+    for key in await redis.keys("warden:s:*"):
         await redis.delete(key)
     await pool.execute(
         "UPDATE runs SET status = 'failed', error = 'TEST_CLEANUP', ended_at = now(),"
@@ -221,7 +243,10 @@ async def h(
             get_pool,
             Noclose(redis),
             firewall,
-            WebSettings((ORIGIN,)),
+            WebSettings(
+                (ORIGIN,),
+                stage_limits={"control": 8, "plan": 4, "extract": 4, "tool": 8, "model": 4},
+            ),  # runs held at the planner must not block the others, as four workers did
             a.state.run_service,
             a.state.started,
             sealer=a.state.sealer,
@@ -230,7 +255,7 @@ async def h(
             embedder=lambda: embed["fn"],
         )
         for _, old in started:  # a restart: the old process takes no more runs from the queue
-            old.state.web_runs.worker.stop()
+            old.state.web_runs.kill()
         if start_workers:
             w.state.web_runs.start(a.state.started)  # the lifespan does not run under ASGITransport
         started.append((a, w))
@@ -484,109 +509,53 @@ async def row_of(pool: asyncpg.Pool, run_id: str) -> Any:
     )
 
 
-async def test_queue_order_limit_and_reconcile(
-    h: Harness, pool: asyncpg.Pool, redis: Any, pw_hash: str
-) -> None:
-    """Fair turns across users, a full queue refuses and leaves no open row, a flushed Redis is
-    refilled in order without duplicates, and the position follows the turn order."""
+async def run_one(wr: Any, run_id: str) -> None:
+    """Admit one waiting run and run all its steps in this process (the broker is not started)."""
+    if wr.admission is None:
+        await wr.build()
+    got = await wr.admission.claim(run_id)
+    if got is None:
+        return
+    if got.expired:
+        await wr._emit_ended(run_id, "RUN_EXPIRED")
+        return
+    steps = wr.runner.steps
+    claim = await steps.claim(run_id, 1)
+    while claim is not None:
+        nxt = await wr.driver.run_step(claim, claim.stage)
+        n = await steps.finish(claim, nxt)
+        claim = await steps.claim(run_id, n) if n else None
+
+
+async def test_waiting_line_limits_and_cancel(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:
+    """The waiting line is the queued rows: a full line and a user's limit refuse the post and
+    leave no row, a cancelled run is not resurrected, and no answer shows a place in line."""
     _, web = quiet(h)
     wr = web.state.web_runs
-    wr.queue.max_waiting = 4
-    h.plans[:] = [{"steps": [answer({"literal": "ok"})]}]
-    ids: dict[str, list[str]] = {"zz-run-a": [], "zz-run-b": []}
+    await wr.build()
+    wr.admission.max_total, wr.admission.max_per_user = 4, 3
     async with (
         logged_in(h, pool, pw_hash, "zz-run-a") as a,
         logged_in(h, pool, pw_hash, "zz-run-b") as b,
     ):
-        for uid, c in (("zz-run-a", a), ("zz-run-a", a), ("zz-run-a", a), ("zz-run-b", b)):
-            ids[uid].append((await h.post(c)).json()["run_id"])
-        a1, a2, a3 = ids["zz-run-a"]
-        (b1,) = ids["zz-run-b"]
-        before = await pool.fetchval("SELECT count(*) FROM runs WHERE status = 'queued'")
-        full = await h.post(b)  # the 5th: over the limit of 4
-        assert full.status_code == 503 and full.json()["code"] == "QUEUE_FULL"
-        assert await pool.fetchval("SELECT count(*) FROM runs WHERE status = 'queued'") == before
-        refused = await pool.fetchrow(
-            "SELECT status::text s, error, queued_query FROM runs WHERE user_id = 'zz-run-b'"
-            " AND error = 'QUEUE_FULL'"
-        )
-        assert refused is not None and refused["s"] == "failed" and refused["queued_query"] is None
-        assert await h.kinds(
-            await pool.fetchval(
-                "SELECT id FROM runs WHERE user_id = 'zz-run-b' AND error = 'QUEUE_FULL'"
-                " ORDER BY started_at DESC LIMIT 1"
-            )
-        ) == ["run_ended"]  # the refused run's stream ends too
-
-        q = wr.queue
-        assert [await q.position(r) for r in (a1, a2, a3, b1)] == [1, 3, 4, 2]
-        await redis.flushdb()  # Redis lost everything (not the other tests' keys: they re-create)
-        assert await q.dequeue() is None
+        ids = [(await h.post(c)).json()["run_id"] for c in (a, a, a, b)]
+        limit_a = await h.post(a)
+        assert (limit_a.status_code, limit_a.json()["code"]) == (429, "QUEUE_USER_LIMIT")
+        full = await h.post(b)
+        assert (full.status_code, full.json()["code"]) == (503, "QUEUE_FULL")
+        assert await pool.fetchval("SELECT count(*) FROM runs WHERE status = 'queued'") == 4
+        view = (await a.get(f"/api/v1/runs/{ids[0]}")).json()
+        assert view["status"] == "queued" and "queue_position" not in view
+        # fair order: with a's first run in flight, b's question goes before a's second one
+        assert await wr.admission.candidates() == [ids[0]]
+        assert await wr.admission.claim(ids[0]) is not None
+        assert (await wr.admission.candidates())[0] == ids[3]
         assert (
-            await q.reconcile(pool) == 0
-        )  # rows younger than 3 s are their own enqueue's business
-        await pool.execute(
-            "UPDATE runs SET queued_at = queued_at - interval '10 s' WHERE id = ANY($1)",
-            [a1, a2, a3, b1],
-        )
-        assert await q.reconcile(pool) == 4 and await q.reconcile(pool) == 0  # no duplicates
-        assert (await q.counts())["waiting"] == 4
-        assert [await q.dequeue() for _ in range(5)] == [a1, b1, a2, a3, None]
-
-        # a cancelled run is never resurrected
-        assert (await a.post(f"/api/v1/runs/{a2}/cancel", headers=await csrf(a))).status_code == 200
-        assert await q.reconcile(pool) == 3  # a1, b1, a3 are queued rows again; a2 is not
-        assert (await q.counts())["waiting"] == 3
+            await a.post(f"/api/v1/runs/{ids[1]}/cancel", headers=await csrf(a))
+        ).status_code == 200
+        assert ids[1] not in await wr.admission.candidates(limit=10)
         listed = {x["run_id"]: x["cancelled"] for x in (await a.get("/api/v1/runs")).json()["runs"]}
-        assert listed[a2] is True and listed[a1] is False  # My Runs shows it as cancelled
-
-        # one user cannot fill the waiting room: at the per-user limit (parked runs count) the post is
-        # refused 429 with no open row; another user is not affected; a run that reconcile pushes
-        # back is never refused for it (the limit may have been lowered meanwhile)
-        q.max_waiting, q.max_per_user = 100, 2
-        full_a = await h.post(a)  # a1 and a3 wait
-        assert (full_a.status_code, full_a.json()["code"]) == (429, "QUEUE_USER_LIMIT")
-        refused_a = await pool.fetchrow(
-            "SELECT id, status::text s, queued_query FROM runs WHERE user_id = 'zz-run-a'"
-            " AND error = 'QUEUE_USER_LIMIT'"
-        )
-        assert refused_a is not None and (refused_a["s"], refused_a["queued_query"]) == (
-            "failed",
-            None,
-        )
-        assert await h.kinds(refused_a["id"]) == ["run_ended"]
-        q.parked["parked-x"] = "zz-run-b"  # b: b1 and a parked run
-        assert (await h.post(b)).json()["code"] == "QUEUE_USER_LIMIT"
-        del q.parked["parked-x"]
-        assert (await h.post(b)).status_code == 202
-        await redis.flushdb()
-        await pool.execute("UPDATE runs SET queued_at = queued_at - interval '10 s'")
-        q.max_per_user = 1
-        waiting_rows = await pool.fetchval("SELECT count(*) FROM runs WHERE status = 'queued'")
-        assert await q.reconcile(pool) == waiting_rows and waiting_rows >= 4
-        await pool.execute(
-            "UPDATE runs SET status = 'failed', error = 'TEST_CLEANUP', ended_at = now(),"
-            " queued_query = NULL WHERE status = 'queued' AND id <> ALL($1)",
-            [b1],
-        )
-        await redis.flushdb()
-        q.max_per_user = 10
-
-        # Redis down: 503 QUEUE_UNAVAILABLE, the row is ended, nothing is left to be started
-        good = q._r
-        q._r = aioredis.from_url("redis://127.0.0.1:1/0")
-        try:
-            down = await h.post(b)
-        finally:
-            await q._r.aclose()
-            q._r = good
-        assert down.status_code == 503 and down.json()["code"] == "QUEUE_UNAVAILABLE"
-        assert (
-            await pool.fetchval(
-                "SELECT count(*) FROM runs WHERE status = 'queued' AND user_id = 'zz-run-b'"
-            )
-            == 1
-        )  # only b1
+        assert listed[ids[1]] is True and listed[ids[0]] is False
 
 
 async def test_claims_start_once_and_are_judged_at_start(
@@ -604,24 +573,24 @@ async def test_claims_start_once_and_are_judged_at_start(
         ]
         assert (await row_of(pool, ok))["queued_query"] is not None  # sealed, never plain
         assert b"question" not in bytes((await row_of(pool, ok))["queued_query"])
-        await asyncio.gather(*(wr.run_one(ok) for _ in range(12)))
+        await asyncio.gather(*(run_one(wr, ok) for _ in range(12)))
         r = await row_of(pool, ok)
         assert (r["s"], r["queued_query"]) == ("completed", None) and h.fw.ended.count(ok) == 1
 
         await pool.execute("UPDATE principals SET disabled_at = now() WHERE id = 'zz-run-a'")
         try:
-            await wr.run_one(off)
+            await run_one(wr, off)
         finally:
             await pool.execute("UPDATE principals SET disabled_at = NULL WHERE id = 'zz-run-a'")
         await pool.execute("UPDATE agents SET suspended_at = now() WHERE id = $1", agent)
         try:
-            await wr.run_one(susp)
+            await run_one(wr, susp)
         finally:
             await pool.execute("UPDATE agents SET suspended_at = NULL WHERE id = $1", agent)
         await pool.execute(
             "UPDATE runs SET queued_query = '\\x00' || queued_query WHERE id = $1", bad
         )
-        await wr.run_one(bad)  # the sealed blob was damaged
+        await run_one(wr, bad)  # the sealed blob was damaged
         for rid, code in (
             (off, "USER_DISABLED"),
             (susp, "AGENT_SUSPENDED"),
@@ -636,14 +605,14 @@ async def test_claims_start_once_and_are_judged_at_start(
         await pool.execute(
             "UPDATE runs SET queued_at = now() - interval '2 hours' WHERE id = $1", late
         )
-        await wr.run_one(late)
+        await run_one(wr, late)
         r = await row_of(pool, late)
         assert (r["s"], r["error"], r["queued_query"]) == ("failed", "RUN_EXPIRED", None)
         assert late not in h.fw.started and await h.kinds(late) == ["run_ended"]
         # the bundle changed while the run waited: it starts under the one in force now
         await pool.execute("UPDATE policy_bundles SET sha256 = '\\x07' WHERE id = $1", BUNDLE)
         try:
-            await wr.run_one(moved)
+            await run_one(wr, moved)
             assert (
                 await pool.fetchval("SELECT policy_bundle_sha FROM runs WHERE id=$1", moved)
                 == b"\x07"
@@ -660,7 +629,7 @@ async def test_claims_start_once_and_are_judged_at_start(
 
         with monkeypatch.context() as m:
             m.setattr("warden_api.web.worker.abort_run", lost)
-            await wr.run_one(stuck)
+            await run_one(wr, stuck)
             assert (await row_of(pool, stuck))["s"] == "running" and stuck in wr._unended
         await wr._retry_ends()
         r = await row_of(pool, stuck)
@@ -674,7 +643,7 @@ async def test_claims_start_once_and_are_judged_at_start(
             h.fw.up = True
         assert (await row_of(pool, held))["s"] == "queued"
         await h.app.state.run_service.preflight()
-        await wr.run_one(off)  # a second claim of an ended run does nothing
+        await run_one(wr, off)  # a second claim of an ended run does nothing
         assert await h.kinds(off) == ["run_ended"]
 
 
@@ -702,8 +671,7 @@ async def test_cancel_is_for_the_owner_while_queued(
             await login(admin, "zz-run-b")
             r = await admin.post(url, headers=await csrf(admin))
             assert (r.status_code, r.json()["code"]) == (403, "FORBIDDEN")
-        pos = (await a.get(f"/api/v1/runs/{rid}")).json()
-        assert pos["status"] == "queued" and pos["queue_position"] == 1
+        assert (await a.get(f"/api/v1/runs/{rid}")).json()["status"] == "queued"
         r = await a.post(url, headers=await csrf(a))
         assert r.status_code == 200 and r.json()["error_code"] == "RUN_CANCELLED"
         row = await row_of(pool, rid)
@@ -711,7 +679,6 @@ async def test_cancel_is_for_the_owner_while_queued(
         assert await h.kinds(rid) == ["run_ended"]
         again = await a.post(url, headers=await csrf(a))
         assert (again.status_code, again.json()["code"]) == (409, "NOT_QUEUED")
-        assert (await a.get(f"/api/v1/runs/{rid}")).json()["queue_position"] is None
 
         # a password reset, a disabled user and the user's own password change end that user's waiting
         # runs in the same transaction (cancelled, question wiped, off the queue and the parked set)
@@ -721,7 +688,6 @@ async def test_cancel_is_for_the_owner_while_queued(
         ah = await csrf(adm)
         waiting = [(await h.post(a)).json()["run_id"] for _ in range(2)]
         wr._parked[waiting[1]] = ("zz-run-a", "k", 1e12)  # one of them is parked behind a lead
-        wr.queue.parked[waiting[1]] = "zz-run-a"
         other = (await h.post(b)).json()["run_id"]
         users = "/api/v1/admin/users/zz-run-a"
         assert (
@@ -731,7 +697,7 @@ async def test_cancel_is_for_the_owner_while_queued(
             r = await row_of(pool, rid_)
             assert (r["s"], r["error"], r["queued_query"]) == ("failed", "RUN_CANCELLED", None)
             assert await h.kinds(rid_) == ["run_ended"]
-        assert not wr._parked and not wr.queue.parked and (await wr.queue.counts())["waiting"] == 1
+        assert not wr._parked and (await wr.admission.waiting())[0] == 1
         assert (await row_of(pool, other))["s"] == "queued"  # nobody else's
         await make_user(pool, pw_hash, "zz-run-a")  # the old password again
         async with h.client() as a2:
@@ -804,59 +770,6 @@ async def test_main_redis_timeouts() -> None:
         await r.aclose()
 
 
-async def test_worker_survives_failures_and_idles() -> None:
-    """A queue that fails, and a run that raises, never end a worker; with nothing queued the worker
-    waits in the queue's blocking call instead of spinning."""
-    from warden_api.web.worker import RunWorker
-
-    class Q:
-        def __init__(self) -> None:
-            self.items = ["boom", "ok"]
-            self.fail = 2
-            self.dequeues = 0
-            self.waits = 0
-
-        async def waiting(self) -> int:
-            if self.fail:
-                self.fail -= 1
-                raise ConnectionError("redis down")
-            return len(self.items)
-
-        async def dequeue(self) -> str | None:
-            self.dequeues += 1
-            return self.items.pop(0) if self.items else None
-
-        async def wait(self) -> None:
-            self.waits += 1
-            await asyncio.sleep(0.2)
-
-    seen: list[str] = []
-
-    async def run_one(run_id: str) -> None:
-        seen.append(run_id)
-        if run_id == "boom":
-            raise RuntimeError("x")
-
-    q = Q()
-    waiting_at_check: list[int] = []
-
-    async def precheck() -> None:  # the firewall is down for the first look
-        waiting_at_check.append(len(q.items))
-        if len(waiting_at_check) == 1:
-            raise WardenError("FIREWALL_UNAVAILABLE", "down", 503)
-
-    w = RunWorker(1)
-    w.start(q, run_one, None, precheck)  # type: ignore[arg-type]
-    await asyncio.sleep(3.5)
-    assert waiting_at_check[:2] == [2, 2]  # nothing was taken from the queue while it failed
-    assert seen == ["boom", "ok"] and q.waits >= 1
-    n = q.dequeues
-    await asyncio.sleep(0.5)
-    assert q.dequeues - n <= 4  # blocked in wait(), not polling
-    await w.close()
-    assert w.active() == 0
-
-
 # --- saved answers ---------------------------------------------------------------------------
 Q = "What is the refund limit?"
 MANIFEST = json.dumps([{"value_id": "c1", "title": "Refunds", "uri": "wiki/refunds"}])
@@ -886,7 +799,7 @@ async def settle(pool: asyncpg.Pool) -> None:
         if await pool.fetchval("SELECT count(*) FROM cache_outbox") == 0:
             break
         await asyncio.sleep(0.05)
-    await asyncio.sleep(0.15)
+    await asyncio.sleep(0.4)
 
 
 async def ask(h: Harness, c: httpx.AsyncClient, query: str = Q, fresh: bool = False) -> str:
@@ -1185,7 +1098,7 @@ async def test_same_question_shares_one_run(
             h.gate.clear()  # the leader waits at the planner
             lead = (await a.post("/api/v1/runs", json={"query": Q}, headers=await csrf(a))).json()
             for _ in range(100):
-                if wr.worker.active() == 1:
+                if await wr.admission.in_flight() == 1:
                     break
                 await asyncio.sleep(0.05)
             parked = (await b.post("/api/v1/runs", json={"query": Q}, headers=await csrf(b))).json()
@@ -1195,11 +1108,10 @@ async def test_same_question_shares_one_run(
                     break
                 await asyncio.sleep(0.05)
             assert set(wr._parked) == {parked["run_id"], gone["run_id"]}
-            assert wr.worker.active() == 1  # parked runs hold no worker
+            assert await wr.admission.in_flight() == 1  # parked runs hold no worker
             assert (await row(pool, parked["run_id"]))["s"] == "queued"
             body = (await b.get(f"/api/v1/runs/{parked['run_id']}")).json()
-            assert body["status"] == "queued" and body["queue_position"] is None
-            assert set(wr.queue.parked) == set(wr._parked)  # they count toward the limit
+            assert body["status"] == "queued" and "queue_position" not in body
             # a parked run can be cancelled and is never started later
             assert (
                 await c.post(f"/api/v1/runs/{gone['run_id']}/cancel", headers=await csrf(c))
@@ -1249,7 +1161,7 @@ async def test_same_question_shares_one_run(
             h.gate.clear()
             lead2 = (await a.post("/api/v1/runs", json={"query": q2}, headers=await csrf(a))).json()
             for _ in range(100):
-                if wr.worker.active() == 1:
+                if await wr.admission.in_flight() == 1:
                     break
                 await asyncio.sleep(0.05)
             second = (
@@ -1268,7 +1180,7 @@ async def test_same_question_shares_one_run(
             r2 = await row(pool, second["run_id"])
             assert (r2["s"], r2["cached_from"]) == ("completed", None)
             assert (await row(pool, lead2["run_id"]))["s"] == "waiting_approval"
-            assert not wr._parked and not wr.queue.parked
+            assert not wr._parked
 
             # a lead left by a dead process (its run is no longer running) parks nobody
             q3 = "a third question"
@@ -1361,7 +1273,7 @@ async def test_same_question_shares_one_run(
                             break
                         await asyncio.sleep(0.05)
                     assert follower["run_id"] in wr._parked
-                    for t in list(wr.worker._tasks):
+                    for t in list(wr.runner._tasks):
                         t.cancel()
                     for _ in range(100):
                         if not wr._deciding:

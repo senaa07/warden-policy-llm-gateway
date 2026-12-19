@@ -39,7 +39,9 @@ def pw_hash() -> str:
 
 @pytest.fixture
 async def pool() -> AsyncIterator[asyncpg.Pool]:
-    p = await asyncpg.create_pool(db_url(), min_size=1, max_size=4)
+    p = await asyncpg.create_pool(
+        db_url(), min_size=1, max_size=16
+    )  # a run's steps run in parallel
     yield p
     await p.close()
 

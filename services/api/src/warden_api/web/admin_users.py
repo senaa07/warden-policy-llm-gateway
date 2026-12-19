@@ -17,12 +17,12 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 from warden_common.errors import WardenError
 
+from warden_api.admission import cancel_waiting
 from warden_api.web import auth_events as ev
 from warden_api.web.app_state import pool_of
 from warden_api.web.auth_events import Db, record_auth_event
 from warden_api.web.deps import require_role
 from warden_api.web.passwords import MIN_PASSWORD_LEN, hash_password
-from warden_api.web.run_queue import cancel_waiting
 from warden_api.web.session_cache import bump
 from warden_api.web.sessions import SessionUser, parse_roles, revoke_sessions
 

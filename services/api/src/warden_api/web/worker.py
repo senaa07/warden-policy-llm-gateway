@@ -1,30 +1,33 @@
-"""Background execution of web runs: a bounded set of worker loops fed by the run queue.
+"""Background execution of web runs: admission from Postgres, then one message per step.
 
-`POST /api/v1/runs` records the run as `queued` (its question sealed in the row) and puts the id in
-the queue (`run_queue.RunQueue`, main Redis). Each of `WARDEN_RUN_WORKERS` loops takes the next id in
-turn order and CLAIMS it: `UPDATE ... WHERE status = 'queued'` is the only way a run starts, so a
-duplicate id is harmless and a run starts at most once. The claim re-reads everything access depends
-on (user enabled, agent not suspended, active bundle, capability tools), so access is judged when
-the run starts, not when it was asked for. A refusal ends the run with a code through `abort_run`
-(firewall run ended, `run_ended` event, so the UI's stream finishes).
-
-A run paused at an approval returns from `execute` and frees its worker; resumes run outside the
-queue (the approval watcher). Shutdown: claimed runs end RUN_INTERRUPTED / RUN_CANCELLED as before,
-waiting runs stay `queued` and continue after the restart (`reconcile` refills Redis from Postgres).
+`POST /api/v1/runs` records the run as `queued` (its question sealed in the row). The only waiting
+line is those rows. `Admission` starts the next one when there is room (the user with the fewest runs
+in flight first, then the oldest question): under one lock it turns the row `running` and inserts
+step 1, and the broker (`StageRunner`, one handler per stage, `driver.StepDriver`) does the rest, one
+graph node per message. The start step (`begin`) re-reads everything access depends on (user enabled,
+agent not suspended, active bundle, capability tools), so access is judged when the run starts. A
+refusal ends the run with a code through `abort_run`. A run paused at an approval holds no step.
+Users are never told a place in line: only "waiting to start".
 """
 
 import asyncio
 import json
 import logging
+import os
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import Any
 
 from warden_common.errors import WardenError
 
+from warden_api.admission import Admission
+from warden_api.broker import Broker
 from warden_api.cache import Cache, Sealer
+from warden_api.driver import StepDriver
 from warden_api.graph import RunState, _drop_answer_ctx, abort_run
+from warden_api.run_steps import Claim, RunSteps
 from warden_api.runs import WardenRuns, _capability_tools
+from warden_api.stages import Budget, Limit, StageRunner
 from warden_api.web.admin_platform import read_chat_planner
 from warden_api.web.answer_cache import (
     LEAD_TTL_S,
@@ -36,194 +39,174 @@ from warden_api.web.answer_cache import (
     skills_digest,
 )
 from warden_api.web.run_events import label_refs
-from warden_api.web.run_queue import RunQueue
 from warden_api.web.sessions import SessionUser
 
 log = logging.getLogger(__name__)
 
-DEFAULT_CONCURRENCY = 4
-RECONCILE_S = 10.0
+ADMIT_S = 5.0  # the safety net: look at the line at least this often
 HIT_TIMEOUT_S = 30.0  # lookup and the part of a hit before its answer event
 EMIT_TIMEOUT_S = 10.0  # the answer event itself, after HIT_TIMEOUT_S is switched off
-BACKOFF_MAX_S = 5.0
 SEAL = "queue"  # Sealer purpose of the stored question
-
-RunOne = Callable[[str], Awaitable[None]]
-Precheck = Callable[[], Awaitable[None]]
-
-
-class RunWorker:
-    """`concurrency` loops, each: next id from the queue, `run_one(id)`, repeat. A loop sleeps in
-    the queue's blocking wait when nothing is queued (no polling), backs off while Redis or the
-    database fail, and is restarted if it ever dies outside a run."""
-
-    def __init__(self, concurrency: int = DEFAULT_CONCURRENCY) -> None:
-        if concurrency < 1:
-            raise ValueError("concurrency must be at least 1")
-        self.concurrency = concurrency
-        self._tasks: set[asyncio.Task[None]] = set()
-        self._busy = 0
-        self._closing = False
-        self._queue: RunQueue | None = None
-        self._run_one: RunOne | None = None
-        self._gate: asyncio.Event | None = None
-        self._precheck: Precheck | None = None
-
-    def start(
-        self,
-        queue: RunQueue,
-        run_one: RunOne,
-        gate: asyncio.Event | None = None,
-        precheck: Precheck | None = None,
-    ) -> None:
-        """`gate` (the startup sweep is done) holds the loops back: a run claimed before it would be
-        failed as an orphan of the previous process. `precheck` runs before a run is taken from the
-        queue and raises when runs cannot start now (firewall down, skills invalid): the runs then
-        stay queued and the loop backs off, instead of being claimed and failed one by one."""
-        self._queue, self._run_one, self._gate, self._precheck = queue, run_one, gate, precheck
-        for _ in range(self.concurrency):
-            self._spawn()
-
-    def _spawn(self) -> None:
-        task = asyncio.create_task(self._loop())
-        self._tasks.add(task)
-        task.add_done_callback(self._done)
-
-    def _done(self, task: asyncio.Task[None]) -> None:
-        self._tasks.discard(task)
-        if self._closing:
-            return
-        # a loop only ends by a bug (or a CancelledError that leaked out of a run): say so and
-        # replace it, never lose a worker silently
-        err = None if task.cancelled() else task.exception()
-        log.error("run worker ended: %s; restarting", type(err).__name__ if err else "cancelled")
-        self._spawn()
-
-    async def _loop(self) -> None:
-        assert self._queue is not None and self._run_one is not None
-        if self._gate is not None:
-            await self._gate.wait()
-        delay = 0.0
-        while True:
-            try:
-                if await self._queue.waiting() == 0:
-                    await self._queue.wait()  # blocks until an enqueue: no polling
-                else:
-                    if self._precheck is not None:
-                        await self._precheck()
-                    run_id = await self._queue.dequeue()
-                    if run_id is not None:
-                        await self._one(run_id)
-                delay = 0.0
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:  # noqa: BLE001 - Redis or Postgres down: wait, then look again
-                log.error("run worker: %s", type(e).__name__)
-                delay = min(BACKOFF_MAX_S, max(0.25, delay * 2))
-                await asyncio.sleep(delay)
-
-    async def _one(self, run_id: str) -> None:
-        self._busy += 1
-        try:
-            await self._run_one(run_id)  # type: ignore[misc]
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:  # noqa: BLE001 - the run's own failure; the loop goes on
-            log.error("run worker: run failed to start: %s", type(e).__name__)
-            await asyncio.sleep(0.25)  # not a spin if the database is what is failing
-        finally:
-            self._busy -= 1
-
-    def active(self) -> int:
-        """Runs executing right now (a run waiting at an approval is not one)."""
-        return self._busy
-
-    def stop(self) -> None:
-        """Cancel every loop at once (a claimed run ends as on shutdown)."""
-        self._closing = True
-        for t in self._tasks:
-            t.cancel()
-
-    async def close(self) -> None:
-        tasks = list(self._tasks)
-        self.stop()
-        await asyncio.gather(*tasks, return_exceptions=True)
+EXTRA_IN_FLIGHT = 2  # runs in flight at most: the sum of the stage limits plus this
+STAGES = ("control", "plan", "extract", "tool")
 
 
 class WebRuns:
-    """`start_web_run`: record a run for the session user and queue it; `run_one`: claim and run."""
+    """`start_web_run`: record a run for the session user, it waits as a `queued` row;
+    `start`: the admission loop and the stage runner."""
 
     def __init__(
         self,
         service: WardenRuns,
-        worker: RunWorker,
-        queue: RunQueue,
+        redis: Any,
         sealer: Sealer,
         cache: Cache | None = None,
         answer_ttl_s: int = 18000,
         max_wait_s: int = 3600,
         embedder: Callable[[], Any] | None = None,
         min_similarity: float = 2.0,
+        limits: dict[str, int] | None = None,
+        max_total: int = 100,
+        max_per_user: int = 10,
     ) -> None:
         self.max_wait_s = max_wait_s  # a run that waited longer is not started (RUN_EXPIRED)
+        self.max_total, self.max_per_user = max_total, max_per_user
+        self.limits = {"control": 8, "plan": 1, "extract": 2, "tool": 8, **(limits or {})}
+        self.model_budget = self.limits.pop("model", 2)
         self.answers = (
             AnswerCache(cache, sealer, answer_ttl_s, embedder, min_similarity)
             if cache is not None and cache.enabled
             else None
         )
-        # Runs parked behind a lead: still `queued` in Postgres and out of Redis (they hold no
-        # worker). run id -> (user, answer key, deadline). Per process: a restart turns them into
-        # ordinary queued runs (reconcile). `_nopark` holds runs that were woken: they never park or
-        # lead again, so a leader that ends uncached releases them all at once.
+        # Runs parked behind a lead: still `queued` in Postgres, never admitted (so never in flight).
+        # run id -> (user, answer key, deadline). Per process: a restart turns them into ordinary
+        # waiting runs. `_nopark` holds runs that were woken: they never park or lead again.
         self._parked: dict[str, tuple[str, str, float]] = {}
         self._nopark: set[str] = set()
         # Answer keys whose run is still deciding (cache lookup, lead): key -> run id. Taken
-        # synchronously in `_parked_behind_lead`, so two identical questions asked at the same instant
-        # cannot both pass the check before either holds the lead. Held only until the decision
-        # (served, took the lead, or runs without one), never for the whole run.
+        # synchronously in `_parked_behind_lead`, so two identical questions asked at the same
+        # instant cannot both pass the check before either holds the lead.
         self._deciding: dict[str, str] = {}
         self._unpark = asyncio.Event()
-        self._unparker: asyncio.Task[None] | None = None
-        self.service = service
-        self.worker = worker
-        self.queue = queue
-        self.sealer = sealer
-        self._reconciler: asyncio.Task[None] | None = None
-        # Runs this process could not end because Postgres failed: claimed runs (question already
-        # wiped, so reconcile would never see them) and refused runs (that reconcile must not start
-        # after the user was told 503). Retried every round; only ids of this process.
-        self._unended: dict[str, bool] = {}  # run id -> only if not yet started
+        self.service, self.redis, self.sealer = service, redis, sealer
+        self._tasks: list[asyncio.Task[None]] = []
+        self._build_lock = asyncio.Lock()
+        self.admission: Admission | None = None
+        self.runner: StageRunner | None = None
+        self.driver: StepDriver | None = None
+        self._unended: dict[str, bool] = {}  # run id -> only if not yet started (Postgres failed)
         self._refused: dict[str, str] = {}  # run id -> the refusal code
 
+    def capacity(self) -> int:
+        return sum(self.limits.values()) + EXTRA_IN_FLIGHT
+
+    async def build(self) -> None:
+        async with self._build_lock:
+            if self.runner is None:
+                await self._build()
+
+    async def _build(self) -> None:
+        pool = await self.service.pool()
+        steps = RunSteps(pool)
+        self.admission = Admission(
+            pool, self.capacity, self.max_wait_s, self.max_total, self.max_per_user
+        )
+        self.driver = StepDriver(self.service, steps, self.begin, self._settled)
+        self.runner = StageRunner(
+            Broker(self.redis, f"{os.uname().nodename}-{os.getpid()}"),
+            steps,
+            self.driver.handlers(),
+            {s: Limit(n) for s, n in self.limits.items()},
+            Budget(self.model_budget),
+            self.driver.end,
+        )
+
     def start(self, ready: asyncio.Event | None = None) -> None:
-        self.worker.start(self.queue, self.run_one, ready, self.service.preflight)
-        self._reconciler = asyncio.create_task(self._reconcile_loop(ready))
+        t = asyncio.create_task(self._main(ready))
+        t.add_done_callback(self._ended)
+        self._tasks.append(t)
         if self.answers is not None:
-            self._unparker = asyncio.create_task(self._unpark_loop())
+            self._tasks.append(asyncio.create_task(self._unpark_loop()))
 
-    async def close(self) -> None:
-        for t in (self._reconciler, self._unparker):
-            if t is not None:
-                t.cancel()
-                await asyncio.gather(t, return_exceptions=True)
-        await self.worker.close()
+    @staticmethod
+    def _ended(t: "asyncio.Task[None]") -> None:
+        if not t.cancelled() and t.exception() is not None:
+            log.error("run broker stopped: %s", type(t.exception()).__name__)
 
-    async def _reconcile_loop(self, ready: asyncio.Event | None) -> None:
+    async def _main(self, ready: asyncio.Event | None) -> None:
+        """After the startup sweep: the stage runner, then the admission loop."""
         if ready is not None:
             await ready.wait()
-        while True:
+        while self.runner is None:
             try:
-                await self._retry_ends()
-                n = await self.queue.reconcile(
-                    await self.service.pool(), skip={*self._refused, *self._parked}
-                )
-                if n:
-                    log.info("queue: %d waiting runs pushed back", n)
+                await self.build()
             except asyncio.CancelledError:
                 raise
-            except Exception as e:  # noqa: BLE001 - try again next round
-                log.warning("queue reconcile failed: %s", type(e).__name__)
-            await asyncio.sleep(RECONCILE_S)
+            except Exception as e:  # noqa: BLE001 - Postgres not ready: again
+                log.warning("run broker not built: %s", type(e).__name__)
+                await asyncio.sleep(1)
+        assert self.admission is not None
+        self.runner.start()
+        while True:
+            self.admission.wake.clear()  # before the look: a kick during it is not lost
+            try:
+                await self._retry_ends()
+                await self._admit_some()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 - the runs stay queued; look again
+                log.warning("admission: %s", type(e).__name__)
+            try:
+                await asyncio.wait_for(self.admission.wake.wait(), ADMIT_S)
+            except TimeoutError:
+                pass
+
+    async def _admit_some(self) -> None:
+        """Start waiting runs while there is room. Runs wait when the skills or the firewall are
+        not ready (nothing is claimed and failed one by one)."""
+        assert self.admission is not None
+        adm, pool = self.admission, await self.service.pool()
+        skip = {*self._parked, *self._refused}
+        await self.service.preflight()
+        while await adm.in_flight() < self.capacity():
+            ids = await adm.candidates(skip)
+            if not ids:
+                return
+            run_id = ids[0]
+            skip.add(run_id)
+            if await self._parked_behind_lead(pool, run_id):
+                continue  # still queued, holding no step, until the lead ends
+            try:
+                got = await adm.claim(run_id)
+            except BaseException:
+                self._release_slot(run_id)
+                raise
+            if got is not None and got.expired:
+                await self._emit_ended(run_id, "RUN_EXPIRED")  # never started: no firewall run
+            if got is None or got.expired:
+                self._release_slot(run_id)
+            if got is not None and not got.expired and self.runner is not None:
+                await self.runner.broker.publish("control", run_id, 1)
+
+    async def _settled(self, run_id: str, out: dict[str, Any]) -> None:
+        """A run ended or paused: there is room in the line."""
+        self._release_slot(run_id)
+        if self.admission is not None:
+            self.admission.kick()
+
+    def kill(self) -> None:
+        """Stop taking and running work now (sync): the next process continues from Postgres."""
+        for t in self._tasks:
+            t.cancel()
+        if self.runner is not None:
+            self.runner.kill()
+
+    async def close(self) -> None:
+        for t in self._tasks:
+            t.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        if self.runner is not None:
+            await self.runner.stop()
 
     async def _retry_ends(self) -> None:
         for run_id, code in list(self._refused.items()):
@@ -235,23 +218,14 @@ class WebRuns:
                     self._unended.pop(run_id, None)
 
     async def start_web_run(self, user: SessionUser, query: str, fresh: bool = False) -> str:
-        """Returns the run id once the run is queued. Refusals (SKILLS_INVALID, no usable bundle,
-        QUEUE_FULL, QUEUE_UNAVAILABLE) leave no open row: the row is written first (the id must not
-        be in Redis before its row and sealed question exist) and ended in this same request when
-        the queue refuses it. The user comes from the session, nothing else."""
+        """Returns the run id once the run is waiting. Refusals (SKILLS_INVALID, no usable bundle,
+        QUEUE_FULL, QUEUE_USER_LIMIT) leave no row. The user comes from the session, nothing else."""
+        await self.build()
         run_id = await self.service.record_queued(
             user.principal_id,
             lambda rid: self.sealer.seal(SEAL, (b"1" if fresh else b"0") + query.encode(), rid),
+            self.admission,
         )
-        try:
-            await self.queue.enqueue(user.principal_id, run_id)
-        except WardenError as e:
-            if await self._end_refused(run_id, e.code):
-                raise
-            if run_id in self._refused:
-                raise  # could not be ended now: it is retried, and reconcile skips it meanwhile
-            # no row matched: a worker already claimed it (the enqueue ran, only its reply was
-            # lost), so the run is real and the user is told so rather than 503
         return run_id
 
     async def _end_refused(self, run_id: str, code: str) -> bool:
@@ -309,45 +283,7 @@ class WebRuns:
     async def _after_cancel(self, user: str, run_id: str) -> None:
         self._parked.pop(run_id, None)
         self._nopark.discard(run_id)
-        self.queue.parked.pop(run_id, None)
-        try:
-            await self.queue.remove(user, run_id)
-        except WardenError:
-            pass  # the id is still in Redis; its claim is refused and the worker drops it
         await self._emit_ended(run_id, "RUN_CANCELLED")
-
-    async def run_one(self, run_id: str) -> None:
-        """Claim `run_id` and run it. Anything that is not a still-queued run is dropped. Whatever
-        goes wrong after the claim ends the run; when even that fails (Postgres down) the id is kept
-        and the 10 s loop tries again, so a claimed run never stays `running` until a restart."""
-        svc = self.service
-        rt = await svc.runtime()  # before the claim: a setup failure leaves the run queued
-        claimed = False
-        parked = False
-        try:
-            if await self._parked_behind_lead(await svc.pool(), run_id):
-                parked = True
-                return  # still queued, holding no worker, until the lead ends (at most the lead TTL)
-            row = await self._claim(await svc.pool(), run_id)
-            if row is None:
-                return
-            if row["expired"]:
-                await self._emit_ended(run_id, "RUN_EXPIRED")  # never started: no firewall run
-                return
-            claimed = True
-            await self._start(rt, run_id, row)
-        except asyncio.CancelledError:  # shutdown: a claimed run is never repeated
-            await asyncio.shield(self._settle(rt, run_id, "RUN_INTERRUPTED", unstarted=not claimed))
-            raise
-        except Exception as e:  # noqa: BLE001 - only the class is logged
-            log.error("web run %s failed outside the graph: %s", run_id, type(e).__name__)
-            await self._settle(rt, run_id, "INTERNAL_ERROR", unstarted=not claimed)
-        finally:
-            self._release_slot(
-                run_id
-            )  # backstop: claim refused, expired, cancelled, error, shutdown
-            if not parked:
-                self._nopark.discard(run_id)  # whichever way the run left: never kept
 
     def _question(self, run_id: str, sealed: Any) -> tuple[str, bool] | None:
         """(question, fresh) from the sealed row value, or None when it cannot be opened."""
@@ -397,7 +333,6 @@ class WebRuns:
             self._release_slot(run_id)
             return False
         self._parked[run_id] = (row["user_id"], key, time.monotonic() + LEAD_TTL_S)
-        self.queue.parked[run_id] = row["user_id"]
         return True
 
     async def _lead_live(self, pool: Any, key: str) -> bool:
@@ -437,10 +372,9 @@ class WebRuns:
                     ):
                         continue
                     del self._parked[run_id]
-                    self.queue.parked.pop(run_id, None)
                     self._nopark.add(run_id)
-                    # admitted before: never refused for a per-user limit; its claim ends it if expired
-                    await self.queue.enqueue(user, run_id, per_user=False)
+                    if self.admission is not None:  # waits as before: its claim ends it if expired
+                        self.admission.kick()
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:  # noqa: BLE001 - reconcile pushes it back within 10 s
@@ -457,29 +391,19 @@ class WebRuns:
             )
         )
 
-    async def _claim(self, pool: Any, run_id: str) -> Any:
-        # FOR UPDATE: a concurrent claim waits, then no longer matches status = 'queued'.
-        # started_at is the real start: durations, the list order and the kill-switch comparison
-        # (a kill while the run waited is not "after it started") follow the execution, not the wait;
-        # queued_at keeps the time the question was asked. A run that waited longer than the limit
-        # (database clock, the same statement) is not started: it ends failed RUN_EXPIRED, question wiped.
-        return await pool.fetchrow(
-            "WITH old AS (SELECT id, queued_query, coalesce(queued_at < now() - make_interval("
-            "secs => $2), false) AS expired FROM runs WHERE id = $1 AND status = 'queued'"
-            " AND ended_at IS NULL FOR UPDATE)"
-            " UPDATE runs r SET queued_query = NULL,"
-            " status = CASE WHEN old.expired THEN 'failed'::run_status ELSE 'running'::run_status END,"
-            " error = CASE WHEN old.expired THEN 'RUN_EXPIRED' END,"
-            " ended_at = CASE WHEN old.expired THEN now() END,"
-            " started_at = CASE WHEN old.expired THEN r.started_at ELSE now() END"
-            " FROM old WHERE r.id = old.id"
-            " RETURNING r.user_id, r.agent_id, old.queued_query AS sealed, old.expired AS expired",
+    async def begin(self, claim: Claim) -> RunState | None:
+        """The first step of a run: the input of its first checkpoint, or None when this ended the
+        run itself (refused, or served from a saved answer). The question stays sealed in the row
+        until the checkpoint holds it (the driver wipes it then), so a repeated first step can read
+        it again."""
+        run_id, rt, pool = claim.run_id, await self.service.runtime(), await self.service.pool()
+        row = await pool.fetchrow(
+            "SELECT user_id, agent_id, queued_query AS sealed FROM runs WHERE id = $1"
+            " AND status = 'running' AND ended_at IS NULL",
             run_id,
-            float(self.max_wait_s),
         )
-
-    async def _start(self, rt: Any, run_id: str, row: Any) -> None:
-        svc, pool = self.service, await self.service.pool()
+        if row is None:
+            return None
         # The cache snapshot comes FIRST, before this run reads the user, the bundle, the groups or
         # anything else: a change after it makes the final save fail, a change before it is read by
         # the later reads. The scope is that of this execution (after the claim), not of the POST.
@@ -497,7 +421,7 @@ class WebRuns:
         )
         if code:
             await self._settle(rt, run_id, code)
-            return
+            return None
         await pool.execute("UPDATE runs SET policy_bundle_sha = $2 WHERE id = $1", run_id, sha)
         planner = await read_chat_planner(pool)
         state: RunState = {
@@ -515,11 +439,12 @@ class WebRuns:
                 and q is not None
                 and await self._cached_run(rt, state, snap, fresh=q[1])
             ):
-                return
-            await svc.execute(run_id, state, rt)
-        finally:
-            await _drop_answer_ctx(rt.deps, run_id)  # a lead is never kept past the run
+                return None
+        except BaseException:
+            await _drop_answer_ctx(rt.deps, run_id)  # a lead is never kept past a failed start
             rt.deps.prestarted.pop(run_id, None)
+            raise
+        return state
 
     async def _cached_run(self, rt: Any, state: RunState, snap: Any, fresh: bool) -> bool:
         """Set up the run's cache context; serve a saved answer when there is one. True when the
