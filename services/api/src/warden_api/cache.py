@@ -30,6 +30,7 @@ LIVE_KEY = "cache:live"
 LIVE_TTL_S = 15
 LOCK_KEY = 7264302  # advisory lock of the outbox worker (7264301 is the migration runner's)
 CHANNEL = "warden_cache"
+BATCH = 1000
 TIMEOUT_S = 0.25  # a hung cache must not slow a request
 
 # KEYS: entry, live, gen:<topic>...   ARGV: ttl, payload, expected generation...
@@ -43,12 +44,29 @@ redis.call('SET', KEYS[1], ARGV[2], 'EX', tonumber(ARGV[1]))
 return 1
 """
 
+# KEYS: gen:<topic>...   ARGV: a fresh random generation per key.
+# INCR an existing generation; a missing one (after a flush or restart) gets the random value, never 1,
+# so an old generation number can never come back.
+_BUMP = """
+for i = 1, #KEYS do
+  if redis.call('EXISTS', KEYS[i]) == 1 then redis.call('INCR', KEYS[i])
+  else redis.call('SET', KEYS[i], ARGV[i]) end
+end
+return 1
+"""
 
-def _topics(topics: Iterable[str]) -> list[str]:
+
+def _fresh() -> int:
+    return int.from_bytes(os.urandom(6), "big")  # 48 bits
+
+
+def _topics(topics: Iterable[str]) -> list[str] | None:
+    """The sorted distinct topics, or None (logged) when one does not exist: a bug in the caller,
+    which on a request path must be a miss, not an error."""
     ts = sorted(set(topics))
-    unknown = [t for t in ts if t not in TOPICS]
-    if unknown:
-        raise ValueError(f"unknown cache topic: {unknown[0]!r}")
+    if any(t not in TOPICS for t in ts):
+        log.error("cache called with an unknown topic")
+        return None
     return ts
 
 
@@ -66,13 +84,22 @@ class Snapshot:
 class Cache:
     """Client of cache-redis. An empty url means caching is off: every call is a miss."""
 
-    def __init__(self, url: str) -> None:
-        self._r: Any = (
-            aioredis.from_url(url, socket_connect_timeout=TIMEOUT_S, socket_timeout=TIMEOUT_S)
-            if url
-            else None
-        )
+    def __init__(self, url: str, password: str = "") -> None:
+        """`password` is passed apart from the url so that it needs no URL escaping. A url that does
+        not parse turns caching off with one error log (class only, never the value)."""
+        self._r: Any = None
+        if url:
+            try:
+                self._r = aioredis.from_url(
+                    url,
+                    password=password or None,
+                    socket_connect_timeout=TIMEOUT_S,
+                    socket_timeout=TIMEOUT_S,
+                )
+            except Exception as e:  # noqa: BLE001 - a bad setting must not stop the api
+                log.error("CACHE_REDIS_URL is not usable, caching is off: %s", type(e).__name__)
         self._put = self._r.register_script(_PUT) if self._r is not None else None
+        self._bump = self._r.register_script(_BUMP) if self._r is not None else None
         self._hits = 0
         self._misses = 0
 
@@ -90,7 +117,7 @@ class Cache:
     async def snapshot(self, topics: Iterable[str]) -> Snapshot | None:
         """The current generations, or None (cache off, down, not live, or a generation unseeded)."""
         ts = _topics(topics)
-        if self._r is None:
+        if self._r is None or ts is None:
             return None
         try:
             live, *gens = await self._r.mget(LIVE_KEY, *[f"gen:{t}" for t in ts])
@@ -104,7 +131,7 @@ class Cache:
     async def get(self, key: str, topics: Iterable[str]) -> bytes | None:
         """The stored value, only when every topic generation still matches and the cache is live."""
         ts = _topics(topics)
-        if self._r is None:
+        if self._r is None or ts is None:
             return None
         try:
             payload, live, *gens = await self._r.mget(key, LIVE_KEY, *[f"gen:{t}" for t in ts])
@@ -136,6 +163,8 @@ class Cache:
     async def bump(self, *topics: str) -> None:
         """Best effort direct invalidation after a commit; the outbox row is the guarantee."""
         ts = _topics(topics)
+        if ts is None:
+            ts = sorted(TOPICS)  # an unknown topic: invalidate everything rather than nothing
         if self._r is None or not ts:
             return
         try:
@@ -144,13 +173,12 @@ class Cache:
             self._failed("bump", e)
 
     async def apply(self, topics: Iterable[str]) -> None:
-        """INCR the generation of each topic. Raises: the outbox worker must roll back on failure."""
-        if self._r is None:
+        """Bump the generation of each topic (a missing one becomes a fresh random value, never 1).
+        Raises: the outbox worker must roll back on failure."""
+        ts = _topics(topics)
+        if self._r is None or self._bump is None or not ts:
             return
-        async with self._r.pipeline(transaction=False) as p:
-            for t in _topics(topics):
-                p.incr(f"gen:{t}")
-            await p.execute()
+        await self._bump(keys=[f"gen:{t}" for t in ts], args=[_fresh() for _ in ts])
 
     async def seed(self) -> None:
         """Give every topic without a generation a random 48-bit one (after a flush), so an old
@@ -159,7 +187,7 @@ class Cache:
             return
         async with self._r.pipeline(transaction=False) as p:
             for t in sorted(TOPICS):
-                p.set(f"gen:{t}", int.from_bytes(os.urandom(6), "big"), nx=True)
+                p.set(f"gen:{t}", _fresh(), nx=True)
             await p.execute()
 
     async def renew(self) -> None:
@@ -195,13 +223,19 @@ class OutboxWorker:
     """Turns `cache_outbox` rows into generation bumps. One dedicated Postgres connection (not the
     pool's) holds the advisory lock, LISTENs and runs the drain, so only one process works at a time."""
 
-    def __init__(self, dsn: str, cache: Cache) -> None:
+    def __init__(self, dsn: str, cache: Cache, batch: int = BATCH) -> None:
+        self._batch = batch
         self._dsn = dsn
         self._cache = cache
         self._conn: asyncpg.Connection | None = None
         self._locked = False
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+
+    @property
+    def is_leader(self) -> bool:
+        """True while this worker holds the advisory lock."""
+        return self._locked
 
     def start(self) -> None:
         if self._task is None:
@@ -216,7 +250,7 @@ class OutboxWorker:
 
     async def _connection(self) -> asyncpg.Connection:
         if self._conn is None or self._conn.is_closed():
-            self._conn = await asyncpg.connect(self._dsn, timeout=5)
+            self._conn = await asyncpg.connect(self._dsn, timeout=5, command_timeout=5)
             self._locked = False
         return self._conn
 
@@ -232,12 +266,13 @@ class OutboxWorker:
         """One round: seed missing generations, apply every queued topic to Redis, delete the rows
         (one transaction: Redis first, then commit, so a crash repeats an INCR, which is harmless,
         and a failed INCR rolls back so the rows are retried), then renew the heartbeat unless a
-        row has waited more than 5 s. Returns the rows handled. Raises on a Postgres or Redis error."""
+        row has waited more than 5 s (renewed every tick, about 1 s, not every 5 s: it restores an
+        evicted key at once). With caching off the rows are only deleted, so the table cannot grow. Returns the rows handled. Raises on a Postgres or Redis error."""
         conn = await self._connection()
         await self._cache.seed()
         async with conn.transaction():
             rows = await conn.fetch(
-                "SELECT id, topic FROM cache_outbox ORDER BY id LIMIT 1000 FOR UPDATE"
+                "SELECT id, topic FROM cache_outbox ORDER BY id LIMIT $1 FOR UPDATE", self._batch
             )
             if rows:
                 await self._cache.apply({r["topic"] for r in rows})
@@ -262,7 +297,8 @@ class OutboxWorker:
                     self._locked = True
                     await conn.add_listener(CHANNEL, lambda *_: self._wake.set())
                 self._wake.clear()
-                await self.drain()
+                if await self.drain() >= self._batch:
+                    continue  # a full batch: more is waiting, no pause
                 try:
                     await asyncio.wait_for(self._wake.wait(), 1)
                 except TimeoutError:

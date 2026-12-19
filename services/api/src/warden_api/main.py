@@ -107,7 +107,13 @@ def create_app(
 
     pools: list[asyncpg.Pool] = [pool] if pool else []
     # Answer cache (cache-redis): an empty CACHE_REDIS_URL turns it off, every lookup is then a miss.
-    cache = cache if cache is not None else Cache(os.environ.get("CACHE_REDIS_URL", ""))
+    cache = (
+        cache
+        if cache is not None
+        else Cache(
+            os.environ.get("CACHE_REDIS_URL", ""), os.environ.get("CACHE_REDIS_PASSWORD", "")
+        )
+    )
     sealer = Sealer(svc_secret)
     outbox = OutboxWorker(settings.database_url, cache)  # its own Postgres connection, not the pool
 
@@ -243,8 +249,8 @@ def create_app(
             log.error("orphan sweep failed: %s", type(e).__name__)
         finally:
             started.set()  # the browser app may start runs now: the sweep can no longer hit them
-        if cache.enabled:
-            outbox.start()
+        if pool is None:  # a caller-supplied pool means a test double: no worker connection
+            outbox.start()  # also with caching off: it then only empties cache_outbox
         defs = None
         port = os.environ.get("WARDEN_RAG_DEFS_PORT", "")
         if port:  # list-only MCP definitions of rag.search for the firewall registry (core only)

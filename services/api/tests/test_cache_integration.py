@@ -4,9 +4,10 @@ The auth-failure case uses a password against the test Redis, which has none: th
 the AUTH with an error, which is the same exception path as a wrong password on cache-redis.
 """
 
+import asyncio
 import os
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 
 import asyncpg
 import pytest
@@ -93,7 +94,7 @@ async def test_each_topic_table_change_invalidates(
     assert await saved(cache, "ans:t", [topic])
     assert await cache.get("ans:t", [topic]) == b"answer"
     await pool.execute(sql)  # statement-level: fires even when no row matches
-    assert await worker.drain() == 1
+    assert await worker.drain() >= 1  # other suites may add rows of their own
     assert await cache.get("ans:t", [topic]) is None
     assert await worker.drain() == 0
 
@@ -134,26 +135,114 @@ async def test_heartbeat_gone_means_miss(cache: Cache, worker: OutboxWorker) -> 
     assert await cache.snapshot(["org"]) is None
 
 
-async def test_failed_redis_rolls_back_so_rows_are_retried(
-    pool: asyncpg.Pool, cache: Cache
+class ApplyFails(Cache):
+    """Seeding works; the generation step fails after the drain transaction has read its rows."""
+
+    async def apply(self, topics: Iterable[str]) -> None:
+        raise ConnectionError("redis went away mid-drain")
+
+
+async def test_redis_before_delete_failed_bump_keeps_rows_for_the_next_drain(
+    pool: asyncpg.Pool, cache: Cache, worker: OutboxWorker
 ) -> None:
-    broken = OutboxWorker(db_url(), Cache("redis://127.0.0.1:1/0"))
+    assert await saved(cache, "ans:r", ["models"])
+    rid = await pool.fetchval("INSERT INTO cache_outbox (topic) VALUES ('models') RETURNING id")
+    broken = OutboxWorker(db_url(), ApplyFails(CACHE_URL))
     try:
-        await pool.execute("UPDATE settings SET value = value WHERE key = 'chat_planner'")
-        before = await pool.fetchval("SELECT count(*) FROM cache_outbox")
-        with pytest.raises(Exception):  # noqa: B017 - the bump failure surfaces to the loop
+        with pytest.raises(ConnectionError):
             await broken.drain()
-        assert await pool.fetchval("SELECT count(*) FROM cache_outbox") >= before >= 1
     finally:
         await broken.close()
+    assert await pool.fetchval("SELECT count(*) FROM cache_outbox WHERE id = $1", rid) == 1
+    assert await cache.get("ans:r", ["models"]) == b"answer"  # nothing was bumped
+    assert await worker.drain() >= 1  # the next drain applies the same row
+    assert await pool.fetchval("SELECT count(*) FROM cache_outbox WHERE id = $1", rid) == 0
+    assert await cache.get("ans:r", ["models"]) is None
+
+
+async def test_bump_on_a_missing_generation_is_random_never_one(
+    cache: Cache, worker: OutboxWorker
+) -> None:
+    raw = aioredis.from_url(CACHE_URL)
+    try:
+        old = await cache.snapshot(["org"])
+        assert old is not None
+        for _ in range(2):  # two restarts, each with a bump before the worker seeds
+            await raw.flushdb()
+            await cache.bump("org")
+            assert int(await raw.get("gen:org") or 0) > 1 << 16
+            await worker.drain()
+            snap = await cache.snapshot(["org"])
+            assert snap is not None
+            assert snap.gens != old.gens
+            assert await cache.put("ans:old", b"x", old, 60) is False
+            old = snap
+    finally:
+        await raw.aclose()
+
+
+async def test_worker_loop_heartbeat_batches_and_takeover(pool: asyncpg.Pool, cache: Cache) -> None:
+    await pool.execute("DELETE FROM cache_outbox")
+    raw = aioredis.from_url(CACHE_URL)
+    a = b = None
+    try:
+        # old rows beyond the batch: drained, but the heartbeat is withheld while any is older than 5 s
+        for _ in range(3):
+            await pool.execute(
+                "INSERT INTO cache_outbox (topic, created_at) VALUES ('org', now() - interval '10 s')"
+            )
+        w = OutboxWorker(db_url(), cache, batch=1)
+        try:
+            assert await w.drain() == 1
+            assert await raw.exists("cache:live") == 0
+            assert await w.drain() == 1
+            assert await raw.exists("cache:live") == 0
+            assert await w.drain() == 1  # empty afterwards: renewed
+            assert await raw.exists("cache:live") == 1
+        finally:
+            await w.close()
+        # the loop follows a full batch at once, and a second worker takes over a dropped leader
+        a = OutboxWorker(db_url(), cache, batch=1)
+        b = OutboxWorker(db_url(), cache, batch=1)
+        a.start()
+        for _ in range(50):
+            if a.is_leader:
+                break
+            await asyncio.sleep(0.1)
+        assert a.is_leader
+        b.start()
+        await asyncio.sleep(0.3)
+        assert not b.is_leader
+        await pool.execute("SELECT pg_terminate_backend($1)", a._conn.get_server_pid())  # type: ignore[union-attr]
+        await a.close()
+        for _ in range(50):
+            if b.is_leader:
+                break
+            await asyncio.sleep(0.1)
+        assert b.is_leader
+        gen = await raw.get("gen:models")
+        for _ in range(3):
+            await pool.execute("INSERT INTO cache_outbox (topic) VALUES ('models')")
+        for _ in range(30):
+            if await raw.get("gen:models") != gen:
+                break
+            await asyncio.sleep(0.1)
+        assert await raw.get("gen:models") != gen
+    finally:
+        for x in (a, b):
+            if x is not None:
+                await x.close()
+        await raw.aclose()
+        await pool.execute("DELETE FROM cache_outbox")
 
 
 async def test_unusable_redis_is_a_miss_never_an_exception(cache: Cache) -> None:
-    for url in (
-        "redis://127.0.0.1:1/0",  # down
-        CACHE_URL.replace("redis://", "redis://:wrong-password@"),  # auth refused
+    for url, password in (
+        ("redis://127.0.0.1:1/0", ""),  # down
+        (CACHE_URL, "wrong/pass@word:#?"),  # auth refused; no URL escaping needed
+        ("redis://host:not-a-port/0", "x"),  # does not parse: caching off, no exception
     ):
-        c = Cache(url)
+        c = Cache(url, password)
         try:
             snap = await cache.snapshot(["org"])
             assert await c.snapshot(["org"]) is None

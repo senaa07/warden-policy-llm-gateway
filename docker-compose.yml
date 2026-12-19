@@ -188,7 +188,8 @@ services:
       WARDEN_SERVICE_SECRET_CLI: ${WARDEN_SERVICE_SECRET_CLI}  # verifies the cli's calls to :8000
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
-      CACHE_REDIS_URL: ${CACHE_REDIS_URL:-}  # empty: answer caching off
+      CACHE_REDIS_URL: ${CACHE_REDIS_URL:-}  # empty: answer caching off; the api never waits for cache-redis
+      CACHE_REDIS_PASSWORD: ${CACHE_REDIS_PASSWORD}  # apart from the url: needs no URL escaping
       FIREWALL_URL: http://firewall:8080
       DEMO_RESET_SIGNING_KEY: ${DEMO_RESET_SIGNING_KEY}  # signs only the admin demo reset
       LANGSMITH_TRACING: "false"  # nothing in the stack sends traces out (ADR-0028)
@@ -227,8 +228,6 @@ services:
       postgres:
         condition: service_healthy
       redis:
-        condition: service_healthy
-      cache-redis:
         condition: service_healthy
     networks:  # toolnet is temporary: the firewall fronts tools from M2
       core:
