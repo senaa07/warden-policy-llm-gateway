@@ -83,10 +83,11 @@ type Store struct {
 	aead cipher.AEAD
 	key  []byte // the value key, only to derive purpose keys (Fingerprint)
 
-	mu    sync.Mutex
-	cache map[string]Label
-	since time.Time // when the cache was last emptied or first filled; see expireCache
-	gen   uint64    // bumped by InvalidateLabels; a read that started before a bump must not fill the cache
+	mu      sync.Mutex
+	cache   map[string]Label
+	since   time.Time // when the cache was last emptied or first filled; see expireCache
+	orgSeen int64     // last cache_outbox id of topic org that the label cache was valid for
+	gen     uint64    // bumped by InvalidateLabels; a read that started before a bump must not fill the cache
 
 	scanMu sync.Mutex
 	scans  map[string]*runScan
@@ -268,9 +269,37 @@ func (s *Store) Meta(ctx context.Context, id string) (Meta, error) {
 // principals.disabled_at, so the cached result also depends on membership: InvalidateLabels (fired
 // by a LabelChannel message) drops the cache when either changes.
 func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
+	return s.effective(ctx, id, true)
+}
+
+// EffectiveFresh is Effective without the cache in either direction: the join is read from the
+// database now. A read that must see a membership change at once (a declared restricted read) uses it.
+func (s *Store) EffectiveFresh(ctx context.Context, id string) (Label, error) {
+	return s.effective(ctx, id, false)
+}
+
+// syncOrg drops the label cache when principals or group_members changed since the last look (the
+// api's change queue, cache_outbox topic org, is written by a trigger on both tables, so a disabled
+// or re-enabled group is noticed even when no message was published). A failed look drops the cache.
+func (s *Store) syncOrg(ctx context.Context) {
+	var seen int64
+	err := s.DB.Pool.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM cache_outbox WHERE topic = 'org'`).Scan(&seen)
+	s.mu.Lock()
+	changed := err != nil || seen != s.orgSeen
+	s.orgSeen = seen
+	s.mu.Unlock()
+	if changed {
+		s.InvalidateLabels()
+	}
+}
+
+func (s *Store) effective(ctx context.Context, id string, useCache bool) (Label, error) {
+	if useCache {
+		s.syncOrg(ctx)
+	}
 	s.mu.Lock()
 	s.expireCache()
-	if l, ok := s.cache[id]; ok {
+	if l, ok := s.cache[id]; ok && useCache {
 		s.mu.Unlock()
 		return cloneLabel(l), nil
 	}
@@ -307,7 +336,9 @@ func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 	if err != nil {
 		return Label{}, err
 	}
-	s.fill(id, out, gen)
+	if useCache {
+		s.fill(id, out, gen)
+	}
 	return out, nil
 }
 

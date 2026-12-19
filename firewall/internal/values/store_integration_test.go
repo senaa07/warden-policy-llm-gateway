@@ -240,8 +240,9 @@ func TestEffectiveLabelLineage(t *testing.T) {
 		if _, err := db.Pool.Exec(ctx, `DELETE FROM group_members WHERE member_id = $1`, member); err != nil {
 			t.Fatal(err)
 		}
-		if stale, _ := s.Effective(ctx, cid); !slices.Contains(stale.Readers, member) {
-			t.Fatal("expected the cached label before the signal")
+		// the change queue (a trigger on group_members and principals) is noticed without any signal
+		if now, _ := s.Effective(ctx, cid); slices.Contains(now.Readers, member) {
+			t.Fatal("the removed member still reads: the label cache missed the change")
 		}
 		lctx, cancel := context.WithCancel(ctx)
 		defer cancel()

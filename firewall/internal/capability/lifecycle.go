@@ -304,7 +304,7 @@ func (r *Runs) Reissue(ctx context.Context, runID, agentID, userID string) (stri
 			return err
 		}
 		var userOn bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM principals WHERE id = $1 AND kind = 'user' AND disabled_at IS NULL)`, userID).Scan(&userOn); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM (SELECT 1 FROM principals WHERE id = $1 AND kind = 'user' AND disabled_at IS NULL FOR SHARE) u)`, userID).Scan(&userOn); err != nil {
 			return fmt.Errorf("capability: user check: %w", err)
 		}
 		if !userOn {

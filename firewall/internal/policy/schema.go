@@ -281,7 +281,29 @@ func validateDataRules(v any) []error {
 			add("data_rules: unknown key %q", k)
 		}
 	}
+	// A bundle that lets a plan-declared read reach the local model above its plain cap must
+	// keep secret data away from it with a tag rule: the cap never covers a secret tag.
+	if caps, ok := m["llm_max_confidentiality"].(map[string]any); ok {
+		if _, declared := caps["local_declared"]; declared && !deniesSecretToLocal(m["tags"]) {
+			add("data_rules.llm_max_confidentiality.local_declared needs a tags rule for \"secret\" that denies local_llm or any")
+		}
+	}
 	return errs
+}
+
+// deniesSecretToLocal reports whether the tag rules contain one for "secret" whose deny_sinks
+// holds local_llm or any.
+func deniesSecretToLocal(tags any) bool {
+	rules, _ := tags.([]any)
+	for _, r := range rules {
+		rm, _ := r.(map[string]any)
+		if rm["tag"] != "secret" {
+			continue
+		}
+		l, _ := stringList(rm["deny_sinks"])
+		return contains(l, "local_llm") || contains(l, "any")
+	}
+	return false
 }
 
 func validTag(t string) bool { return values.ValidTag(t) }

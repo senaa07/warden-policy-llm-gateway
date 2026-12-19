@@ -60,7 +60,12 @@ func (p *Pipeline) CheckContentUse(ctx context.Context, valueID, purpose, runID 
 	if runID == "" || runID != m.RunID {
 		return "", fmt.Errorf("content read for a value outside run %q", runID)
 	}
-	eff, err := p.Values.Effective(ctx, valueID)
+	// A declared read decides on the membership of this moment: no label cache.
+	read := p.Values.Effective
+	if declared {
+		read = p.Values.EffectiveFresh
+	}
+	eff, err := read(ctx, valueID)
 	if err != nil {
 		return "", err
 	}
@@ -268,6 +273,7 @@ func (p *Pipeline) coveredBy(ctx context.Context, id string, readers []string, u
 			SELECT $1::text
 			UNION
 			SELECT gm.group_id FROM group_members gm JOIN g ON gm.member_id = g.id
+			JOIN principals gp ON gp.id = gm.group_id AND gp.disabled_at IS NULL
 		) SELECT EXISTS (SELECT 1 FROM g WHERE id = ANY($2::text[]))`, id, readers).Scan(&ok)
 	if err != nil {
 		return false, fmt.Errorf("reader groups: %w", err)
