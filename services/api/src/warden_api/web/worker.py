@@ -603,8 +603,8 @@ class WebRuns:
                         if e.code != "RUN_ENDED":
                             raise
                     done = await pool.fetchval(
-                        "UPDATE runs SET status = 'completed', error = NULL, ended_at = now()"
-                        " WHERE id = $1 AND status = 'running' RETURNING id",
+                        "UPDATE runs SET status = 'completed', error = NULL, ended_at = now(),"
+                        " queued_query = NULL WHERE id = $1 AND status = 'running' RETURNING id",
                         run_id,
                     )
                     if done is None:

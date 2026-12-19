@@ -886,6 +886,7 @@ async def test_saved_answers(
             assert len(h.planners) == planned and hit not in h.planners
             r = await row(pool, hit)
             assert (r["s"], r["cached_from"]) == ("completed", origin)
+            assert await pool.fetchval("SELECT queued_query FROM runs WHERE id=$1", hit) is None
             assert hit in h.fw.started and hit in h.fw.ended
             kinds = await h.kinds(hit)
             assert kinds == ["answer", "run_ended"]

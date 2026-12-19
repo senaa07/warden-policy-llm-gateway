@@ -174,7 +174,7 @@ async def fail_orphans(
                 keep.append(r["id"])
     rows = await pool.fetch(
         "UPDATE runs SET status = 'failed', error = CASE WHEN status = 'running'"
-        " THEN 'RUN_INTERRUPTED' ELSE 'RUN_NOT_RESUMABLE' END, ended_at = now()"
+        " THEN 'RUN_INTERRUPTED' ELSE 'RUN_NOT_RESUMABLE' END, ended_at = now(), queued_query = NULL"
         " WHERE mode = 'warden' AND driver = 'api' AND status IN ('running', 'waiting_approval')"
         " AND NOT (id = ANY($1::text[])) RETURNING id, error",
         keep,

@@ -508,7 +508,7 @@ async def _finish(
 ) -> None:
     await pool.execute(
         "UPDATE runs SET status = $2::run_status, tool_calls_count = $3, langfuse_trace_id = $4,"
-        " error = $5, ended_at = now() WHERE id = $1",
+        " error = $5, ended_at = now(), queued_query = NULL WHERE id = $1",
         run_id,
         status,
         len(calls),

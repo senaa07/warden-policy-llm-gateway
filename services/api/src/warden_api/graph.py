@@ -774,8 +774,8 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             await fence()
             stored = await deps.pool.fetchval(
                 "UPDATE runs SET status = CASE WHEN status = 'halted' THEN status"
-                " ELSE $2::run_status END, error = $3, ended_at = now() WHERE id = $1"
-                " RETURNING status::text",
+                " ELSE $2::run_status END, error = $3, ended_at = now(), queued_query = NULL"
+                " WHERE id = $1 RETURNING status::text",
                 run_id,
                 status,
                 code or None,
@@ -1022,8 +1022,8 @@ async def resume_graph(
                 # fail closed with the firewall's own code (RUN_ENDED, AGENT_SUSPENDED, ...)
                 code = e.code if isinstance(e, WardenError) else "RUN_NOT_RESUMABLE"
                 failed = await deps.pool.fetchval(
-                    "UPDATE runs SET status = 'failed', error = $2, ended_at = now()"
-                    " WHERE id = $1 AND status = ANY($3::run_status[]) AND ended_at IS NULL"
+                    "UPDATE runs SET status = 'failed', error = $2, ended_at = now(),"
+                    " queued_query = NULL WHERE id = $1 AND status = ANY($3::run_status[]) AND ended_at IS NULL"
                     " RETURNING id",
                     run_id,
                     code,
