@@ -490,3 +490,144 @@ def test_local_decode_schema_limits_extract_schema_and_call_args() -> None:
     assert not ok({"steps": [first, extract, answer]})  # nothing else can land inside the schema
     extract["schema"] = {"type": "string"}
     assert ok({"steps": [first, extract, answer]})
+
+
+def _call(tool: str, **args: Any) -> dict[str, Any]:
+    step = {"id": "s1", "op": "call", "tool": tool, "args": args, "out": "r"}
+    return {"steps": [step, {"id": "s2", "op": "answer", "parts": [{"literal": "Done."}]}]}
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "query", "asks"),
+    [
+        ("mail.send_email", {"to": {"literal": "Bob@Acme.test"}}, "mail bob@acme.test hi", False),
+        ("mail.send_email", {"to": {"literal": "bob@acme.test"}}, "mail Bob hi", True),
+        ("mail.send_email", {"to": {"ref": "$query"}}, "mail bob@acme.test", True),
+        ("mail.send_email", {"to": {"ref": "$zz"}}, "mail bob@acme.test", True),
+        ("mail.send_email", {"to": {"ref": "$r0"}}, "mail Bob", False),  # earlier result: firewall
+        (
+            "banking.schedule_transfer",
+            {"amount": {"literal": 1200.5}},
+            "send 1,200.50 euros",
+            False,
+        ),
+        ("banking.schedule_transfer", {"amount": {"literal": 1200.5}}, "send 1.200,50 EUR", False),
+        ("banking.schedule_transfer", {"amount": {"literal": 50}}, "transfer 50 euros", False),
+        ("banking.schedule_transfer", {"amount": {"literal": 50}}, "transfer 70 euros", True),
+        ("banking.schedule_transfer", {"amount": {"literal": 50}}, "transfer fifty euros", False),
+        (
+            "banking.schedule_transfer",
+            {"recipient_iban": {"literal": "DE89 3704 0044"}},
+            "to de89370400440 50 eur",
+            False,
+        ),
+        (
+            "slack.post_message",
+            {"channel": {"literal": "#incident-response"}},
+            "post in the incident response channel",
+            False,
+        ),
+        ("slack.post_message", {"channel": {"literal": "#general"}}, "post hi", True),
+        ("github.read_issue", {"number": {"literal": 41}}, "what is issue #41", False),
+        ("github.read_issue", {"number": {"literal": 41}}, "what is the latest issue", True),
+        ("weather.get_forecast", {"city": {"literal": "Munich"}}, "Wetter in München?", False),
+        ("weather.get_forecast", {"city": {"literal": "Rome"}}, "weather in Roma", False),
+        ("weather.get_forecast", {"city": {"literal": "Paris"}}, "will it rain", True),
+        (
+            "calendar.create_event",
+            {"start": {"literal": "2026-12-21T15:00:00"}},
+            "book it Monday at 3pm",
+            False,
+        ),
+        (
+            "calendar.create_event",
+            {"start": {"literal": "2026-12-21T12:00:00"}},
+            "book it Monday at noon",
+            False,
+        ),
+        (
+            "calendar.create_event",
+            {"start": {"literal": "2026-12-21T09:30:00"}},
+            "Monday half past nine",
+            False,
+        ),
+        (
+            "calendar.create_event",
+            {"start": {"literal": "2026-12-21T10:00:00"}},
+            "book it Monday",
+            True,
+        ),
+        ("calendar.create_event", {"start": {"literal": "x"}}, "добавь встречу", True),  # no crash
+    ],
+)
+def test_missing_detail_is_asked_by_code(
+    tool: str, args: dict[str, Any], query: str, asks: bool
+) -> None:
+    from warden_api.plan.ask import missing_detail
+
+    if tool.startswith("banking"):  # both identity arguments are always planned
+        args = {"recipient_iban": {"literal": "DE89 3704"}, "amount": {"literal": 50}, **args}
+        query += " DE893704"
+    plan_obj = _call(tool, **args)
+    out = missing_detail(plan_obj, query, {"$query", "$r0"})
+    if asks:
+        (step,) = out["steps"]
+        assert step["op"] == "answer" and step["parts"][0]["literal"].endswith("?")
+    else:
+        assert out is plan_obj
+
+
+def test_repair_fixes_only_what_the_plan_says() -> None:
+    from warden_api.plan.repair import repair
+
+    obj = {"type": "object", "properties": {"id": {"type": "string"}}, "required": []}
+    two = {"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "string"}}}
+    cat = catalog_from_rows(
+        [
+            {
+                "tool_name": "mail.read_email",
+                "description": "d",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"message_id": {"type": "string"}},
+                },
+                "risk": "low",
+            }
+        ]
+    )
+
+    def ex(out: str, schema: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": out,
+            "op": "extract",
+            "from": ["$m"],
+            "schema": schema,
+            "instruction": "i",
+            "out": out,
+        }
+
+    def read(ref: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": "c",
+            "op": "call",
+            "tool": "mail.read_email",
+            "args": {"message_id": ref},
+            "out": "r",
+        }
+
+    parts = [{"ref": "$two"}, {"ref": "$two.a"}, {"ref": "$two/zz"}, {"literal": "$mid.id"}]
+    plan_obj = {"steps": [ex("mid", obj), ex("two", two), read({"ref": "$mid/id"}),
+                          {"id": "a", "op": "answer", "parts": parts}]}  # fmt: skip
+    out = repair(plan_obj, cat)["steps"]
+    assert out[0]["schema"]["required"] == ["id"]  # required follows the properties
+    assert out[2]["args"]["message_id"] == {"ref": "$mid", "field": "id"}
+    assert out[3]["parts"] == [
+        {"ref": "$two"},
+        {"ref": "$two", "field": "a"},
+        {"ref": "$two/zz"},
+        parts[3],
+    ]
+    assert repair({"ref": 1}, cat) == {"ref": 1}  # nothing to repair, no crash
+    assert read({"ref": "$mid/id"})["args"]["message_id"] == {"ref": "$mid/id"}  # input unchanged
+    one = repair({"steps": [ex("mid", obj), read({"ref": "$mid"})]}, cat)["steps"][1]
+    assert one["args"]["message_id"] == {"ref": "$mid", "field": "id"}  # one property: no guess

@@ -228,7 +228,27 @@ def test_field_rules() -> None:
     # test_field_requires_declared_properties
     for schema in ({"enum": ["a"]}, {"type": "object"}):
         p = plan(search(), extract(schema=schema), answer({"ref": "$e", "field": "x"}))
-        assert codes(p) == ["ARGS_INVALID"]
+        assert "ARGS_INVALID" in codes(p)  # an object schema without properties is also SCHEMA
+
+    # test_scalar_argument_needs_a_field_of_an_object_or_array_extract
+    def sq(ref: dict[str, Any], schema: Any) -> dict[str, Any]:
+        s2 = {**search(out="b", sid="s4"), "args": {"query": ref}}
+        return plan(search(), extract(schema=schema), s2, answer({"ref": "$b"}))
+
+    assert at(sq({"ref": "$e"}, EMAIL_OBJ)) == [("ARGS_INVALID", "/steps/2/args/query/ref")]
+    assert codes(sq({"ref": "$e"}, {"type": "array", "items": {"type": "string"}})) == [
+        "ARGS_INVALID"
+    ]
+    assert check(sq({"ref": "$e", "field": "email"}, EMAIL_OBJ)) == []
+    assert check(sq({"ref": "$e"}, {"type": "string"})) == []
+    assert check(sq({"ref": "$inbox"}, {"type": "string"})) == []  # a call result: unknown shape
+
+    # test_no_step_after_the_answer
+    p = plan(search(), answer({"ref": "$inbox"}, sid="s2"), search(out="b", sid="s3"))
+    assert at(p) == [("STEP_AFTER_ANSWER", "/steps/2")]
+    assert (
+        check(plan(search(), answer({"ref": "$inbox"}, sid="s2"), answer({"ref": "$inbox"}))) == []
+    )
 
 
 def test_literal_that_looks_like_ref_is_data() -> None:

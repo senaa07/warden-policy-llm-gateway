@@ -20,6 +20,8 @@ from warden_common.tracing import llm_trace_meta
 
 from warden_api.firewall_client import ValueMeta
 from warden_api.gateway_chat import Transport, complete
+from warden_api.plan.ask import missing_detail
+from warden_api.plan.repair import repair
 from warden_api.plan.validate import Catalog, CatalogTool
 from warden_api.skills import Skill
 from warden_api.value_table import build_value_table
@@ -349,7 +351,7 @@ async def plan(
     feedback: Sequence[dict[str, str]] = (),
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Returns the (unvalidated) plan object; PLANNER_FAILED if no JSON object after one retry.
+    """Returns the plan object, repaired and checked for missing detail but not validated; PLANNER_FAILED if no JSON object after one retry.
     `feedback` (the second try): validator codes and paths of the rejected plan, nothing else."""
     if planner not in PLANNERS:
         raise WardenError("PLANNER_FAILED", f"unknown planner {planner!r}", 400)
@@ -427,5 +429,6 @@ async def plan(
             max_tokens=1200 if response_format else None,
         )
         if (out := _parse(raw)) is not None:
-            return out
+            # code, not the model: fix known slips, ask when a detail is not in the question
+            return missing_detail(repair(out, catalog), query, {v.ref for v in values})
     raise WardenError("PLANNER_FAILED", "planner did not return a JSON plan", 502)
