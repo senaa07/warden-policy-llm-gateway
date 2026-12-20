@@ -53,7 +53,7 @@ extract whose schema is an enum; cases must cover every value)
 VALUE is {"literal": <data>}, {"ref": "$name"} or {"ref": "$name","field": "<field>"}.
 How to plan:
 1. A question about data: call a tool to read, extract the answer, then answer with that value \
-The extract schema is {"type":"string"} (or number, integer, boolean), \
+(read, extract, answer). The extract schema is {"type":"string"} (or number, integer, boolean), \
 {"enum":[...]} or a flat object such as \
 {"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],\
 "additionalProperties":false}. For a question use the "answer" object and answer with {"ref":"$name","field":"answer"}; name another field (iban, id) \

@@ -35,7 +35,8 @@ def _required(node: Any, depth: int = 0) -> None:
         return
     props = node.get("properties")
     if isinstance(props, dict) and node.get("type") == "object" and props:
-        node["required"] = list(props)
+        if not node.get("required"):
+            node["required"] = list(props)
         for sub in props.values():
             _required(sub, depth + 1)
     _required(node.get("items"), depth + 1)

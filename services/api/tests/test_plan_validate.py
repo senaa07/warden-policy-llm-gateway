@@ -228,7 +228,7 @@ def test_field_rules() -> None:
     # test_field_requires_declared_properties
     for schema in ({"enum": ["a"]}, {"type": "object"}):
         p = plan(search(), extract(schema=schema), answer({"ref": "$e", "field": "x"}))
-        assert "ARGS_INVALID" in codes(p)  # an object schema without properties is also SCHEMA
+        assert codes(p) == (["SCHEMA", "ARGS_INVALID"] if "type" in schema else ["ARGS_INVALID"])
 
     # test_scalar_argument_needs_a_field_of_an_object_or_array_extract
     def sq(ref: dict[str, Any], schema: Any) -> dict[str, Any]:

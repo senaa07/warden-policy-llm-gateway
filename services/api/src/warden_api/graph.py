@@ -313,9 +313,11 @@ def _declare_restricted(node: Any) -> None:
     if isinstance(node, dict):
         if node.get("op") == "extract":
             node["restricted"] = True
-        for k, v in node.items():
-            if k != "schema":
-                _declare_restricted(v)
+        for k in ("steps", "body"):  # steps only: never into literals, args or schemas
+            _declare_restricted(node.get(k))
+        if isinstance(node.get("cases"), dict):
+            for body in node["cases"].values():
+                _declare_restricted(body)
     elif isinstance(node, list):
         for v in node:
             _declare_restricted(v)
