@@ -53,12 +53,14 @@ test-integration: test-db
 test-integration-py: test-db
 	uv run pytest -m integration
 
+# Measure each stage's capacity on this machine (needs the stack up; see docs/runbooks/message-broker.md).
+# The gateway keys come from the env files, the service secret from the api container; never printed.
+capacity:
+	@set -a; . ./env.example; [ ! -f .env ] || . ./.env; [ ! -f .env.local ] || . ./.env.local; set +a; \
+	unset WARDEN_SERVICE_SECRET; uv run python scripts/capacity.py $(ARGS)
+
 # Warden mode against the running compose stack (firewall, tool servers, mock-backend): A1 blocked,
 # approval with auto-resume, happy path. Needs `make up`; uses DOCKER_CONTEXT (exported above).
-# Measure each stage's capacity on this machine (needs the stack up; see docs/runbooks/message-broker.md).
-capacity:
-	uv run python scripts/capacity.py $(ARGS)
-
 test-live: warden
 	uv run pytest -m live services/api -q
 

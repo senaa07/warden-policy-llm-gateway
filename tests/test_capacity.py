@@ -22,6 +22,8 @@ def test_knee_and_limit() -> None:
     # growth stops at 4 (1.05x): knee 3, limit floor(3 x 0.875) = 2
     levels = [lv(1, 1.0), lv(2, 1.8), lv(3, 2.4), lv(4, 2.5)]
     assert cap.knee_of(levels, lim) == 3 and cap.limit_of(3) == 2
+    # one noisy level does not hide a later gain; growth counts from the knee, not from the dip
+    assert cap.knee_of([lv(1, 1.0), lv(2, 0.9), lv(3, 1.5), lv(4, 1.6)], lim) == 3
     # p95 over the stage limit ends it even while throughput grows
     assert cap.knee_of([lv(1, 1.0), lv(2, 2.0, p95=61)], lim) == 1
     # an error ends it; even level 1 bad -> no knee, limit is still at least 1
@@ -35,6 +37,7 @@ def test_measure_stops_at_the_knee_with_a_fake_stage(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(cap, "docker_stats", dict)
     monkeypatch.setattr(cap, "LEVELS", (1, 2, 4, 8))
+    monkeypatch.setattr(cap, "MIN_LEVEL_S", 0.0)
     state = {"active": 0}
 
     async def fake() -> str:  # a server with 2 slots: more parallel requests only queue

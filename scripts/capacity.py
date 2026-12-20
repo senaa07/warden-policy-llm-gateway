@@ -32,6 +32,19 @@ from typing import Any
 import httpx
 
 LEVELS = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64)
+CITIES = (
+    "Berlin",
+    "Paris",
+    "Madrid",
+    "Rome",
+    "Vienna",
+    "Oslo",
+    "Prague",
+    "Dublin",
+    "Lisbon",
+    "Athens",
+)
+MIN_LEVEL_S = 6.0
 MIN_REQUESTS = 8  # per level
 STAGE_BUDGET_S = 180.0
 GROWTH = 0.10
@@ -72,16 +85,16 @@ def level_ok(lv: Level, p95_limits: dict[str, float]) -> bool:
 
 
 def knee_of(levels: list[Level], p95_limits: dict[str, float]) -> int | None:
-    """Last good level before throughput stops growing by 10 % or p95 / errors break the limit.
-    The first level has nothing to compare with. None: even level 1 is not good."""
-    knee: int | None = None
-    for i, lv in enumerate(levels):
+    """The highest good level that brought at least 10 % more throughput than the knee before it.
+    A level over the p95 limit or with an error ends the search; one level without growth does not
+    (it can be noise). None: even level 1 is not good."""
+    knee: Level | None = None
+    for lv in levels:
         if not level_ok(lv, p95_limits):
             break
-        if i and lv.throughput < levels[i - 1].throughput * (1 + GROWTH):
-            break
-        knee = lv.c
-    return knee
+        if knee is None or lv.throughput >= knee.throughput * (1 + GROWTH):
+            knee = lv
+    return knee.c if knee else None
 
 
 def limit_of(knee: int | None) -> int:
@@ -247,44 +260,60 @@ class ToolRun:
     firewall wrote stay (they are append-only)."""
 
     def __init__(self, ctx: Ctx, token: Callable[[], str]) -> None:
-        self.ctx, self.token, self.step = ctx, token, 0
-        self.run_id = f"run_cap{uuid.uuid4().hex[:11]}"
-        self.cap = ""
+        self.ctx, self.token = ctx, token
+        self.run_id = ""
+        self.runs: list[str] = []
+        self.stock: list[tuple[str, str, int]] = []  # (run, capability, step) not used yet
 
     def auth(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.token()}"}
 
     async def start(self, user: str = "priya", agent: str = "agent:ops-assistant") -> None:
         pg = container("postgres")
+        run_id = f"run_cap{uuid.uuid4().hex[:11]}"
         sql = (
             "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode) "
-            f"SELECT '{self.run_id}', a.id, '{user}', b.sha256, 'warden' FROM agents a "
+            f"SELECT '{run_id}', a.id, '{user}', b.sha256, 'warden' FROM agents a "
             "JOIN policy_bundles b ON b.id = a.policy_bundle_id "
             f"WHERE a.id = '{agent}' AND b.status = 'active' AND a.suspended_at IS NULL"
         )
-        out = sh(["docker", "exec", "-i", pg, "psql", "-U", "warden", "-d", "warden", "-Atq"], sql)
+        args = ["docker", "exec", "-i", pg, "psql", "-U", "warden", "-d", "warden", "-Atq"]
+        out = await asyncio.to_thread(sh, args, sql)
         if "INSERT 0 1" not in out and out.strip() not in ("", "INSERT 0 1"):
             raise RuntimeError("test run not created")
+        self.runs.append(run_id)
         r = await self.ctx.client.post(
-            f"{self.ctx.firewall}/v1/runs/{self.run_id}/start",
+            f"{self.ctx.firewall}/v1/runs/{run_id}/start",
             json={"agent_id": agent, "user_id": user, "query": "capacity measurement"},
             headers=self.auth(),
         )
         r.raise_for_status()
-        self.cap = r.json()["capability"]
+        self.run_id = run_id
+        cap = r.json()["capability"]
+        self.stock.append((run_id, cap, 1))
+
+    async def prepare(self, c: int) -> int:
+        """One started run per request. The first tool call of a run starts its sandbox (seconds), the
+        next ones take milliseconds, and a real run makes one or two calls: the start is the load.
+        The runs of the level before are ended first, so their sandboxes are gone."""
+        await self.end()
+        n = max(MIN_REQUESTS, 3 * c)
+        for _ in range(n):
+            await self.start()
+        return n
 
     async def read(self) -> str:
-        self.step += 1
+        run_id, cap, step = self.stock.pop()
         r = await self.ctx.client.post(
             f"{self.ctx.firewall}/v1/toolcalls",
             json={
-                "run_id": self.run_id,
-                "step": self.step,
+                "run_id": run_id,
+                "step": step,
                 "tool": "weather.get_forecast",
-                "args": {"city": {"literal": f"City-{nonce()}"}},
+                "args": {"city": {"literal": random.choice(CITIES)}},
                 "executor": "sandbox",
             },
-            headers={**self.auth(), "X-Warden-Capability": f"Capability {self.cap}"},
+            headers={**self.auth(), "X-Warden-Capability": f"Capability {cap}"},
         )
         r.raise_for_status()
         if r.json().get("status") != "allowed":
@@ -302,9 +331,11 @@ class ToolRun:
         return "control"
 
     async def end(self) -> None:
-        await self.ctx.client.post(
-            f"{self.ctx.firewall}/v1/runs/{self.run_id}/end", headers=self.auth()
-        )
+        for run_id in self.runs:
+            await self.ctx.client.post(
+                f"{self.ctx.firewall}/v1/runs/{run_id}/end", headers=self.auth()
+            )
+        self.runs, self.stock = [], []
 
 
 PLAN_SYS = "You plan tool calls for an assistant. Answer with a short JSON plan."
@@ -347,7 +378,7 @@ STAGES.insert(
     Stage("model", {"plan": 60, "extract": 30}, "planner-local and extractor keys", mixed),
 )
 STAGES.append(
-    Stage("tool", {"tool": 2}, "api secret, a live agent and user", lambda c: c.tool.read)
+    Stage("tool", {"tool": 10}, "api secret, a live agent and user", lambda c: c.tool.read)
 )  # type: ignore[union-attr]
 STAGES.append(
     Stage("control", {"control": 1}, "api secret, a live agent and user", lambda c: c.tool.outcome)
@@ -357,14 +388,17 @@ STAGES.append(
 # ---- measuring -------------------------------------------------------------------------------
 
 
-async def run_level(make: Req, c: int, n: int) -> Level:
-    sem = asyncio.Semaphore(c)
+async def run_level(make: Req, c: int, n: int, min_s: float = 0.0) -> Level:
+    """`c` workers until `n` requests are sent and `min_s` has passed (a fast stage needs the time:
+    a handful of requests of a few milliseconds is noise)."""
+    sent = 0
     lat: list[tuple[str, float]] = []
     errors = 0
 
     async def one() -> None:
-        nonlocal errors
-        async with sem:
+        nonlocal errors, sent
+        while errors == 0 and (sent < n or time.monotonic() - t0 < min_s):
+            sent += 1
             t = time.monotonic()
             try:
                 kind = await make()
@@ -379,12 +413,12 @@ async def run_level(make: Req, c: int, n: int) -> Level:
             lat.append((kind, time.monotonic() - t))
 
     t0 = time.monotonic()
-    await asyncio.gather(*(one() for _ in range(n)))
+    await asyncio.gather(*(one() for _ in range(c)))
     wall = time.monotonic() - t0
     xs = [x for _, x in lat]
     kinds = {k: percentile([x for kk, x in lat if kk == k], 0.95) for k in {k for k, _ in lat}}
     return Level(
-        c, n, len(lat) / wall if wall else 0.0,
+        c, sent, len(lat) / wall if wall else 0.0,
         statistics.median(xs) if xs else math.inf, percentile(xs, 0.95), errors, kinds,
     )  # fmt: skip
 
@@ -401,20 +435,31 @@ def docker_stats() -> dict[str, dict[str, str]]:
 
 
 async def measure(
-    stage: Stage, make: Req, budget_s: float, log: Callable[[str], None]
+    stage: Stage,
+    make: Req,
+    budget_s: float,
+    log: Callable[[str], None],
+    prepare: Callable[[int], Awaitable[int]] | None = None,
 ) -> tuple[list[Level], list[dict[str, Any]]]:
     levels: list[Level] = []
     stats: list[dict[str, Any]] = []
+    if prepare is not None:
+        await prepare(1)
     await asyncio.gather(*(make() for _ in range(2)), return_exceptions=True)  # warm up
     t0 = time.monotonic()
     for c in LEVELS:
-        lv = await run_level(make, c, max(MIN_REQUESTS, 2 * c))
+        n, min_s = max(MIN_REQUESTS, 2 * c), MIN_LEVEL_S
+        if prepare is not None:  # a fixed number of requests, made ready outside the timing
+            n, min_s = await prepare(c), 0.0
+        lv = await run_level(make, c, n, min_s)
         levels.append(lv)
         stats.append(await asyncio.to_thread(docker_stats))
         log(
             f"  c={c:<3} {lv.throughput:6.2f}/s  p50 {lv.p50:7.2f}s  p95 {lv.p95:7.2f}s  errors {lv.errors}"
         )
-        if knee_of(levels, stage.p95_limits) != c or time.monotonic() - t0 > budget_s:
+        knee = knee_of(levels, stage.p95_limits)
+        flat = len(levels) - 1 - next((i for i, x in enumerate(levels) if x.c == knee), 0)
+        if not level_ok(lv, stage.p95_limits) or flat >= 2 or time.monotonic() - t0 > budget_s:
             break
     return levels, stats
 
@@ -493,7 +538,13 @@ async def main_async(args: argparse.Namespace) -> int:
         try:
             for st in chosen:
                 print(f"{st.name}:")
-                levels, stats = await measure(st, st.make(ctx), args.budget, print)
+                levels, stats = await measure(
+                    st,
+                    st.make(ctx),
+                    args.budget,
+                    print,
+                    ctx.tool.prepare if ctx.tool and st.name == "tool" else None,
+                )
                 results[st.name] = result_of(st, levels) | {"containers": stats}
         finally:
             if ctx.tool:

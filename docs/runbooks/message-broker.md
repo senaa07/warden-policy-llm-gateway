@@ -47,8 +47,12 @@ never from `.env`), the agent `agent:ops-assistant` and user `priya`. The tool a
 (`run_cap...`), start it at the firewall and end it after; its append-only audit rows stay. Synthetic, varied input; the
 gateway and firewall are used as normal; Claude is never called. Per stage at 1, 2, 3, 4, 6, 8, 12, 16 ... parallel requests
 (at least 8 each, 3 minutes at most) until throughput grows less than 10 %, p95 passes the limit (plan 60 s, extract 30 s,
-tool 2 s, control 1 s) or an error appears. Knee = last good level, limit = floor(knee x 0.875), at least 1. Control is
+tool 10 s, control 1 s) or an error appears. Knee = last good level, limit = floor(knee x 0.875), at least 1. Control is
 measured by a firewall state read (nearest call without a tool or model); treat its figure as an upper bound.
+Tool is measured with one call per run: the first call of a run starts its sandbox (about 2.5 s), later ones take milliseconds.
+**Measured 2026-12-19 (M4 Pro, 48 GB):** tool 8 -> limit 7; planner and extractor together 1 -> model budget 1 (the local model
+server works on one request at a time: at 2 parallel the throughput is the same and each answer takes twice as long);
+control best at 6 -> 5 (short waits on the firewall, so the highest measured throughput counts, not the first knee).
 Result: a table, and `docs/capacity/<date>-<machine>.json` (no content, no names).
 
 **Above the model-serving cap.** `served_models.max_concurrency` (and its queue, `MODEL_SERVING_QUEUE_MAX` 16, wait
