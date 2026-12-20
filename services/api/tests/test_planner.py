@@ -737,6 +737,25 @@ def test_repair_fixes_only_what_the_plan_says() -> None:
     one = repair({"steps": [ex("mid", obj), read({"ref": "$mid"})]}, cat)["steps"][1]
     assert one["args"]["message_id"] == {"ref": "$mid", "field": "id"}  # one property: no guess
 
+    # an extract that only feeds the answer: the user's own request, a sentence, never a bare "false"
+    def asks(tool: str, schema: dict[str, Any], *more: dict[str, Any]) -> dict[str, Any]:
+        call = {"id": "m", "op": "call", "tool": tool, "args": {}, "out": "m"}
+        ans = {"id": "a", "op": "answer", "parts": [{"ref": "$free"}]}
+        return {"steps": [call, ex("free", schema), *more, ans]}
+
+    got = repair(asks("calendar.list_events", {"type": "boolean"}), cat)["steps"]
+    assert (
+        list(got[1]["schema"]["properties"]) == ["answer"]
+        and "user's request" in got[1]["instruction"]
+    )
+    assert got[2]["parts"] == [{"ref": "$free", "field": "answer"}]
+    for same in [
+        asks("rag.search", {"type": "boolean"}),  # has its own "Not found" instruction
+        asks("github.list_issues", {"type": "string", "enum": ["a", "b"]}),
+        asks("calendar.list_events", {"type": "string"}, read({"ref": "$free"})),  # feeds a call
+    ]:
+        assert repair(same, cat) == same
+
 
 def test_loop_variable_is_bound_and_deep_plans_do_not_crash() -> None:
     from warden_api.plan.ask import missing_detail

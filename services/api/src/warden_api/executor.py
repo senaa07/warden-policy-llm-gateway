@@ -191,7 +191,7 @@ class Executor:
                     output={"fields": len((step["schema"] or {}).get("properties") or {})},
                 )
                 inputs = [env[r[1:]] for r in step["from"]]
-                nothing = _nothing_found(step["schema"])
+                nothing = _nothing_found(step["schema"], sources)
                 if nothing is not None and await self._all_empty(inputs):
                     # nothing to read: no model call, no new information; the value fits the schema
                     vid = await self._fw.derive(
@@ -651,7 +651,7 @@ PYTHON_TOOL = "pyexec.run"
 NOTHING_FOUND = "Nothing found."
 
 
-def _nothing_found(schema: Any) -> str | None:
+def _nothing_found(schema: Any, sources: list[str] | None = None) -> str | None:
     """The value of an extract over empty input: an object that fits the step's schema, with the
     words "Nothing found." in its string fields. None when the schema cannot hold that (a number, an
     enum, a limit): then the extractor decides."""
@@ -663,6 +663,8 @@ def _nothing_found(schema: Any) -> str | None:
         t = v.get("type") if isinstance(v, dict) else None
         if t == "string" and "enum" not in v:
             obj[k] = NOTHING_FOUND
+            if sources == ["calendar.list_events"]:  # "Am I free?": say what an empty day means
+                obj[k] += " There are no events in the calendar for that time."
         elif t == "array":
             obj[k] = []
         else:

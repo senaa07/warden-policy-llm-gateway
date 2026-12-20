@@ -1558,6 +1558,8 @@ async def test_an_extract_over_nothing_fits_its_schema_and_never_feeds_a_call() 
         "additionalProperties": False,
     }
     assert json.loads(cast(str, _nothing_found(schema))) == {"answer": NOTHING_FOUND, "items": []}
+    free = json.loads(cast(str, _nothing_found(schema, ["calendar.list_events"])))["answer"]
+    assert NOTHING_FOUND in free and "no events" in free  # still caught by the guard below
     assert _nothing_found({"type": "object", "properties": {"n": {"type": "number"}}}) is None
     assert _nothing_found({"type": "object", "properties": {"k": {"enum": ["a"]}}}) is None
 
