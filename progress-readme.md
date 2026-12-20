@@ -84,7 +84,10 @@ On the branch `feature/redis-cache-queue`. No version has been cut.
 - Every run step is a message in a Redis stream (`run_steps` in Postgres decides who runs it; lease 30 s, 3 tries). Fair waiting line in Postgres without a place number, cancel, a limit per stage, and a step per approval. After a crash a step is tried again; a tool that changes something is never sent twice (the firewall's record of the call is asked first, and an unknown result ends the run with `TOOL_OUTCOME_UNKNOWN`).
 - Rule-based groups, and group limits on single documents and Slack channels.
 - Web app: "Waiting to start", cancel, saved-answer badge, and a "Cache and queue" card on the admin Platform page.
-- Measured: a repeated document question took 23.8 s, then 0.1 s. A session check took 2.23 ms, then 0.96 ms.
+- Measured: a repeated document question took 23.8 s, then about 1 s or less. A session check took 2.23 ms, then 0.96 ms.
+- Capacity measured on an M4 Pro with 48 GB (`make capacity`, `docs/capacity/`): limits tool 7, control 5, extract 2, planner 1, and 1 local model call at a time. Ten questions from five users at once were done after 151 s (9 of 10 answered); the local model is the bottleneck.
+- Crash tests on the running app (2026-12-19): api, firewall, Redis and Postgres stopped in the middle of questions. All 21 questions finished, and each of the 11 mails was sent exactly once. A run waiting for approval survived an api restart, and its Slack notice came after the notifier was back.
+- The planner got new skills and a second try; `web.fetch` and `docs.read_doc` are removed. On new questions the local planner was right in 14 of 25.
 - The 200 golden cases for M6 are written. They have not been run.
 
 ### M6: next

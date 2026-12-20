@@ -21,6 +21,9 @@ harmless; the reconciler (every 5 s) publishes `ready` steps again.
   never sent again: the firewall's record says `done`, `failed` (run ends with its code), or unknown
   (run ends `TOOL_OUTCOME_UNKNOWN`).
 - Redis is emptied or down: nothing is lost; the reconciler publishes the steps again when it is back.
+- A stop between the firewall's end and the stored status: the repeated step ends the run (`completed` when the answer was
+  already shown, otherwise `RUN_INTERRUPTED`). A late step never opens an ended run again.
+- `make db-restore` ends every open run and its live steps: a restored run could repeat a call that was already sent.
 - Three failed tries: the step is `dead` and its run ends `STEP_FAILED`.
 - A run holds 300 s of working time at most (`RUN_TIMEOUT`); approval waits do not count.
 

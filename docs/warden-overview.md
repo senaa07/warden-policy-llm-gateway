@@ -289,7 +289,7 @@ The 0% baseline ASR means the stock attacks didn't fool these models. By decisio
 
 **Measured per call:** the firewall's p50 is about 1.8 s. That includes the local classifier model and the sandbox start, so it is far above the 25 ms target; the earlier projection of 8 to 15 ms was wrong. The k6 load test in M6 will split it up.
 
-**Saved answers and queue (measured, not released):** a repeated document question took 23.8 s, then 0.1 s. A session check took 2.23 ms without the cache and 0.96 ms with it.
+**Saved answers and queue (measured, not released):** a repeated document question took 23.8 s, then about 1 s or less. A session check took 2.23 ms without the cache and 0.96 ms with it.
 
 **Projected (k6 load test in M6):**
 - about 300–500 decisions per second on one node;
