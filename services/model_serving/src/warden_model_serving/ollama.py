@@ -48,7 +48,9 @@ class OllamaClient:
         return out
 
     async def chat(self, body: dict[str, Any]) -> dict[str, Any]:
-        return await self._post("/v1/chat/completions", body)
+        # no hidden reasoning: plans, extracts and labels are short structured replies (a thinking model
+        # would spend max_tokens on it); models without thinking ignore this
+        return await self._post("/v1/chat/completions", {**body, "reasoning_effort": "none"})
 
     async def embeddings(self, body: dict[str, Any]) -> dict[str, Any]:
         return await self._post("/v1/embeddings", body)

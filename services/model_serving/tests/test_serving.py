@@ -55,7 +55,11 @@ async def test_passthrough_and_role_forwarding(client: httpx.AsyncClient) -> Non
         r = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
     assert r.status_code == 200
     assert r.json() == reply
-    assert json.loads(route.calls.last.request.content) == {**CHAT, "model": "llama3.1:latest"}
+    assert json.loads(route.calls.last.request.content) == {
+        **CHAT,
+        "model": "llama3.1:latest",
+        "reasoning_effort": "none",
+    }
 
     # was test_embeddings_passthrough
     body = {"model": "embedder", "input": "hi"}
