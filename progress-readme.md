@@ -73,7 +73,22 @@ M2 shipped with M3, and M4 with M5, so there is no `v0.2.0` or `v0.4.0`.
 - Forbidden fields are removed even when a tool returns JSON inside text. Results that cannot be checked are refused.
 - The Tools page shows the full definition, labels and changes before approval.
 - One Langfuse trace per run, with the user, each step, the model used, and the reason when something is stopped.
-- Policy bundle `ops-assistant` 1.10.0.
+- Policy bundle `ops-assistant` 1.12.0.
+
+### Not released yet: saved answers and run queue
+
+On the branch `feature/redis-cache-queue`. No version has been cut.
+
+- A second Redis (`cache-redis`) for saved answers, cached sessions and group lists.
+- Saved answers for document questions, 5 hours, with "Ask again". A reworded question is answered from a saved answer when the local embedding model (cosine at least 0.75, `WARDEN_ANSWER_MIN_SIMILARITY`) and fixed word rules both say it is the same question.
+- Every run step is a message in a Redis stream (`run_steps` in Postgres decides who runs it; lease 30 s, 3 tries). Fair waiting line in Postgres without a place number, cancel, a limit per stage, and a step per approval. After a crash a step is tried again; a tool that changes something is never sent twice (the firewall's record of the call is asked first, and an unknown result ends the run with `TOOL_OUTCOME_UNKNOWN`).
+- Rule-based groups, and group limits on single documents and Slack channels.
+- Web app: "Waiting to start", cancel, saved-answer badge, and a "Cache and queue" card on the admin Platform page.
+- Measured: a repeated document question took 23.8 s, then about 1 s or less. A session check took 2.23 ms, then 0.96 ms.
+- Capacity measured on an M4 Pro with 48 GB (`make capacity`, `docs/capacity/`): limits tool 7, control 5, extract 2, planner 1, and 1 local model call at a time. Ten questions from five users at once were done after 151 s (9 of 10 answered); the local model is the bottleneck.
+- Crash tests on the running app (2026-12-19): api, firewall, Redis and Postgres stopped in the middle of questions. All 21 questions finished, and each of the 11 mails was sent exactly once. A run waiting for approval survived an api restart, and its Slack notice came after the notifier was back.
+- The planner got new skills and a second try; `web.fetch` and `docs.read_doc` are removed. On new questions the local planner was right in 14 of 25.
+- The 200 golden cases for M6 are written. They have not been run.
 
 ### M6: next
 
@@ -109,7 +124,7 @@ Measured on 2026-12-15 on an Apple M4 Pro with 48 GB. The datasets are synthetic
 | Llama 3.1 | Planner | Passed | 154 ms p95 to first token, 47.6 tokens/s |
 | nomic-embed-text | Embedder | 1.00 recall@5 | 21 ms p95 |
 
-One policy evaluation takes about 0.22 ms (Go benchmark, 2026-12-17). End-to-end firewall latency has not been measured; the target is 25 ms at p95.
+One policy evaluation takes about 0.22 ms (Go benchmark, 2026-12-17). Per call, the firewall's p50 is about 1.8 s including the local classifier model and the sandbox start; the target is 25 ms at p95, so the load test in M6 has to split that time up.
 
 ## Open items
 

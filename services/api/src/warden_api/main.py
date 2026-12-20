@@ -7,7 +7,6 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import asyncpg
-import redis.asyncio as aioredis
 from fastapi import FastAPI
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from opentelemetry import propagate
@@ -17,9 +16,11 @@ from warden_common.tracing import get_langfuse
 
 from warden_api.approval_watch import ApprovalWatcher, fail_orphans, poll_seconds
 from warden_api.baseline import build_agent
+from warden_api.cache import Cache, OutboxWorker, Sealer, main_redis
 from warden_api.catalog import load_catalog
 from warden_api.content import ContentClient, ContentViewer
 from warden_api.firewall_client import FirewallClient
+from warden_api.gateway_chat import Embed
 from warden_api.gateway_chat import embed as gateway_embed
 from warden_api.graph import PlanFn, build_graph, postgres_checkpointer
 from warden_api.rag_defs import serve_defs, stop_defs
@@ -27,11 +28,9 @@ from warden_api.rag_search import PoolRagSearch
 from warden_api.runs import BASELINE_AGENT, AgentFactory, WardenRuns, build_router
 from warden_api.runtime import Extractor, Runtime, make_deps
 from warden_api.skills import (
-    Embed,
     Selection,
     Skill,
     SkillIndex,
-    build_index,
     check_skills,
     load_skills,
     select_skills,
@@ -71,6 +70,7 @@ def create_app(
     runtime: Runtime | None = None,
     extractor: Extractor | None = None,
     approval_poll_seconds: float | None = None,
+    cache: Cache | None = None,
 ) -> FastAPI:
     settings = CommonSettings.from_env()
     fw_url = firewall_url or os.environ.get("FIREWALL_URL", "http://firewall:8080")
@@ -94,7 +94,7 @@ def create_app(
             await conn.close()
 
     async def redis_check() -> None:
-        client = aioredis.from_url(settings.redis_url)
+        client = main_redis(settings.redis_url)
         try:
             await client.ping()
         finally:
@@ -104,10 +104,26 @@ def create_app(
     rd = check_redis or redis_check
 
     pools: list[asyncpg.Pool] = [pool] if pool else []
+    # Answer cache (cache-redis): an empty CACHE_REDIS_URL turns it off, every lookup is then a miss.
+    cache = (
+        cache
+        if cache is not None
+        else Cache(
+            os.environ.get("CACHE_REDIS_URL", ""), os.environ.get("CACHE_REDIS_PASSWORD", "")
+        )
+    )
+    sealer = Sealer(svc_secret)
+    outbox = OutboxWorker(settings.database_url, cache)  # its own Postgres connection, not the pool
 
     async def get_pool() -> asyncpg.Pool:
         if not pools:
-            pools.append(await asyncpg.create_pool(settings.database_url, min_size=1, max_size=4))
+            # Run workers hold a connection only per statement (no nested acquire anywhere), so
+            # there is no deadlock, but each worker plus requests, streams and the watcher queue on
+            # it: room for every worker beyond the 4 the pool had with the default of 4 workers.
+            size = 24  # the stage limits plus the web handlers (all stages may be busy)
+            pools.append(
+                await asyncpg.create_pool(settings.database_url, min_size=1, max_size=size)
+            )
         return pools[0]
 
     skills: list[Skill] = []
@@ -158,14 +174,14 @@ def create_app(
     async def select_fn(
         query: str, capability: Collection[str], approved: Collection[str]
     ) -> Selection:
-        return await select_skills(query, app.state.skill_index, capability, approved, embed_fn())
+        return await select_skills(query, app.state.skill_index, capability, approved)
 
     events_box: list[RunEvents] = []
 
     async def get_events() -> RunEvents:
         """The web run trace writer: the app's pool plus a Redis client of its own."""
         if not events_box:
-            events_box.append(RunEvents(await get_pool(), aioredis.from_url(settings.redis_url)))
+            events_box.append(RunEvents(await get_pool(), main_redis(settings.redis_url)))
         return events_box[0]
 
     async def get_runtime() -> Runtime:
@@ -189,7 +205,10 @@ def create_app(
                     extractor=extractor,
                     rag=PoolRagSearch(await get_pool(), embed_fn),
                 )
+                deps.broker_only = True
                 deps.events = await get_events()
+                deps.cache = cache
+                deps.sealer = sealer
                 deps.notify = ApprovalNotices(deps.events.redis).approval_requested
                 runtime_box.append(Runtime(build_graph(deps, saver), deps))
             return runtime_box[0]
@@ -198,8 +217,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
-        # descriptions are embedded once; an embedder that is down leaves keyword-only selection
-        app_.state.skill_index = await build_index(skills, embed_fn())
+        app_.state.skill_index = SkillIndex(skills)
         try:  # runs of a previous process: paused ones survive, mid-step ones are failed
             kept: dict[str, str] = {}
 
@@ -235,6 +253,8 @@ def create_app(
             log.error("orphan sweep failed: %s", type(e).__name__)
         finally:
             started.set()  # the browser app may start runs now: the sweep can no longer hit them
+        if pool is None:  # a caller-supplied pool means a test double: no worker connection
+            outbox.start()  # also with caching off: it then only empties cache_outbox
         defs = None
         port = os.environ.get("WARDEN_RAG_DEFS_PORT", "")
         if port:  # list-only MCP definitions of rag.search for the firewall registry (core only)
@@ -243,6 +263,8 @@ def create_app(
         if defs is not None:
             await stop_defs(*defs)
         await watcher.close()
+        await outbox.close()
+        await cache.close()
         await stack.aclose()
         if events_box:
             await events_box[0].close()
@@ -256,6 +278,9 @@ def create_app(
     app.state.firewall = firewall
     app.state.viewer = ContentViewer(ContentClient(fw_url, svc_secret))  # browser app: view only
     app.state.settings = settings
+    app.state.cache = cache  # shared with the browser app (warden_api.serve)
+    app.state.sealer = sealer
+    app.state.embedder = embed_fn  # shared with the browser app: reworded saved answers
     app.state.skill_index = SkillIndex(skills)
     install_error_handlers(app)
     run_service = WardenRuns(get_pool, get_runtime, ensure_skills, baseline_agent_id, watcher)
@@ -288,9 +313,7 @@ def create_app(
         if not await firewall.ready():
             raise WardenError("FIREWALL_UNAVAILABLE", "firewall not ready", 503)
         await ensure_skills()
-        # degraded, not failed: without vectors a query without a trigger ends NO_SKILL_MATCH
-        fallback = "on" if app.state.skill_index.vectors is not None else "off"
-        return {"status": "ready", "skill_fallback": fallback}
+        return {"status": "ready"}
 
     @app.post("/v1/debug/trace")
     async def debug_trace() -> dict[str, str]:

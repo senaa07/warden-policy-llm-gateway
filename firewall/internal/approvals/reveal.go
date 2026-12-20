@@ -40,6 +40,7 @@ func (s *Service) covers(ctx context.Context, viewer string, readers []string) (
 			SELECT $1::text
 			UNION
 			SELECT gm.group_id FROM group_members gm JOIN g ON gm.member_id = g.id
+			JOIN principals gp ON gp.id = gm.group_id AND gp.disabled_at IS NULL
 		) SELECT EXISTS (SELECT 1 FROM g WHERE id = ANY($2::text[]))`, viewer, readers).Scan(&ok)
 	return ok, err
 }

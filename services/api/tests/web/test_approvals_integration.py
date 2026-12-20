@@ -7,12 +7,13 @@ from typing import Any
 import asyncpg
 import httpx
 import pytest
-from run_fakes import allowed
-from test_restart_resume_integration import seed_approval, wait_status
+from run_fakes import allowed, seed_approval
+from test_cache_integration import cache, worker
+from test_restart_resume_integration import wait_status
 from test_runs_integration import CANARY, Harness, agent, h, make_user
 from test_sessions_integration import ORIGIN, csrf, login, pool, pw_hash, redis
 from warden_api.firewall_client import ToolCallResult
-from warden_api.web.notices import QUEUE
+from warden_api.web.notices import STREAM
 from warden_common.errors import WardenError
 
 pytestmark = pytest.mark.integration
@@ -68,7 +69,7 @@ def firewall_stand_in(pool: asyncpg.Pool) -> Any:
 
 
 async def test_approvals_flow(h: Harness, pool: asyncpg.Pool, redis: Any, pw_hash: str) -> None:
-    await redis.delete(QUEUE)
+    await redis.delete(STREAM)
     h.fw.approvals_call = firewall_stand_in(pool)  # type: ignore[method-assign]
     ap1, ap2 = (f"ap_zz_{uuid.uuid4().hex[:10]}" for _ in range(2))
     h.fw.results = [
@@ -134,7 +135,7 @@ async def test_approvals_flow(h: Harness, pool: asyncpg.Pool, redis: Any, pw_has
         )
         assert (r.status_code, r.json()["code"]) == (403, "FOUR_EYES_REQUIRED")
 
-    raw = [x.decode() for x in await redis.lrange(QUEUE, 0, -1)]
+    raw = [f[b"notice"].decode() for _, f in await redis.xrange(STREAM)]
     assert len(raw) == 2
     for item in raw:
         assert set(json.loads(item)) == {
@@ -152,4 +153,4 @@ async def test_approvals_flow(h: Harness, pool: asyncpg.Pool, redis: Any, pw_has
         "risk_tier": "high",
         "inbox_path": f"/approvals/{ap1}",
     }
-    await redis.delete(QUEUE)
+    await redis.delete(STREAM)

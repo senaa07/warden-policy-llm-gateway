@@ -8,6 +8,8 @@ from warden_common.errors import WardenError
 from warden_common.service_token import mint
 from warden_common.tracing import traceparent_headers
 
+from warden_api.ids import checked_path, path_id
+
 _LEVELS = ("public", "internal", "confidential", "restricted")
 _INTEGRITIES = ("untrusted", "trusted")
 _VALUE_TYPES = ("text", "email_address", "date", "number", "json", "file")
@@ -96,6 +98,18 @@ class ToolCallResult:
 
 
 @dataclass(frozen=True)
+class CallOutcome:
+    """GET /v1/runs/{run}/steps/{step}/outcome: what became of a tool call that was interrupted.
+    `changes` is the firewall's own judgement from the tool record; true on any doubt."""
+
+    outcome: Literal["none", "done", "failed", "pending_approval", "unknown"]
+    changes: bool = True
+    output_value_id: str = ""
+    code: str = ""
+    approval_id: str = ""
+
+
+@dataclass(frozen=True)
 class ResultPosted:
     """POST /v1/toolcalls/{id}/result outcome: `failed` means the tool reported an error (the
     output value then holds the untrusted error text)."""
@@ -161,6 +175,7 @@ class FirewallClient:
     async def _send(
         self, method: str, path: str, body: dict[str, Any] | None, headers: dict[str, str]
     ) -> httpx.Response:
+        checked_path(path)  # an id with `/`, dots or `#` never reaches a URL
         try:
             async with httpx.AsyncClient(timeout=30, transport=self._transport) as c:
                 return await c.request(
@@ -180,7 +195,7 @@ class FirewallClient:
         NO_POLICY_BUNDLE, RUN_ENDED as WardenError with the firewall's code."""
         r = await self._send(
             "POST",
-            f"/v1/runs/{run_id}/start",
+            f"/v1/runs/{path_id(run_id)}/start",
             {"agent_id": agent_id, "user_id": user_id, "query": query},
             self._auth(),
         )
@@ -199,7 +214,7 @@ class FirewallClient:
         code (RUN_ENDED, AGENT_SUSPENDED, BUNDLE_CHANGED, ...), which is raised as is."""
         r = await self._send(
             "POST",
-            f"/v1/runs/{run_id}/reissue",
+            f"/v1/runs/{path_id(run_id)}/reissue",
             {"agent_id": agent_id, "user_id": user_id},
             self._auth(),
         )
@@ -211,8 +226,32 @@ class FirewallClient:
         except (ValueError, KeyError, TypeError) as e:
             raise WardenError("FIREWALL_ERROR", "malformed reissue response", 502) from e
 
+    async def call_outcome(self, run_id: str, step: int) -> CallOutcome:
+        """Ask before a tool step is repeated after a stop. `none` also closes a call that never
+        left `decided`, so it can never start later. Any other answer fails closed."""
+        r = await self._send(
+            "GET", f"/v1/runs/{path_id(run_id)}/steps/{int(step)}/outcome", None, self._auth()
+        )
+        if r.status_code != 200:
+            code, message = _error_code(r)
+            raise WardenError(code, message, r.status_code)
+        try:
+            d = r.json()
+            out = str(d["outcome"])
+            if out not in ("none", "done", "failed", "pending_approval", "unknown"):
+                raise ValueError(out)
+            return CallOutcome(
+                out,  # type: ignore[arg-type]
+                d.get("changes") is not False,
+                str(d.get("output_value_id") or ""),
+                str(d.get("code") or ""),
+                str(d.get("approval_id") or ""),
+            )
+        except (ValueError, KeyError, TypeError) as e:
+            raise WardenError("FIREWALL_ERROR", "malformed outcome response", 502) from e
+
     async def end_run(self, run_id: str) -> None:
-        r = await self._send("POST", f"/v1/runs/{run_id}/end", None, self._auth())
+        r = await self._send("POST", f"/v1/runs/{path_id(run_id)}/end", None, self._auth())
         if r.status_code != 200:
             code, message = _error_code(r)
             raise WardenError(code, message, r.status_code)
@@ -261,7 +300,7 @@ class FirewallClient:
             if chunk_ids is not None
             else {"content": content, "is_error": is_error}
         )
-        r = await self._send("POST", f"/v1/toolcalls/{tool_call_id}/result", body, headers)
+        r = await self._send("POST", f"/v1/toolcalls/{path_id(tool_call_id)}/result", body, headers)
         if r.status_code != 200:
             code, message = _error_code(r)
             raise WardenError(code, message, r.status_code)
@@ -402,6 +441,7 @@ class FirewallValues:
 
     async def meta(self, value_id: str) -> dict[str, Any]:
         """GET /v1/values/{id}: metadata and effective label, never content."""
+        path_id(value_id)
         try:
             async with httpx.AsyncClient(timeout=10, transport=self._transport) as c:
                 r = await c.get(f"{self._base}/v1/values/{value_id}", headers=self._headers())

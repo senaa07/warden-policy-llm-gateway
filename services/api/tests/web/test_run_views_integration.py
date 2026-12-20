@@ -4,7 +4,7 @@ import uuid
 from typing import Any
 
 import pytest
-from test_restart_resume_integration import seed_approval
+from run_fakes import seed_approval
 from test_runs_integration import agent, make_user
 from test_sessions_integration import ORIGIN, Noclose, login, pool, pw_hash, redis
 from test_sse_integration import Env, env
@@ -64,7 +64,9 @@ async def test_run_views_trace_and_reveal(env: Env) -> None:
         json.dumps(plan),
     )
     await env.emit(rid, "step_result", refs=[ref(old, "out")])
-    await env.emit(rid, "answer", refs=[ref(lit), ref(fin), ref(pub), ref(old)])
+    await env.emit(
+        rid, "answer", refs=[{**ref(x), "field": None} for x in (lit, fin, pub, old)]
+    )  # whole values
     await env.emit(rid, "run_ended", code="DONE")
     await seed_approval(env.pool, rid, f"ap_{rid}", "pending")
     await env.pool.execute("UPDATE runs SET langfuse_trace_id = 'abc123' WHERE id = $1", rid)
@@ -167,3 +169,146 @@ async def test_run_views_trace_and_reveal(env: Env) -> None:
     assert (await mine.get(url(other))).status_code == 404
     assert (await mine.get(f"/api/v1/runs/zz-nope/values/{fin}")).status_code == 404
     assert len(view.calls) == before  # the firewall was never asked
+
+
+class FakeContent:
+    """Text per value id, bytes per file id; every read is reader-checked like FakeView."""
+
+    def __init__(self, texts: dict[str, str], blobs: dict[str, bytes]) -> None:
+        self.texts, self.blobs = texts, blobs
+
+    async def view(self, value_id: str, viewer: str) -> str:
+        return self.texts[value_id]
+
+    async def view_bytes(self, value_id: str, viewer: str) -> bytes:
+        return self.blobs[value_id]
+
+
+async def test_reveal_field_python_and_comment(env: Env) -> None:
+    owner, mine = await env.user()
+    rid = await env.run(owner)
+    hr, py = f"v_hr_{uuid.uuid4().hex[:6]}", f"v_py_{uuid.uuid4().hex[:6]}"
+    out, err, png, svg = (f"v_{k}_{uuid.uuid4().hex[:6]}" for k in ("o", "e", "png", "svg"))
+    plan = {
+        "steps": [
+            {
+                "op": "answer",
+                "parts": [
+                    {"ref": "$me", "field": "salary"},
+                    {"ref": "$me", "field": "home"},
+                    {"ref": "$p"},
+                ],
+            }
+        ]
+    }
+    await env.pool.execute(
+        "INSERT INTO plans (id, run_id, revision, plan_json, planner_model, valid)"
+        " VALUES ($1, $2, 1, $3::jsonb, 'm', true)",
+        f"pl_{rid}",
+        rid,
+        json.dumps(plan),
+    )
+
+    def ref(v: str, *field: str | None) -> dict[str, Any]:  # the field recorded with the part
+        return {
+            "value_id": v,
+            "label": "answer",
+            "integrity": "trusted",
+            **({"field": field[0]} if field else {}),
+        }
+
+    unk = f"v_unk_{uuid.uuid4().hex[:6]}"
+    await env.emit(
+        rid,
+        "answer",
+        refs=[ref(hr, "salary"), ref(hr, "home"), ref(py, None), ref(unk)],  # `unk`: no field known
+    )
+    manifest = {
+        "exit_code": 1,
+        "stdout": out,
+        "stderr": err,
+        "files": [{"name": "c.png", "value": png}, {"name": "c.svg", "value": svg}],
+    }
+    env.app.state.viewer = FakeContent(
+        {
+            hr: json.dumps({"salary": 90000, "home": "SECRET-ADDRESS"}),
+            py: json.dumps(manifest),
+            out: "hi",
+        },
+        {png: b"\x89PNG\r\n\x1a\n" + b"x" * 20, svg: b"<svg onload=alert(1)>"},
+    )
+    fake, evil = f"v_fake_{uuid.uuid4().hex[:6]}", f"v_evil_{uuid.uuid4().hex[:6]}"
+    # the firewall's records: pyexec.run's output and what it stored for it (a lookalike has none)
+    await env.pool.execute(
+        "INSERT INTO tool_servers (id, name, transport, image_digest, sandbox_profile_id, owner_id)"
+        " VALUES ('zz-web-srv', 'zz-web-srv', 'streamable_http', 'sha256:x', 'tool-readonly', 'sec')"
+        " ON CONFLICT DO NOTHING"
+    )
+    await env.pool.execute(
+        "INSERT INTO tool_definitions (id, server_id, tool_name, version, description, input_schema,"
+        " definition_sha256, risk) VALUES ('zz-web-pydef', 'zz-web-srv', 'pyexec.run', 1, 'd', '{}',"
+        " '\\x02', 'high') ON CONFLICT DO NOTHING"
+    )
+    tc = f"tc_py_{uuid.uuid4().hex[:8]}"
+    await env.pool.execute(
+        "INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status,"
+        " output_value_id) VALUES ($1, $2, 1, 'zz-web-pydef', '{}', 'succeeded', NULL)",
+        tc,
+        rid,
+    )
+    for vid, ref_ in (
+        (py, tc),
+        (out, f"{tc}:stdout"),
+        (err, f"{tc}:stderr"),
+        (png, f"{tc}:file:c.png"),
+        (svg, f"{tc}:file:c.svg"),
+        (fake, "mail.read#other"),
+    ):
+        await env.pool.execute(
+            'INSERT INTO "values" (id, run_id, producer_kind, producer_ref, integrity, confidentiality,'
+            " readers, value_type, inline_content, content_sha256, content_len, expires_at) VALUES ($1, $2,"
+            " 'tool_output', $3, 'trusted', 'internal', '{}', 'text', '\\x00', '\\x00', 1,"
+            " now() + interval '1 day')",
+            vid,
+            rid,
+            ref_ if vid == fake else f"pyexec.run#{ref_}",
+        )
+    await env.pool.execute("UPDATE tool_calls SET output_value_id = $2 WHERE id = $1", tc, py)
+    url = f"/api/v1/runs/{rid}/values/{hr}"
+    one, two = await mine.get(url, params={"part": 0}), await mine.get(url, params={"part": 1})
+    assert one.json()["content"] == "90000" and two.json()["content"] == "SECRET-ADDRESS"
+    assert "SECRET" not in one.text
+    env.app.state.viewer.texts[unk] = "WHOLE-VALUE-SECRET"
+    unk_r = await mine.get(f"/api/v1/runs/{rid}/values/{unk}")
+    assert unk_r.json() == {"state": "withheld"} and "SECRET" not in unk_r.text  # field unknown
+    for q in ({}, {"part": 2}, {"part": 99}):  # no or wrong position: withheld, never whole
+        w = await mine.get(url, params=q)
+        assert w.json() == {"state": "withheld"} and "SECRET" not in w.text
+    r = (await mine.get(f"/api/v1/runs/{rid}/values/{py}", params={"part": 2})).json()
+    assert r["content"] == "hi" and r["python"]["failed"] is True
+    assert [i["file_id"] for i in r["python"]["images"]] == [png]  # no svg
+    # a lookalike manifest from another tool is plain text: its ids reach no URL and no file route
+    env.app.state.viewer.texts[fake] = json.dumps(
+        {
+            **manifest,
+            "stdout": "../runs/run_other/steps/3/outcome#",
+            "files": [{"name": "a.png", "value": evil}],
+        }
+    )
+    await env.emit(rid, "step_result", refs=[ref(fake)])
+    lk = (await mine.get(f"/api/v1/runs/{rid}/values/{fake}")).json()
+    assert lk["state"] == "shown" and "python" not in lk and "../runs" in lk["content"]
+    assert (await mine.get(f"/api/v1/runs/{rid}/values/{fake}/files/{evil}")).status_code == 404
+    img = await mine.get(f"/api/v1/runs/{rid}/values/{py}/files/{png}")
+    assert img.status_code == 200 and img.headers["content-type"] == "image/png"
+    assert img.headers["x-content-type-options"] == "nosniff"
+    assert (await mine.get(f"/api/v1/runs/{rid}/values/{py}/files/{svg}")).status_code == 404
+    env.app.state.viewer.blobs[png] = b"<html>"  # not a PNG: never served
+    assert (await mine.get(f"/api/v1/runs/{rid}/values/{py}/files/{png}")).status_code == 404
+
+    await seed_approval(env.pool, rid, f"ap_{rid}", "rejected")
+    await env.pool.execute(
+        "UPDATE approvals SET comment = 'wrong amount' WHERE id = $1", f"ap_{rid}"
+    )
+    got = (await mine.get(f"/api/v1/runs/{rid}")).json()
+    assert got["approvals"][0]["comment"] == "wrong amount"

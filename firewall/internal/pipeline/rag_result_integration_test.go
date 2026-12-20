@@ -11,26 +11,33 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-
-	"github.com/senaa07/warden/firewall/internal/values"
 )
 
 type ragEnv struct {
 	*execEnv
 	docs, chunks, groups []string
 	call                 string // decided external rag.search call
+	own                  string // a group whose only member is the run user: documents name groups, never people
 }
 
 func newRagEnv(t *testing.T) *ragEnv {
 	t.Helper()
 	x := &ragEnv{execEnv: newExecEnv(t, 5e9, false)}
 	ctx := context.Background()
+	// these tests count the run's values: drop the question value the harness adds
+	if _, err := x.db.Pool.Exec(ctx, `WITH q AS (UPDATE runs SET query_value_id = NULL WHERE id = $1 RETURNING 1) DELETE FROM "values" WHERE run_id = $1 AND producer_kind = 'user_query'`, x.run); err != nil {
+		t.Fatal(err)
+	}
 	exec := func(sql string, args ...any) {
 		t.Helper()
 		if _, err := x.db.Pool.Exec(ctx, sql, args...); err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
 	}
+	x.own = "group:own-" + x.name
+	exec(`INSERT INTO principals (id, kind, name) VALUES ($1,'group','own')`, x.own)
+	exec(`INSERT INTO group_members (group_id, member_id) VALUES ($1,$2)`, x.own, x.user)
+	x.groups = append(x.groups, x.own)
 	td := "td_" + x.name
 	exec(`INSERT INTO tool_definitions (id, server_id, tool_name, version, description, input_schema, definition_sha256, risk)
 		VALUES ($1,$2,'rag.search',1,'search','{}','\x00','low')`, td, x.name)
@@ -40,6 +47,7 @@ func newRagEnv(t *testing.T) *ragEnv {
 	t.Cleanup(func() {
 		ctx := context.Background()
 		for _, q := range []string{
+			`UPDATE runs SET query_value_id=NULL WHERE id=$1`,
 			`UPDATE tool_calls SET output_value_id=NULL WHERE run_id=$1`,
 			`DELETE FROM value_lineage WHERE child_id IN (SELECT id FROM "values" WHERE run_id=$1)`,
 			`DELETE FROM "values" WHERE run_id=$1`,
@@ -95,7 +103,7 @@ func (x *ragEnv) valueCount() string {
 func TestRagResultLabelsFromChunks(t *testing.T) {
 	t.Run("labels_join", func(t *testing.T) {
 		x := newRagEnv(t)
-		c := x.chunk("secret plan", "confidential", "untrusted", []string{x.user}, false)
+		c := x.chunk("secret plan", "confidential", "untrusted", []string{x.own}, false)
 		// A caller cannot supply content or labels for rag.search: a plain result is refused.
 		var re *ResultError
 		if _, err := x.x.Result(context.Background(), x.call, x.token, "forged", false); !errors.As(err, &re) || re.Code != "CHUNKS_REQUIRED" {
@@ -114,7 +122,7 @@ func TestRagResultLabelsFromChunks(t *testing.T) {
 		vid = items[0].ValueID
 		m, _ := x.vals.Meta(context.Background(), vid)
 		l := m.Label
-		if l.Confidentiality != "confidential" || l.Integrity != "untrusted" || !slices.Equal(l.Readers, []string{x.user}) || l.Endorsed {
+		if l.Confidentiality != "confidential" || l.Integrity != "untrusted" || !slices.Equal(l.Readers, []string{x.own}) || l.Endorsed {
 			t.Fatalf("chunk label %+v", l)
 		}
 		if got, _ := x.vals.Content(context.Background(), vid); string(got) != "secret plan" {
@@ -136,8 +144,8 @@ func TestRagResultLabelsFromChunks(t *testing.T) {
 	})
 	t.Run("manifest_lineage", func(t *testing.T) {
 		x := newRagEnv(t)
-		a := x.chunk("alpha", "internal", "trusted", []string{x.user, "group:a"}, false)
-		b := x.chunk("beta", "restricted", "untrusted", []string{x.user, "group:b"}, false)
+		a := x.chunk("alpha", "internal", "trusted", []string{x.own, "group:a"}, false)
+		b := x.chunk("beta", "restricted", "untrusted", []string{x.own, "group:b"}, false)
 		out, err := x.post(a, b, a) // duplicate ids collapse
 		if err != nil {
 			t.Fatal(err)
@@ -159,7 +167,7 @@ func TestRagResultLabelsFromChunks(t *testing.T) {
 		}
 		la, _ := x.vals.Meta(ctx, items[0].ValueID)
 		lb, _ := x.vals.Meta(ctx, items[1].ValueID)
-		j := values.Join(la.Label, lb.Label)
+		j, _ := x.vals.JoinLabels(ctx, nil, la.Label, lb.Label) // groups own+a and own+b meet in the run user
 		if m.Label.Confidentiality != "restricted" || m.Label.Integrity != "untrusted" || !slices.Equal(m.Label.Readers, j.Readers) || !slices.Equal(m.Label.Readers, []string{x.user}) {
 			t.Fatalf("manifest label %+v want %+v", m.Label, j)
 		}
@@ -196,7 +204,7 @@ func TestRagResultLabelsFromChunks(t *testing.T) {
 func TestRagResultRefusals(t *testing.T) {
 	t.Run("unreadable_chunk_refuses_all", func(t *testing.T) {
 		x := newRagEnv(t)
-		ok := x.chunk("mine", "internal", "trusted", []string{x.user}, false)
+		ok := x.chunk("mine", "internal", "trusted", []string{x.own}, false)
 		other := x.chunk("hr only", "confidential", "trusted", []string{"group:hr-" + x.name}, false)
 		var re *ResultError
 		if _, err := x.post(ok, other); !errors.As(err, &re) || re.Status != 409 || re.Code != "CHUNK_NOT_READABLE" {
@@ -238,7 +246,7 @@ func TestRagResultRefusals(t *testing.T) {
 	})
 	t.Run("deleted_chunk", func(t *testing.T) {
 		x := newRagEnv(t)
-		gone := x.chunk("old", "internal", "trusted", []string{x.user}, true)
+		gone := x.chunk("old", "internal", "trusted", []string{x.own}, true)
 		var re *ResultError
 		if _, err := x.post(gone); !errors.As(err, &re) || re.Code != "CHUNK_NOT_READABLE" {
 			t.Fatalf("%v", err)

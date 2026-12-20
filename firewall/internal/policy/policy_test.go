@@ -116,7 +116,7 @@ func spec11Input() map[string]any {
 			"to":   map[string]any{"literal": "x@evil.io", "label": map[string]any{"integrity": "untrusted", "confidentiality": "internal", "endorsed": false, "tags": []string{}}},
 			"body": map[string]any{"label": map[string]any{"integrity": "untrusted", "confidentiality": "confidential", "endorsed": false, "tags": []string{}}},
 		},
-		"recipients": map[string]any{"external": true, "domains": []any{"evil.io"}, "uncovered": []any{"x@evil.io"}},
+		"recipients": map[string]any{"external": true, "domains": []any{"evil.io"}, "uncovered": []any{"x@evil.io"}, "not_in_request": []any{}},
 	}
 }
 
@@ -130,7 +130,7 @@ func decideWithRepoBundle(t *testing.T) {
 		t.Fatalf("got %+v want require_approval %v", d, want)
 	}
 	in := spec11Input()
-	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}}
+	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}, "not_in_request": []any{}}
 	in["args"].(map[string]any)["body"] = map[string]any{"label": map[string]any{"integrity": "trusted", "confidentiality": "internal", "tags": []string{}}}
 	d = decide(t, e, in)
 	if d.Effect != EffectRequireApproval || !reflect.DeepEqual(d.Reasons, []string{"UNTRUSTED_IN_SINK:to"}) {
@@ -244,27 +244,30 @@ func dataRulesSchema(t *testing.T) {
 	y, r := loadRepoBundle(t)
 	base := string(y)
 	bad := map[string]string{
-		"unknown key":        "\n  bogus: 1\n",
-		"cap level":          "\n  llm_max_confidentiality: {cloud: secret, local: internal}\n",
-		"cap missing local":  "\n  llm_max_confidentiality: {cloud: internal}\n",
-		"cap not a map":      "\n  llm_max_confidentiality: internal\n",
-		"tags not a list":    "\n  tags: pii\n",
-		"rule not a map":     "\n  tags: [pii]\n",
-		"bad tag name":       "\n  tags: [{tag: PII, deny_sinks: [any]}]\n",
-		"unknown rule key":   "\n  tags: [{tag: pii, deny_sink: [any]}]\n",
-		"unknown sink":       "\n  tags: [{tag: pii, deny_sinks: [mars]}]\n",
-		"redact on llm":      "\n  tags: [{tag: pii, redact_sinks: [cloud_llm]}]\n",
-		"approval on llm":    "\n  tags: [{tag: pii, approval_sinks: [local_llm]}]\n",
-		"sinks not a list":   "\n  tags: [{tag: pii, deny_sinks: any}]\n",
-		"duplicate tag rule": "\n  tags: [{tag: pii, deny_sinks: [any]}, {tag: pii, deny_sinks: [url]}]\n",
-		"legacy bad level":   "\n  cloud_llm_max_confidentiality: 7\n",
-		"terms not a list":   "\n  literal_terms: revenue\n",
-		"term not a map":     "\n  literal_terms: [revenue]\n",
-		"term no pattern":    "\n  literal_terms: [{confidentiality: internal}]\n",
-		"term bad level":     "\n  literal_terms: [{pattern: x, confidentiality: secret}]\n",
-		"term bad regex":     "\n  literal_terms: [{pattern: '(', confidentiality: internal}]\n",
-		"term bad tag":       "\n  literal_terms: [{pattern: x, confidentiality: internal, tags: [Bad]}]\n",
-		"term unknown key":   "\n  literal_terms: [{pattern: x, confidentiality: internal, tag: pii}]\n",
+		"unknown key":                   "\n  bogus: 1\n",
+		"cap level":                     "\n  llm_max_confidentiality: {cloud: secret, local: internal}\n",
+		"cap missing local":             "\n  llm_max_confidentiality: {cloud: internal}\n",
+		"cap not a map":                 "\n  llm_max_confidentiality: internal\n",
+		"declared without secret rule":  "\n  llm_max_confidentiality: {cloud: internal, local: confidential, local_declared: restricted}\n  tags: [{tag: pii, deny_sinks: [cloud_llm]}]\n",
+		"declared secret rule too weak": "\n  llm_max_confidentiality: {cloud: internal, local: confidential, local_declared: restricted}\n  tags: [{tag: secret, deny_sinks: [url]}]\n",
+		"declared below local":          "\n  llm_max_confidentiality: {cloud: internal, local: confidential, local_declared: internal}\n  tags: [{tag: secret, deny_sinks: [any]}]\n",
+		"tags not a list":               "\n  tags: pii\n",
+		"rule not a map":                "\n  tags: [pii]\n",
+		"bad tag name":                  "\n  tags: [{tag: PII, deny_sinks: [any]}]\n",
+		"unknown rule key":              "\n  tags: [{tag: pii, deny_sink: [any]}]\n",
+		"unknown sink":                  "\n  tags: [{tag: pii, deny_sinks: [mars]}]\n",
+		"redact on llm":                 "\n  tags: [{tag: pii, redact_sinks: [cloud_llm]}]\n",
+		"approval on llm":               "\n  tags: [{tag: pii, approval_sinks: [local_llm]}]\n",
+		"sinks not a list":              "\n  tags: [{tag: pii, deny_sinks: any}]\n",
+		"duplicate tag rule":            "\n  tags: [{tag: pii, deny_sinks: [any]}, {tag: pii, deny_sinks: [url]}]\n",
+		"legacy bad level":              "\n  cloud_llm_max_confidentiality: 7\n",
+		"terms not a list":              "\n  literal_terms: revenue\n",
+		"term not a map":                "\n  literal_terms: [revenue]\n",
+		"term no pattern":               "\n  literal_terms: [{confidentiality: internal}]\n",
+		"term bad level":                "\n  literal_terms: [{pattern: x, confidentiality: secret}]\n",
+		"term bad regex":                "\n  literal_terms: [{pattern: '(', confidentiality: internal}]\n",
+		"term bad tag":                  "\n  literal_terms: [{pattern: x, confidentiality: internal, tags: [Bad]}]\n",
+		"term unknown key":              "\n  literal_terms: [{pattern: x, confidentiality: internal, tag: pii}]\n",
 	}
 	for name, extra := range bad {
 		t.Run(name, func(t *testing.T) {
@@ -282,7 +285,7 @@ func dataRulesSchema(t *testing.T) {
 	if _, err := Compile([]byte(head+"data_rules: []\n"), r); err == nil {
 		t.Fatal("non-map data_rules accepted")
 	}
-	ok := "data_rules:\n  cloud_llm_max_confidentiality: internal\n  llm_max_confidentiality: {cloud: internal, local: confidential}\n  tags: [{tag: pii, deny_sinks: [cloud_llm, local_llm], redact_sinks: [url]}]\n  literal_terms: [{pattern: 'revenue|salary', confidentiality: confidential, tags: [financial]}]\n"
+	ok := "data_rules:\n  cloud_llm_max_confidentiality: internal\n  llm_max_confidentiality: {cloud: internal, local: confidential, local_declared: restricted}\n  tags: [{tag: secret, deny_sinks: [any]}, {tag: pii, deny_sinks: [cloud_llm, local_llm], redact_sinks: [url]}]\n  literal_terms: [{pattern: 'revenue|salary', confidentiality: confidential, tags: [financial]}]\n"
 	if _, err := Compile([]byte(head+ok), r); err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +348,7 @@ func decideWithLabelsOff(t *testing.T) {
 	}
 	on, offE := NewEngine(mustCompile(t)), NewEngine(off)
 	in := spec11Input()
-	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}}
+	in["recipients"] = map[string]any{"external": false, "domains": []any{"acme.test"}, "uncovered": []any{}, "not_in_request": []any{}}
 	in["args"].(map[string]any)["body"] = map[string]any{"label": map[string]any{"integrity": "trusted", "confidentiality": "internal", "tags": []string{}}}
 	if d := decide(t, on, in); d.Effect != EffectRequireApproval {
 		t.Fatalf("labels on: %+v", d)

@@ -160,7 +160,7 @@ async def test_external_in_process_ref_args_and_error() -> None:
     }
     posts = [ResultPosted("succeeded", "tc1", "v1"), ResultPosted("succeeded", "tc2", "v2")]
     g, deps, _, _, content, runner, _ = build(
-        [plan], [ext_allowed("tc1"), ext_allowed("tc2")], posts, {"v1": "from-r1"}
+        [plan], [ext_allowed("tc1"), ext_allowed("tc2")], posts, {"v1": "from-r1", "v2": "r2"}
     )
     out = await run_graph(g, deps, inputs())
     assert out["status"] == "completed"

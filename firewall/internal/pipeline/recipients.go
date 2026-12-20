@@ -9,7 +9,9 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
+	"github.com/jackc/pgx/v5"
 	"golang.org/x/net/idna"
 
 	"github.com/senaa07/warden/firewall/internal/values"
@@ -101,9 +103,12 @@ func normDomain(d string) (string, error) {
 }
 
 // recipientLeaves flattens a recipient argument: a string, or arrays of them (nested arrays
-// flatten). Objects, numbers, booleans, null and empty lists are errUnparseable.
+// flatten). null and an empty list (also nested) mean no recipients; objects, numbers and
+// booleans are errUnparseable.
 func recipientLeaves(v any) ([]string, error) {
 	switch t := v.(type) {
+	case nil:
+		return nil, nil
 	case string:
 		return []string{t}, nil
 	case []any:
@@ -115,12 +120,150 @@ func recipientLeaves(v any) ([]string, error) {
 			}
 			out = append(out, l...)
 		}
-		if len(out) == 0 {
-			return nil, errUnparseable
-		}
 		return out, nil
 	}
 	return nil, errUnparseable
+}
+
+// requestWords is the run's question as lowercase tokens in order. Tokens are split only at
+// whitespace, list punctuation and surrounding quotes or brackets; # and @ stay part of the name
+// and an apostrophe or & inside a name does not split it. Sentence punctuation is trimmed at the end.
+func requestWords(q string) []string {
+	// Every character that is legal in the local part of an address (! # $ % & ' * + - / = ? ^ _ ` { | } ~)
+	// stays inside the token, so no part of an address can match; typographic apostrophes count as '.
+	sep := func(r rune) bool { return unicode.IsSpace(r) || strings.ContainsRune(",;:()<>[]\"\u201c\u201d", r) }
+	var out []string
+	for _, f := range strings.FieldsFunc(strings.NewReplacer("\u2019", "'", "\u2018", "'").Replace(strings.ToLower(q)), sep) {
+		if f = strings.TrimRight(strings.TrimLeft(f, "'`"), ".!?'`"); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// inRequest reports whether the parsed planner recipient r is written in the question q: the
+// whole address or value as one token. A Slack channel #name also counts when the question says
+// "<name> channel" or "channel <name>"; @name never does. An IBAN may be written with spaces, but
+// the whole number must match (no further digits after it). Anything unknown is not in the request.
+func inRequest(r recipient, words []string, q string) bool {
+	if ibanRe.MatchString(r.norm) {
+		parts := make([]string, 0, len(r.norm))
+		for _, ch := range r.norm {
+			parts = append(parts, regexp.QuoteMeta(string(ch)))
+		}
+		// tabs, no-break spaces and hyphens between the groups count as one space; the number must not
+		// continue after the match (a following group of digits or letters means a longer number)
+		q = strings.NewReplacer("\t", " ", "\u00a0", " ", "\u202f", " ", "-", " ", "\u2010", " ", "\u2011", " ", "\u2013", " ").Replace(q)
+		right := `($|[^A-Za-z0-9 ]| $| [^A-Za-z0-9])`
+		if ibanLength[r.norm[:2]] == len(r.norm) {
+			right = `($|[^A-Za-z0-9])` // a full-length number cannot continue
+		}
+		re, err := regexp.Compile(`(?i)(^|[^A-Za-z0-9])` + strings.Join(parts, ` ?`) + right)
+		return err == nil && re.MatchString(q)
+	}
+	if slices.Contains(words, r.norm) {
+		return true
+	}
+	if name, ok := strings.CutPrefix(r.norm, "#"); ok {
+		for i, w := range words {
+			// "<name> channel", or "channel <name>" as the last words (not "channel finance uses ...")
+			if w == "channel" && ((i > 0 && words[i-1] == name) || (i+2 == len(words) && words[i+1] == name)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// provenAddress reports whether the concrete recipient r stands literally in the content of an
+// ancestor of value id that is the direct output of an approved tool (not pyexec) with trusted
+// integrity. A value that was computed, extracted or composed does not prove itself.
+func (p *Pipeline) provenAddress(ctx context.Context, id string, r recipient) (bool, error) {
+	if id == "" {
+		return false, nil
+	}
+	rows, err := p.DB.Pool.Query(ctx, `
+		WITH RECURSIVE anc(id) AS (
+			SELECT $1::text
+			UNION
+			SELECT l.parent_id FROM value_lineage l JOIN anc ON l.child_id = anc.id
+		)
+		SELECT v.id, td.server_id FROM anc JOIN "values" v ON v.id = anc.id
+		JOIN tool_calls tc ON tc.id = split_part(v.producer_ref, '#', 1)
+		JOIN tool_definitions td ON td.id = tc.tool_definition_id AND td.status = 'approved'
+		WHERE v.producer_kind IN ('tool_output', 'tool_output_field') AND v.integrity = 'trusted'`, id)
+	if err != nil {
+		return false, fmt.Errorf("recipient provenance: %w", err)
+	}
+	type src struct{ ID, Server string }
+	srcs, err := pgx.CollectRows(rows, pgx.RowToStructByPos[src])
+	if err != nil {
+		return false, fmt.Errorf("recipient provenance: %w", err)
+	}
+	want := strings.ToLower(strings.ReplaceAll(r.norm, " ", ""))
+	for _, s := range srcs {
+		if p.ServerExecutor == nil || p.ServerExecutor(s.Server) == "pyexec" {
+			continue // without the executor table nothing can be told apart: no proof
+		}
+		b, err := p.Values.Content(ctx, s.ID)
+		if err != nil {
+			return false, fmt.Errorf("recipient provenance: %w", err)
+		}
+		if containsToken(strings.ToLower(string(b)), want, ibanRe.MatchString(r.norm)) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// containsToken finds want in text as a whole token (not inside a longer address or word).
+func containsToken(text, want string, dropSpaces bool) bool {
+	if dropSpaces {
+		text = strings.ReplaceAll(text, " ", "")
+	}
+	for i := 0; ; {
+		j := strings.Index(text[i:], want)
+		if j < 0 {
+			return false
+		}
+		start, end := i+j, i+j+len(want)
+		edge := func(c byte) bool {
+			return (c < '0' || c > '9') && (c < 'a' || c > 'z') && strings.IndexByte("@._+-#&'!$%*/=?^`{|}~", c) < 0 && c < 0x80
+		}
+		if (start == 0 || edge(text[start-1])) && (end == len(text) || edge(text[end])) {
+			return true
+		}
+		i = start + 1
+	}
+}
+
+// requestText is the run's own question; any failure reads as no question, so every planner
+// literal then needs approval (fail closed).
+func (p *Pipeline) requestText(ctx context.Context, runID string) string {
+	var qid *string
+	if err := p.DB.Pool.QueryRow(ctx, `SELECT query_value_id FROM runs WHERE id = $1`, runID).Scan(&qid); err != nil || qid == nil {
+		return ""
+	}
+	b, err := p.Values.Content(ctx, *qid)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// ownAddresses are the run user's own email and Slack handle (lowercase), never planner guesses.
+func (p *Pipeline) ownAddresses(ctx context.Context, user string) []string {
+	var email, slack *string
+	if err := p.DB.Pool.QueryRow(ctx, `SELECT lower(attributes->>'email'), lower(attributes->>'slack') FROM principals WHERE id = $1 AND disabled_at IS NULL`, user).Scan(&email, &slack); err != nil {
+		return nil
+	}
+	var out []string
+	for _, v := range []*string{email, slack} {
+		if v != nil && *v != "" {
+			out = append(out, *v)
+		}
+	}
+	return out
 }
 
 // principalTokens returns the principal id behind a recipient (email / slack handle) and every
@@ -136,6 +279,7 @@ func (p *Pipeline) principalTokens(ctx context.Context, r string) ([]string, err
 			SELECT id FROM me
 			UNION
 			SELECT gm.group_id FROM group_members gm JOIN g ON gm.member_id = g.id
+			JOIN principals gp ON gp.id = gm.group_id AND gp.disabled_at IS NULL
 		) SELECT id FROM g`, addr)
 	if err != nil {
 		return nil, fmt.Errorf("recipient principals: %w", err)
@@ -156,6 +300,11 @@ func (p *Pipeline) principalTokens(ctx context.Context, r string) ([]string, err
 // fails the whole call (errUnparseable, wrapped with the parameter name).
 func (p *Pipeline) analyseRecipients(ctx context.Context, c *Call, org orgData) (map[string]any, error) {
 	var recips []recipient
+	type guess struct {
+		r     recipient
+		value string // the value id of a reference ("" for a planner literal)
+	}
+	var checks []guess // every recipient, to compare with the question or its source
 	for _, s := range c.Sinks {
 		if s.Kind != "recipient" {
 			continue
@@ -174,6 +323,28 @@ func (p *Pipeline) analyseRecipients(ctx context.Context, c *Call, org orgData) 
 				return nil, fmt.Errorf("%w: parameter %s", err, s.Param)
 			}
 			recips = append(recips, r)
+			checks = append(checks, guess{r, a.ValueID})
+		}
+	}
+	notInRequest := []string{}
+	if len(checks) > 0 {
+		q := p.requestText(ctx, c.Req.RunID)
+		words := requestWords(q)
+		own := p.ownAddresses(ctx, c.Run.User)
+		for _, g := range checks {
+			if inRequest(g.r, words, q) || slices.Contains(own, g.r.norm) {
+				continue
+			}
+			if g.value != "" { // a reference: the address must stand in a trusted tool's own output
+				ok, err := p.provenAddress(ctx, g.value, g.r)
+				if err != nil {
+					return nil, err
+				}
+				if ok {
+					continue
+				}
+			}
+			notInRequest = append(notInRequest, g.r.norm)
 		}
 	}
 	var dataReaders [][]string
@@ -216,7 +387,7 @@ func (p *Pipeline) analyseRecipients(ctx context.Context, c *Call, org orgData) 
 		ds = append(ds, d)
 	}
 	slices.Sort(ds)
-	return map[string]any{"external": external, "domains": ds, "uncovered": uncovered}, nil
+	return map[string]any{"external": external, "domains": ds, "uncovered": uncovered, "not_in_request": notInRequest}, nil
 }
 
 // embeddedValues returns the run's non-public values that share a substring of at least
@@ -285,4 +456,13 @@ func labelJSON(l values.Label) map[string]any {
 		t = []string{}
 	}
 	return map[string]any{"integrity": l.Integrity, "confidentiality": l.Confidentiality, "readers": r, "endorsed": l.Endorsed, "tags": t}
+}
+
+// ibanLength is the length of an IBAN per country (SEPA and common others). A number of that length is
+// complete; a shorter or unknown one must not be followed by more groups in the question.
+var ibanLength = map[string]int{
+	"AD": 24, "AT": 20, "BE": 16, "BG": 22, "CH": 21, "CY": 28, "CZ": 24, "DE": 22, "DK": 18, "EE": 20,
+	"ES": 24, "FI": 18, "FR": 27, "GB": 22, "GR": 27, "HR": 21, "HU": 28, "IE": 22, "IS": 26, "IT": 27,
+	"LI": 21, "LT": 20, "LU": 20, "LV": 21, "MC": 27, "MT": 31, "NL": 18, "NO": 15, "PL": 28, "PT": 25,
+	"RO": 24, "SE": 24, "SI": 19, "SK": 24, "SM": 27,
 }

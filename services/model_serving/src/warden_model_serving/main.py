@@ -64,6 +64,8 @@ def create_app(
         int(os.environ.get("MODEL_SERVING_QUEUE_MAX", "16")),
         float(os.environ.get("MODEL_SERVING_QUEUE_TIMEOUT_S", "30")),
         metrics,
+        # unset = off. Only for `make capacity`: raises the per-model cap above the approved value.
+        int(os.environ.get("MODEL_SERVING_MEASURE_CONCURRENCY", "0") or 0),
     )
     interval_s = float(os.environ.get("MODEL_SERVING_REFRESH_S", "60"))
 

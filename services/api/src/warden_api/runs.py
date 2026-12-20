@@ -86,6 +86,8 @@ class WardenRuns:
         self._ensure_skills = ensure_skills
         self._agent_id = agent_id
         self._watcher = watcher
+        # set by the broker (WebRuns): a resume then becomes a step instead of running in process
+        self.launch: Callable[[str], Awaitable[None]] | None = None
         # Runs finished by the auto-resume watcher have nobody waiting for the response: keep the
         # last results in memory (bounded) for GET /v1/runs/{id}.
         self.finished: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -102,9 +104,9 @@ class WardenRuns:
         run_id, state, rt = await self.prepare(user, query, planner)
         return await self.execute(run_id, state, rt)
 
-    async def prepare(
-        self, user: str, query: str, planner: str, source: str = "service"
-    ) -> tuple[str, RunState, Runtime]:
+    async def _validate(self, user: str) -> tuple[asyncpg.Pool, Any, list[str]]:
+        """Skills valid, the user is known, the agent has a usable active bundle. Raises before any
+        row exists."""
         if self._get_runtime is None or self._ensure_skills is None:
             raise WardenError("MODE_NOT_AVAILABLE", "warden mode is not configured", 503)
         await self._ensure_skills()  # fail closed: SKILLS_INVALID 503 before anything is recorded
@@ -122,6 +124,36 @@ class WardenRuns:
         tools = _capability_tools(bundle["data_json"]) if bundle else []
         if bundle is None or not tools:
             raise WardenError("RUN_NOT_RECORDED", "agent or its active bundle is not usable", 503)
+        return pool, bundle, tools
+
+    async def runtime(self) -> Runtime:
+        assert self._get_runtime is not None
+        return await self._get_runtime()
+
+    async def preflight(self) -> None:
+        """Whether a waiting run can start now: the skills check of a new run and the firewall
+        ready. Raises when not; the runs then stay queued (nothing is claimed and failed)."""
+        if self._ensure_skills is None:
+            raise WardenError("MODE_NOT_AVAILABLE", "warden mode is not configured", 503)
+        await self._ensure_skills()
+        if not await (await self.runtime()).deps.firewall.ready():
+            raise WardenError("FIREWALL_UNAVAILABLE", "firewall not ready", 503)
+
+    async def record_queued(self, user: str, seal: Callable[[str], bytes], admission: Any) -> str:
+        """A web run that waits for its turn: the row exists as `queued` with its question sealed
+        (`seal(run_id)`, the run id is the associated data), the limits decided in the same
+        transaction (`Admission.enqueue`). The bundle sha is the one in force now; the start updates
+        it to the one in force then."""
+        _, bundle, _ = await self._validate(user)
+        run_id = f"run_{uuid.uuid4().hex[:16]}"
+        await admission.enqueue(run_id, self._agent_id, user, bundle["sha256"], seal(run_id))
+        return run_id
+
+    async def prepare(
+        self, user: str, query: str, planner: str, source: str = "service"
+    ) -> tuple[str, RunState, Runtime]:
+        pool, bundle, tools = await self._validate(user)
+        assert self._get_runtime is not None
         rt = (
             await self._get_runtime()
         )  # before the row: a setup failure must not leave a running run
@@ -168,6 +200,14 @@ class WardenRuns:
             planner=state["planner"],
         )
 
+    async def serve_cached(
+        self, run_id: str, work: Callable[[], Awaitable[dict[str, Any]]], user: str, planner: str
+    ) -> dict[str, Any]:
+        """A run answered from a saved answer: the same recording and trace as any run, tagged."""
+        return await self._drive(
+            await self._get_pool(), run_id, work, user=user, planner=planner, cached=True
+        )
+
     async def _drive(
         self,
         pool: asyncpg.Pool,
@@ -175,6 +215,7 @@ class WardenRuns:
         work: Callable[[], Awaitable[dict[str, Any]]],
         user: str | None = None,
         planner: str | None = None,
+        cached: bool = False,
     ) -> dict[str, Any]:
         """Run the graph (or a resume); the graph layer owns the timeout and ends the run on any
         failure, but only for the caller that actually executes it."""
@@ -206,8 +247,13 @@ class WardenRuns:
                 except Exception as e:  # noqa: BLE001 - a missing trace id never stops a run
                     log.warning("trace id of %s not recorded: %s", run_id, type(e).__name__)
             summary = await work()
+            if cached:  # served from a saved answer: no planner, extractor or tool ran
+                add_trace_tags(span, ["cached"])
             out = _response(summary)
-            await _finish_trace(pool, span, run_id, out)
+            if out["status"] != "running":  # a step in the middle of a run has no outcome yet
+                await _finish_trace(pool, span, run_id, out)
+        if out["status"] == "running":
+            return out
         if out["status"] == "waiting_approval" and out["approvals"]:
             if self._watcher is not None:  # auto-resume once the firewall's record is decided
                 self._watcher.start(run_id, out["approvals"][0]["approval_id"], self.resume_run)
@@ -224,7 +270,13 @@ class WardenRuns:
             pool,
             run_id,
             lambda: resume_graph(
-                rt.graph, rt.deps, run_id, approval_id, decision, timeout=RUN_TIMEOUT_S
+                rt.graph,
+                rt.deps,
+                run_id,
+                approval_id,
+                decision,
+                timeout=RUN_TIMEOUT_S,
+                launch=self.launch,
             ),
         )
 
@@ -456,7 +508,7 @@ async def _finish(
 ) -> None:
     await pool.execute(
         "UPDATE runs SET status = $2::run_status, tool_calls_count = $3, langfuse_trace_id = $4,"
-        " error = $5, ended_at = now() WHERE id = $1",
+        " error = $5, ended_at = now(), queued_query = NULL WHERE id = $1",
         run_id,
         status,
         len(calls),

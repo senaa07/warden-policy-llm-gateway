@@ -6,9 +6,10 @@ from typing import Any
 
 import asyncpg
 import pytest
-from run_fakes import FakeFW, allowed, answer, call
+from run_fakes import FakeFW, allowed, answer, call, seed_approval
 
 # fixtures and helpers of the run tests are reused as they are
+from test_cache_integration import cache, worker
 from test_runs_integration import (
     AGENT,
     Harness,
@@ -16,8 +17,11 @@ from test_runs_integration import (
     h,
     logged_in,
     make_user,
+    quiet,
+    row_of,
 )
 from test_sessions_integration import pool, pw_hash, redis
+from warden_api.approval_watch import fail_orphans
 from warden_api.firewall_client import ToolCallResult
 from warden_common.errors import WardenError
 
@@ -46,7 +50,7 @@ async def pause_a_run(
             await asyncio.sleep(0.05)
         assert st == "waiting_approval"
     await h.idle()
-    await h.web.state.web_runs.worker.close()
+    h.web.state.web_runs.kill()
     await h.app.state.watcher.close()
     return str(run_id)
 
@@ -61,47 +65,6 @@ async def orphan(pool: asyncpg.Pool, agent: str, status: str) -> str:
         status,
     )
     return rid
-
-
-async def seed_approval(pool: asyncpg.Pool, run_id: str, approval_id: str, status: str) -> None:
-    """The firewall's record of an approval of this run (what the watcher polls). The rows it
-    hangs on (tool server/definition, a policy decision) are append-only or shared: fixed ids."""
-    await pool.execute(
-        "INSERT INTO tool_servers (id, name, transport, image_digest, sandbox_profile_id, owner_id)"
-        " VALUES ('zz-web-srv', 'zz-web-srv', 'streamable_http', 'sha256:x', 'tool-readonly', 'sec')"
-        " ON CONFLICT DO NOTHING"
-    )
-    await pool.execute(
-        "INSERT INTO tool_definitions (id, server_id, tool_name, version, description, input_schema,"
-        " definition_sha256, risk) VALUES ('zz-web-def', 'zz-web-srv', 'mail.send', 1, 'd', '{}',"
-        " '\\x01', 'high') ON CONFLICT DO NOTHING"
-    )
-    tc = f"tc_{approval_id}"
-    await pool.execute(
-        "INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status)"
-        " VALUES ($1, $2, 1, 'zz-web-def', '{}', 'pending_approval')",
-        tc,
-        run_id,
-    )
-    did = await pool.fetchval(
-        "INSERT INTO policy_decisions (run_id, tool_call_id, stage, effect, reasons,"
-        " policy_bundle_sha, input_sha256, input_redacted, latency_us, chain_seq, row_hash)"
-        " VALUES ($1, $2, 'S6', 'require_approval', '{}', '\\x00', '\\x00', '{}', 0, 1, '\\x00')"
-        " RETURNING id",
-        run_id,
-        tc,
-    )
-    await pool.execute(
-        "INSERT INTO approvals (id, tool_call_id, decision_id, requested_from, status,"
-        " shown_provenance, expires_at, decided_by, decided_at)"
-        " VALUES ($1, $2, $3, 'role:approver', $4::approval_status, '{}',"
-        " now() + interval '10 minutes', CASE WHEN $4 = 'pending' THEN NULL ELSE 'sec' END,"
-        " CASE WHEN $4 = 'pending' THEN NULL ELSE now() END)",
-        approval_id,
-        tc,
-        did,
-        status,
-    )
 
 
 async def wait_status(pool: asyncpg.Pool, run_id: str, want: str) -> str:
@@ -138,6 +101,7 @@ async def test_paused_runs_survive_an_api_restart(
     run_id = await pause_a_run(h, pool, pw_hash, ap_web)  # then the "old process" is stopped
     midstep = await orphan(pool, agent, "running")  # was executing when the api died
     fw2 = FakeFW([allowed("v9"), allowed("v9")])
+    fw2.pool = pool
     app2, _ = h.rebuild(fw2, 0.1)  # new process: empty capabilities, same checkpoints
     async with app2.router.lifespan_context(app2):  # the startup sweep
         for rid in (run_id, svc_run):
@@ -151,14 +115,23 @@ async def test_paused_runs_survive_an_api_restart(
         await seed_approval(pool, svc_run, ap_svc, "approved")
         assert await wait_status(pool, run_id, "completed") == "completed"
         assert await wait_status(pool, svc_run, "completed") == "completed"
+        for _ in range(100):  # the last event follows the status: wait before the app stops
+            rows = await pool.fetch(
+                "SELECT seq, kind FROM run_events WHERE run_id=$1 ORDER BY seq", run_id
+            )
+            if len(rows) >= 10:
+                break
+            await asyncio.sleep(0.05)
     assert sorted(fw2.reissued) == sorted([(run_id, AGENT, "zz-run-a"), (svc_run, AGENT, "sec")])
-    rows = await pool.fetch("SELECT seq, kind FROM run_events WHERE run_id=$1 ORDER BY seq", run_id)
-    assert [r["seq"] for r in rows] == list(range(1, 8))
+    assert [r["seq"] for r in rows] == list(range(1, 11))
     assert [r["kind"] for r in rows] == [
+        "working",  # "Planning"
         "plan",
+        "working",  # "Checking and calling mail.send"
         "step_decided",
         "approval_requested",
         "approval_decided",
+        "working",  # the resubmit after the approval is a step of its own
         "step_result",
         "answer",
         "run_ended",
@@ -176,6 +149,7 @@ async def test_refused_reissue_fails_the_run_with_the_firewalls_code(
 ) -> None:
     run_id = await pause_a_run(h, pool, pw_hash)
     fw2 = FakeFW([])
+    fw2.pool = pool
     fw2.reissue_error = WardenError("AGENT_SUSPENDED", "agent is suspended", 403)
     app2, _ = h.rebuild(fw2)
     async with app2.router.lifespan_context(app2):
@@ -197,3 +171,29 @@ async def test_refused_reissue_fails_the_run_with_the_firewalls_code(
         "failed",
         "AGENT_SUSPENDED",
     )
+
+
+async def test_restart_keeps_queued_runs_and_fails_running_ones(
+    h: Harness, pool: asyncpg.Pool, redis: Any, agent: str, pw_hash: str
+) -> None:
+    """A restart ends the runs that were executing (never repeated) and keeps the waiting ones:
+    Redis is empty after it, `reconcile` refills it from Postgres and the run is then started once."""
+    quiet(h)  # the "old process": accepts a run, never starts it
+    h.plans[:] = [{"steps": [answer({"literal": "ok"})]}]
+    async with logged_in(h, pool, pw_hash, "zz-run-a") as c:
+        waiting = (await h.post(c)).json()["run_id"]
+    running = await orphan(pool, agent, "running")
+    await redis.flushdb()  # the queue lived in the old Redis state
+    await pool.execute(
+        "UPDATE runs SET queued_at = queued_at - interval '10 s' WHERE id = $1", waiting
+    )
+    await h.web.state.web_runs.close()
+
+    app, web2 = h.rebuild(h.fw, 3600, False)  # the new process: sweep first, then workers
+    await fail_orphans(pool, h.fw.end_run, h.events, None)
+    assert (await row_of(pool, running))["error"] == "RUN_INTERRUPTED"
+    assert (await row_of(pool, waiting))["s"] == "queued"  # the sweep leaves waiting runs alone
+    app.state.started.set()
+    web2.state.web_runs.start(app.state.started)
+    assert await wait_status(pool, waiting, "completed") == "completed"
+    assert (await row_of(pool, waiting))["queued_query"] is None

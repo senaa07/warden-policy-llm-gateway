@@ -175,7 +175,10 @@ func newRig(t *testing.T, editYAML func(string) string) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ys := strings.NewReplacer("mail.send_email", r.tool("send_email"), "web.fetch", r.tool("fetch")).Replace(string(y))
+	ys := strings.NewReplacer("mail.send_email", r.tool("send_email")).Replace(string(y))
+	// A synthetic high-risk, url-sink fetch tool with an allowlist: the real bundle has no such tool.
+	ys = strings.Replace(ys, "  high:\n", "  high:\n    - "+r.tool("fetch")+"\n", 1)
+	ys = strings.Replace(ys, "constraints:\n", "constraints:\n  "+r.tool("fetch")+":\n    url_allowlist: [\"https://docs.acme.test/*\", \"https://status.acme.test/*\"]\n", 1)
 	if editYAML != nil {
 		ys = editYAML(ys)
 	}
@@ -279,6 +282,16 @@ func (r *rig) newRun() *run {
 		r.t.Fatal(err)
 	}
 	if _, err := r.db.Pool.Exec(ctx, `UPDATE principals SET attributes = attributes || jsonb_build_object('email', $2::text) WHERE id=$1`, user, userEmail); err != nil {
+		r.t.Fatal(err)
+	}
+	// the run's own question names the recipients these tests send to
+	qid, err := r.vals.Create(ctx, values.NewValue{RunID: id, ProducerKind: "user_query", ValueType: "text",
+		Label:   values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}},
+		Content: []byte("mail alice@acme.test and bob@ext.test")})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if _, err := r.db.Pool.Exec(ctx, `UPDATE runs SET query_value_id=$2 WHERE id=$1`, id, qid); err != nil {
 		r.t.Fatal(err)
 	}
 	cons, _ := r.bund.Data["constraints"].(map[string]any)

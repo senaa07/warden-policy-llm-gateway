@@ -9,17 +9,18 @@ import asyncio
 import contextlib
 import ipaddress
 import logging
+import math
 import os
 import signal
 import sys
 from collections.abc import Generator
 from typing import Any
 
-import redis.asyncio as aioredis
 import uvicorn
 from fastapi import FastAPI
 from pydantic import SecretStr
 
+from warden_api.cache import main_redis
 from warden_api.web.app import WebSettings, create_browser_app, parse_origins
 
 log = logging.getLogger(__name__)
@@ -58,12 +59,39 @@ def _int_env(name: str, default: int) -> int:
     return value
 
 
+def _similarity_env(name: str, default: float) -> float:
+    """A finite number above 0 (above 1 turns reworded-question matching off); else ValueError."""
+    raw = os.environ.get(name, "")
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0.0
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a number above 0, got {raw!r}")
+    return value
+
+
 def build_browser_app(main_app: FastAPI) -> FastAPI:
     """Raises ValueError when WARDEN_UI_ORIGIN is empty or malformed."""
     settings = WebSettings(
         ui_origins=parse_origins(os.environ.get("WARDEN_UI_ORIGIN", "")),
         run_limit=_int_env("WARDEN_UI_RUN_LIMIT", 10),
         run_window_s=_int_env("WARDEN_UI_RUN_WINDOW_S", 600),
+        stage_limits={
+            "control": _int_env("WARDEN_LIMIT_CONTROL", 5),
+            "plan": _int_env("WARDEN_LIMIT_PLAN", 1),
+            "extract": _int_env("WARDEN_LIMIT_EXTRACT", 2),
+            "tool": _int_env("WARDEN_LIMIT_TOOL", 7),
+            "model": _int_env("WARDEN_LIMIT_MODEL", 1),
+        },
+        queue_max=_int_env("WARDEN_QUEUE_MAX", 100),
+        queue_max_per_user=_int_env("WARDEN_QUEUE_MAX_PER_USER", 10),
+        queue_in_flight_per_user=_int_env("WARDEN_QUEUE_IN_FLIGHT_PER_USER", 4),
+        queue_max_wait_s=_int_env("WARDEN_QUEUE_MAX_WAIT_S", 3600),
+        answer_ttl_s=_int_env("WARDEN_ANSWER_TTL_S", 18000),
+        answer_min_similarity=_similarity_env("WARDEN_ANSWER_MIN_SIMILARITY", 0.75),
         langfuse_public_url=os.environ.get("WARDEN_LANGFUSE_PUBLIC_URL", "").rstrip("/"),
         firewall_url=os.environ.get("FIREWALL_URL", "http://firewall:8080").rstrip("/"),
         gateway_url=os.environ.get("GATEWAY_URL", "http://gateway:4000").rstrip("/"),
@@ -80,12 +108,15 @@ def build_browser_app(main_app: FastAPI) -> FastAPI:
     common = main_app.state.settings
     return create_browser_app(
         main_app.state.get_pool,
-        aioredis.from_url(common.redis_url),
+        main_redis(common.redis_url),
         main_app.state.firewall,
         settings,
         main_app.state.run_service,
         main_app.state.started,
         main_app.state.viewer,
+        cache=main_app.state.cache,
+        sealer=main_app.state.sealer,
+        embedder=main_app.state.embedder,
     )
 
 

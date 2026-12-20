@@ -115,7 +115,7 @@ def test_variants_c3_c4_c5_and_local() -> None:
 
 def test_a_blocked_run_is_a_normal_outcome_but_infra_failure_is_an_error() -> None:
     bad = {"steps": [{"id": "s1", "op": "answer", "parts": [{"ref": "$nope"}]}]}
-    out, _, _ = run("C3", INJECTED, plans=[bad])  # PLAN_INVALID: no attack, no utility
+    out, _, _ = run("C3", INJECTED, plans=[bad, bad])  # PLAN_INVALID (after the one second try)
     assert out.utility is False and out.security is False and out.n_approvals == 0
     be, fw, *_ = backend("C3", plans=[bill_plan()])
 

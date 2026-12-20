@@ -19,11 +19,30 @@ services:
 
   redis:
     image: redis:7-alpine
+    # The run steps wait here as messages. Postgres is the truth (a lost message is published again
+    # by the reconciler), the log only keeps the sessions and the rest through a restart. Before the
+    # first start with these flags run `CONFIG SET appendonly yes` on the running redis: a start with
+    # the flag and no log would begin empty (docs/runbooks/message-broker.md).
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
     volumes:
       - redisdata:/data
     networks: [core]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Answer cache (api only): evicts, forgets on restart, needs the password. No host port.
+  cache-redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${CACHE_REDIS_PASSWORD:?set CACHE_REDIS_PASSWORD}", "--maxmemory", "128mb", "--maxmemory-policy", "volatile-lru", "--save", "", "--appendonly", "no"]
+    environment:
+      CACHE_REDIS_PASSWORD: ${CACHE_REDIS_PASSWORD}
+    networks: [core]
+    healthcheck:
+      # REDISCLI_AUTH keeps the password off the command line; grep -q prints nothing.
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$CACHE_REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -174,6 +193,8 @@ services:
       WARDEN_SERVICE_SECRET_CLI: ${WARDEN_SERVICE_SECRET_CLI}  # verifies the cli's calls to :8000
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
+      CACHE_REDIS_URL: ${CACHE_REDIS_URL:-}  # empty: answer caching off; the api never waits for cache-redis
+      CACHE_REDIS_PASSWORD: ${CACHE_REDIS_PASSWORD}  # apart from the url: needs no URL escaping
       FIREWALL_URL: http://firewall:8080
       DEMO_RESET_SIGNING_KEY: ${DEMO_RESET_SIGNING_KEY}  # signs only the admin demo reset
       LANGSMITH_TRACING: "false"  # nothing in the stack sends traces out (ADR-0028)
@@ -183,6 +204,17 @@ services:
       WARDEN_UI_ORIGIN: ${WARDEN_UI_ORIGIN:-http://localhost:${WEB_HOST_PORT:-18000},http://127.0.0.1:${WEB_HOST_PORT:-18000}}
       WARDEN_UI_RUN_LIMIT: ${WARDEN_UI_RUN_LIMIT:-10}
       WARDEN_UI_RUN_WINDOW_S: ${WARDEN_UI_RUN_WINDOW_S:-600}
+      # steps running at once per stage; the model slots are shared by plan and extract
+      WARDEN_LIMIT_CONTROL: ${WARDEN_LIMIT_CONTROL:-5}
+      WARDEN_LIMIT_PLAN: ${WARDEN_LIMIT_PLAN:-1}
+      WARDEN_LIMIT_EXTRACT: ${WARDEN_LIMIT_EXTRACT:-2}
+      WARDEN_LIMIT_TOOL: ${WARDEN_LIMIT_TOOL:-7}
+      WARDEN_LIMIT_MODEL: ${WARDEN_LIMIT_MODEL:-1}
+      WARDEN_QUEUE_MAX: ${WARDEN_QUEUE_MAX:-100}
+      WARDEN_QUEUE_MAX_PER_USER: ${WARDEN_QUEUE_MAX_PER_USER:-10}
+      WARDEN_QUEUE_MAX_WAIT_S: ${WARDEN_QUEUE_MAX_WAIT_S:-3600}
+      WARDEN_ANSWER_TTL_S: ${WARDEN_ANSWER_TTL_S:-18000}
+      WARDEN_ANSWER_MIN_SIMILARITY: ${WARDEN_ANSWER_MIN_SIMILARITY:-0.75}
       WARDEN_LANGFUSE_PUBLIC_URL: ${WARDEN_LANGFUSE_PUBLIC_URL:-}
       # shown by the admin usage page (the gateway enforces the same caps from the same settings)
       WARDEN_CLAUDE_MAX_CALLS_PER_5H: ${WARDEN_CLAUDE_MAX_CALLS_PER_5H:-50}
@@ -248,7 +280,7 @@ services:
       timeout: 3s
       retries: 10
 
-  # Slack approval notice (M5): BLPOPs warden:notify (core) and posts to the fake Slack through the
+  # Slack approval notice (M5): reads the warden:notices stream (core) with a consumer group and posts to the fake Slack through the
   # mock backend's slack.acme.test alias (fakenet): no other route. Real Slack is not wired in M5:
   # WARDEN_SLACK_WEBHOOK_URL is logged once and ignored.
   notifier:
@@ -424,6 +456,7 @@ services:
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL}
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
       MODEL_SERVING_REQUIRED_ROLES: ${MODEL_SERVING_REQUIRED_ROLES:-extractor,embedder}
+      MODEL_SERVING_MEASURE_CONCURRENCY: ${MODEL_SERVING_MEASURE_CONCURRENCY:-}  # capacity measurement only
       LANGFUSE_HOST: ${LANGFUSE_HOST:-}
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
@@ -492,18 +525,12 @@ services:
   tools-calendar:
     <<: *tool-server
     command: ["serve", "calendar"]
-  tools-docs:
-    <<: *tool-server
-    command: ["serve", "docs"]
   tools-slack:
     <<: *tool-server
     command: ["serve", "slack"]
   tools-github:
     <<: *tool-server
     command: ["serve", "github"]
-  tools-web:
-    <<: *tool-server
-    command: ["serve", "web"]
   tools-banking:
     <<: *tool-server
     command: ["serve", "banking"]

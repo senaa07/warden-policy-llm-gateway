@@ -3,6 +3,7 @@ import json
 from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any, cast
+from urllib.parse import quote
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
@@ -131,7 +132,12 @@ class FakeContent(ContentClient):
         self.denied: set[str] = set()  # value ids the run's user may not read
 
     async def read(
-        self, value_id: str, purpose: str, run_id: str | None = None, viewer: str | None = None
+        self,
+        value_id: str,
+        purpose: str,
+        run_id: str | None = None,
+        viewer: str | None = None,
+        declared: bool = False,
     ) -> str:
         self.purposes.append(purpose)
         self.run_ids.append(run_id)
@@ -143,10 +149,18 @@ class FakeContent(ContentClient):
 class FakeExtractor(Extractor):
     def __init__(self, vid: str = "v_ext", error: ExtractionFailed | None = None) -> None:
         self.vid, self.error = vid, error
+        self.questions: list[str] = []
 
     async def extract(
-        self, run_id: str, parents: list[str], schema: dict[str, Any], instruction: str
+        self,
+        run_id: str,
+        parents: list[str],
+        schema: dict[str, Any],
+        instruction: str,
+        question: str = "",
+        restricted: bool = False,
     ) -> str:
+        self.questions.append(question)
         if self.error:
             raise self.error
         return self.vid
@@ -204,9 +218,15 @@ class Scripted:
         planner: str,
         run_id: str | None = None,
         skills: Any = (),
+        feedback: Any = (),
     ) -> dict[str, Any]:
         self.seen.append(
-            {"tools": sorted(catalog.tools), "metas": metas, "skills": [k.name for k in skills]}
+            {
+                "tools": sorted(catalog.tools),
+                "metas": metas,
+                "skills": [k.name for k in skills],
+                "feedback": list(feedback),
+            }
         )
         return self.plans.pop(0)
 
@@ -308,7 +328,7 @@ async def test_happy_path_with_events_and_no_content_in_checkpoint() -> None:
     assert planner.seen[0]["metas"][0].ref == "$query"
 
     # test_events_cover_an_approved_run_in_order
-    plan = {**pending_plan(), "steps": [*pending_plan()["steps"], answer({"literal": "Sent."})]}
+    plan = pending_plan()
     pend = ToolCallResult("pending_approval", approval_id="ap_1", safe_message="needs approval")
     g, deps, _, _, ev = traced([plan], [pend, allowed("v9")])
     await run_graph(g, deps, inputs())
@@ -343,7 +363,8 @@ async def test_happy_path_with_events_and_no_content_in_checkpoint() -> None:
     assert canary not in json.dumps(ev.rows, default=str)
     refs = [x for r in ev.rows for x in r.get("refs", [])]
     assert refs and all(
-        set(x) == {"value_id", "label", "integrity", "confidentiality", "readers"} for x in refs
+        set(x) - {"field"} == {"value_id", "label", "integrity", "confidentiality", "readers"}
+        for x in refs
     )
 
 
@@ -378,7 +399,8 @@ async def test_block_and_failure_end_the_run() -> None:
     g, deps, *_, ev = traced([{"steps": [search()]}], [blocked("SINK_INTEGRITY")])
     await run_graph(g, deps, inputs())
     assert ev.kinds() == ["plan", "step_decided", "run_ended"]
-    d, end = ev.rows[1], ev.rows[2]
+    assert ev.working() == [("plan", None), ("call", "mail.search")]  # the run page's status line
+    d, end = ev.shown()[1], ev.shown()[2]
     assert (d["decision"], d["code"], d["message"]) == (
         "blocked",
         "SINK_INTEGRITY",
@@ -391,7 +413,7 @@ async def test_block_and_failure_end_the_run() -> None:
     g, deps, *_, ev = traced([{"steps": [search()]}], [res])
     await run_graph(g, deps, inputs())
     assert ev.kinds() == ["plan", "step_decided", "step_result", "run_ended"]
-    assert ev.rows[2]["decision"] == "failed" and ev.rows[2]["code"] == "TOOL_ERROR"
+    assert ev.shown()[2]["decision"] == "failed" and ev.shown()[2]["code"] == "TOOL_ERROR"
     pend = ToolCallResult("pending_approval", approval_id="ap_1")
     g, deps, *_, ev = traced([pending_plan()], [pend])
     await run_graph(g, deps, inputs())
@@ -409,7 +431,8 @@ def pending_plan() -> dict[str, Any]:
                 "tool": "mail.send",
                 "args": {"to": {"literal": "a@b.co"}},
                 "out": "m",
-            }
+            },
+            answer({"literal": "Sent."}),  # a literal confirmation after a pure action
         ]
     }
 
@@ -445,6 +468,7 @@ async def test_approval_pause_and_resume() -> None:
                 "args": {"to": {"ref": "$r", "field": "addr"}},
                 "out": "m",
             },
+            answer({"literal": "Sent."}),
         ]
     }
     g, deps, fw, _, _, _ = make(
@@ -488,10 +512,28 @@ async def test_approval_pause_and_resume() -> None:
 
 async def test_invalid_plan_never_reaches_firewall() -> None:
     bad = {"steps": [{"id": "s1", "op": "call", "tool": "admin.nuke", "args": {}, "out": "x"}]}
-    g, deps, fw, pool, _, _ = make([bad], [])
+    g, deps, fw, pool, planner, _ = make([bad, bad, bad], [])
     out = await run_graph(g, deps, inputs())
     assert out["status"] == "failed" and out["error_code"] == "PLAN_INVALID"
     assert fw.calls == [] and pool.plans()[0][5] is False
+    # exactly one second try, given the validator's codes and paths only (no text of the plan)
+    assert len(planner.seen) == 2 and len(pool.plans()) == 2 and len(planner.plans) == 1
+    assert planner.seen[0]["feedback"] == []
+    assert {"code": "UNKNOWN_TOOL", "path": "/steps/0/tool"} in planner.seen[1]["feedback"]
+    assert "admin" not in json.dumps(planner.seen[1]["feedback"])
+
+    # a read plan that ends in a literal fact is rejected, then the second try may be right
+    fact = {"steps": [search("r"), answer({"literal": "You get 15 vacation days."})]}
+    good = {"steps": [search("r"), answer({"ref": "$r"})]}
+    g, deps, fw, pool, planner, _ = make([fact, good], [allowed("v1")], {"v1": "28 days"})
+    out = await run_graph(g, deps, inputs("run_f"))
+    assert out["status"] == "completed" and out["answer"] == "28 days"
+    assert planner.seen[1]["feedback"] == [{"code": "ANSWER_WITHOUT_REF", "path": "/steps"}]
+
+    # a plan whose last step is not an answer gets one with the last result, added by the code
+    g, deps, fw, pool, planner, _ = make([{"steps": [search("r")]}], [allowed("v1")], {"v1": "hi"})
+    out = await run_graph(g, deps, inputs("run_g"))
+    assert out["status"] == "completed" and out["answer"] == "hi" and len(planner.seen) == 1
 
 
 async def test_firewall_unreachable() -> None:
@@ -541,6 +583,7 @@ def foreach_plan(mx: int) -> dict[str, Any]:
                     }
                 ],
             },
+            {**answer({"ref": "$ids"}), "id": "a9"},
         ]
     }
 
@@ -565,7 +608,7 @@ async def test_for_each_and_if_enum() -> None:
 
     # test_if_enum_picks_case_and_fails_closed_without_match
     g, deps, *_ = make([if_plan()], [allowed("v1")], {"v_ext": '"yes"'})
-    assert (await run_graph(g, deps, inputs()))["answer"] == "Y"
+    assert (await run_graph(g, deps, inputs()))["answer"] == 'Y: "yes"'
     g, deps, *_ = make([if_plan()], [allowed("v1")], {"v_ext": '"maybe"'})
     out = await run_graph(g, deps, inputs("run_2"))
     assert out["status"] == "failed" and out["error_code"] == "IF_ENUM_NO_CASE"
@@ -588,8 +631,8 @@ def if_plan() -> dict[str, Any]:
                 "op": "if_enum",
                 "value": "$d",
                 "cases": {
-                    "yes": [answer({"literal": "Y"})],
-                    "no": [{**answer({"literal": "N"}), "id": "a2"}],
+                    "yes": [answer({"literal": "Y: "}, {"ref": "$d"})],
+                    "no": [{**answer({"literal": "N: "}, {"ref": "$d"}), "id": "a2"}],
                 },
             },
         ]
@@ -632,7 +675,7 @@ async def test_ref_resolution_and_literal_data() -> None:
     assert fw.calls[0]["args"]["body"] == {"literal": lit}
 
 
-async def test_extraction_and_planner_failures() -> None:
+async def test_extraction_and_planner_failures(monkeypatch: pytest.MonkeyPatch) -> None:
     # test_extraction_failure_ends_the_run_with_a_stable_code_only
     plan = {
         "steps": [
@@ -658,6 +701,49 @@ async def test_extraction_and_planner_failures() -> None:
     )
     out = await run_graph(g, deps, inputs("run_3"))
     assert out["error_code"] == "EXTRACTION_FAILED" and "SECRET" not in json.dumps(pool.sql)
+
+    # a busy model server is no extraction error: the run page never sees it in process, and in the
+    # broker (a fence is set) the step goes back (Busy) instead of ending the run
+    from warden_api.extractor import ModelBusy
+    from warden_api.graph import FENCE
+    from warden_api.stages import Busy
+
+    busy = ModelBusy("gateway busy (503)")
+    g, deps, _, pool, _, _ = make([plan], [allowed("v1")], extractor=FakeExtractor(error=busy))
+    assert (await run_graph(g, deps, inputs("run_4")))["error_code"] == "EXTRACTION_FAILED"
+    g, deps, _, pool, _, _ = make([plan], [allowed("v1")], extractor=FakeExtractor(error=busy))
+
+    async def mine() -> bool:
+        return True
+
+    token = FENCE.set(mine)
+    try:
+        with pytest.raises(Busy):
+            await g.ainvoke(inputs("run_5"), {"configurable": {"thread_id": "run_5"}})
+    finally:
+        FENCE.reset(token)
+
+    # test_extract_gets_the_run_query_and_a_not_found_answer_is_not_saved
+    ext = {
+        **plan["steps"][1],
+        "schema": {"type": "object", "properties": {"answer": {"type": "string"}}},
+    }
+    plan2 = {"steps": [plan["steps"][0], ext, answer({"ref": "$x", "field": "answer"})]}
+    saved: list[str] = []
+
+    async def fake_save(*a: Any, **k: Any) -> bool:
+        saved.append("x")
+        return True
+
+    monkeypatch.setattr("warden_api.web.answer_cache.maybe_save", fake_save)
+    monkeypatch.setattr("warden_api.graph._tools_of", lambda _p: set())  # a cacheable plan
+    for text, n in (("Not found in the documents you can read.", 0), ("Four weeks.", 1)):
+        ex = FakeExtractor("v_ext")
+        data = {"v1": "m", "v_ext": json.dumps({"answer": text})}
+        g, deps, *_ = make([plan2], [allowed("v1")], data, ex)
+        deps.answers["run_1"] = SimpleNamespace(release=lambda: asyncio.sleep(0))
+        out = await run_graph(g, deps, inputs())
+        assert out["status"] == "completed" and ex.questions == ["do it"] and len(saved) == n
 
     # test_planner_failure_fails_run
     g, deps, _, _, _, _ = make([], [])
@@ -694,7 +780,7 @@ async def test_answer_rendering() -> None:
         [foreach_plan(3)], [allowed("v1"), allowed("o1")], {"v_ext": '["a"]', "v_derived1": "a"}
     )
     await run_graph(g, deps, inputs("run_2"))
-    assert "control" in content.purposes and "answer" not in content.purposes
+    assert "control" in content.purposes and content.purposes.count("answer") == 1  # the end
     assert set(content.run_ids) == {"run_2"}
 
     # test_denied_answer_part_is_withheld_and_run_completes
@@ -797,8 +883,7 @@ async def test_summary_status_is_the_stored_one_and_locks_are_pruned() -> None:
 
 async def test_skills_selection() -> None:
     # test_skills_are_recorded_and_given_to_the_planner
-    plan = {"steps": [search(), answer({"literal": "ok"})]}
-    g, deps, _, pool, planner, _ = make([plan], [allowed("v1")])
+    g, deps, _, pool, planner, _ = make([pending_plan()], [allowed("v1")])
     out = await run_graph(g, deps, inputs())
     assert out["status"] == "completed"
     assert planner.seen[0]["skills"] == ["mail"]
@@ -825,10 +910,12 @@ async def test_skills_selection() -> None:
         "args": {"to": {"literal": "a@b.test"}},
         "out": "r",
     }
-    g, deps, fw, pool, planner, _ = make([{"steps": [send]}], [], select=only_search)
+    g, deps, fw, pool, planner, _ = make(
+        [{"steps": [send]}, {"steps": [send]}], [], select=only_search
+    )
     out = await run_graph(g, deps, inputs())
     assert out["status"] == "failed" and out["error_code"] == "PLAN_INVALID"
-    assert planner.seen[0]["tools"] == ["mail.search"] and len(planner.seen) == 1
+    assert planner.seen[0]["tools"] == ["mail.search"] and len(planner.seen) == 2  # one retry
     assert fw.calls == [] and pool.plans()[0][5] is False
     assert "UNKNOWN_TOOL" in pool.plans()[0][6]
 
@@ -850,7 +937,13 @@ class FakeEvents:
         return len(self.rows)
 
     def kinds(self) -> list[str]:
-        return [r["kind"] for r in self.rows]
+        return [r["kind"] for r in self.rows if r["kind"] != "working"]  # progress notes aside
+
+    def shown(self) -> list[dict[str, Any]]:
+        return [r for r in self.rows if r["kind"] != "working"]
+
+    def working(self) -> list[tuple[str, str | None]]:
+        return [(r["decision"], r.get("tool")) for r in self.rows if r["kind"] == "working"]
 
 
 def traced(*a: Any, **k: Any) -> tuple[Any, Deps, FakeFW, FakePool, FakeEvents]:
@@ -861,9 +954,9 @@ def traced(*a: Any, **k: Any) -> tuple[Any, Deps, FakeFW, FakePool, FakeEvents]:
 
 async def test_events_at_run_end_on_timeout_and_invalid_plan() -> None:
     bad = {"steps": [{"id": "s1", "op": "call", "tool": "admin.nuke", "args": {}, "out": "x"}]}
-    g, deps, *_, ev = traced([bad], [])
+    g, deps, *_, ev = traced([bad, bad], [])
     await run_graph(g, deps, inputs())
-    assert ev.kinds() == ["plan", "run_ended"] and ev.rows[-1]["code"] == "PLAN_INVALID"
+    assert ev.kinds() == ["plan", "plan", "run_ended"] and ev.shown()[-1]["code"] == "PLAN_INVALID"
 
     async def slow(*_a: Any, **_k: Any) -> dict[str, Any]:
         await asyncio.sleep(5)
@@ -873,7 +966,7 @@ async def test_events_at_run_end_on_timeout_and_invalid_plan() -> None:
     deps.plan_fn = slow
     out = await run_graph(g, deps, inputs("run_t"), timeout=0.05)
     assert out["error_code"] == "RUN_TIMEOUT"
-    assert ev.kinds() == ["run_ended"] and ev.rows[0]["code"] == "RUN_TIMEOUT"
+    assert ev.kinds() == ["run_ended"] and ev.shown()[0]["code"] == "RUN_TIMEOUT"
 
 
 async def test_trace_failure_never_stops_a_run(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -882,13 +975,13 @@ async def test_trace_failure_never_stops_a_run(monkeypatch: pytest.MonkeyPatch) 
         async def emit(self, *a: Any, **k: Any) -> int:
             raise RuntimeError("redis down")
 
-    g, deps, *_ = make([{"steps": [search(), answer({"literal": "ok"})]}], [allowed("v1")])
+    g, deps, *_ = make([pending_plan()], [allowed("v1")])
     deps.events = Broken()
     out = await run_graph(g, deps, inputs())
-    assert out["status"] == "completed" and out["answer"] == "ok"
+    assert out["status"] == "completed" and out["answer"] == "Sent."
 
     # test_non_web_runs_write_only_the_end_marker
-    g, deps, *_, ev = traced([{"steps": [search(), answer({"literal": "ok"})]}], [allowed("v1")])
+    g, deps, *_, ev = traced([pending_plan()], [allowed("v1")])
     inp = inputs()
     inp["source"] = "service"
     await run_graph(g, deps, inp)
@@ -1207,6 +1300,17 @@ async def test_my_access_answers_without_planner(monkeypatch: pytest.MonkeyPatch
         for q in ["what access do I have?", "My groups", "which team am I in", "list my roles"]
     )
 
+    # a greeting gets the fixed help text: no planner, no tool, no model
+    from warden_api.my_access import HELP_TEXT, is_greeting
+
+    g, deps, fw, pool, planner, _ = make([], [])
+    hello = inputs()
+    hello["query"] = "Hello!"
+    out = await run_graph(g, deps, hello, timeout=5)
+    assert out["status"] == "completed" and out["answer"] == HELP_TEXT
+    assert not planner.seen and fw.calls == [] and fw.ended == 1
+    assert is_greeting("hi there") and not is_greeting("hi, what is my salary?")
+
     # a database error fails the run closed and still ends the firewall run
     async def boom(db: Any, user: str) -> str:
         raise RuntimeError("db down")
@@ -1223,5 +1327,248 @@ async def test_my_access_answers_without_planner(monkeypatch: pytest.MonkeyPatch
             "send my groups' notes to bob",
             "what is the weather",
             "summarize the access policy doc for my team and email it to dana",
+            "what is my role in incident response",
         ]
     )
+
+
+def test_a_restricted_plan_is_never_saved_as_an_answer() -> None:
+    from warden_api.web.answer_cache import restricted_plan
+
+    ok = {"steps": [{"op": "extract", "restricted": False}, {"op": "answer"}]}
+    assert not restricted_plan(ok)
+    assert restricted_plan({"steps": [{"op": "extract", "restricted": True}]})
+    assert restricted_plan(None)  # an unreadable plan is not saved either
+
+
+class CountingFW(FirewallClient):
+    """The firewall as seen by one tool step: counts the calls that would reach the tool."""
+
+    def __init__(self, outcome: Any, send_error: WardenError | None = None) -> None:
+        super().__init__("http://fw", "s")
+        self.sent: list[int] = []
+        self.asked = 0
+        self._outcome, self._send_error = outcome, send_error
+
+    async def toolcall(self, run_id: str, step: int, *a: Any, **k: Any) -> ToolCallResult:
+        self.sent.append(step)
+        if self._send_error is not None and len(self.sent) == 1:
+            raise self._send_error
+        return ToolCallResult("allowed", output_value_id="v_new")
+
+    async def call_outcome(self, run_id: str, step: int) -> Any:
+        self.asked += 1
+        if isinstance(self._outcome, Exception):
+            raise self._outcome
+        return self._outcome
+
+
+async def _send(fw: CountingFW, attempt: int, approval_id: str | None = None) -> ToolCallResult:
+    from warden_api.executor import Executor
+
+    none = cast(Any, None)
+    ex = Executor(fw, none, none, none, lambda _r: "cap", "run_1", attempt=attempt)
+    return await ex._send_call("run_1", 7, "mail.send", {}, False, approval_id, none)
+
+
+async def test_a_repeated_tool_step_asks_the_firewall_before_it_sends() -> None:
+    from warden_api.executor import RunStop, StepRetry
+    from warden_api.firewall_client import CallOutcome as O
+
+    # the first try: sent once, the outcome route is not needed
+    fw = CountingFW(O("none"))
+    assert (await _send(fw, 1)).status == "allowed" and (fw.sent, fw.asked) == ([7], 0)
+    # tried before, never started: sent (same step number)
+    fw = CountingFW(O("none"))
+    await _send(fw, 2)
+    assert (fw.sent, fw.asked) == ([7], 1)
+    # it already finished: its stored value is used, nothing is sent
+    fw = CountingFW(O("done", changes=True, output_value_id="v_done"))
+    res = await _send(fw, 2)
+    assert (res.output_value_id, fw.sent) == ("v_done", [])
+    # it failed: the run ends with its code, never sent again
+    fw = CountingFW(O("failed", code="TOOL_ERROR"))
+    with pytest.raises(RunStop) as e:
+        await _send(fw, 2)
+    assert (e.value.code, fw.sent) == ("TOOL_ERROR", [])
+    # it waits at an approval: the pause, not a second call
+    fw = CountingFW(O("pending_approval", approval_id="ap_1"))
+    assert (await _send(fw, 2)).status == "pending_approval" and fw.sent == []
+    # unknown and it changes something: the run ends, nothing is sent
+    fw = CountingFW(O("unknown", changes=True))
+    with pytest.raises(RunStop) as e:
+        await _send(fw, 3)
+    assert (e.value.code, fw.sent) == ("TOOL_OUTCOME_UNKNOWN", [])
+    # unknown and it only reads: sent again, under a step number of its own
+    fw = CountingFW(O("unknown", changes=False))
+    await _send(fw, 2)
+    assert len(fw.sent) == 1 and fw.sent[0] != 7
+    # the outcome route fails: nothing is sent, the step is left to its next try
+    fw = CountingFW(WardenError("FIREWALL_UNAVAILABLE", "down", 503))
+    with pytest.raises(StepRetry):
+        await _send(fw, 2)
+    assert fw.sent == []
+    # the resubmit after an approval, tried before: the approval was used and the call went out,
+    # so its stored value is taken and nothing is sent (never APPROVAL_MISMATCH for a sent mail)
+    fw = CountingFW(O("done", changes=True, output_value_id="v_done"))
+    res = await _send(fw, 2, "ap_1")
+    assert (res.output_value_id, fw.sent) == ("v_done", [])
+    # the approval is approved and not yet used: this is the resubmit, sent once
+    fw = CountingFW(O("pending_approval", approval_id="ap_1"))
+    assert (await _send(fw, 2, "ap_1")).status == "allowed" and fw.sent == [7]
+    # a call that may have run and changes something is never sent again
+    fw = CountingFW(O("unknown", changes=True))
+    with pytest.raises(RunStop):
+        await _send(fw, 2, "ap_1")
+    assert fw.sent == []
+
+
+async def test_a_lost_answer_is_not_a_reason_to_send_again() -> None:
+    from warden_api.executor import RunStop
+    from warden_api.firewall_client import CallOutcome as O
+
+    lost = WardenError("FIREWALL_UNAVAILABLE", "timeout", 503)
+    fw = CountingFW(O("unknown", changes=True), send_error=lost)  # the call may have run
+    with pytest.raises(RunStop) as e:
+        await _send(fw, 1)
+    assert (e.value.code, fw.sent, fw.asked) == ("TOOL_OUTCOME_UNKNOWN", [7], 1)
+    fw = CountingFW(O("none"), send_error=lost)  # it never started: one more send is safe
+    assert (await _send(fw, 1)).status == "allowed" and fw.sent == [7, 7]
+
+
+async def test_a_repeated_call_reuses_the_ids_of_its_pending_call() -> None:
+    """The approval is bound to the value ids of the call: a field argument is derived once, a
+    repeat takes the id the pending call holds and derives nothing."""
+    from warden_api.executor import Executor
+
+    derived: list[str] = []
+
+    class Fw(CountingFW):
+        async def derive(self, *a: Any, **k: Any) -> str:
+            derived.append("d")
+            return "v_new"
+
+        async def value_meta(self, value_id: str, *a: Any, **k: Any) -> Any:
+            return SimpleNamespace(value_type="text")
+
+    class Content:
+        async def read(self, vid: str, *a: Any, **k: Any) -> str:
+            return '{"to": "a@b.co"}' if vid == "v_src" else "a@b.co"
+
+    none = cast(Any, None)
+    ex = Executor(Fw(none), cast(Any, Content()), none, none, lambda _r: "cap", "run_1", attempt=2)
+    val = {"ref": "$m", "field": "to"}
+    first, _ = await ex._resolve_arg(val, {"m": "v_src"})
+    again, _ = await ex._resolve_arg(val, {"m": "v_src"}, "v_old")
+    assert (first, again) == ({"ref": "v_new"}, {"ref": "v_old"}) and len(derived) == 1
+
+
+async def test_a_run_started_before_the_stop_goes_on_with_its_recorded_query() -> None:
+    from warden_api.graph import _start_or_continue
+
+    class Pool:
+        async def fetchval(self, sql: str, *a: Any) -> Any:
+            return "v_q"
+
+    class Fw:
+        async def start_run(self, *a: Any) -> Any:
+            raise WardenError("RUN_ALREADY_STARTED", "x", 409)
+
+        async def reissue_capability(self, *a: Any) -> str:
+            return "cap2"
+
+    deps: Any = SimpleNamespace(firewall=Fw(), pool=Pool())
+    s: Any = {"run_id": "r", "agent_id": "a", "user_id": "u", "query": "q"}
+    rs = await _start_or_continue(deps, s)
+    assert (rs.capability, rs.query_value_id) == ("cap2", "v_q")
+
+
+async def test_empty_inputs_make_no_model_call_and_a_failed_program_ends_the_run() -> None:
+    from warden_api.executor import Executor
+
+    texts = {"v_empty": "[]", "v_full": '[{"a": 1}]', "v_py": '{"exit_code": 2, "stdout": ""}'}
+
+    class Content:
+        async def read(self, vid: str, *a: Any, **k: Any) -> str:
+            return texts[vid]
+
+    none = cast(Any, None)
+    ex = Executor(none, cast(Any, Content()), none, none, lambda _r: "c", "r1")
+    assert await ex._all_empty(["v_empty", "v_empty"])
+    assert not await ex._all_empty(["v_empty", "v_full"]) and not await ex._all_empty([])
+    assert await ex._python_failed("v_py") and not await ex._python_failed("v_full")
+
+
+async def test_an_id_with_path_tricks_builds_no_request() -> None:
+    import httpx
+    from warden_api.content import ContentClient
+
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"a request went out: {request.url}")
+
+    t = httpx.MockTransport(boom)
+    fw, content = FirewallClient("http://fw", "s", transport=t), ContentClient("http://fw", "s")
+    content._transport = t
+    for bad in ("../runs/run_other/steps/3/outcome#", "a/b", "v_x?y=1", "", "a" * 101, "v%2f"):
+        with pytest.raises(WardenError) as e:
+            await fw.value_meta(bad)
+        assert e.value.code == "BAD_REQUEST"
+        for call in (
+            fw.call_outcome(bad, 1),
+            fw.end_run(bad),
+            fw.reissue_capability(bad, "a", "u"),
+            content.read(bad, "view", viewer="u"),
+        ):
+            with pytest.raises(WardenError):
+                await call
+        if len(bad) <= 100:  # a caller's quoted id: a `/`, `?`, `#` or `%` stays inside it
+            with pytest.raises(WardenError):
+                await fw.approvals_call("GET", f"/v1/approvals/{quote(bad, safe='')}", "p")
+
+
+async def test_an_extract_over_nothing_fits_its_schema_and_never_feeds_a_call() -> None:
+    from warden_api.executor import NOTHING_FOUND, Executor, RunStop, _nothing_found
+
+    schema = {
+        "type": "object",
+        "properties": {"answer": {"type": "string"}, "items": {"type": "array"}},
+        "required": ["answer"],
+        "additionalProperties": False,
+    }
+    assert json.loads(cast(str, _nothing_found(schema))) == {"answer": NOTHING_FOUND, "items": []}
+    assert _nothing_found({"type": "object", "properties": {"n": {"type": "number"}}}) is None
+    assert _nothing_found({"type": "object", "properties": {"k": {"enum": ["a"]}}}) is None
+
+    class Content:
+        async def read(self, vid: str, *a: Any, **k: Any) -> str:
+            return json.dumps({"answer": NOTHING_FOUND})
+
+    class Fw(CountingFW):
+        async def derive(self, *a: Any, **k: Any) -> str:
+            return "v_p"
+
+        async def value_meta(self, value_id: str, *a: Any, **k: Any) -> Any:
+            return SimpleNamespace(value_type="json")
+
+    none = cast(Any, None)
+    tool = SimpleNamespace(
+        input_schema={"type": "object"}, risk="high", name="mail.send", sinks=[], reads=[]
+    )
+    ex = Executor(
+        Fw(none), cast(Any, Content()), none, cast(Any, {"mail.send": tool}), lambda _r: "c", "r1"
+    )
+    step = {"tool": "mail.send", "args": {"body": {"ref": "$e", "field": "answer"}}, "out": "m"}
+    state = {"run_id": "r1", "step_no": 1, "executed": 0}
+    with pytest.raises(RunStop) as e:  # the words are not an argument of a call
+        await ex._call(step, [], {"e": "v_e"}, state, None)
+    assert e.value.code == "NOTHING_FOUND"
+
+
+async def test_a_web_run_is_never_resumed_in_process_by_the_service() -> None:
+    pend = ToolCallResult("pending_approval", approval_id="ap_1")
+    g, deps, fw, _, _, _ = make([pending_plan()], [pend, allowed("v9")])
+    await run_graph(g, deps, inputs())
+    deps.broker_only = True  # the service: the broker is not ready yet, no launch function
+    with pytest.raises(WardenError) as e:
+        await resume_graph(g, deps, "run_1", "ap_1", "approved")
+    assert e.value.code == "SERVICE_STARTING" and len(fw.calls) == 1  # nothing ran, nothing changed

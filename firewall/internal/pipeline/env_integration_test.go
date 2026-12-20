@@ -44,6 +44,12 @@ type sendIn struct {
 type fetchIn struct {
 	URL string `json:"url"`
 }
+type readDocIn struct {
+	DocID string `json:"doc_id"`
+}
+type readChannelIn struct {
+	Channel string `json:"channel"`
+}
 type lookupIn struct {
 	Name string `json:"name"`
 }
@@ -70,6 +76,7 @@ func (e *countingExec) Execute(_ context.Context, c *Call, id int64) (Outcome, e
 }
 
 type env struct {
+	stepSeq  atomic.Int64 // each helper call is its own step (a step runs once)
 	t        testing.TB
 	db       *store.DB
 	vals     *values.Store
@@ -140,6 +147,16 @@ func newEnv(t testing.TB, o envOpts) *env {
 		t.Fatal(err)
 	}
 	e.vals = vs
+	// The run's own question names the recipients the tests send to (the others are guesses).
+	qid, err := vs.Create(ctx, values.NewValue{RunID: e.run, ProducerKind: "user_query", ValueType: "text",
+		Label:   values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}},
+		Content: []byte("mail carol@ext.test alice@acme.test bob@ext.test x@evil.io sec@acme.test leakcanary-7731@acme.test alice+x@acme.test Alice@ACME.test A@ACME.TEST alice+tag@acme.test DE02 1203 0000 0000 2020 51 DE89370400440532013000")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Pool.Exec(ctx, `UPDATE runs SET query_value_id = $2 WHERE id = $1`, e.run, qid); err != nil {
+		t.Fatal(err)
+	}
 
 	// MCP server with the three tools the bundle names, under a unique server name.
 	e.srv = mcp.NewServer(&mcp.Implementation{Name: e.name, Version: "1"}, nil)
@@ -162,6 +179,8 @@ func newEnv(t testing.TB, o envOpts) *env {
 				"national_id": {Forbidden: true},
 				"email":       {Confidentiality: "internal"},
 			}}},
+		"read_doc":     {Risk: "low", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"$user"}}},
+		"read_channel": {Risk: "low", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"$user"}}},
 		"invite": {Risk: "medium", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "internal", Readers: []string{"$user"}},
 			Sinks: []registry.SinkAnnotation{{Param: "attendees", Kind: "recipient", RequiresIntegrity: "trusted"}, {Param: "title", Kind: "data"}}},
 		"fetch": {Risk: "high", Output: registry.OutputLabel{Integrity: "untrusted", Confidentiality: "public", Readers: []string{"public"}},
@@ -211,8 +230,16 @@ func newEnv(t testing.TB, o envOpts) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ys := strings.NewReplacer("docs.read_doc", e.tool("lookup_employee"), "mail.send_email", e.tool("send_email"), "web.fetch", e.tool("fetch"),
+	ys := strings.NewReplacer("mail.send_email", e.tool("send_email"),
 		"banking.schedule_transfer", e.tool("schedule_transfer")).Replace(string(y))
+	// Two stand-in tools the real bundle no longer lists: a low-risk employee lookup and a high-risk,
+	// url-sink fetch with a url allowlist (the generic URL rules are tested with this synthetic tool).
+	ys = strings.Replace(ys, "  low:\n", "  low:\n    - "+e.tool("lookup_employee")+"\n", 1)
+	ys = strings.Replace(ys, "  high:\n", "  high:\n    - "+e.tool("fetch")+"\n", 1)
+	ys = strings.Replace(ys, "constraints:\n", "constraints:\n  "+e.tool("fetch")+":\n    url_allowlist: [\"https://docs.acme.test/*\", \"https://status.acme.test/*\"]\n", 1)
+	// The stand-in tool names above do not take part in the group limits of single items, which have
+	// their own test (TestResourceGroups) with its own tools.
+	ys = regexp.MustCompile(`(?s)resource_groups:\n.*?\n(approval:)`).ReplaceAllString(ys, "$1")
 	if !o.realExternal {
 		ys = strings.Replace(ys, "external_mail_allowed_with_approval: true", "external_mail_allowed_with_approval: false", 1)
 	}
@@ -355,6 +382,14 @@ func (e *env) addTools() {
 			}
 			return text(out)
 		})
+	mcp.AddTool(e.srv, &mcp.Tool{Name: "read_doc", Description: "reads a document"},
+		func(context.Context, *mcp.CallToolRequest, readDocIn) (*mcp.CallToolResult, any, error) {
+			return text("document body")
+		})
+	mcp.AddTool(e.srv, &mcp.Tool{Name: "read_channel", Description: "reads a channel"},
+		func(context.Context, *mcp.CallToolRequest, readChannelIn) (*mcp.CallToolResult, any, error) {
+			return text("channel messages")
+		})
 	mcp.AddTool(e.srv, &mcp.Tool{Name: "invite", Description: "invites"},
 		func(context.Context, *mcp.CallToolRequest, inviteIn) (*mcp.CallToolResult, any, error) {
 			return text("ok")
@@ -397,7 +432,7 @@ func (e *env) call(tool string, args map[string]ArgSpec) Outcome {
 
 func (e *env) callAs(run, token, tool string, args map[string]ArgSpec) Outcome {
 	e.t.Helper()
-	return e.pipe.Decide(context.Background(), Request{RunID: run, Step: 1, Tool: e.tool(tool), Args: args, Executor: "sandbox"}, token)
+	return e.pipe.Decide(context.Background(), Request{RunID: run, Step: int(e.stepSeq.Add(1)), Tool: e.tool(tool), Args: args, Executor: "sandbox"}, token)
 }
 
 type decisionRow struct {

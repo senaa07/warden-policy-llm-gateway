@@ -122,10 +122,20 @@ def test_valid_plans() -> None:
         "value": "$status",
         "cases": {
             "open": [search(out="a", sid="c1")],
-            "closed": [answer({"literal": "done"}, sid="c2")],
+            "closed": [answer({"literal": "done: "}, {"ref": "$status"}, sid="c2")],
         },
     }
     assert check(plan(search(), extract(schema=ENUM, out="status"), sw)) == []
+
+
+def test_a_plan_that_reads_must_answer_with_a_ref() -> None:
+    lit = answer({"literal": "You get 15 vacation days."})
+    assert at(plan(search(), lit)) == [("ANSWER_WITHOUT_REF", "/steps")]  # an invented fact
+    assert codes(plan(search(), answer({"ref": "$inbox"}))) == []
+    # after a pure action a literal confirmation is normal (also after a read before it)
+    send = {**search(out="sent", sid="s2"), "tool": "mail.send", "args": {"to": {"literal": "a"}}}
+    assert codes(plan(search(), send, answer({"literal": "Sent."}))) == []
+    assert codes(plan(answer({"literal": "Which city do you mean?"}))) == []  # no call at all
 
 
 def test_schema_and_name_errors() -> None:
@@ -189,7 +199,11 @@ def test_tool_and_arg_errors() -> None:
     assert {e.path for e in errs} == {"/steps/0/args"}
 
     # test_ref_for_required_arg_is_not_missing
-    p = plan(search(), {**search(out="b", sid="s2"), "args": {"query": {"ref": "$inbox"}}})
+    p = plan(
+        search(),
+        {**search(out="b", sid="s2"), "args": {"query": {"ref": "$inbox"}}},
+        answer({"ref": "$b"}),
+    )
     assert check(p) == []
 
     # test_ref_to_forbidden_arg_name
@@ -286,22 +300,23 @@ def test_bounds() -> None:
     # test_nested_for_each_20x2_too_many_steps
     inner = loop(2, [search(out="r", sid="b1")], var="j", sid="l2")
     outer = loop(20, [inner], var="i", sid="l1")
-    p = plan(search(), outer)
+    p = plan(search(), outer, answer({"ref": "$inbox"}, sid="s9"))
     assert at(p) == [("TOO_MANY_STEPS", "/steps")]
     assert codes(p, max_steps=1000) == []
 
     # test_step_budget_boundary_and_if_enum_counts_worst_case
-    assert codes(plan(search(), loop(19, [search(out="r", sid="b1")]))) == []  # 1 + 19 = 20
-    assert codes(plan(search(), loop(20, [search(out="r", sid="b1")]))) == ["TOO_MANY_STEPS"]
+    end = answer({"ref": "$inbox"}, sid="s8")  # costs 1
+    assert codes(plan(search(), loop(18, [search(out="r", sid="b1")]), end)) == []  # 1 + 18 + 1
+    assert codes(plan(search(), loop(19, [search(out="r", sid="b1")]), end)) == ["TOO_MANY_STEPS"]
     cases = {"open": [search(out="a", sid="c1"), search(out="b", sid="c2")], "closed": []}
     sw = {"id": "s9", "op": "if_enum", "value": "$status", "cases": cases}
-    p = plan(search(), extract(out="status", schema=ENUM), sw)
-    assert codes(p, max_steps=4) == []
-    assert codes(p, max_steps=3) == ["TOO_MANY_STEPS"]
+    p = plan(search(), extract(out="status", schema=ENUM), sw, end)
+    assert codes(p, max_steps=5) == []
+    assert codes(p, max_steps=4) == ["TOO_MANY_STEPS"]
 
     # test_depth_limit_is_explicit_and_deterministic
     def nest(depth: int) -> dict[str, Any]:
-        step = answer({"literal": 1}, sid="leaf")
+        step = answer({"ref": "$inbox"}, sid="leaf")
         for k in range(depth - 1):
             step = loop(2, [step], var=f"v{k}", sid=f"l{k}")
         return plan(search(), step)
@@ -322,7 +337,7 @@ def test_bounds() -> None:
     assert 0 < len(check(plan(*bad))) <= 50
 
     # test_for_each_over_must_be_array_like_when_knowable
-    body = [answer({"literal": 1}, sid="b1")]
+    body = [answer({"ref": "$inbox"}, sid="b1")]
     arr = plan(
         search(), extract(schema={"type": "array"}, out="xs"), loop(2, body, over="$xs", sid="s3")
     )

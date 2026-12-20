@@ -69,3 +69,24 @@ async def test_cancellation_leaks_nothing() -> None:
     assert _val(metrics, "queue_depth") == 0
     async with asyncio.timeout(0.5), lim.slot(M) as waited:
         assert waited < 0.1
+
+
+async def test_measure_floor_raises_the_cap_only_when_set() -> None:
+    ev = asyncio.Event()
+    lim = ModelLimiter(0, 0.05, measure_floor=3)  # queue_max 0: any waiter is refused at once
+    tasks = [asyncio.create_task(_hold(lim, ev)) for _ in range(3)]
+    await asyncio.sleep(0.01)
+    with pytest.raises(WardenError):
+        async with lim.slot(M):
+            pass
+    ev.set()
+    await asyncio.gather(*tasks)
+    ev2 = asyncio.Event()
+    plain = ModelLimiter(0, 0.05)
+    t = asyncio.create_task(_hold(plain, ev2))
+    await asyncio.sleep(0.01)
+    with pytest.raises(WardenError):  # the default cap of 1 holds
+        async with plain.slot(M):
+            pass
+    ev2.set()
+    await t

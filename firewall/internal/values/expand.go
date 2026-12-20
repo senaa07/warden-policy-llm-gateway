@@ -15,7 +15,7 @@ type Querier interface {
 }
 
 // ExpandReaders turns a reader list (users and groups) into the enabled user principals it covers:
-// groups are expanded recursively through group_members, disabled users are dropped. Public is
+// groups are expanded recursively through group_members, disabled users and disabled groups are dropped. Public is
 // not expanded: the caller keeps it as the universal set.
 func (s *Store) ExpandReaders(ctx context.Context, q Querier, readers []string) ([]string, error) {
 	if q == nil {
@@ -23,9 +23,10 @@ func (s *Store) ExpandReaders(ctx context.Context, q Querier, readers []string) 
 	}
 	rows, err := q.Query(ctx, `
 		WITH RECURSIVE g(id) AS (
-			SELECT unnest($1::text[])
+			SELECT p0.id FROM principals p0 WHERE p0.id = ANY($1::text[]) AND p0.disabled_at IS NULL
 			UNION
 			SELECT gm.member_id FROM group_members gm JOIN g ON gm.group_id = g.id
+			JOIN principals pm ON pm.id = gm.member_id AND pm.disabled_at IS NULL
 		) SELECT DISTINCT p.id FROM g JOIN principals p ON p.id = g.id
 		WHERE p.kind = 'user' AND p.disabled_at IS NULL ORDER BY p.id`, readers)
 	if err != nil {

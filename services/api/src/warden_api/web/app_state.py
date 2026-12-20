@@ -6,6 +6,7 @@ import asyncpg
 from fastapi import Request
 
 if TYPE_CHECKING:
+    from warden_api.cache import Cache, Sealer
     from warden_api.web.app import WebSettings
 
 
@@ -24,7 +25,19 @@ class Viewer(Protocol):
 
     async def view(self, value_id: str, viewer: str) -> str: ...
 
+    async def view_bytes(self, value_id: str, viewer: str) -> bytes: ...
+
 
 def viewer_of(request: Request) -> Viewer | None:
     v: Viewer | None = request.app.state.viewer
     return v
+
+
+def cache_of(request: Request) -> "Cache | None":
+    c: Cache | None = request.app.state.cache
+    return c
+
+
+def sealer_of(request: Request) -> "Sealer | None":
+    s: Sealer | None = request.app.state.sealer
+    return s

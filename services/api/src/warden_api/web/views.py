@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Annotated, Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from warden_common.errors import WardenError
 
 from warden_api.web.app_state import pool_of, settings_of, viewer_of
@@ -26,6 +26,11 @@ router = APIRouter(prefix="/api/v1")
 
 LIST_MAX = 100
 _EVENT_COLS = "seq, at, kind, tool, decision, code, message, refs, approval_id"
+
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+PNG_MAX = 2_000_000  # bytes; a bigger file is not drawn
+_PY_KEYS = {"exit_code", "stdout", "stderr", "files"}
 
 
 def _iso(v: Any) -> str | None:
@@ -63,7 +68,8 @@ async def list_runs(
     run id): runs that share that timestamp are ordered by id, so none is skipped. Admins see
     every run, everyone else their own."""
     rows = await (await pool_of(request)).fetch(
-        "SELECT id, user_id, status::text AS status, source, started_at, ended_at FROM runs"
+        "SELECT id, user_id, status::text AS status, source, started_at, ended_at,"
+        " cached_from IS NOT NULL AS cached, error = 'RUN_CANCELLED' AS cancelled FROM runs"
         " WHERE ($1 OR user_id = $2) AND ($3::timestamptz IS NULL OR started_at < $3"
         " OR ($5::text IS NOT NULL AND started_at = $3 AND id < $5))"
         " ORDER BY started_at DESC, id DESC LIMIT $4",
@@ -82,6 +88,8 @@ async def list_runs(
                 "source": r["source"],
                 "started_at": _iso(r["started_at"]),
                 "ended_at": _iso(r["ended_at"]),
+                "cached": r["cached"],
+                "cancelled": bool(r["cancelled"]),
             }
             for r in rows
         ]
@@ -115,7 +123,7 @@ async def get_run(
         "SELECT code FROM run_events WHERE run_id = $1 AND kind = 'run_ended'", run_id
     )
     approvals = await pool.fetch(
-        "SELECT a.id, a.status::text AS status, a.expires_at, a.decided_at, td.tool_name"
+        "SELECT a.id, a.status::text AS status, a.expires_at, a.decided_at, a.comment, td.tool_name"
         " FROM approvals a JOIN tool_calls tc ON tc.id = a.tool_call_id"
         " JOIN tool_definitions td ON td.id = tc.tool_definition_id"
         " WHERE tc.run_id = $1 ORDER BY a.expires_at, a.id",
@@ -126,6 +134,10 @@ async def get_run(
         " ORDER BY revision DESC LIMIT 1",
         run_id,
     )
+    # when the saved answer was made (the origin run's end); the origin run itself is never returned
+    cached_at = await pool.fetchval(
+        "SELECT o.ended_at FROM runs r JOIN runs o ON o.id = r.cached_from WHERE r.id = $1", run_id
+    )
     return {
         "run_id": run["id"],
         "user_id": run["user_id"],
@@ -133,6 +145,8 @@ async def get_run(
         "planner_model": plan["planner_model"] if plan else None,
         "plan_tools": _plan_tools(plan["plan_json"]) if plan else [],
         "source": run["source"],
+        "cached": cached_at is not None,
+        "cached_at": _iso(cached_at),
         "started_at": _iso(run["started_at"]),
         "ended_at": _iso(run["ended_at"]),
         "error_code": ended["code"] if ended else None,
@@ -144,10 +158,145 @@ async def get_run(
                 "status": a["status"],
                 "expires_at": _iso(a["expires_at"]),
                 "decided_at": _iso(a["decided_at"]),
+                "comment": a["comment"] or None,  # the approver's words, shown as text
             }
             for a in approvals
         ],
     }
+
+
+def _answer_steps(node: Any) -> list[dict[str, Any]]:
+    """Every answer step of a plan, also inside branches and loops."""
+    if isinstance(node, list):
+        return [a for x in node for a in _answer_steps(x)]
+    if not isinstance(node, dict):
+        return []
+    if node.get("op") == "answer":
+        return [node]
+    return [a for x in node.values() for a in _answer_steps(x)]
+
+
+def _legacy_fields(plan: Any, n: int) -> list[str | None]:
+    """The fields of an answer made before its event recorded them: from the plan, when that is
+    certain (no part names a field, or one answer step with as many parts). Otherwise withheld."""
+    answers = _answer_steps(plan.get("steps") if isinstance(plan, dict) else None)
+    parts = [p if isinstance(p, dict) else {} for a in answers for p in a.get("parts") or []]
+    if answers and not any("field" in p for p in parts):
+        return [None] * n
+    if len(answers) == 1 and len(parts) == n:
+        return [p.get("field") for p in parts]
+    return [""] * n
+
+
+async def _answer_fields(pool: Any, run_id: str) -> tuple[list[str], list[str | None]]:
+    """The answer's value ids and, by position, the field each part shows. The field was recorded
+    with the part when the answer was made (the event's reference); an older event has none, see
+    `_legacy_fields`. "": withheld, never shown whole. None: the part shows the whole value."""
+    row = await pool.fetchrow(
+        "SELECT e.refs::text AS refs, (SELECT p.plan_json::text FROM plans p"
+        " WHERE p.run_id = COALESCE(r.cached_from, r.id) AND p.valid"
+        " ORDER BY p.revision DESC LIMIT 1) AS plan"
+        " FROM run_events e JOIN runs r ON r.id = e.run_id"
+        " WHERE e.run_id = $1 AND e.kind = 'answer' ORDER BY e.seq DESC LIMIT 1",
+        run_id,
+    )
+    if row is None or row["refs"] is None:
+        return [], []
+    items = _refs(row["refs"])
+    ids = [r["value_id"] for r in items]
+    if items and all("field" not in r for r in items):
+        return ids, _legacy_fields(json.loads(row["plan"]) if row["plan"] else None, len(ids))
+    return ids, [r.get("field", "") for r in items]
+
+
+def _field_for(
+    ids: list[str], fields: list[str | None], value_id: str, part: int | None
+) -> str | None:
+    """The field to show for this value: None = the whole value. The browser names the position;
+    the value id there must be the requested one. Without a right position, a value that has any
+    named field is withheld (""), never shown whole."""
+    if part is not None and 0 <= part < len(ids) and ids[part] == value_id:
+        return fields[part]
+    named = [f for i, f in zip(ids, fields, strict=True) if i == value_id and f is not None]
+    return "" if named else None
+
+
+def _field_text(text: str, field: str) -> str | None:
+    """The text of one field of a JSON object, or None when it is not there."""
+    try:
+        obj = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(obj, dict) or field not in obj:
+        return None
+    v = obj[field]
+    return v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+
+
+def _python_manifest(text: str) -> dict[str, Any] | None:
+    """The output of a python run (exit code, stdout, stderr, files), or None for any other value."""
+    try:
+        m = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(m, dict) or not _PY_KEYS <= set(m):
+        return None
+    files = m["files"]
+    if (
+        not isinstance(m["exit_code"], int)
+        or not isinstance(m["stdout"], str)
+        or not isinstance(m["stderr"], str)
+        or not isinstance(files, list)
+        or not all(isinstance(f, dict) and isinstance(f.get("value"), str) for f in files)
+    ):
+        return None
+    return m
+
+
+async def _referenced(pool: Any, run_id: str, value_id: str) -> bool:
+    return bool(
+        await pool.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM run_events WHERE run_id = $1 AND refs @> $2::jsonb)",
+            run_id,
+            json.dumps([{"value_id": value_id}]),
+        )
+    )
+
+
+PYEXEC_TOOL = "pyexec.run"
+
+
+async def _pyexec_call(pool: Any, run_id: str, value_id: str) -> tuple[str, list[str]] | None:
+    """(tool call id, runs to look in) when `value_id` is the output of a pyexec.run call of this run
+    (or of the run a saved answer came from): judged from the database, never from the content."""
+    runs = [
+        r
+        for r in (run_id, await pool.fetchval("SELECT cached_from FROM runs WHERE id = $1", run_id))
+        if r
+    ]
+    tc = await pool.fetchval(
+        "SELECT tc.id FROM tool_calls tc JOIN tool_definitions td ON td.id = tc.tool_definition_id"
+        " WHERE tc.run_id = ANY($1::text[]) AND tc.output_value_id = $2 AND td.tool_name = $3"
+        " AND tc.status IN ('succeeded', 'failed') LIMIT 1",
+        runs,
+        value_id,
+        PYEXEC_TOOL,
+    )
+    return (tc, runs) if tc else None
+
+
+async def _pyexec_child(pool: Any, call: tuple[str, list[str]], value_id: str) -> bool:
+    """A stdout, stderr or file value that this call made (the firewall named it so when it stored it)."""
+    tc, runs = call
+    return bool(
+        await pool.fetchval(
+            'SELECT EXISTS (SELECT 1 FROM "values" v WHERE v.id = $1 AND v.run_id = ANY($2::text[])'
+            " AND starts_with(v.producer_ref, $3))",
+            value_id,
+            runs,
+            f"{PYEXEC_TOOL}#{tc}:",
+        )
+    )
 
 
 @router.get("/runs/{run_id}/values/{value_id}")
@@ -156,6 +305,7 @@ async def reveal_value(
     value_id: str,
     request: Request,
     user: Annotated[SessionUser, Depends(current_user)],
+    part: Annotated[int | None, Query(ge=0, le=1000)] = None,
 ) -> dict[str, Any]:
     """Reveal one value the run references (in its events), to the session user as viewer.
 
@@ -165,12 +315,7 @@ async def reveal_value(
     pool = await pool_of(request)
     if await visible_run(pool, user, run_id) is None:
         raise run_not_found()
-    referenced = await pool.fetchval(
-        "SELECT EXISTS (SELECT 1 FROM run_events WHERE run_id = $1 AND refs @> $2::jsonb)",
-        run_id,
-        json.dumps([{"value_id": value_id}]),
-    )
-    if not referenced:
+    if not await _referenced(pool, run_id, value_id):
         raise WardenError("NOT_FOUND", "value not found", 404)
     content = viewer_of(request)
     if content is None:
@@ -183,7 +328,88 @@ async def reveal_value(
         if e.code == "VALUE_EXPIRED":
             return {"state": "expired"}
         raise
-    return {"state": "shown", "content": text}
+    field = _field_for(*await _answer_fields(pool, run_id), value_id, part)
+    if field is not None:  # the part names one field: the rest of the value stays on the server
+        picked = _field_text(text, field) if field else None
+        return (
+            {"state": "shown", "content": picked} if picked is not None else {"state": "withheld"}
+        )
+    py = _python_manifest(text)
+    call = await _pyexec_call(pool, run_id, value_id) if py is not None else None
+    if py is None or call is None:  # a lookalike from any other tool is plain text
+        return {"state": "shown", "content": text}
+    if not await _pyexec_child(pool, call, py["stdout"]):
+        return {"state": "withheld"}
+    py["files"] = [f for f in py["files"] if await _pyexec_child(pool, call, f["value"])]
+
+    async def stream(vid: str) -> str:  # stdout/stderr go through the same reader check
+        try:
+            return await content.view(vid, user.principal_id)
+        except WardenError:
+            return ""
+
+    images = [
+        {"name": str(f.get("name", "")), "file_id": f["value"]}
+        for f in py["files"]
+        if str(f.get("name", "")).lower().endswith(".png")
+    ]
+    return {
+        "state": "shown",
+        "content": await stream(py["stdout"]),
+        "python": {"failed": py["exit_code"] != 0, "images": images},
+    }
+
+
+@router.get("/runs/{run_id}/values/{value_id}/files/{file_id}")
+async def reveal_file(
+    run_id: str,
+    value_id: str,
+    file_id: str,
+    request: Request,
+    user: Annotated[SessionUser, Depends(current_user)],
+) -> Response:
+    """A PNG a python run made: only when the run references the output (`value_id`), the output
+    names the file, the viewer may read both, and the bytes are a PNG of a sane size."""
+    pool = await pool_of(request)
+    content = viewer_of(request)
+    if (
+        await visible_run(pool, user, run_id) is None
+        or not await _referenced(pool, run_id, value_id)
+        or content is None
+    ):
+        raise WardenError("NOT_FOUND", "file not found", 404)
+    try:
+        ids, fields = await _answer_fields(pool, run_id)
+        if _field_for(ids, fields, value_id, None) is not None:  # the answer shows one field only
+            raise WardenError("NOT_FOUND", "file not found", 404)
+        py = _python_manifest(await content.view(value_id, user.principal_id))
+        call = await _pyexec_call(pool, run_id, value_id) if py is not None else None
+        if (
+            py is None
+            or call is None
+            or not await _pyexec_child(pool, call, file_id)
+            or not any(
+                f["value"] == file_id and str(f.get("name", "")).lower().endswith(".png")
+                for f in py["files"]
+            )
+        ):
+            raise WardenError("NOT_FOUND", "file not found", 404)
+        data = await content.view_bytes(file_id, user.principal_id)
+    except WardenError as e:
+        if e.code in ("READER_DENIED", "VALUE_EXPIRED", "NOT_FOUND"):
+            raise WardenError("NOT_FOUND", "file not found", 404) from e
+        raise
+    if not data.startswith(PNG_MAGIC) or len(data) > PNG_MAX:
+        raise WardenError("NOT_FOUND", "file not found", 404)
+    return Response(
+        data,
+        media_type="image/png",
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 @router.get("/runs/{run_id}/trace")

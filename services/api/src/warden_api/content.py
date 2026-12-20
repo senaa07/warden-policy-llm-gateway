@@ -15,6 +15,8 @@ from warden_common.errors import WardenError
 from warden_common.service_token import mint
 from warden_common.tracing import traceparent_headers
 
+from warden_api.ids import path_id
+
 Purpose = Literal["extract", "answer", "control", "view"]
 
 
@@ -32,15 +34,34 @@ class ContentClient:
         purpose: Purpose,
         run_id: str | None = None,
         viewer: str | None = None,
+        declared: bool = False,
     ) -> str:
+        """The content as text (bytes that are not UTF-8 are replaced). See `read_bytes`."""
+        return (await self.read_bytes(value_id, purpose, run_id, viewer, declared)).decode(
+            "utf-8", errors="replace"
+        )
+
+    async def read_bytes(
+        self,
+        value_id: str,
+        purpose: Purpose,
+        run_id: str | None = None,
+        viewer: str | None = None,
+        declared: bool = False,
+    ) -> bytes:
         """GET /v1/values/{id}/content?purpose=...; a refusal raises WardenError with its code.
         `answer` and `control` reads name the run (the firewall checks the run's user is a reader
         of the value: READER_DENIED otherwise). `view` names the viewer instead: a session user's
-        principal id, never anything from a request body."""
-        if purpose in ("answer", "control") and not run_id:
+        principal id, never anything from a request body. `extract` reads name the run too (the
+        firewall refuses a value of another run and checks the reader); `declared` is set only from
+        the validated plan's `restricted` flag and is sent for extract reads only."""
+        if purpose in ("extract", "answer", "control") and not run_id:
             raise WardenError("BAD_REQUEST", f"run_id is required for purpose {purpose}", 400)
         if purpose == "view" and not viewer:
             raise WardenError("BAD_REQUEST", "viewer is required for purpose view", 400)
+        path_id(value_id)
+        if run_id:
+            path_id(run_id)
         headers = {
             "Authorization": f"Bearer {mint(self._secret, 'api', 'firewall')}",
             **traceparent_headers(),  # inside a run, the firewall's span joins its trace
@@ -51,7 +72,11 @@ class ContentClient:
             async with httpx.AsyncClient(timeout=10, transport=self._transport) as c:
                 r = await c.get(
                     f"{self._base}/v1/values/{value_id}/content",
-                    params={"purpose": purpose, **({"run_id": run_id} if run_id else {})},
+                    params={
+                        "purpose": purpose,
+                        **({"run_id": run_id} if run_id else {}),
+                        **({"declared": "true"} if declared and purpose == "extract" else {}),
+                    },
                     headers=headers,
                 )
         except httpx.HTTPError as e:
@@ -63,7 +88,7 @@ class ContentClient:
             except (ValueError, KeyError, TypeError):
                 code, message = "FIREWALL_ERROR", f"firewall returned {r.status_code}"
             raise WardenError(code, message, r.status_code)
-        return r.content.decode("utf-8", errors="replace")
+        return r.content
 
 
 class ContentViewer:
@@ -76,3 +101,6 @@ class ContentViewer:
 
     async def view(self, value_id: str, viewer: str) -> str:
         return await self._content.read(value_id, "view", viewer=viewer)
+
+    async def view_bytes(self, value_id: str, viewer: str) -> bytes:
+        return await self._content.read_bytes(value_id, "view", viewer=viewer)

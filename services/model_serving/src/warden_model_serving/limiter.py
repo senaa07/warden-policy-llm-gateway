@@ -20,8 +20,15 @@ class ModelLimiter:
     """Per-model concurrency cap with a bounded wait queue (no leaked permits on cancel)."""
 
     def __init__(
-        self, queue_max: int, queue_timeout_s: float, metrics: Metrics | None = None
+        self,
+        queue_max: int,
+        queue_timeout_s: float,
+        metrics: Metrics | None = None,
+        measure_floor: int = 0,
     ) -> None:
+        # measure_floor raises the cap of every model for a capacity measurement only (`make capacity`);
+        # 0 (the default) changes nothing.
+        self._floor = measure_floor
         self._queue_max = queue_max
         self._timeout = queue_timeout_s
         self._metrics = metrics
@@ -36,7 +43,7 @@ class ModelLimiter:
     @asynccontextmanager
     async def slot(self, m: ServedModel) -> AsyncIterator[float]:
         if m.id not in self._sems:
-            self._sems[m.id] = asyncio.Semaphore(m.max_concurrency)
+            self._sems[m.id] = asyncio.Semaphore(max(m.max_concurrency, self._floor))
         sem = self._sems[m.id]
         start = monotonic()
         if sem.locked():

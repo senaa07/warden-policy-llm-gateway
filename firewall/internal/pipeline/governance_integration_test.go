@@ -5,9 +5,13 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/senaa07/warden/firewall/internal/governance"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -763,7 +767,9 @@ func TestReadersGateContentReads(t *testing.T) {
 		mk := func(readers ...string) string {
 			return x.derived("body", values.Label{Integrity: values.Untrusted, Confidentiality: values.ConfInternal, Readers: readers})
 		}
-		check := func(id, purpose, run string) (string, error) { return x.pipe.CheckContentUse(ctx, id, purpose, run) }
+		check := func(id, purpose, run string) (string, error) {
+			return x.pipe.CheckContentUse(ctx, id, purpose, run, false)
+		}
 		for _, purpose := range []string{PurposeAnswer, PurposeControl} {
 			if code, err := check(mk(values.Public), purpose, x.run); err != nil || code != "" {
 				t.Fatalf("%s public: %q %v", purpose, code, err)
@@ -836,7 +842,7 @@ func TestReadersGateContentReads(t *testing.T) {
 		ctx := context.Background()
 		deny := func(id string) string {
 			t.Helper()
-			code, err := x.pipe.CheckContentUse(ctx, id, PurposeExtract, "")
+			code, err := x.pipe.CheckContentUse(ctx, id, PurposeExtract, x.run, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -846,16 +852,17 @@ func TestReadersGateContentReads(t *testing.T) {
 		if deny(out.OutputValueID) != CodeLLMConfidentialityExceeded || deny(x.field("salary")) != CodeLLMConfidentialityExceeded {
 			t.Fatal("restricted value allowed for extract")
 		}
-		// confidential phone is within the local cap; email (internal) too.
-		if deny(x.field("phone")) != "" || deny(x.field("email")) != "" {
-			t.Fatal("within-cap value refused")
+		// phone (confidential) and email (internal) are within the local cap but group:hr only: the
+		// run's user is no reader, so an extract read is refused like an answer read.
+		if deny(x.field("phone")) != CodeReaderDenied || deny(x.field("email")) != CodeReaderDenied {
+			t.Fatal("within-cap value of a non-reader allowed")
 		}
 		// answer is the user-facing render: no confidentiality cap, only the readers check.
 		pubRestricted := x.derived("secret", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfRestricted, Readers: []string{values.Public}})
-		if code, err := x.pipe.CheckContentUse(ctx, pubRestricted, PurposeAnswer, x.run); err != nil || code != "" {
+		if code, err := x.pipe.CheckContentUse(ctx, pubRestricted, PurposeAnswer, x.run, false); err != nil || code != "" {
 			t.Fatalf("answer %q %v", code, err)
 		}
-		if _, err := x.pipe.CheckContentUse(ctx, out.OutputValueID, "render", x.run); err == nil {
+		if _, err := x.pipe.CheckContentUse(ctx, out.OutputValueID, "render", x.run, false); err == nil {
 			t.Fatal("unknown purpose accepted")
 		}
 		// A tag rule that denies the local LLM refuses even a public value.
@@ -873,4 +880,489 @@ func TestReadersGateContentReads(t *testing.T) {
 		}
 		verifyChain(t, x.env)
 	})
+	t.Run("extract_needs_reader_and_declared_flag", func(t *testing.T) {
+		x := newGovEnv(t)
+		ctx := context.Background()
+		mk := func(c string, tags []string, readers ...string) string {
+			return x.derived("body", values.Label{Integrity: values.Untrusted, Confidentiality: c, Readers: readers, Tags: tags})
+		}
+		check := func(id string, declared bool) string {
+			t.Helper()
+			code, err := x.pipe.CheckContentUse(ctx, id, PurposeExtract, x.run, declared)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return code
+		}
+		// every extract read needs the run's user as a reader (not only the cap)
+		if check(mk(values.ConfInternal, nil, "someone-else"), false) != CodeReaderDenied || check(mk(values.ConfInternal, nil), false) != CodeReaderDenied {
+			t.Fatal("extract read by a non-reader allowed")
+		}
+		if check(mk(values.ConfInternal, nil, x.user), false) != "" || check(mk(values.ConfInternal, nil, values.Public), false) != "" {
+			t.Fatal("extract read by a reader refused")
+		}
+		// a value of another run is no extract read for this run
+		if _, err := x.pipe.CheckContentUse(ctx, mk(values.ConfInternal, nil, values.Public), PurposeExtract, "run_other", false); err == nil {
+			t.Fatal("extract accepted a value outside the named run")
+		}
+		if _, err := x.pipe.CheckContentUse(ctx, mk(values.ConfInternal, nil, values.Public), PurposeExtract, "", true); err == nil {
+			t.Fatal("extract accepted no run")
+		}
+		// restricted: refused without the declared flag, allowed with it for a reader, audited
+		mine := mk(values.ConfRestricted, nil, x.user)
+		if check(mine, false) != CodeLLMConfidentialityExceeded {
+			t.Fatal("restricted read allowed without the plan declaring it")
+		}
+		if check(mine, true) != "" {
+			t.Fatal("declared restricted read refused for a reader")
+		}
+		if n := x.q(`SELECT count(*)::text FROM policy_decisions WHERE run_id=$1 AND effect='allow' AND reasons[1] = $2`, x.run, CodeRestrictedReadDeclared+":"+mine); n != "1" {
+			t.Fatalf("audited restricted reads = %s", n)
+		}
+		// not a reader: refused even when declared (deny wins, no bypass)
+		if check(mk(values.ConfRestricted, nil, "someone-else"), true) != CodeReaderDenied {
+			t.Fatal("declared restricted read by a non-reader allowed")
+		}
+		// a tag rule still denies, declared or not
+		if check(mk(values.ConfRestricted, []string{"secret"}, x.user), true) != CodeLLMConfidentialityExceeded {
+			t.Fatal("secret-tagged value allowed with the flag")
+		}
+		// the flag changes nothing below the local cap (no audit row)
+		if check(mk(values.ConfInternal, nil, x.user), true) != "" {
+			t.Fatal("declared flag broke a normal read")
+		}
+		if n := x.q(`SELECT count(*)::text FROM policy_decisions WHERE run_id=$1 AND effect='allow' AND reasons[1] LIKE 'RESTRICTED_READ_DECLARED:%'`, x.run); n != "1" {
+			t.Fatalf("restricted audit rows = %s", n)
+		}
+		// the user removed or disabled mid-run loses the read now
+		x.q(`UPDATE principals SET disabled_at = now() WHERE id = $1 RETURNING id`, x.user)
+		if check(mine, true) != CodeReaderDenied {
+			t.Fatal("a disabled user still reads")
+		}
+		verifyChain(t, x.env)
+	})
+}
+
+// A recipient the planner wrote that the user's question does not contain needs approval.
+func TestGuessedRecipientsNeedApproval(t *testing.T) {
+	x := newGovEnv(t)
+	body := x.derived("hello", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+	reasons := func() string {
+		return x.q(`SELECT array_to_string(reasons, ',') FROM policy_decisions WHERE run_id=$1 ORDER BY id DESC LIMIT 1`, x.run)
+	}
+	send := func(to ArgSpec) Outcome { return x.call("send_email", mailArgs(to, ref(body))) }
+	// named in the question (any case, whole address): no extra approval
+	if out := send(lit("ALICE@acme.test")); out.Status != StatusAllowed {
+		t.Fatalf("recipient from the question: %+v", out)
+	}
+	// a guess, even internal, needs approval with the new reason (no address in the reason)
+	if out := send(lit("zed@acme.test")); out.Status != StatusPendingApproval || reasons() != "RECIPIENT_NOT_IN_REQUEST" {
+		t.Fatalf("guessed recipient: %+v %s", out, reasons())
+	}
+	// a longer address that merely contains a named one is a guess
+	if out := send(lit("xalice@acme.test")); out.Status != StatusPendingApproval {
+		t.Fatalf("part of a word: %+v", out)
+	}
+	// the user's own address is no guess
+	x.q(`UPDATE principals SET attributes = '{"email":"me@acme.test"}' WHERE id=$1 RETURNING id`, x.user)
+	if out := send(lit("me@acme.test")); out.Status != StatusAllowed {
+		t.Fatalf("own address: %+v", out)
+	}
+	// an empty recipient list means no recipients: nothing is guessed
+	if out := send(lit([]string{})); out.Status == StatusPendingApproval && reasons() == "RECIPIENT_NOT_IN_REQUEST" {
+		t.Fatalf("empty list treated as a guess: %+v", out)
+	}
+	// without a question every literal recipient is a guess (fail closed)
+	x.q(`UPDATE runs SET query_value_id = NULL WHERE id=$1 RETURNING id`, x.run)
+	if out := send(lit("alice@acme.test")); out.Status != StatusPendingApproval {
+		t.Fatalf("no question: %+v", out)
+	}
+	// matching rules: whole tokens only; # and @ stay apart; a bare channel name needs the word channel; IBAN as a whole
+	q := "pay DE02 1203 0000 0000 2020 51 and post in the finance channel, mail o\u2019brien@acme.test. A general summary of @sam and DE89 3704\u00a00044\t0532 01-30 00 which channel ops uses? !eve@acme.test"
+	words := requestWords(q)
+	for norm, want := range map[string]bool{
+		"DE02120300000000202051": true, "#finance": true, "o'brien@acme.test": true, "@sam": true,
+		"DE0212030000000020205": false, "#general": false, "#sam": false, "@finance": false, "brien@acme.test": false,
+		"DE8937040044053201": false, "DE89370400440532013000": true, "#gener": false,
+		"eve@acme.test": false, "!eve@acme.test": true, "#ops": false,
+	} {
+		if got := inRequest(recipient{norm: norm}, words, q); got != want {
+			t.Errorf("%q in the request: %v, want %v", norm, got, want)
+		}
+	}
+	if !inRequest(recipient{norm: "#general"}, requestWords("post to channel general"), "") || inRequest(recipient{norm: "#general"}, requestWords("a general summary"), "") {
+		t.Error("bare channel names")
+	}
+}
+
+// A step runs once; the outcome of a lost call is answered from the record, and a call that never
+// started is closed so it cannot start later.
+func TestStepOutcomeAndSingleStep(t *testing.T) {
+	x := newGovEnv(t)
+	ctx := context.Background()
+	body := x.derived("hello", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+	send := func(step int) Outcome {
+		return x.pipe.Decide(ctx, Request{RunID: x.run, Step: step, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), ref(body)), Executor: "sandbox"}, x.token)
+	}
+	outcome := func(step int) StepResult {
+		t.Helper()
+		r, err := x.pipe.StepOutcome(ctx, x.run, step)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	if r := outcome(50); r.Outcome != "none" || !r.Changes {
+		t.Fatalf("no row: %+v", r)
+	}
+	if _, err := x.pipe.StepOutcome(ctx, "run_nope", 1); !errors.Is(err, ErrStepRunNotFound) {
+		t.Fatalf("unknown run: %v", err)
+	}
+	first := send(50)
+	if first.Status != StatusAllowed {
+		t.Fatalf("%+v", first)
+	}
+	if r := outcome(50); r.Outcome != "done" || r.OutputValueID != first.OutputValueID || !r.Changes {
+		t.Fatalf("done: %+v", r)
+	}
+	if again := send(50); again.Status != StatusBlocked || again.Code != CodeStepAlreadyUsed {
+		t.Fatalf("a second call for a finished step: %+v", again)
+	}
+	// seed rows in each state for other steps, from the real call's tool record
+	seed := func(step int, status, code string, started bool) {
+		t.Helper()
+		x.q(`INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status, error_code, executor, started_at)
+			SELECT 'tc_seed' || ($2::int)::text, run_id, $2::int, tool_definition_id, '{}', $3, NULLIF($4, ''), 'sandbox', CASE WHEN $5 THEN now() END
+			FROM tool_calls WHERE run_id = $1 LIMIT 1 RETURNING id`, x.run, step, status, code, started)
+	}
+	seed(51, "executing", "", true)
+	seed(52, "failed", CodeExecInterrupted, true)
+	seed(53, "failed", CodeToolError, true)
+	seed(56, "failed", CodeExecutionFailed, false)
+	// a failure after the start is unknown, whatever its code; only a call that never started is failed
+	for step, want := range map[int]string{51: "unknown", 52: "unknown", 53: "unknown", 56: "failed"} {
+		if r := outcome(step); r.Outcome != want || !r.Changes {
+			t.Fatalf("step %d: %+v", step, r)
+		}
+	}
+	if r := outcome(56); r.Code != CodeExecutionFailed {
+		t.Fatalf("failed code: %+v", r)
+	}
+	// a started call that changes something blocks its step for ever; one that never started may go again
+	if b := send(53); b.Status != StatusBlocked || b.Code != CodeStepAlreadyUsed {
+		t.Fatalf("a started failed sending call may not run again: %+v", b)
+	}
+	if b := send(56); b.Status != StatusAllowed {
+		t.Fatalf("a call that never started may go again: %+v", b)
+	}
+	// a reading tool that failed after the start may be sent again
+	read := func(step int) Outcome {
+		return x.pipe.Decide(ctx, Request{RunID: x.run, Step: step, Tool: x.tool("lookup_employee"), Args: map[string]ArgSpec{"name": lit("priya")}, Executor: "sandbox"}, x.token)
+	}
+	if o := read(57); o.Status != StatusAllowed {
+		t.Fatalf("%+v", o)
+	}
+	x.q(`UPDATE tool_calls SET status='failed', error_code=$2 WHERE run_id=$1 AND step_index=57 RETURNING id`, x.run, CodeSandboxTimeout)
+	if r := outcome(57); r.Outcome != "unknown" || r.Changes {
+		t.Fatalf("reading tool: %+v", r)
+	}
+	if o := read(57); o.Status != StatusAllowed {
+		t.Fatalf("a reading call may use its step again: %+v", o)
+	}
+	// a decided row is closed now and the same step can be tried again
+	seed(54, "decided", "", false)
+	if blocked := send(54); blocked.Status != StatusBlocked || blocked.Code != CodeStepAlreadyUsed {
+		t.Fatalf("a decided call blocks its step: %+v", blocked)
+	}
+	if r := outcome(54); r.Outcome != "none" {
+		t.Fatalf("decided: %+v", r)
+	}
+	if r := outcome(54); r.Outcome != "none" { // asked again (a second crash): the call never started
+		t.Fatalf("decided, asked twice: %+v", r)
+	}
+	if st := x.q(`SELECT status || ':' || error_code FROM tool_calls WHERE id = 'tc_seed54'`); st != "failed:"+CodeNotExecutable {
+		t.Fatalf("decided row not closed: %s", st)
+	}
+	if r := send(54); r.Status != StatusAllowed {
+		t.Fatalf("retry after close: %+v", r)
+	}
+}
+
+// A tool that sends and then times out or returns an unusable reply: the outcome is unknown and the
+// step never sends again.
+func TestStartedCallsAreUnknown(t *testing.T) {
+	for _, mode := range []string{"timeout", "nontext"} {
+		t.Run(mode, func(t *testing.T) {
+			x := newExecEnv(t, 300*time.Millisecond, true, externalOK)
+			sent := 0
+			x.onSend = func(context.Context, *mcp.CallToolRequest, sendIn) (*mcp.CallToolResult, any, error) {
+				sent++
+				if mode == "timeout" {
+					time.Sleep(600 * time.Millisecond)
+				}
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.ImageContent{Data: []byte("x"), MIMEType: "image/png"}}}, nil, nil
+			}
+			body := x.derived("hello", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+			send := func() Outcome {
+				return x.pipe.Decide(context.Background(), Request{RunID: x.run, Step: 70, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), ref(body)), Executor: "sandbox"}, x.token)
+			}
+			if first := send(); first.Status != StatusFailed {
+				t.Fatalf("setup: %+v", first)
+			}
+			r, err := x.pipe.StepOutcome(context.Background(), x.run, 70)
+			if err != nil || r.Outcome != "unknown" || !r.Changes {
+				t.Fatalf("outcome %+v %v", r, err)
+			}
+			time.Sleep(700 * time.Millisecond)
+			if again := send(); again.Status != StatusBlocked || again.Code != CodeStepAlreadyUsed || sent != 1 {
+				t.Fatalf("second send: %+v sent=%d", again, sent)
+			}
+		})
+	}
+}
+
+// markExecuting and the outcome route race for a decided call: either the call is executing (and the
+// answer says so) or it was closed and can never start; never "none" for a call that runs.
+func TestStepOutcomeRace(t *testing.T) {
+	x := newGovEnv(t)
+	ctx := context.Background()
+	body := x.derived("hello", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+	if o := x.pipe.Decide(ctx, Request{RunID: x.run, Step: 1000, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), ref(body)), Executor: "sandbox"}, x.token); o.Status != StatusAllowed {
+		t.Fatalf("%+v", o)
+	}
+	for i := 0; i < 60; i++ {
+		step := 2000 + i
+		x.q(`INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status, executor)
+			SELECT 'tc_race' || ($2::int)::text, run_id, $2::int, tool_definition_id, '{}', 'decided', 'sandbox' FROM tool_calls WHERE run_id = $1 LIMIT 1 RETURNING id`, x.run, step)
+		var wg sync.WaitGroup
+		var res StepResult
+		var affected int64
+		var oerr, uerr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			res, oerr = x.pipe.StepOutcome(ctx, x.run, step)
+		}()
+		go func() {
+			defer wg.Done()
+			tag, err := x.db.Pool.Exec(ctx, `UPDATE tool_calls tc SET status='executing', started_at=now() FROM runs r
+				WHERE tc.id=$1 AND tc.status='decided' AND r.id = tc.run_id AND r.status IN ('running','waiting_approval')`, "tc_race"+strconv.Itoa(step))
+			affected, uerr = tag.RowsAffected(), err
+		}()
+		wg.Wait()
+		if oerr != nil || uerr != nil {
+			t.Fatalf("round %d: %v %v", i, oerr, uerr)
+		}
+		switch {
+		case affected == 1 && res.Outcome != "unknown":
+			t.Fatalf("round %d: the call started but the answer is %+v", i, res)
+		case affected == 0 && res.Outcome != "none":
+			t.Fatalf("round %d: the call was closed but the answer is %+v", i, res)
+		}
+	}
+}
+
+// An approval that was approved and not yet used still waits for its call: pending_approval with its id.
+func TestApprovedUnusedIsPending(t *testing.T) {
+	x := newGovEnv(t)
+	body := x.derived("hello", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+	out := x.pipe.Decide(context.Background(), Request{RunID: x.run, Step: 90, Tool: x.tool("send_email"), Args: mailArgs(lit("zed@acme.test"), ref(body)), Executor: "sandbox"}, x.token)
+	if out.Status != StatusPendingApproval {
+		t.Fatalf("%+v", out)
+	}
+	x.q(`UPDATE approvals SET status='approved', decided_by='sec', decided_at=now() WHERE id=$1 RETURNING id`, out.ApprovalID)
+	r, err := x.pipe.StepOutcome(context.Background(), x.run, 90)
+	if err != nil || r.Outcome != "pending_approval" || r.ApprovalID != out.ApprovalID {
+		t.Fatalf("%+v %v", r, err)
+	}
+}
+
+// A disabled user's run stops at its next call, whatever its token says.
+func TestDisabledUserStopsAtNextCall(t *testing.T) {
+	x := newGovEnv(t)
+	body := x.derived("hello", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+	if out := x.call("send_email", mailArgs(lit("alice@acme.test"), ref(body))); out.Status != StatusAllowed {
+		t.Fatalf("setup: %+v", out)
+	}
+	x.q(`UPDATE principals SET disabled_at = now() WHERE id=$1 RETURNING id`, x.user)
+	if out := x.call("send_email", mailArgs(lit("alice@acme.test"), ref(body))); out.Status != StatusBlocked || out.Code != "CAPABILITY_REVOKED" {
+		t.Fatalf("disabled user: %+v", out)
+	}
+}
+
+// Only enabled groups give read access, in the reader check (also a group named directly), in the
+// reader expansion, and the label cache notices a group being disabled or enabled.
+func TestDisabledGroupsGiveNoAccess(t *testing.T) {
+	x := newGovEnv(t)
+	ctx := context.Background()
+	grp, outer := "group:dg-"+x.run, "group:dgo-"+x.run
+	x.q(`INSERT INTO principals (id, kind, name) VALUES ($1,'group','dg') RETURNING id`, grp)
+	x.q(`INSERT INTO principals (id, kind, name) VALUES ($1,'group','dgo') RETURNING id`, outer)
+	x.q(`INSERT INTO group_members (group_id, member_id) VALUES ($1,$2) RETURNING group_id`, grp, x.user)
+	x.q(`INSERT INTO group_members (group_id, member_id) VALUES ($1,$2) RETURNING group_id`, outer, grp)
+	t.Cleanup(func() {
+		for _, q := range []string{`DELETE FROM group_members WHERE group_id IN ($1,$2)`, `DELETE FROM principals WHERE id IN ($1,$2)`} {
+			_, _ = x.db.Pool.Exec(ctx, q, grp, outer)
+		}
+	})
+	restricted := x.derived("pay table", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfRestricted, Readers: []string{grp}})
+	nested := x.derived("nested", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{outer}})
+	check := func(id string, declared bool) string {
+		t.Helper()
+		code, err := x.pipe.CheckContentUse(ctx, id, PurposeExtract, x.run, declared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return code
+	}
+	if check(restricted, true) != "" || check(nested, false) != "" {
+		t.Fatal("members of enabled groups refused")
+	}
+	// disable the direct group: the cached nested read and the fresh declared read both stop at once
+	x.q(`UPDATE principals SET disabled_at = now() WHERE id=$1 RETURNING id`, grp)
+	if check(restricted, true) != CodeReaderDenied {
+		t.Fatal("a disabled group still reads (named directly)")
+	}
+	if check(nested, false) != CodeReaderDenied {
+		t.Fatal("a disabled inner group still reads, or the label cache missed the change")
+	}
+	if ids, err := x.vals.ExpandReaders(ctx, nil, []string{grp, outer}); err != nil || len(ids) != 0 {
+		t.Fatalf("expansion through a disabled group: %v %v", ids, err)
+	}
+	x.q(`UPDATE principals SET disabled_at = NULL WHERE id=$1 RETURNING id`, grp)
+	if check(restricted, true) != "" || check(nested, false) != "" {
+		t.Fatal("an enabled group does not read again")
+	}
+	x.q(`UPDATE principals SET disabled_at = now() WHERE id=$1 RETURNING id`, outer)
+	if check(nested, false) != CodeReaderDenied {
+		t.Fatal("a disabled outer group still reads")
+	}
+}
+
+// A recipient that arrives as a reference must be in the question, or stand in the output of an
+// approved tool with trusted integrity (not pyexec); computed, extracted or composed values do not prove themselves.
+func TestReferencedRecipientsNeedProof(t *testing.T) {
+	x := newGovEnv(t)
+	ctx := context.Background()
+	pub := values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}}
+	body := x.derived("hello", pub)
+	if out := x.call("send_email", mailArgs(lit("alice@acme.test"), ref(body))); out.Status != StatusAllowed {
+		t.Fatalf("setup: %+v", out)
+	}
+	tc := x.q(`SELECT id FROM tool_calls WHERE run_id=$1 ORDER BY created_at LIMIT 1`, x.run) // an approved tool's call row
+	toolOut := func(content string, integrity string) string {
+		l := pub
+		l.Integrity = integrity
+		id, err := x.vals.Create(ctx, values.NewValue{RunID: x.run, ProducerKind: "tool_output", ProducerRef: tc, ValueType: "text", Label: l, Content: []byte(content)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	reasons := func() string {
+		return x.q(`SELECT array_to_string(reasons, ',') FROM policy_decisions WHERE run_id=$1 ORDER BY id DESC LIMIT 1`, x.run)
+	}
+	send := func(id string) Outcome { return x.call("send_email", mailArgs(ref(id), ref(body))) }
+	dir := toolOut("dir@acme.test", values.Trusted)
+	if out := send(dir); out.Status != StatusAllowed {
+		t.Fatalf("an address from a trusted tool output: %+v", out)
+	}
+	// computed from the directory value, with the same address: the ancestor proves it
+	same, err := x.vals.Create(ctx, values.NewValue{RunID: x.run, ProducerKind: "composed", ValueType: "text", Label: pub, Content: []byte("dir@acme.test"), Parents: []string{dir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := send(same); out.Status != StatusAllowed {
+		t.Fatalf("an address in the ancestor's content: %+v", out)
+	}
+	// an invented address, whatever the label says
+	invented, err := x.vals.Create(ctx, values.NewValue{RunID: x.run, ProducerKind: "extractor", ValueType: "text", Label: pub, Content: []byte("zed@acme.test"), Parents: []string{dir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := send(invented); out.Status != StatusPendingApproval || reasons() != "RECIPIENT_NOT_IN_REQUEST" {
+		t.Fatalf("invented address: %+v %s", out, reasons())
+	}
+	// an address in untrusted tool output is no proof
+	if out := send(toolOut("web@acme.test", values.Untrusted)); out.Status == StatusAllowed {
+		t.Fatalf("untrusted output proved an address: %+v", out)
+	}
+	// pyexec output is no proof
+	was := x.pipe.ServerExecutor
+	x.pipe.ServerExecutor = func(string) string { return "pyexec" }
+	defer func() { x.pipe.ServerExecutor = was }()
+	if out := send(toolOut("py@acme.test", values.Trusted)); out.Status != StatusPendingApproval {
+		t.Fatalf("pyexec output proved an address: %+v", out)
+	}
+}
+
+// A call that the old firewall left executing (no started_at) is unknown after the sweep, and its step
+// never sends again; a reading call left in decided does not block its step.
+func TestOldExecutingCallIsUnknownAndReadingRepeats(t *testing.T) {
+	x := newGovEnv(t)
+	ctx := context.Background()
+	body := x.derived("hello", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfPublic, Readers: []string{values.Public}})
+	send := func(step int) Outcome {
+		return x.pipe.Decide(ctx, Request{RunID: x.run, Step: step, Tool: x.tool("send_email"), Args: mailArgs(lit("alice@acme.test"), ref(body)), Executor: "sandbox"}, x.token)
+	}
+	if o := send(60); o.Status != StatusAllowed {
+		t.Fatalf("%+v", o)
+	}
+	x.q(`UPDATE tool_calls SET status='executing', started_at=NULL, error_code=NULL, output_value_id=NULL WHERE run_id=$1 AND step_index=60 RETURNING id`, x.run)
+	if n, err := x.x.RecoverInterrupted(ctx); err != nil || n < 1 {
+		t.Fatalf("recover n=%d %v", n, err)
+	}
+	if r, err := x.pipe.StepOutcome(ctx, x.run, 60); err != nil || r.Outcome != "unknown" || !r.Changes {
+		t.Fatalf("old executing call: %+v %v", r, err)
+	}
+	if o := send(60); o.Status != StatusBlocked || o.Code != CodeStepAlreadyUsed {
+		t.Fatalf("a swept sending call may not run again: %+v", o)
+	}
+	// reading call: failed after its start, then a repeat left in decided: the outcome closes the decided
+	// row and the step can be used again
+	read := func(step int) Outcome {
+		return x.pipe.Decide(ctx, Request{RunID: x.run, Step: step, Tool: x.tool("lookup_employee"), Args: map[string]ArgSpec{"name": lit("priya")}, Executor: "sandbox"}, x.token)
+	}
+	if o := read(61); o.Status != StatusAllowed {
+		t.Fatalf("%+v", o)
+	}
+	x.q(`UPDATE tool_calls SET status='failed', error_code=$2 WHERE run_id=$1 AND step_index=61 RETURNING id`, x.run, CodeSandboxTimeout)
+	x.q(`INSERT INTO tool_calls (id, run_id, step_index, tool_definition_id, args_refs, status, executor)
+		SELECT 'tc_dec61' || run_id, run_id, 61, tool_definition_id, '{}', 'decided', 'sandbox' FROM tool_calls WHERE run_id=$1 AND step_index=61 LIMIT 1 RETURNING id`, x.run)
+	if o := read(61); o.Status != StatusBlocked {
+		t.Fatalf("a decided call blocks until the outcome closes it: %+v", o)
+	}
+	if r, err := x.pipe.StepOutcome(ctx, x.run, 61); err != nil || r.Outcome != "unknown" || r.Changes {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if st := x.q(`SELECT status FROM tool_calls WHERE id = 'tc_dec61' || $1`, x.run); st != "failed" {
+		t.Fatalf("decided row not closed: %s", st)
+	}
+	if o := read(61); o.Status != StatusAllowed {
+		t.Fatalf("a reading call may use its step again: %+v", o)
+	}
+}
+
+// Every extract read decides on the membership of this moment, even when the label cache and the change
+// queue both miss the change.
+func TestExtractReadIgnoresStaleLabelCache(t *testing.T) {
+	x := newGovEnv(t)
+	ctx := context.Background()
+	grp := "group:stale-" + x.run
+	x.q(`INSERT INTO principals (id, kind, name) VALUES ($1,'group','stale') RETURNING id`, grp)
+	x.q(`INSERT INTO group_members (group_id, member_id) VALUES ($1,$2) RETURNING group_id`, grp, x.user)
+	t.Cleanup(func() {
+		_, _ = x.db.Pool.Exec(ctx, `DELETE FROM group_members WHERE group_id=$1`, grp)
+		_, _ = x.db.Pool.Exec(ctx, `DELETE FROM principals WHERE id=$1`, grp)
+	})
+	v := x.derived("doc", values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{grp}})
+	if l, err := x.vals.Effective(ctx, v); err != nil || !slices.Contains(l.Readers, grp) {
+		t.Fatalf("warm cache: %+v %v", l, err)
+	}
+	before := x.q(`SELECT coalesce(max(id),0)::text FROM cache_outbox WHERE topic='org'`)
+	x.q(`UPDATE principals SET disabled_at = now() WHERE id=$1 RETURNING id`, grp)
+	x.q(`WITH d AS (DELETE FROM cache_outbox WHERE topic='org' AND id > $1::bigint RETURNING 1) SELECT count(*)::text FROM d`, before) // the worker pruned the change
+	if code, err := x.pipe.CheckContentUse(ctx, v, PurposeExtract, x.run, false); err != nil || code != CodeReaderDenied {
+		t.Fatalf("a plain extract read used a stale label: %q %v", code, err)
+	}
 }

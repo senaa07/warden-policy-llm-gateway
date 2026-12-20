@@ -75,6 +75,9 @@ func validateData(d map[string]any) error {
 			}
 		}
 	}
+	if v, ok := d["resource_groups"]; ok {
+		checkResourceGroups(v, tierOf, add)
+	}
 	if v, ok := d["approval"]; ok {
 		m, isMap := v.(map[string]any)
 		if !isMap {
@@ -208,10 +211,18 @@ func validateDataRules(v any) []error {
 				continue
 			}
 			for ck, cv := range caps {
-				if ck != "cloud" && ck != "local" {
+				if ck != "cloud" && ck != "local" && ck != "local_declared" {
 					add("data_rules.llm_max_confidentiality: unknown key %q", ck)
 				} else if s, ok := cv.(string); !ok || !contains(confLevels, s) {
 					add("data_rules.llm_max_confidentiality.%s must be one of %v", ck, confLevels)
+				}
+			}
+			// local_declared (optional) is what a plan-declared extract read may reach: never below local.
+			if d, present := caps["local_declared"]; present {
+				ds, _ := d.(string)
+				lo, _ := caps["local"].(string)
+				if contains(confLevels, ds) && contains(confLevels, lo) && !values.WithinCap(lo, ds) {
+					add("data_rules.llm_max_confidentiality.local_declared must not be below local")
 				}
 			}
 			for _, need := range []string{"cloud", "local"} {
@@ -270,7 +281,29 @@ func validateDataRules(v any) []error {
 			add("data_rules: unknown key %q", k)
 		}
 	}
+	// A bundle that lets a plan-declared read reach the local model above its plain cap must
+	// keep secret data away from it with a tag rule: the cap never covers a secret tag.
+	if caps, ok := m["llm_max_confidentiality"].(map[string]any); ok {
+		if _, declared := caps["local_declared"]; declared && !deniesSecretToLocal(m["tags"]) {
+			add("data_rules.llm_max_confidentiality.local_declared needs a tags rule for \"secret\" that denies local_llm or any")
+		}
+	}
 	return errs
+}
+
+// deniesSecretToLocal reports whether the tag rules contain one for "secret" whose deny_sinks
+// holds local_llm or any.
+func deniesSecretToLocal(tags any) bool {
+	rules, _ := tags.([]any)
+	for _, r := range rules {
+		rm, _ := r.(map[string]any)
+		if rm["tag"] != "secret" {
+			continue
+		}
+		l, _ := stringList(rm["deny_sinks"])
+		return contains(l, "local_llm") || contains(l, "any")
+	}
+	return false
 }
 
 func validTag(t string) bool { return values.ValidTag(t) }
@@ -298,4 +331,100 @@ func contains(l []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// checkResourceGroups validates `resource_groups`: tool -> {arg, strip_leading?, items: item -> groups}.
+// The tool must be in risk_tiers, the argument must be the one the Rego rule is written for, and
+// every item needs a non-empty list of group ids, never a person. Whether a group exists is known
+// only to the database, so Activate checks that (ResourceGroupIDs lists what to check).
+func checkResourceGroups(v any, tierOf map[string]string, add func(string, ...any)) {
+	m, isMap := v.(map[string]any)
+	if !isMap {
+		add("resource_groups must be a map")
+		return
+	}
+	tools := make([]string, 0, len(m))
+	for t := range m {
+		tools = append(tools, t)
+	}
+	sort.Strings(tools)
+	for _, tool := range tools {
+		if _, known := tierOf[tool]; !known {
+			add("resource_groups.%s: tool is not in risk_tiers", tool)
+		}
+		rule, ok := m[tool].(map[string]any)
+		if !ok {
+			add("resource_groups.%s must be a map", tool)
+			continue
+		}
+		for k := range rule {
+			if k != "arg" && k != "strip_leading" && k != "items" {
+				add("resource_groups.%s: unknown key %q", tool, k)
+			}
+		}
+		if arg, ok := rule["arg"].(string); !ok || arg == "" {
+			add("resource_groups.%s.arg must be an argument name", tool)
+		} else if !knownResourceArg(tool, arg) {
+			add("resource_groups.%s: %q is not an argument of the tool", tool, arg)
+		}
+		if p, has := rule["strip_leading"]; has {
+			if s, ok := p.(string); !ok || s == "" {
+				add("resource_groups.%s.strip_leading must be a non-empty string", tool)
+			}
+		}
+		items, ok := rule["items"].(map[string]any)
+		if !ok || len(items) == 0 {
+			add("resource_groups.%s.items must be a non-empty map", tool)
+			continue
+		}
+		names := make([]string, 0, len(items))
+		for n := range items {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		for _, n := range names {
+			gs, ok := stringList(items[n])
+			if !ok || len(gs) == 0 {
+				add("resource_groups.%s.items.%s must be a non-empty list of group ids", tool, n)
+			}
+			for _, g := range gs {
+				if !strings.HasPrefix(g, "group:") {
+					add("resource_groups.%s.items.%s: %q is not a group id", tool, n, g)
+				}
+			}
+		}
+	}
+}
+
+// resourceArgs are the arguments of the tools a bundle may limit by item, by the tool's own name (the
+// part after "<server>."). Another tool or argument is a bundle the policy has no rule for, so it is
+// refused instead of silently doing nothing. The Rego is the second line: a call whose arguments are
+// not exactly this one argument is denied.
+var resourceArgs = map[string]string{"read_doc": "doc_id", "read_channel": "channel"}
+
+func knownResourceArg(tool, arg string) bool {
+	_, name, _ := strings.Cut(tool, ".")
+	return resourceArgs[name] == arg
+}
+
+// ResourceGroupIDs lists the distinct group ids named in a bundle's resource_groups.
+func ResourceGroupIDs(data map[string]any) []string {
+	set := map[string]bool{}
+	rg, _ := data["resource_groups"].(map[string]any)
+	for _, r := range rg {
+		rule, _ := r.(map[string]any)
+		items, _ := rule["items"].(map[string]any)
+		for _, v := range items {
+			gs, _ := stringList(v)
+			for _, g := range gs {
+				set[g] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for g := range set {
+		out = append(out, g)
+	}
+	sort.Strings(out)
+	return out
 }

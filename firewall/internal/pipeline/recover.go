@@ -40,7 +40,8 @@ func (x *ToolExecutor) failOrphans(ctx context.Context, where string, args []any
 			return err
 		}
 		for _, o := range os {
-			if _, err := tx.Exec(ctx, `UPDATE tool_calls SET status='failed', error_code=$2, finished_at=now() WHERE id=$1`, o.ID, code); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE tool_calls SET started_at = CASE WHEN status = 'executing' THEN coalesce(started_at, created_at) ELSE started_at END,
+				status='failed', error_code=$2, finished_at=now() WHERE id=$1`, o.ID, code); err != nil {
 				return err
 			}
 			redacted, _ := json.Marshal(map[string]any{"tool": o.Tool, "outcome": code})

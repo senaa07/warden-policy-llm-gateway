@@ -268,6 +268,23 @@ func activateUnknownAgentIsTyped(t *testing.T) {
 	}
 }
 
+func activateUnknownResourceGroupIsRefused(t *testing.T) {
+	f := newFixture(t)
+	y, _ := loadRepoBundle(t)
+	s := strings.Replace(string(y), "agent: ops-assistant", "agent: "+f.name, 1)
+	s = strings.Replace(s, "general: [group:all-staff]", "general: [group:no-such-group]", 1)
+	b, err := Compile([]byte(s), f.rego)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.act.Activate(context.Background(), b, f.agentID, "sec"); !errors.Is(err, ErrUnknownGroup) {
+		t.Fatalf("got %v", err)
+	}
+	if got := f.statuses(t); len(got) != 0 {
+		t.Fatalf("nothing may be stored: %v", got)
+	}
+}
+
 func activateObjectStoreErrorIsTyped(t *testing.T) {
 	f := newFixture(t)
 	dead, err := objstore.NewS3("http://127.0.0.1:1", "a", "b", "warden-policies")
@@ -369,6 +386,7 @@ func TestActivateFailuresLeaveStateUntouched(t *testing.T) {
 	t.Run("bad rego", badRegoLeavesPreviousActive)
 	t.Run("unknown agent rolls back", activateUnknownAgentRollsBack)
 	t.Run("unknown agent is typed", activateUnknownAgentIsTyped)
+	t.Run("unknown resource group is refused", activateUnknownResourceGroupIsRefused)
 	t.Run("object store down", activateObjectStoreDownLeavesStateUntouched)
 	t.Run("object store error is typed", activateObjectStoreErrorIsTyped)
 }

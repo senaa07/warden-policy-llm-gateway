@@ -32,7 +32,7 @@ type Values struct {
 
 // ContentGate is the pipeline's LLM confidentiality gate (pipeline.Pipeline.CheckContentUse).
 type ContentGate interface {
-	CheckContentUse(ctx context.Context, valueID, purpose, runID string) (denyCode string, err error)
+	CheckContentUse(ctx context.Context, valueID, purpose, runID string, declared bool) (denyCode string, err error)
 	// CheckViewerRead gates purpose=view: the viewer must be an enabled user who is a reader.
 	CheckViewerRead(ctx context.Context, valueID, viewer string) (denyCode string, err error)
 }
@@ -242,9 +242,9 @@ func (v *Values) content(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "purpose view needs the "+ViewerHeader+" header")
 		return
 	}
-	if purpose == "answer" || purpose == "control" {
+	if purpose == "answer" || purpose == "control" || purpose == "extract" {
 		if runID == "" {
-			httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "run_id is required for purpose answer and control")
+			httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", "run_id is required for purpose extract, answer and control")
 			return
 		}
 		if runID != m.RunID {
@@ -256,12 +256,15 @@ func (v *Values) content(w http.ResponseWriter, r *http.Request) {
 		v.unavailable(w, "content gate", errors.New("no content gate configured"))
 		return
 	}
+	// declared: the api says the validated plan declares this extract step restricted. Any other
+	// value than "true" is a plain read, and only extract reads can use it.
+	declared := purpose == "extract" && r.URL.Query().Get("declared") == "true"
 	var deny string
 	if purpose == "view" {
 		// No run ownership check: the api only asks for values of a run the session user may see.
 		deny, err = v.Gate.CheckViewerRead(r.Context(), id, viewer)
 	} else {
-		deny, err = v.Gate.CheckContentUse(r.Context(), id, purpose, runID)
+		deny, err = v.Gate.CheckContentUse(r.Context(), id, purpose, runID, declared)
 	}
 	if err != nil {
 		v.unavailable(w, "content gate", err)
@@ -277,7 +280,7 @@ func (v *Values) content(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Log before returning content so every read is recorded even if the write to the client fails.
-	v.logger().Info("value content read", "caller", caller, "value_id", id, "run_id", m.RunID, "purpose", purpose, "viewer", viewer)
+	v.logger().Info("value content read", "caller", caller, "value_id", id, "run_id", m.RunID, "purpose", purpose, "viewer", viewer, "declared", declared)
 	b, err := v.Store.Content(r.Context(), id)
 	switch {
 	case err == nil:

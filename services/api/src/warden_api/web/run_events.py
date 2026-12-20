@@ -6,6 +6,7 @@ never tool arguments; `refs` items are rebuilt from a fixed key list so nothing 
 Only runs with `runs.source = 'web'` get events (the :8000 service path is untouched).
 """
 
+import contextvars
 import json
 import logging
 from collections.abc import Iterable, Mapping
@@ -13,8 +14,13 @@ from typing import Any, Protocol
 
 log = logging.getLogger(__name__)
 
+# The broker step (run_steps.seq) being executed: its events are written once, whatever the retries.
+STEP: contextvars.ContextVar[int | None] = contextvars.ContextVar("warden_event_step", default=None)
+
 MESSAGE_MAX = 500
-REF_KEYS = ("value_id", "label", "integrity", "confidentiality", "readers")
+# `field` is set on an answer event's refs only: the one field of the value the part shows (null: the
+# whole value); a ref without it has no known field and is withheld by the reveal
+REF_KEYS = ("value_id", "label", "integrity", "confidentiality", "readers", "field")
 
 
 def channel(run_id: str) -> str:
@@ -28,12 +34,12 @@ class ValueMetaSource(Protocol):
 
 
 async def label_refs(
-    firewall: ValueMetaSource, named: Iterable[tuple[str, str]]
+    firewall: ValueMetaSource, named: Iterable[tuple[Any, ...]]
 ) -> list[dict[str, Any]]:
     """[(name, value id)] -> refs with the firewall's effective label. A value whose label cannot
     be read is left out (the trace never guesses a label)."""
     out: list[dict[str, Any]] = []
-    for name, vid in named:
+    for name, vid, *extra in named:
         try:
             m = await firewall.value_meta(vid)
         except Exception as e:  # noqa: BLE001 - a missing label never stops a run
@@ -46,6 +52,7 @@ async def label_refs(
                 "integrity": m.integrity,
                 "confidentiality": m.confidentiality,
                 "readers": list(m.readers),
+                **({"field": extra[0]} if extra else {}),
             }
         )
     return out
@@ -93,9 +100,17 @@ class RunEvents:
             seq = await conn.fetchval(
                 "SELECT COALESCE(max(seq), 0) + 1 FROM run_events WHERE run_id = $1", run_id
             )
+            step = STEP.get()
+            if step is not None and await conn.fetchval(
+                "SELECT 1 FROM run_events WHERE run_id = $1 AND step = $2 AND kind = $3",
+                run_id,
+                step,
+                kind,
+            ):
+                return 0  # this step was tried before and wrote it already
             await conn.execute(
-                "INSERT INTO run_events (run_id, seq, kind, tool, decision, code, message, approval_id, refs)"
-                " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)",
+                "INSERT INTO run_events (run_id, seq, kind, tool, decision, code, message, approval_id,"
+                " refs, step) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)",
                 run_id,
                 seq,
                 kind,
@@ -105,6 +120,7 @@ class RunEvents:
                 message[:MESSAGE_MAX] if message is not None else None,
                 approval_id,
                 json.dumps(_clean(refs)),
+                step,
             )
         try:
             await self._redis.publish(channel(run_id), json.dumps({"seq": seq}))

@@ -25,6 +25,8 @@ export interface RunSummary {
   source: string;
   started_at: string | null;
   ended_at: string | null;
+  cached?: boolean;
+  cancelled?: boolean;
 }
 export interface RunList {
   runs: RunSummary[];
@@ -36,6 +38,7 @@ export interface RunApproval {
   status: string;
   expires_at: string | null;
   decided_at: string | null;
+  comment?: string | null;
 }
 
 export interface RunView extends RunSummary {
@@ -44,10 +47,48 @@ export interface RunView extends RunSummary {
   error_code: string | null;
   answer_parts: Ref[];
   approvals: RunApproval[];
+  cached: boolean;
+  cached_at: string | null;
+}
+
+export interface CacheStats {
+  enabled: boolean;
+  worker_healthy: boolean | null;
+  outbox_rows: number;
+  entries: number | null;
+  memory_bytes: number | null;
+  hits: number;
+  misses: number;
+  running: number | null;
+  waiting: number | null;
+  answers: { saved: number | null; hits: number; misses: number; similar: number };
+  parked: number | null;
+  stages: Record<string, StageStats> | null;
+  limits: {
+    run_limit: number;
+    run_window_s: number;
+    in_flight_max: number;
+    queue_max: number;
+    answer_ttl_s: number;
+  };
+}
+
+export interface StageStats {
+  waiting: number;
+  working: number;
+  limit: number;
+  utilisation: number;
+  oldest_wait_ms: number;
+  retries: number;
+  dead: number;
 }
 
 export type ValueReveal =
-  | { state: "shown"; content: string }
+  | {
+      state: "shown";
+      content: string;
+      python?: { failed: boolean; images: { name: string; file_id: string }[] };
+    }
   | { state: "withheld" }
   | { state: "expired" };
 
@@ -143,16 +184,22 @@ export interface DecideRequest {
   comment: string;
 }
 
+export interface AutomaticGroup {
+  id: string;
+  requires: string[];
+}
 export interface AdminUser {
   id: string;
   name: string;
   email: string;
   roles: Role[];
   groups: string[];
+  automatic_groups: AutomaticGroup[];
   disabled: boolean;
 }
 export interface AdminUserList {
   users: AdminUser[];
+  groups: string[]; // every group an admin may set (not the automatic ones), also those without members
 }
 export interface AdminAgent {
   id: string;

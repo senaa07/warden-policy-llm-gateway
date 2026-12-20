@@ -9,11 +9,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from warden_common.errors import WardenError
 
+from warden_api.admission import cancel_waiting
 from warden_api.web import auth_events as ev
 from warden_api.web.app_state import pool_of
 from warden_api.web.auth_events import record_auth_event
-from warden_api.web.deps import check_same_origin, csrf_checked, current_user
+from warden_api.web.deps import cached_user, check_same_origin, csrf_checked
 from warden_api.web.passwords import DUMMY_HASH, MIN_PASSWORD_LEN, hash_password, verify_password
+from warden_api.web.session_cache import bump, display_groups
 from warden_api.web.sessions import (
     ABSOLUTE_SECONDS,
     COOKIE,
@@ -168,6 +170,7 @@ async def login(body: LoginBody, request: Request) -> Response:
     await throttle.succeeded(body.username, ip)
     if old := request.cookies.get(COOKIE):
         await revoke_session(pool, hash_session_id(old))  # a re-login ends the presented session
+        await bump(request, "sessions")
     async with pool.acquire() as conn, conn.transaction():
         await mirror_succeeded(conn, body.username)
         await record_auth_event(conn, ev.LOGIN_OK, body.username, body.username, ip)
@@ -180,6 +183,7 @@ async def login(body: LoginBody, request: Request) -> Response:
 async def logout(request: Request, user: Annotated[SessionUser, Depends(csrf_checked)]) -> Response:
     pool = await pool_of(request)
     await revoke_session(pool, user.session_hash)
+    await bump(request, "sessions")  # the next request is refused at once, not when the worker runs
     await record_auth_event(pool, ev.LOGOUT, user.principal_id, user.principal_id, _ip(request))
     out = Response(status_code=204)
     _clear_cookie(out)
@@ -188,11 +192,14 @@ async def logout(request: Request, user: Annotated[SessionUser, Depends(csrf_che
 
 @router.get("/session")
 async def session(
-    request: Request, user: Annotated[SessionUser, Depends(current_user)]
+    request: Request, user: Annotated[SessionUser, Depends(cached_user)]
 ) -> dict[str, Any]:
+    # display only: the roles and groups here authorise nothing (every other route re-checks)
+    groups = await display_groups(request, await pool_of(request), user.principal_id)
     return {
         "principal_id": user.principal_id,
         "roles": sorted(user.roles),
+        "groups": groups,
         "csrf_token": csrf_token_for(request.cookies[COOKIE]),
     }
 
@@ -227,6 +234,7 @@ async def change_password(
             new_hash,
         )
         revoked = await revoke_sessions(conn, user.principal_id)  # including this one
+        cancelled = await cancel_waiting(conn, user.principal_id)  # the same as an admin's reset
         await record_auth_event(
             conn,
             ev.PASSWORD_CHANGED,
@@ -235,6 +243,10 @@ async def change_password(
             ip,
             {"sessions_revoked": revoked},
         )
+    wr = request.app.state.web_runs
+    if wr is not None and cancelled:
+        await wr.end_cancelled(user.principal_id, cancelled)
+    await bump(request, "sessions")
     await throttle.succeeded(user.principal_id, ip)
     out = Response(status_code=204)
     _clear_cookie(out)

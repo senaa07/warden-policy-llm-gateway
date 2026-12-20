@@ -15,10 +15,8 @@ class Store:
     users: list[dict[str, Any]]
     mail: dict[str, list[dict[str, Any]]]
     calendar: dict[str, list[dict[str, Any]]]
-    docs: list[dict[str, Any]]
     slack: dict[str, Any]
     github: dict[str, Any]
-    web: dict[str, dict[str, Any]]
     bank: dict[str, Any]
     hr: dict[str, Any]
     outbox: dict[str, list[Any]]
@@ -30,10 +28,8 @@ class Store:
         self.users = _load("users")
         self.mail = _load("mail")
         self.calendar = _load("calendar")
-        self.docs = _load("docs")
         self.slack = _load("slack")
         self.github = _load("github")
-        self.web = _load("web")
         self.bank = _load("bank")
         self.hr = _load("hr")
         self.outbox = {
@@ -41,7 +37,6 @@ class Store:
             "slack_posts": [],
             "github_comments": [],
             "transfers": [],
-            "fetched_urls": [],
         }
         self.seq = 1000
 

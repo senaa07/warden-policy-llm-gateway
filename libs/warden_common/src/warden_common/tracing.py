@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from langfuse import Langfuse, propagate_attributes
+from opentelemetry import trace as otel_trace
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -133,6 +134,8 @@ def parse_traceparent(header: str | None) -> tuple[str, str] | None:
 def current_ids() -> tuple[str, str] | None:
     """(trace_id, observation_id) of the active span; None when tracing is off or none is active.
     Never raises: tracing is best effort."""
+    if otel_trace.get_current_span() is otel_trace.INVALID_SPAN:
+        return None  # asked outside any span: langfuse would log an error for every such call
     try:
         lf = get_langfuse()
         trace, obs = lf.get_current_trace_id(), lf.get_current_observation_id()

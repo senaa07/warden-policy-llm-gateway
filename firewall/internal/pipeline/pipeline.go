@@ -201,6 +201,14 @@ func (p *Pipeline) stageS1(ctx context.Context, c *Call) *Deny {
 	}
 	c.Claims = claims
 	c.Authenticated = true
+	// A disabled user stops at the next call, not when the token runs out.
+	var on bool
+	if err := p.DB.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM principals WHERE id = $1 AND kind = 'user' AND disabled_at IS NULL)`, c.Run.User).Scan(&on); err != nil {
+		return deny(CodeAuditUnavailable, err)
+	}
+	if !on {
+		return deny(capability.CodeRevoked, errors.New("the run's user is disabled"))
+	}
 	if c.Run.Status != "running" && c.Run.Status != "waiting_approval" {
 		return deny(CodeRunHalted, errors.New("run status "+c.Run.Status))
 	}

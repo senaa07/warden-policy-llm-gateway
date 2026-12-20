@@ -8,6 +8,7 @@ from fastapi import Depends, Request
 from warden_common.errors import WardenError
 
 from warden_api.web.app_state import pool_of, settings_of
+from warden_api.web.session_cache import SESSION_TOPICS, auth_cache
 from warden_api.web.sessions import (
     COOKIE,
     SessionUser,
@@ -17,6 +18,7 @@ from warden_api.web.sessions import (
 )
 
 _SAFE = {"GET", "HEAD", "OPTIONS"}
+_CACHED_METHODS = {"GET", "HEAD"}
 
 
 def session_invalid() -> WardenError:
@@ -44,6 +46,28 @@ async def current_user(request: Request) -> SessionUser:
     user = await touch_session(await pool_of(request), hash_session_id(raw))
     if user is None:
         raise session_invalid()
+    return user
+
+
+async def cached_user(request: Request) -> SessionUser:
+    """`current_user`, but a GET or HEAD may be answered from the session cache (spec 7). This is the
+    ONLY place that decides it, and it is opt-in: `current_user` (and so `csrf_checked` and
+    `require_role`) always runs `touch_session`. Use it only on a read route that never authorises
+    by `user.roles`: admin, approver and role-checking routes, and every write, stay on
+    `current_user`. A hit does not touch `last_seen_at`; an entry lives at most 60 s, so the
+    next request after that does, and the idle limit (30 min) is never reached by an active user."""
+    ac = auth_cache(request)
+    raw = request.cookies.get(COOKIE)
+    if ac is None or not raw or request.method not in _CACHED_METHODS:
+        return await current_user(request)
+    sh = hash_session_id(raw)
+    if (user := await ac.session(sh)) is not None:
+        return user
+    snap = await ac.snapshot(SESSION_TOPICS)  # BEFORE the Postgres read: a change during it wins
+    user = await touch_session(await pool_of(request), sh)
+    if user is None:
+        raise session_invalid()
+    await ac.save_session(snap, user)
     return user
 
 

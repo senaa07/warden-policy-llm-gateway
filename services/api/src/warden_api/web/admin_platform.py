@@ -16,11 +16,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from warden_common.errors import WardenError
 from warden_tools import creds
 
+from warden_api.cache import TOPICS
 from warden_api.firewall_client import post_demo_reset, probe_health
 from warden_api.web import auth_events as ev
-from warden_api.web.app_state import pool_of, settings_of
+from warden_api.web.app_state import cache_of, pool_of, settings_of
 from warden_api.web.auth_events import record_auth_event
 from warden_api.web.deps import require_role
+from warden_api.web.session_cache import bump
 from warden_api.web.sessions import SessionUser
 
 router = APIRouter(prefix="/api/v1/admin")
@@ -112,6 +114,7 @@ async def approve_tool(request: Request, tool_id: ToolId, body: ApproveBody, adm
         body.model_dump(),
     )
     await _event(request, ev.TOOL_APPROVED, admin, {"tool_id": tool_id})
+    await bump(request, "tools")  # at once; the outbox row of the same change is the backstop
     return out
 
 
@@ -151,6 +154,7 @@ async def activate_policy(
         {"version": body.version},
     )
     await _event(request, ev.POLICY_ACTIVATED, admin, {"name": name, "version": body.version})
+    await bump(request, "policy")
     return out
 
 
@@ -222,6 +226,62 @@ async def demo_reset(request: Request, admin: Admin) -> dict[str, str]:
         raise WardenError("DEMO_RESET_FAILED", "the mock backend did not reset", 502)
     await _event(request, ev.DEMO_RESET, admin, {})
     return {"status": "reset"}
+
+
+# --- cache and queue ------------------------------------------------------------------------------
+
+
+@router.get("/cache")
+async def cache_status(request: Request, _: Admin) -> dict[str, Any]:
+    """Numbers only: no key names, user ids or run ids. Cache fields are null when the cache Redis
+    cannot be asked (down) or is off; the queue numbers come from the main Redis and this process."""
+    cache = cache_of(request)
+    st = await cache.stats() if cache is not None else {"enabled": False}
+    asked = "error" not in st and bool(st.get("enabled"))  # the cache Redis answered
+    wr = request.app.state.web_runs
+    s = settings_of(request)
+    return {
+        "enabled": bool(st.get("enabled")),
+        "worker_healthy": bool(st["live"]) if asked else None,  # the heartbeat key exists
+        "outbox_rows": await (await pool_of(request)).fetchval("SELECT count(*) FROM cache_outbox"),
+        "entries": st.get("entries") if asked else None,
+        "memory_bytes": st.get("used_memory") if asked else None,
+        "hits": st.get("hits"),  # this process, since start
+        "misses": st.get("misses"),
+        "answers": {  # saved answers only: not sessions, groups, generations or leads
+            "saved": st.get("answers_saved") if asked else None,  # may include outdated entries
+            "hits": st.get("answer_hits", 0),
+            "misses": st.get("answer_misses", 0),
+            "similar": st.get("answer_similar", 0),
+        },
+        "running": await wr.admission.in_flight() if wr and wr.admission else None,
+        "waiting": (await wr.admission.waiting())[0] if wr and wr.admission else None,
+        "parked": len(wr._parked) if wr else None,
+        "stages": await wr.runner.stats() if wr and wr.runner else None,
+        "limits": {
+            "run_limit": s.run_limit,
+            "run_window_s": s.run_window_s,
+            "in_flight_max": wr.capacity() if wr else None,
+            "queue_max": s.queue_max,
+            "answer_ttl_s": s.answer_ttl_s,
+        },
+    }
+
+
+@router.post("/cache/clear")
+async def cache_clear(request: Request, admin: Admin) -> dict[str, Any]:
+    """Every saved answer, session and group entry becomes a miss (all generations move on). Nothing
+    in the main Redis (revocations, limits, queue) is touched and nobody is signed out."""
+    cache = cache_of(request)
+    if cache is None or not cache.enabled:
+        raise WardenError("CACHE_OFF", "the cache is not enabled", 409)
+    try:
+        await cache.apply(sorted(TOPICS))  # not bump(): an admin must hear when it did not happen
+    except Exception as e:
+        log.error("cache clear failed: %s", type(e).__name__)
+        raise WardenError("CACHE_UNAVAILABLE", "the cache could not be reached", 503) from e
+    await _event(request, ev.CACHE_CLEARED, admin, {"topics": sorted(TOPICS)})
+    return {"cleared": True}
 
 
 # --- settings ------------------------------------------------------------------------------------

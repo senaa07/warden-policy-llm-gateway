@@ -102,9 +102,16 @@ func TestRecipients(t *testing.T) {
 		if l, err := recipientLeaves([]any{"a@b.c", []any{"d@e.f"}}); err != nil || len(l) != 2 {
 			t.Fatalf("%v %v", l, err)
 		}
-		for _, v := range []any{map[string]any{"email": "x@evil.io"}, 5.0, nil, true, []any{}, []any{"a@b.c", map[string]any{}}, []any{[]any{}}} {
+		for _, v := range []any{map[string]any{"email": "x@evil.io"}, 5.0, true, []any{"a@b.c", map[string]any{}}} {
 			if _, err := recipientLeaves(v); err == nil {
 				t.Errorf("%v must be unparseable", v)
+			}
+		}
+	})
+	t.Run("empty_means_no_recipients", func(t *testing.T) {
+		for _, v := range []any{nil, []any{}, []any{[]any{}}} {
+			if l, err := recipientLeaves(v); err != nil || len(l) != 0 {
+				t.Errorf("%v: %v %v", v, l, err)
 			}
 		}
 	})
@@ -123,7 +130,7 @@ func TestRedactRefLiterals(t *testing.T) {
 				"to":   map[string]any{"value_id": "v_1", "literal": "secret@evil.io"},
 				"body": map[string]any{"planner_literal": true, "literal": "planner text"},
 			},
-			"recipients": map[string]any{"domains": []string{"evil.io"}, "uncovered": []string{"secret@evil.io"}},
+			"recipients": map[string]any{"domains": []string{"evil.io"}, "uncovered": []string{"secret@evil.io"}, "not_in_request": []string{"guess@evil.io"}},
 		}
 		fp := func(v any) (string, error) { return "FP" + fmt.Sprint(len(fmt.Sprint(v))), nil }
 		digest, red, err := digestAndRedact(in, fp)
@@ -132,7 +139,7 @@ func TestRedactRefLiterals(t *testing.T) {
 		}
 		s := string(red)
 		// no planner literal text at all, a fingerprint instead; domains stay for replay
-		if strings.Contains(s, "secret@evil.io") || strings.Contains(s, "planner text") || !strings.Contains(s, `"literal_fp":"FP12"`) || !strings.Contains(s, "evil.io") {
+		if strings.Contains(s, "secret@evil.io") || strings.Contains(s, "guess@evil.io") || strings.Contains(s, "planner text") || !strings.Contains(s, `"literal_fp":"FP12"`) || !strings.Contains(s, "evil.io") {
 			t.Fatalf("redacted: %s", s)
 		}
 		// the digest depends on the literal (through its fingerprint) and on nothing else random

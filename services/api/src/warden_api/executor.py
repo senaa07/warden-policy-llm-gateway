@@ -22,12 +22,27 @@ from jsonschema.validators import validator_for
 from warden_common.errors import WardenError
 
 from warden_api.content import ContentClient
-from warden_api.extractor import ExtractionFailed, Extractor
+from warden_api.extractor import ExtractionFailed, Extractor, ModelBusy
 from warden_api.firewall_client import FirewallClient, ToolCallResult
 from warden_api.plan.validate import Catalog
 from warden_api.rag_manifest import chunk_values_of, parse_manifest
 from warden_api.spans import Span, flag_message, label, span, tool_outcome
 
+
+class StepRetry(Exception):
+    """The firewall's record of an interrupted call could not be read: nothing is sent and the run
+    does not end here. The step is left to its next attempt (and ended after the last one).
+    Outside the broker (no next attempt) the run ends with `code`, the firewall's own failure."""
+
+    def __init__(self, code: str = "FIREWALL_UNAVAILABLE") -> None:
+        super().__init__(code)
+        self.code = code
+
+
+UNKNOWN_TEXT = (
+    "Warden stopped while this action was running, so it may or may not have happened. "
+    "Check before you try again."
+)
 MAX_EXECUTED = 20  # calls + extracts + answers actually run (same bound as the validator)
 # A denial with one of these codes ends the run: the firewall refuses everything after it.
 STOP_CODES = frozenset(
@@ -111,7 +126,11 @@ class Executor:
         external: ExternalTools | None = None,
         rag: RagSearcher | None = None,
         emit: Callable[..., Awaitable[None]] | None = None,
+        attempt: int = 1,
+        pending_refs: Callable[[str, int], Awaitable[dict[str, str]]] | None = None,
     ) -> None:
+        self._pending_refs = pending_refs  # (run, step) -> the value ids of a pending call's args
+        self._attempt = attempt  # above 1: this step was tried before (a stop, a lost lease)
         self._metas: dict[str, Any] = {}  # value id -> ValueMeta of the args this step resolved
         self._plan: dict[str, Any] = {}
         self._emit = emit  # (kind, [(name, value id)], **fields): the web run trace, or None
@@ -134,7 +153,7 @@ class Executor:
             return StepOutcome("done")
         try:
             return await self._run(todo, state, approval_id)
-        except RunStop:
+        except (RunStop, StepRetry, ModelBusy):
             raise
         except (
             ExtractionFailed
@@ -162,6 +181,8 @@ class Executor:
         if op == "call":
             return await self._call(step, rest, env, state, approval_id)
         if op == "extract":
+            if self._emit:  # the run page: "Reading the result"
+                await self._emit("working", [], decision="extract")
             sources = self._sources(step["from"])
             name = f"extract · {', '.join(sources)}" if sources else "extract"
             with span(name, parents=len(step["from"]), source_tools=sources) as sp:
@@ -169,11 +190,25 @@ class Executor:
                     input={"from": len(step["from"]), "sources": sources},
                     output={"fields": len((step["schema"] or {}).get("properties") or {})},
                 )
+                inputs = [env[r[1:]] for r in step["from"]]
+                nothing = _nothing_found(step["schema"])
+                if nothing is not None and await self._all_empty(inputs):
+                    # nothing to read: no model call, no new information; the value fits the schema
+                    vid = await self._fw.derive(
+                        inputs, nothing, "json", "composed", state["run_id"]
+                    )
+                    env[step["out"]] = vid
+                    return StepOutcome(
+                        "continue",
+                        {"todo": rest, "env": env, "executed": state["executed"] + 1},
+                    )
                 vid = await self._extractor.extract(
                     state["run_id"],
-                    [env[r[1:]] for r in step["from"]],
+                    inputs,
                     step["schema"],
                     step["instruction"],
+                    state.get("query", ""),
+                    restricted=step.get("restricted") is True,
                 )
             env[step["out"]] = vid
             return StepOutcome(
@@ -204,6 +239,28 @@ class Executor:
             body = [{"t": "step", "step": b} for b in case]
             return StepOutcome("continue", {"todo": [*body, *rest]})
         return await self._answer(step, rest, env, state)
+
+    async def _python_failed(self, vid: str) -> bool:
+        """A python run whose program exited with an error (exit_code other than 0)."""
+        try:
+            m = json.loads(await self._content.read(vid, "control", self._run_id))
+        except Exception:  # noqa: BLE001 - not a manifest: nothing to say
+            return False
+        return isinstance(m, dict) and isinstance(m.get("exit_code"), int) and m["exit_code"] != 0
+
+    async def _all_empty(self, vids: list[str]) -> bool:
+        """True when every input is an empty result (`[]`). The answer then names the same parents, so
+        it carries their labels and reveals no more than the empty result itself."""
+        if not vids:
+            return False
+        for vid in vids:
+            try:
+                raw = await self._content.read(vid, "control", self._run_id)
+                if json.loads(raw) != []:
+                    return False
+            except Exception:  # noqa: BLE001 - not JSON or unreadable: the extractor decides
+                return False
+        return True
 
     def _sources(self, refs: list[str]) -> list[str]:
         """The tools that produced the references an extract reads (a closed set: catalog tools),
@@ -263,7 +320,7 @@ class Executor:
         return await self._fw.derive([parent], content, vtype, "composed")
 
     async def _resolve_arg(
-        self, val: dict[str, Any], env: dict[str, str]
+        self, val: dict[str, Any], env: dict[str, str], stored: str | None = None
     ) -> tuple[dict[str, Any], Any]:
         """(firewall arg form, concrete value for call-time validation)."""
         if "literal" in val:  # data, even if it looks like {"ref": ...}
@@ -273,7 +330,8 @@ class Executor:
             obj = await self._json(vid)
             if not isinstance(obj, dict) or val["field"] not in obj:
                 raise RunStop("failed", "FIELD_MISSING")
-            vid = await self._project(vid, obj[val["field"]])
+            # a repeated call reuses the id its pending call already holds: the approval is bound to it
+            vid = stored or await self._project(vid, obj[val["field"]])
         meta = await self._fw.value_meta(vid)
         self._metas[vid] = meta
         raw = await self._content.read(vid, "control", self._run_id)
@@ -311,6 +369,8 @@ class Executor:
         state: dict[str, Any],
         approval_id: str | None,
     ) -> StepOutcome:
+        if self._emit:  # the run page: "Checking and calling <tool>" (the tool's name only)
+            await self._emit("working", [], decision="call", tool=step["tool"])
         tool = self._catalog.get(step["tool"])
         if tool is None:
             raise RunStop("failed", "UNKNOWN_TOOL")
@@ -320,8 +380,11 @@ class Executor:
         if resubmit:  # the exact args the approval is bound to: value ids, never re-derived
             fw_args = state["pending_args"]
         else:
+            stored: dict[str, str] = {}
+            if self._attempt > 1 and self._pending_refs is not None:
+                stored = await self._pending_refs(state["run_id"], state["step_no"])
             for name, val in step["args"].items():
-                fw_args[name], concrete[name] = await self._resolve_arg(val, env)
+                fw_args[name], concrete[name] = await self._resolve_arg(val, env, stored.get(name))
         try:  # resolved values were not checked by the static validator
             schema = tool.input_schema
             bad = (
@@ -337,6 +400,8 @@ class Executor:
             bad = True
         if bad and not resubmit:
             raise RunStop("failed", "ARGS_INVALID_AT_CALL")
+        if not resubmit and any(NOTHING_FOUND in _text(v) for v in concrete.values()):
+            raise RunStop("failed", "NOTHING_FOUND")  # the words never go on into a call
         n = state["step_no"]
         is_rag = step["tool"] == RAG_TOOL
         if is_rag and self._rag is None:
@@ -351,14 +416,8 @@ class Executor:
             n_args=len(fw_args),
         ) as sp:
             sp.io(input={"tool": label(step["tool"]), "args": self._arg_summary(tool, fw_args)})
-            res: ToolCallResult = await self._fw.toolcall(
-                state["run_id"],
-                n,
-                step["tool"],
-                fw_args,
-                self._capability_for(state["run_id"]),
-                executor="external" if ext else "sandbox",
-                approval_id=approval_id or None,
+            res: ToolCallResult = await self._send_call(
+                state["run_id"], n, step["tool"], fw_args, ext, approval_id, tool
             )
             sp.set(
                 decision=res.status,
@@ -387,6 +446,8 @@ class Executor:
                 await self._emit(
                     "step_result", [("output", out_id)], tool=step["tool"], decision="succeeded"
                 )
+            if step["tool"] == PYTHON_TOOL and await self._python_failed(out_id):
+                raise RunStop("failed", "PYTHON_FAILED", n)  # its output stays visible in the trace
             return StepOutcome(
                 "continue",
                 {
@@ -408,6 +469,64 @@ class Executor:
         # blocked (a firewall denial) or failed (a tool/sandbox failure): one plan, so the run ends
         # with the firewall's code. If the firewall halted the run, finalize keeps `halted`.
         raise RunStop("failed", res.code, n, res.safe_message)
+
+    async def _send_call(
+        self,
+        run_id: str,
+        n: int,
+        tool_name: str,
+        fw_args: dict[str, dict[str, Any]],
+        ext: bool,
+        approval_id: str | None,
+        tool: Any,
+    ) -> ToolCallResult:
+        """The one place that sends a call to the firewall. A call that may have been sent (this step
+        was tried before, or the answer never came) is never simply sent again: the firewall's
+        record says what became of it first (`call_outcome`). A tool that changes something is
+        never run twice."""
+
+        async def send(step_no: int) -> ToolCallResult:
+            return await self._fw.toolcall(
+                run_id,
+                step_no,
+                tool_name,
+                fw_args,
+                self._capability_for(run_id),
+                executor="external" if ext else "sandbox",
+                approval_id=approval_id or None,
+            )
+
+        async def after_a_stop() -> ToolCallResult | None:
+            try:
+                out = await self._fw.call_outcome(run_id, n)
+            except WardenError as e:
+                raise StepRetry(e.code) from None
+            if out.outcome == "none":
+                return None  # never started, and closed so that it can never start later
+            if out.outcome == "failed":
+                raise RunStop("failed", out.code or "TOOL_ERROR", n)
+            if out.outcome == "pending_approval":
+                if approval_id and out.approval_id == approval_id:
+                    return await send(n)  # the approved call, not yet used: this is the resubmit
+                return ToolCallResult("pending_approval", approval_id=out.approval_id)
+            if out.outcome == "done" and not ext:
+                return ToolCallResult("allowed", output_value_id=out.output_value_id)
+            if out.changes:  # unknown (or a done call whose result post was lost): may have run
+                raise RunStop("failed", "TOOL_OUTCOME_UNKNOWN", n, UNKNOWN_TEXT)
+            # a tool that only reads: again, under a step number of its own (the old one is used)
+            return await send(n + 1_000_000 * max(1, self._attempt))
+
+        if self._attempt > 1:  # also a resubmit after an approval: it may have been sent already
+            found = await after_a_stop()
+            if found is not None:
+                return found
+        try:
+            return await send(n)
+        except WardenError as e:
+            if e.code != "FIREWALL_UNAVAILABLE":
+                raise
+        found = await after_a_stop()  # no answer: it may have run
+        return found if found is not None else await send(n)
 
     async def _trace_decided(
         self, tool: str, res: ToolCallResult, fw_args: dict[str, dict[str, Any]], resubmit: bool
@@ -528,6 +647,37 @@ class Executor:
         )
 
 
+PYTHON_TOOL = "pyexec.run"
+NOTHING_FOUND = "Nothing found."
+
+
+def _nothing_found(schema: Any) -> str | None:
+    """The value of an extract over empty input: an object that fits the step's schema, with the
+    words "Nothing found." in its string fields. None when the schema cannot hold that (a number, an
+    enum, a limit): then the extractor decides."""
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(props, dict) or not props:
+        return None
+    obj: dict[str, Any] = {}
+    for k, v in props.items():
+        t = v.get("type") if isinstance(v, dict) else None
+        if t == "string" and "enum" not in v:
+            obj[k] = NOTHING_FOUND
+        elif t == "array":
+            obj[k] = []
+        else:
+            return None
+    try:
+        if next(validator_for(schema)(schema).iter_errors(obj), None) is not None:
+            return None
+    except Exception:  # noqa: BLE001 - an unusable schema: the extractor decides
+        return None
+    return json.dumps(obj, sort_keys=True)
+
+
+NOT_FOUND = "Not found in the documents you can read."
+
+
 async def render_answer(
     content: ContentClient,
     run_id: str,
@@ -576,3 +726,15 @@ async def render_answer(
             continue
         out.append({"text": text, "from_retrieved_content": flag})
     return out
+
+
+def without_sources(
+    rendered: list[dict[str, Any]], parts: list[dict[str, Any]]
+) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]]]:
+    """(not_found, rendered, descriptors). The extractor says "not found" with an exact constant,
+    compared here at render time only (nothing security-relevant hangs on it): then the sources
+    are dropped from both lists, which are index-aligned."""
+    if not any(o.get("text") == NOT_FOUND for o in rendered):
+        return False, rendered, parts
+    keep = [i for i, o in enumerate(rendered) if "citations" not in o]
+    return True, [rendered[i] for i in keep], [parts[i] for i in keep]

@@ -98,6 +98,10 @@ func (p *PolicyAdmin) activate(w http.ResponseWriter, r *http.Request) {
 		p.logger().Warn("policy activate failed", "err", err, "bundle", b.Name, "version", b.Version, "principal", principal)
 		httpx.WriteError(w, http.StatusNotFound, "AGENT_NOT_FOUND", "no agent for this bundle name")
 		return
+	case errors.Is(err, policy.ErrUnknownGroup):
+		p.logger().Warn("policy activate refused: unknown group", "bundle", b.Name, "version", b.Version, "principal", principal)
+		httpx.WriteError(w, http.StatusUnprocessableEntity, "POLICY_UNKNOWN_GROUP", "the bundle's resource_groups names a group that does not exist; the previous bundle stays active")
+		return
 	case errors.Is(err, policy.ErrObjectStore):
 		p.logger().Error("policy activate failed", "err", err, "bundle", b.Name, "version", b.Version, "principal", principal)
 		httpx.WriteError(w, http.StatusBadGateway, "POLICY_STORE_UNAVAILABLE", "object store unavailable; the previous bundle stays active")

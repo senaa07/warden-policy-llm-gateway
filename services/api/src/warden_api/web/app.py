@@ -1,6 +1,7 @@
 """The browser app (`/api/v1/*`, :8001): factory with the hardening middleware installed."""
 
 import asyncio
+import math
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -12,6 +13,7 @@ import asyncpg
 from fastapi import FastAPI
 from pydantic import SecretStr
 
+from warden_api.cache import Cache, Sealer
 from warden_api.runs import WardenRuns
 from warden_api.web.admin_ops import router as admin_ops_router
 from warden_api.web.admin_platform import router as admin_platform_router
@@ -24,7 +26,7 @@ from warden_api.web.runs_routes import router as runs_router
 from warden_api.web.sse import StreamCounter
 from warden_api.web.sse import router as sse_router
 from warden_api.web.views import router as views_router
-from warden_api.web.worker import RunWorker, WebRuns
+from warden_api.web.worker import WebRuns
 
 GetPool = Callable[[], Awaitable[asyncpg.Pool]]
 
@@ -80,7 +82,19 @@ class WebSettings:
     ui_origins: tuple[str, ...]
     run_limit: int = 10  # WARDEN_UI_RUN_LIMIT: runs per user per window
     run_window_s: int = 600  # WARDEN_UI_RUN_WINDOW_S
-    run_concurrency: int = 4  # runs executing at once in this process
+    queue_max: int = 100  # WARDEN_QUEUE_MAX: runs waiting to start
+    # runs in a stage at once (WARDEN_LIMIT_<STAGE>); `model` is the budget the model stages share
+    stage_limits: dict[str, int] = field(
+        default_factory=lambda: {"control": 8, "plan": 1, "extract": 2, "tool": 8, "model": 2}
+    )
+    queue_max_per_user: int = (
+        10  # WARDEN_QUEUE_MAX_PER_USER: waiting runs of one user (parked count)
+    )
+    # WARDEN_QUEUE_IN_FLIGHT_PER_USER: runs of one user in flight at once (one user cannot fill the planner line)
+    queue_in_flight_per_user: int = 4
+    queue_max_wait_s: int = 3600  # WARDEN_QUEUE_MAX_WAIT_S: a run that waited longer is not started
+    answer_ttl_s: int = 18000  # WARDEN_ANSWER_TTL_S: how long a saved answer lives
+    answer_min_similarity: float = 0.75  # WARDEN_ANSWER_MIN_SIMILARITY: above 1 = exact match only
     langfuse_public_url: str = ""  # WARDEN_LANGFUSE_PUBLIC_URL: browser-reachable Langfuse base
     # admin health and usage: what the status page probes, and the gateway's Claude Max caps it shows
     firewall_url: str = "http://firewall:8080"
@@ -94,8 +108,21 @@ class WebSettings:
     claude_max_tokens_day: int = 500000  # WARDEN_CLAUDE_MAX_TOKENS_PER_DAY
 
     def __post_init__(self) -> None:
-        if min(self.run_limit, self.run_window_s, self.run_concurrency) < 1:
-            raise ValueError("run limit, window and concurrency must be positive")
+        if (
+            min(
+                self.run_limit,
+                self.run_window_s,
+                self.queue_max,
+                self.queue_max_per_user,
+                self.queue_in_flight_per_user,
+                self.queue_max_wait_s,
+                self.answer_ttl_s,
+            )
+            < 1
+        ):
+            raise ValueError("run limit, window, concurrency and queue size must be positive")
+        if not math.isfinite(self.answer_min_similarity) or self.answer_min_similarity <= 0:
+            raise ValueError("answer_min_similarity must be a finite number above 0")
         # re-validate so a hand-built tuple (or a bare string) cannot weaken the check
         if not isinstance(self.ui_origins, tuple) or parse_origins(",".join(self.ui_origins)) != (
             self.ui_origins
@@ -112,17 +139,41 @@ def create_browser_app(
     ready: asyncio.Event | None = None,
     viewer: Viewer | None = None,
     health_transport: Any = None,
+    cache: Cache | None = None,
+    sealer: Sealer | None = None,
+    embedder: Callable[[], Any] | None = None,
 ) -> FastAPI:
     """`redis` is a redis.asyncio client (closed with the app), `firewall` the service-token
     FirewallClient the api already uses. With a `run_service` (the main app's WardenRuns) the app
     also starts and traces background runs. `viewer` reveals a value to its viewer (purpose view only)."""
-    web_runs = WebRuns(run_service, RunWorker(settings.run_concurrency)) if run_service else None
+    if run_service is not None and sealer is None:
+        raise ValueError("a run service needs the sealer that seals queued questions")
+    web_runs = (
+        WebRuns(
+            run_service,
+            redis,
+            sealer,  # type: ignore[arg-type]  # checked above
+            cache,
+            settings.answer_ttl_s,
+            settings.queue_max_wait_s,
+            embedder,
+            settings.answer_min_similarity,
+            settings.stage_limits,
+            settings.queue_max,
+            settings.queue_max_per_user,
+            settings.queue_in_flight_per_user,
+        )
+        if run_service
+        else None
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if web_runs is not None:
+            web_runs.start(ready)  # the workers wait for the startup sweep
         yield
         if web_runs is not None:
-            await web_runs.worker.close()
+            await web_runs.close()
         await redis.aclose()
 
     app = FastAPI(
@@ -135,6 +186,8 @@ def create_browser_app(
     app.state.web_runs = web_runs
     app.state.streams = StreamCounter()
     app.state.viewer = viewer
+    app.state.cache = cache  # the api's answer cache client (the main app owns and closes it)
+    app.state.sealer = sealer
     app.state.health_transport = health_transport  # tests only: fakes the probed services
     app.state.ready = ready  # runs are refused (503 STARTING) until the main app's sweep is done
     install_hardening(app)

@@ -1,0 +1,5263 @@
+{
+  "date": "2026-12-19",
+  "machine": "apple-m4-pro-48gb",
+  "platform": "Darwin arm64",
+  "models": [
+    "llama3.1:latest planner_local,classifier,extractor",
+    "nomic-embed-text:latest embedder"
+  ],
+  "stages": {
+    "plan": {
+      "knee": 1,
+      "limit": 1,
+      "p95_limit_s": {
+        "plan": 60
+      },
+      "levels": [
+        {
+          "parallel": 1,
+          "requests": 8,
+          "throughput_per_s": 0.106,
+          "p50_s": 10.086,
+          "p95_s": 10.712,
+          "errors": 0
+        },
+        {
+          "parallel": 2,
+          "requests": 8,
+          "throughput_per_s": 0.109,
+          "p50_s": 18.71,
+          "p95_s": 18.903,
+          "errors": 0
+        },
+        {
+          "parallel": 3,
+          "requests": 8,
+          "throughput_per_s": 0.103,
+          "p50_s": 28.684,
+          "p95_s": 31.142,
+          "errors": 0
+        }
+      ],
+      "containers": [
+        {
+          "warden-gateway-1": {
+            "cpu": "2.32%",
+            "mem": "806.5MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.469MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.055MiB"
+          },
+          "warden-api-1": {
+            "cpu": "0.90%",
+            "mem": "148MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.03%",
+            "mem": "10.7MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "198.21%",
+            "mem": "910.4MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "4.60%",
+            "mem": "502.3MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "8.273MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "13.88%",
+            "mem": "50.39MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "10.82%",
+            "mem": "50.41MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "15.69%",
+            "mem": "50.41MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "14.28%",
+            "mem": "50.4MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "10.65%",
+            "mem": "50.45MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "14.07%",
+            "mem": "50.43MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "10.50%",
+            "mem": "50.47MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "9.00%",
+            "mem": "58.49MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "1.15%",
+            "mem": "107.4MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "13.69%",
+            "mem": "873.3MiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.37%",
+            "mem": "4.547MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "0.46%",
+            "mem": "299MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.59%",
+            "mem": "16.7MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.27%",
+            "mem": "3.746MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.11%",
+            "mem": "12.61MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.02%",
+            "mem": "20.62MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.13%",
+            "mem": "42.65MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.11%",
+            "mem": "50.39MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "13.40%",
+            "mem": "85.48MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "14.47%",
+            "mem": "85.48MiB"
+          }
+        },
+        {
+          "warden-gateway-1": {
+            "cpu": "0.63%",
+            "mem": "802.5MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.078MiB"
+          },
+          "warden-api-1": {
+            "cpu": "1.08%",
+            "mem": "148.1MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.00%",
+            "mem": "10.7MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "1.10%",
+            "mem": "914MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "0.83%",
+            "mem": "497.1MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "8.359MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.14%",
+            "mem": "50.51MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "7.56%",
+            "mem": "50.54MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.12%",
+            "mem": "50.54MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.15%",
+            "mem": "50.52MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "7.47%",
+            "mem": "50.58MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.10%",
+            "mem": "50.55MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "7.53%",
+            "mem": "50.61MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.20%",
+            "mem": "60.59MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.22%",
+            "mem": "109.5MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "4.64%",
+            "mem": "913.7MiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.31%",
+            "mem": "4.535MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "0.38%",
+            "mem": "238.6MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.41%",
+            "mem": "16.71MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.42%",
+            "mem": "3.746MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.13%",
+            "mem": "12.63MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "7.85%",
+            "mem": "20.75MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "8.11%",
+            "mem": "42.78MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "7.99%",
+            "mem": "50.52MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.14%",
+            "mem": "85.61MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.14%",
+            "mem": "85.6MiB"
+          }
+        },
+        {
+          "warden-gateway-1": {
+            "cpu": "0.14%",
+            "mem": "802.7MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.469MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.086MiB"
+          },
+          "warden-api-1": {
+            "cpu": "8.37%",
+            "mem": "148.4MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.01%",
+            "mem": "10.18MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "0.73%",
+            "mem": "913.1MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "1.60%",
+            "mem": "497.6MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "8.258MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.11%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.13%",
+            "mem": "50.65MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.12%",
+            "mem": "50.68MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.15%",
+            "mem": "50.68MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.14%",
+            "mem": "50.66MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.13%",
+            "mem": "50.71MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.11%",
+            "mem": "50.69MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.11%",
+            "mem": "50.74MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.32%",
+            "mem": "61.5MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.04%",
+            "mem": "111.2MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "10.68%",
+            "mem": "1015MiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.45%",
+            "mem": "4.535MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "0.38%",
+            "mem": "223.2MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.45%",
+            "mem": "16.82MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.34%",
+            "mem": "3.746MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.09%",
+            "mem": "12.65MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.03%",
+            "mem": "20.89MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.10%",
+            "mem": "42.91MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.14%",
+            "mem": "50.66MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.14%",
+            "mem": "85.75MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.12%",
+            "mem": "85.74MiB"
+          }
+        }
+      ]
+    },
+    "extract": {
+      "knee": 3,
+      "limit": 2,
+      "p95_limit_s": {
+        "extract": 30
+      },
+      "levels": [
+        {
+          "parallel": 1,
+          "requests": 8,
+          "throughput_per_s": 0.166,
+          "p50_s": 6.179,
+          "p95_s": 6.645,
+          "errors": 0
+        },
+        {
+          "parallel": 2,
+          "requests": 8,
+          "throughput_per_s": 0.176,
+          "p50_s": 12.238,
+          "p95_s": 12.396,
+          "errors": 0
+        },
+        {
+          "parallel": 3,
+          "requests": 8,
+          "throughput_per_s": 0.186,
+          "p50_s": 16.859,
+          "p95_s": 17.546,
+          "errors": 0
+        },
+        {
+          "parallel": 4,
+          "requests": 8,
+          "throughput_per_s": 0.176,
+          "p50_s": 22.189,
+          "p95_s": 23.246,
+          "errors": 0
+        }
+      ],
+      "containers": [
+        {
+          "warden-gateway-1": {
+            "cpu": "0.20%",
+            "mem": "802.7MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.109MiB"
+          },
+          "warden-api-1": {
+            "cpu": "0.95%",
+            "mem": "148.4MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.00%",
+            "mem": "10.19MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "4.16%",
+            "mem": "923.7MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "2.46%",
+            "mem": "497.4MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "8.363MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.05%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.19%",
+            "mem": "50.75MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.17%",
+            "mem": "50.79MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.18%",
+            "mem": "50.78MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.25%",
+            "mem": "50.77MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.21%",
+            "mem": "50.82MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.17%",
+            "mem": "50.8MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.21%",
+            "mem": "50.84MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.62%",
+            "mem": "61.61MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.05%",
+            "mem": "110.1MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "15.73%",
+            "mem": "1.065GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.69%",
+            "mem": "4.539MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "1.81%",
+            "mem": "216.8MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.90%",
+            "mem": "15.8MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.53%",
+            "mem": "3.746MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.16%",
+            "mem": "12.65MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.04%",
+            "mem": "20.99MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.20%",
+            "mem": "43.02MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.21%",
+            "mem": "50.76MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.18%",
+            "mem": "85.85MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.19%",
+            "mem": "85.85MiB"
+          }
+        },
+        {
+          "warden-gateway-1": {
+            "cpu": "0.11%",
+            "mem": "802.8MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.156MiB"
+          },
+          "warden-api-1": {
+            "cpu": "7.54%",
+            "mem": "148.5MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.01%",
+            "mem": "10.26MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "0.73%",
+            "mem": "931.8MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "0.97%",
+            "mem": "497.1MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "8.367MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.10%",
+            "mem": "50.83MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "7.51%",
+            "mem": "50.88MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.11%",
+            "mem": "50.87MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.10%",
+            "mem": "50.85MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "7.72%",
+            "mem": "50.91MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.11%",
+            "mem": "50.88MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "7.71%",
+            "mem": "50.93MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.13%",
+            "mem": "61.7MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "2.12%",
+            "mem": "110.6MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "9.53%",
+            "mem": "1.079GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.34%",
+            "mem": "4.539MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "0.21%",
+            "mem": "210.9MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.36%",
+            "mem": "15.8MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.27%",
+            "mem": "3.746MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.11%",
+            "mem": "12.66MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "8.43%",
+            "mem": "21.08MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "8.44%",
+            "mem": "43.11MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "8.65%",
+            "mem": "50.85MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.11%",
+            "mem": "85.93MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.10%",
+            "mem": "85.93MiB"
+          }
+        },
+        {
+          "warden-gateway-1": {
+            "cpu": "0.18%",
+            "mem": "802.9MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.199MiB"
+          },
+          "warden-api-1": {
+            "cpu": "8.86%",
+            "mem": "148.6MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.04%",
+            "mem": "10.26MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "0.74%",
+            "mem": "940.7MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "1.40%",
+            "mem": "497.4MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.57%",
+            "mem": "9.469MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.12%",
+            "mem": "50.91MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.11%",
+            "mem": "50.95MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.10%",
+            "mem": "50.95MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.10%",
+            "mem": "50.93MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.13%",
+            "mem": "50.98MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.15%",
+            "mem": "50.96MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.10%",
+            "mem": "51MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.16%",
+            "mem": "61.84MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "3.13%",
+            "mem": "110.7MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "11.56%",
+            "mem": "1.126GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.36%",
+            "mem": "4.539MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "0.30%",
+            "mem": "218.9MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.43%",
+            "mem": "15.8MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.51%",
+            "mem": "3.746MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.06%",
+            "mem": "12.67MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "7.81%",
+            "mem": "21.16MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "8.04%",
+            "mem": "43.19MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "7.96%",
+            "mem": "50.93MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.15%",
+            "mem": "86.01MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.11%",
+            "mem": "86MiB"
+          }
+        },
+        {
+          "warden-gateway-1": {
+            "cpu": "0.40%",
+            "mem": "803.1MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "1.24%",
+            "mem": "2.238MiB"
+          },
+          "warden-api-1": {
+            "cpu": "0.55%",
+            "mem": "148.7MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "1.82%",
+            "mem": "10.27MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "0.84%",
+            "mem": "950.1MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "1.56%",
+            "mem": "498MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.19%",
+            "mem": "8.301MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.06%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.12%",
+            "mem": "51MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.17%",
+            "mem": "51.03MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.12%",
+            "mem": "51.03MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.13%",
+            "mem": "51.01MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.13%",
+            "mem": "51.06MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.12%",
+            "mem": "51.05MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.14%",
+            "mem": "51.09MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "3.39%",
+            "mem": "62.03MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.61%",
+            "mem": "111.5MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "17.09%",
+            "mem": "1.163GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "1.16%",
+            "mem": "4.539MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "1.29%",
+            "mem": "219MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "1.25%",
+            "mem": "15.8MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.99%",
+            "mem": "3.746MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.08%",
+            "mem": "12.66MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.02%",
+            "mem": "21.24MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.11%",
+            "mem": "43.27MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.12%",
+            "mem": "51.01MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.79%",
+            "mem": "86.1MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.13%",
+            "mem": "86.09MiB"
+          }
+        }
+      ]
+    },
+    "model": {
+      "knee": 1,
+      "limit": 1,
+      "p95_limit_s": {
+        "plan": 60,
+        "extract": 30
+      },
+      "levels": [
+        {
+          "parallel": 1,
+          "requests": 8,
+          "throughput_per_s": 0.146,
+          "p50_s": 7.249,
+          "p95_s": 9.638,
+          "errors": 0
+        },
+        {
+          "parallel": 2,
+          "requests": 8,
+          "throughput_per_s": 0.124,
+          "p50_s": 15.889,
+          "p95_s": 17.453,
+          "errors": 0
+        },
+        {
+          "parallel": 3,
+          "requests": 8,
+          "throughput_per_s": 0.132,
+          "p50_s": 23.372,
+          "p95_s": 27.698,
+          "errors": 0
+        }
+      ],
+      "containers": [
+        {
+          "warden-gateway-1": {
+            "cpu": "0.18%",
+            "mem": "799.6MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.62%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.82%",
+            "mem": "2.363MiB"
+          },
+          "warden-api-1": {
+            "cpu": "0.53%",
+            "mem": "148.8MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.01%",
+            "mem": "10.26MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "0.90%",
+            "mem": "962.6MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "0.62%",
+            "mem": "497.4MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "8.309MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "7.80%",
+            "mem": "51.12MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.11%",
+            "mem": "51.16MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "8.00%",
+            "mem": "51.16MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "8.15%",
+            "mem": "51.14MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.13%",
+            "mem": "51.19MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.14%",
+            "mem": "51.16MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.13%",
+            "mem": "51.21MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "7.79%",
+            "mem": "62.93MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.04%",
+            "mem": "110.1MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "7.54%",
+            "mem": "1.2GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.94%",
+            "mem": "4.539MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "1.06%",
+            "mem": "226.4MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.73%",
+            "mem": "15.8MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "1.14%",
+            "mem": "3.746MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.11%",
+            "mem": "12.68MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.02%",
+            "mem": "21.36MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.14%",
+            "mem": "43.39MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.16%",
+            "mem": "51.13MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "7.93%",
+            "mem": "86.22MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "7.94%",
+            "mem": "86.21MiB"
+          }
+        },
+        {
+          "warden-gateway-1": {
+            "cpu": "0.18%",
+            "mem": "799.1MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.379MiB"
+          },
+          "warden-api-1": {
+            "cpu": "0.88%",
+            "mem": "148.9MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.05%",
+            "mem": "10.26MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "2.39%",
+            "mem": "971.9MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "1.87%",
+            "mem": "497.3MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.96%",
+            "mem": "8.492MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.19%",
+            "mem": "51.24MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.26%",
+            "mem": "51.27MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.18%",
+            "mem": "51.27MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.17%",
+            "mem": "51.25MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.16%",
+            "mem": "51.3MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.18%",
+            "mem": "51.28MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.20%",
+            "mem": "51.33MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.22%",
+            "mem": "63.06MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "2.78%",
+            "mem": "109.6MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "7.01%",
+            "mem": "1.167GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.61%",
+            "mem": "4.539MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "0.51%",
+            "mem": "234.4MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.79%",
+            "mem": "15.68MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.57%",
+            "mem": "3.746MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.15%",
+            "mem": "12.68MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.03%",
+            "mem": "21.48MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.15%",
+            "mem": "43.5MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.17%",
+            "mem": "51.25MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.19%",
+            "mem": "86.34MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.16%",
+            "mem": "86.33MiB"
+          }
+        },
+        {
+          "warden-gateway-1": {
+            "cpu": "0.14%",
+            "mem": "799.2MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.62%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.81%",
+            "mem": "2.406MiB"
+          },
+          "warden-api-1": {
+            "cpu": "9.47%",
+            "mem": "149MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "1.50%",
+            "mem": "10.27MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "3.83%",
+            "mem": "971MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "55.62%",
+            "mem": "497.1MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.19%",
+            "mem": "8.422MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.05%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.10%",
+            "mem": "51.34MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.13%",
+            "mem": "51.38MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.12%",
+            "mem": "51.38MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.13%",
+            "mem": "51.36MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.11%",
+            "mem": "51.41MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.12%",
+            "mem": "51.39MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.14%",
+            "mem": "51.43MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.15%",
+            "mem": "63.82MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.12%",
+            "mem": "113.7MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "17.69%",
+            "mem": "1.192GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "1.00%",
+            "mem": "4.539MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "0.98%",
+            "mem": "237.7MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "1.23%",
+            "mem": "15.68MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "1.06%",
+            "mem": "3.746MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.09%",
+            "mem": "12.69MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.02%",
+            "mem": "21.58MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.11%",
+            "mem": "43.61MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.14%",
+            "mem": "51.35MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.11%",
+            "mem": "86.44MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.13%",
+            "mem": "86.44MiB"
+          }
+        }
+      ]
+    },
+    "classifier": {
+      "knee": 2,
+      "limit": 1,
+      "p95_limit_s": {
+        "classify": 5
+      },
+      "levels": [
+        {
+          "parallel": 1,
+          "requests": 8,
+          "throughput_per_s": 1.231,
+          "p50_s": 0.803,
+          "p95_s": 0.866,
+          "errors": 0
+        },
+        {
+          "parallel": 2,
+          "requests": 10,
+          "throughput_per_s": 1.383,
+          "p50_s": 1.406,
+          "p95_s": 1.562,
+          "errors": 0
+        },
+        {
+          "parallel": 3,
+          "requests": 11,
+          "throughput_per_s": 1.404,
+          "p50_s": 2.091,
+          "p95_s": 2.246,
+          "errors": 0
+        },
+        {
+          "parallel": 4,
+          "requests": 12,
+          "throughput_per_s": 1.383,
+          "p50_s": 2.813,
+          "p95_s": 2.974,
+          "errors": 0
+        }
+      ],
+      "containers": [
+        {
+          "warden-gateway-1": {
+            "cpu": "0.13%",
+            "mem": "799.2MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.73%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.414MiB"
+          },
+          "warden-api-1": {
+            "cpu": "2.51%",
+            "mem": "149MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.00%",
+            "mem": "10.27MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "0.69%",
+            "mem": "972.1MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "2.04%",
+            "mem": "498MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "8.43MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.10%",
+            "mem": "51.36MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.12%",
+            "mem": "51.39MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.10%",
+            "mem": "51.39MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.10%",
+            "mem": "51.38MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.10%",
+            "mem": "51.43MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.10%",
+            "mem": "51.41MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.10%",
+            "mem": "51.45MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.12%",
+            "mem": "63.86MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.37%",
+            "mem": "114MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "10.63%",
+            "mem": "1.267GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.41%",
+            "mem": "4.543MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "0.22%",
+            "mem": "237.8MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.47%",
+            "mem": "15.68MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.28%",
+            "mem": "3.746MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.09%",
+            "mem": "12.7MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "7.75%",
+            "mem": "21.61MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "7.96%",
+            "mem": "43.64MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "7.81%",
+            "mem": "51.38MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.12%",
+            "mem": "86.46MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.10%",
+            "mem": "86.45MiB"
+          }
+        },
+        {
+          "warden-gateway-1": {
+            "cpu": "0.13%",
+            "mem": "799.3MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.67%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "1.39%",
+            "mem": "2.414MiB"
+          },
+          "warden-api-1": {
+            "cpu": "9.90%",
+            "mem": "149MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "2.02%",
+            "mem": "10.27MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "0.67%",
+            "mem": "972.6MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "1.65%",
+            "mem": "499.7MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "8.43MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.14%",
+            "mem": "51.38MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.11%",
+            "mem": "51.41MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.12%",
+            "mem": "51.41MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.12%",
+            "mem": "51.39MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.16%",
+            "mem": "51.45MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.16%",
+            "mem": "51.42MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.14%",
+            "mem": "51.47MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.13%",
+            "mem": "63.9MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.31%",
+            "mem": "114MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "12.69%",
+            "mem": "1.255GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "1.24%",
+            "mem": "4.547MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "1.33%",
+            "mem": "237.9MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "1.35%",
+            "mem": "15.69MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "1.59%",
+            "mem": "3.746MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.12%",
+            "mem": "12.7MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "7.46%",
+            "mem": "33.86MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "8.05%",
+            "mem": "55.89MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.17%",
+            "mem": "51.39MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.15%",
+            "mem": "86.48MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.14%",
+            "mem": "86.47MiB"
+          }
+        },
+        {
+          "warden-gateway-1": {
+            "cpu": "0.27%",
+            "mem": "799.5MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.414MiB"
+          },
+          "warden-api-1": {
+            "cpu": "10.55%",
+            "mem": "149.1MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.01%",
+            "mem": "10.27MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "0.60%",
+            "mem": "973.5MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "2.73%",
+            "mem": "499.1MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "8.312MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.13%",
+            "mem": "51.4MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.15%",
+            "mem": "51.43MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.12%",
+            "mem": "51.43MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.12%",
+            "mem": "51.41MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.12%",
+            "mem": "51.46MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.12%",
+            "mem": "51.44MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.11%",
+            "mem": "51.48MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.15%",
+            "mem": "63.93MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.28%",
+            "mem": "115.4MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "12.57%",
+            "mem": "1.271GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.47%",
+            "mem": "4.547MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "0.39%",
+            "mem": "246.7MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.57%",
+            "mem": "15.68MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.42%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.13%",
+            "mem": "12.71MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "7.52%",
+            "mem": "21.64MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "7.69%",
+            "mem": "43.68MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "7.88%",
+            "mem": "51.41MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.13%",
+            "mem": "86.5MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.13%",
+            "mem": "86.49MiB"
+          }
+        },
+        {
+          "warden-gateway-1": {
+            "cpu": "0.31%",
+            "mem": "799.8MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.414MiB"
+          },
+          "warden-api-1": {
+            "cpu": "0.51%",
+            "mem": "149.1MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.00%",
+            "mem": "10.26MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "0.95%",
+            "mem": "980.8MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "2.06%",
+            "mem": "499.9MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "1.16%",
+            "mem": "8.508MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.11%",
+            "mem": "51.41MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "7.76%",
+            "mem": "51.45MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.15%",
+            "mem": "51.45MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.11%",
+            "mem": "51.43MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "7.47%",
+            "mem": "51.49MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.13%",
+            "mem": "51.46MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "7.80%",
+            "mem": "51.51MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.17%",
+            "mem": "64.04MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "3.47%",
+            "mem": "113.5MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "10.90%",
+            "mem": "1.313GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.41%",
+            "mem": "4.547MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "0.53%",
+            "mem": "251.5MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.47%",
+            "mem": "15.68MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.39%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.27%",
+            "mem": "12.7MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.02%",
+            "mem": "21.66MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.10%",
+            "mem": "43.7MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.13%",
+            "mem": "51.43MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.13%",
+            "mem": "86.51MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.13%",
+            "mem": "86.51MiB"
+          }
+        }
+      ]
+    },
+    "embed": {
+      "knee": 4,
+      "limit": 3,
+      "p95_limit_s": {
+        "embed": 5
+      },
+      "levels": [
+        {
+          "parallel": 1,
+          "requests": 95,
+          "throughput_per_s": 15.717,
+          "p50_s": 0.059,
+          "p95_s": 0.094,
+          "errors": 0
+        },
+        {
+          "parallel": 2,
+          "requests": 144,
+          "throughput_per_s": 23.774,
+          "p50_s": 0.072,
+          "p95_s": 0.153,
+          "errors": 0
+        },
+        {
+          "parallel": 3,
+          "requests": 199,
+          "throughput_per_s": 32.643,
+          "p50_s": 0.085,
+          "p95_s": 0.143,
+          "errors": 0
+        },
+        {
+          "parallel": 4,
+          "requests": 244,
+          "throughput_per_s": 40.243,
+          "p50_s": 0.096,
+          "p95_s": 0.139,
+          "errors": 0
+        },
+        {
+          "parallel": 6,
+          "requests": 225,
+          "throughput_per_s": 36.86,
+          "p50_s": 0.149,
+          "p95_s": 0.271,
+          "errors": 0
+        },
+        {
+          "parallel": 8,
+          "requests": 262,
+          "throughput_per_s": 42.539,
+          "p50_s": 0.17,
+          "p95_s": 0.294,
+          "errors": 0
+        }
+      ],
+      "containers": [
+        {
+          "warden-gateway-1": {
+            "cpu": "0.14%",
+            "mem": "804.5MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.422MiB"
+          },
+          "warden-api-1": {
+            "cpu": "12.33%",
+            "mem": "149.1MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.04%",
+            "mem": "10.26MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "0.85%",
+            "mem": "985.4MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "4.95%",
+            "mem": "503.8MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "8.5MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.13%",
+            "mem": "51.43MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.14%",
+            "mem": "51.46MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.14%",
+            "mem": "51.46MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.10%",
+            "mem": "51.45MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.13%",
+            "mem": "51.5MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.14%",
+            "mem": "51.48MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.18%",
+            "mem": "51.52MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.16%",
+            "mem": "64.41MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.20%",
+            "mem": "114MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "13.83%",
+            "mem": "1.384GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.46%",
+            "mem": "4.551MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "0.42%",
+            "mem": "324.2MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.58%",
+            "mem": "15.87MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.32%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.11%",
+            "mem": "12.77MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "12.22%",
+            "mem": "21.68MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "12.91%",
+            "mem": "43.71MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "12.74%",
+            "mem": "51.45MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.15%",
+            "mem": "86.53MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.15%",
+            "mem": "86.52MiB"
+          }
+        },
+        {
+          "warden-gateway-1": {
+            "cpu": "2.70%",
+            "mem": "819.9MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.73%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "1.76%",
+            "mem": "2.422MiB"
+          },
+          "warden-api-1": {
+            "cpu": "4.86%",
+            "mem": "149.1MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "3.14%",
+            "mem": "10.29MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "1.46%",
+            "mem": "993.2MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "4.09%",
+            "mem": "544.1MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.53%",
+            "mem": "8.602MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "1.15%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.16%",
+            "mem": "51.45MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.17%",
+            "mem": "51.48MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.16%",
+            "mem": "51.48MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.16%",
+            "mem": "51.46MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.16%",
+            "mem": "51.51MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.15%",
+            "mem": "51.49MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.20%",
+            "mem": "51.54MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.17%",
+            "mem": "60.37MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "1.18%",
+            "mem": "121.4MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "12.52%",
+            "mem": "1.322GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "2.91%",
+            "mem": "4.551MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "1.39%",
+            "mem": "431MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "2.28%",
+            "mem": "16.29MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "1.60%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.09%",
+            "mem": "12.82MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.03%",
+            "mem": "21.69MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.18%",
+            "mem": "43.72MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.15%",
+            "mem": "51.46MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.15%",
+            "mem": "86.55MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "10.45%",
+            "mem": "86.54MiB"
+          }
+        },
+        {
+          "warden-gateway-1": {
+            "cpu": "0.20%",
+            "mem": "836.5MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.422MiB"
+          },
+          "warden-api-1": {
+            "cpu": "0.39%",
+            "mem": "149.1MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.04%",
+            "mem": "10.26MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "0.80%",
+            "mem": "1004MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "46.22%",
+            "mem": "687.6MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "8.605MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "9.44%",
+            "mem": "51.47MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.11%",
+            "mem": "51.5MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "7.96%",
+            "mem": "51.5MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "9.36%",
+            "mem": "51.48MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.11%",
+            "mem": "51.53MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "8.63%",
+            "mem": "51.51MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.10%",
+            "mem": "51.55MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "1.45%",
+            "mem": "64.53MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.03%",
+            "mem": "123.2MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "100.31%",
+            "mem": "1.376GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.30%",
+            "mem": "4.551MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "23.76%",
+            "mem": "443.2MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "2.50%",
+            "mem": "16.71MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.28%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.08%",
+            "mem": "12.82MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.02%",
+            "mem": "21.7MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.12%",
+            "mem": "43.74MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.11%",
+            "mem": "51.47MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "8.10%",
+            "mem": "86.57MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "9.63%",
+            "mem": "86.56MiB"
+          }
+        },
+        {
+          "warden-gateway-1": {
+            "cpu": "0.11%",
+            "mem": "837.1MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.422MiB"
+          },
+          "warden-api-1": {
+            "cpu": "8.17%",
+            "mem": "149.1MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.04%",
+            "mem": "10.27MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "0.53%",
+            "mem": "1017MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "13.63%",
+            "mem": "817.3MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "1.03%",
+            "mem": "8.383MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.13%",
+            "mem": "51.48MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "7.59%",
+            "mem": "51.52MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.09%",
+            "mem": "51.51MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.09%",
+            "mem": "51.49MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "7.56%",
+            "mem": "51.55MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.10%",
+            "mem": "51.52MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "7.58%",
+            "mem": "51.57MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.13%",
+            "mem": "67.45MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "7.04%",
+            "mem": "158.5MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "8.61%",
+            "mem": "1.397GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.32%",
+            "mem": "4.535MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "8.41%",
+            "mem": "476.3MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.69%",
+            "mem": "17.17MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.30%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.21%",
+            "mem": "12.88MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "7.45%",
+            "mem": "21.72MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "7.85%",
+            "mem": "43.75MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "7.81%",
+            "mem": "51.49MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.09%",
+            "mem": "86.57MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.11%",
+            "mem": "86.57MiB"
+          }
+        },
+        {
+          "warden-gateway-1": {
+            "cpu": "0.17%",
+            "mem": "837.1MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.43MiB"
+          },
+          "warden-api-1": {
+            "cpu": "0.81%",
+            "mem": "149.1MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.05%",
+            "mem": "10.27MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "2.49%",
+            "mem": "1022MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "20.96%",
+            "mem": "952.1MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "8.379MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.17%",
+            "mem": "51.49MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.21%",
+            "mem": "51.52MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.17%",
+            "mem": "51.52MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.19%",
+            "mem": "51.51MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.20%",
+            "mem": "51.56MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.19%",
+            "mem": "51.54MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.18%",
+            "mem": "51.58MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.19%",
+            "mem": "69.94MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "1.19%",
+            "mem": "162.2MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "11.96%",
+            "mem": "1.375GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.61%",
+            "mem": "4.535MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "0.60%",
+            "mem": "481.2MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "1.12%",
+            "mem": "17.52MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.50%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.15%",
+            "mem": "13.05MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.03%",
+            "mem": "21.73MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.15%",
+            "mem": "43.76MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.19%",
+            "mem": "51.5MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.15%",
+            "mem": "86.59MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.22%",
+            "mem": "86.59MiB"
+          }
+        },
+        {
+          "warden-gateway-1": {
+            "cpu": "1.25%",
+            "mem": "840.2MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.43MiB"
+          },
+          "warden-api-1": {
+            "cpu": "0.59%",
+            "mem": "149.2MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.03%",
+            "mem": "10.26MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "1.50%",
+            "mem": "1013MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "32.29%",
+            "mem": "965.2MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "8.379MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "8.26%",
+            "mem": "51.51MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.15%",
+            "mem": "51.54MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "7.84%",
+            "mem": "51.54MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "8.12%",
+            "mem": "51.52MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.12%",
+            "mem": "51.57MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "8.19%",
+            "mem": "51.55MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.13%",
+            "mem": "51.6MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "11.73%",
+            "mem": "69.26MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "1.50%",
+            "mem": "165.7MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "21.58%",
+            "mem": "1.48GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.34%",
+            "mem": "4.535MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "3.44%",
+            "mem": "500.3MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "1.38%",
+            "mem": "17.46MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.30%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.20%",
+            "mem": "13.14MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.02%",
+            "mem": "21.75MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.13%",
+            "mem": "43.78MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.11%",
+            "mem": "51.52MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "8.13%",
+            "mem": "86.61MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "7.58%",
+            "mem": "86.6MiB"
+          }
+        }
+      ]
+    },
+    "tool": {
+      "knee": 8,
+      "limit": 7,
+      "p95_limit_s": {
+        "tool": 10
+      },
+      "levels": [
+        {
+          "parallel": 1,
+          "requests": 8,
+          "throughput_per_s": 0.478,
+          "p50_s": 2.107,
+          "p95_s": 2.27,
+          "errors": 0
+        },
+        {
+          "parallel": 2,
+          "requests": 8,
+          "throughput_per_s": 0.941,
+          "p50_s": 2.017,
+          "p95_s": 2.613,
+          "errors": 0
+        },
+        {
+          "parallel": 3,
+          "requests": 9,
+          "throughput_per_s": 1.411,
+          "p50_s": 2.014,
+          "p95_s": 2.433,
+          "errors": 0
+        },
+        {
+          "parallel": 4,
+          "requests": 12,
+          "throughput_per_s": 1.734,
+          "p50_s": 2.193,
+          "p95_s": 2.619,
+          "errors": 0
+        },
+        {
+          "parallel": 6,
+          "requests": 18,
+          "throughput_per_s": 2.294,
+          "p50_s": 2.542,
+          "p95_s": 2.77,
+          "errors": 0
+        },
+        {
+          "parallel": 8,
+          "requests": 24,
+          "throughput_per_s": 2.671,
+          "p50_s": 2.705,
+          "p95_s": 3.496,
+          "errors": 0
+        },
+        {
+          "parallel": 12,
+          "requests": 26,
+          "throughput_per_s": 2.732,
+          "p50_s": 3.591,
+          "p95_s": 4.144,
+          "errors": 1
+        }
+      ],
+      "containers": [
+        {
+          "warden-sbx-57a9a79e-9410-48be-a7bf-22fc083b8851": {
+            "cpu": "0.58%",
+            "mem": "65.84MiB"
+          },
+          "warden-sbx-55972a59-6d18-4646-9a5f-55ae8113b0a6": {
+            "cpu": "0.60%",
+            "mem": "66.01MiB"
+          },
+          "warden-sbx-24215ce3-4302-475a-92ea-bb2f0bb6a044": {
+            "cpu": "0.61%",
+            "mem": "65.86MiB"
+          },
+          "warden-sbx-4228e857-2c6e-422a-be97-af61310deaee": {
+            "cpu": "0.64%",
+            "mem": "65.93MiB"
+          },
+          "warden-sbx-ebae81a9-f9f4-4dff-b80e-804572801fd2": {
+            "cpu": "0.57%",
+            "mem": "65.73MiB"
+          },
+          "warden-sbx-33f28652-336f-49cf-bcba-bda16b8839f5": {
+            "cpu": "0.68%",
+            "mem": "66.08MiB"
+          },
+          "warden-sbx-d5b12582-1182-4d0d-8cd6-2d9e43c79786": {
+            "cpu": "0.64%",
+            "mem": "65.83MiB"
+          },
+          "warden-sbx-08e4da78-a3ef-49bf-9de5-259b6bcabb58": {
+            "cpu": "0.63%",
+            "mem": "66.01MiB"
+          },
+          "warden-gateway-1": {
+            "cpu": "0.15%",
+            "mem": "842.6MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.449MiB"
+          },
+          "warden-api-1": {
+            "cpu": "8.68%",
+            "mem": "149.2MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.00%",
+            "mem": "13.03MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "1.06%",
+            "mem": "1013MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "0.61%",
+            "mem": "939.6MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.84%",
+            "mem": "8.059MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.14%",
+            "mem": "51.55MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.13%",
+            "mem": "51.58MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.13%",
+            "mem": "51.58MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.14%",
+            "mem": "51.56MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "1.08%",
+            "mem": "54.05MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.12%",
+            "mem": "51.59MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.63%",
+            "mem": "52.78MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.18%",
+            "mem": "69.25MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "2.23%",
+            "mem": "173.7MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "11.97%",
+            "mem": "1.33GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.45%",
+            "mem": "4.629MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "0.47%",
+            "mem": "500.4MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.53%",
+            "mem": "17.37MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.41%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.10%",
+            "mem": "13.11MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "7.91%",
+            "mem": "21.79MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "8.21%",
+            "mem": "43.82MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "7.82%",
+            "mem": "51.56MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.12%",
+            "mem": "86.64MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.14%",
+            "mem": "86.64MiB"
+          }
+        },
+        {
+          "warden-sbx-e1189a60-0a16-4902-bf48-3053ab0df2db": {
+            "cpu": "0.68%",
+            "mem": "65.88MiB"
+          },
+          "warden-sbx-b699893d-373b-4851-b589-c469c4824504": {
+            "cpu": "0.91%",
+            "mem": "66.04MiB"
+          },
+          "warden-sbx-eec84aa1-38af-4abd-88ce-df1a8e70ffe4": {
+            "cpu": "0.68%",
+            "mem": "65.89MiB"
+          },
+          "warden-sbx-3c293d86-d93a-407e-a9a1-27231af9b62c": {
+            "cpu": "0.58%",
+            "mem": "65.85MiB"
+          },
+          "warden-sbx-483f421b-7095-46b1-baec-ab9f757195f5": {
+            "cpu": "0.67%",
+            "mem": "65.86MiB"
+          },
+          "warden-sbx-c05f7a0e-d564-4234-85d3-5c90df39e7c7": {
+            "cpu": "0.73%",
+            "mem": "65.77MiB"
+          },
+          "warden-sbx-1a5cd562-1f2e-4bdd-8f4d-13907ab16950": {
+            "cpu": "0.53%",
+            "mem": "66MiB"
+          },
+          "warden-sbx-9f8fc3cb-c7eb-452f-9c5b-9bf15062b7e8": {
+            "cpu": "0.70%",
+            "mem": "65.85MiB"
+          },
+          "warden-gateway-1": {
+            "cpu": "0.44%",
+            "mem": "842.6MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.473MiB"
+          },
+          "warden-api-1": {
+            "cpu": "0.61%",
+            "mem": "149.2MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.18%",
+            "mem": "13.86MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "3.46%",
+            "mem": "1014MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "6.75%",
+            "mem": "940.1MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "8.238MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "5.15%",
+            "mem": "63MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.14%",
+            "mem": "51.61MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "8.09%",
+            "mem": "51.62MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.14%",
+            "mem": "51.58MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.14%",
+            "mem": "51.64MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.15%",
+            "mem": "51.61MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.14%",
+            "mem": "51.66MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.18%",
+            "mem": "69.2MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.38%",
+            "mem": "174.9MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "21.20%",
+            "mem": "1.291GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.55%",
+            "mem": "4.629MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "3.09%",
+            "mem": "500.3MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "1.00%",
+            "mem": "17.38MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.41%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.11%",
+            "mem": "13.11MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.02%",
+            "mem": "21.81MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.13%",
+            "mem": "43.84MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.17%",
+            "mem": "51.58MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.18%",
+            "mem": "86.66MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.12%",
+            "mem": "86.66MiB"
+          }
+        },
+        {
+          "warden-sbx-d754eae4-d7d6-47a8-b9e5-859775a9b946": {
+            "cpu": "0.71%",
+            "mem": "65.67MiB"
+          },
+          "warden-sbx-1b8f4fc8-36ed-40ff-adbc-5bbedade4e8c": {
+            "cpu": "0.75%",
+            "mem": "65.94MiB"
+          },
+          "warden-sbx-fb094031-41fb-4899-9244-9e6ea9b08991": {
+            "cpu": "0.63%",
+            "mem": "65.93MiB"
+          },
+          "warden-sbx-5ce06301-f9a1-4ab7-8572-abbf3e514a8b": {
+            "cpu": "0.79%",
+            "mem": "65.97MiB"
+          },
+          "warden-sbx-6c1c238b-4d15-4bc2-9266-29f51fb001c2": {
+            "cpu": "0.64%",
+            "mem": "66.05MiB"
+          },
+          "warden-sbx-bea9fa4b-99ea-45f2-9e0f-3ccb9390eb30": {
+            "cpu": "0.76%",
+            "mem": "65.89MiB"
+          },
+          "warden-sbx-ee12efe8-c9a5-4929-9e1b-836693d6cb92": {
+            "cpu": "0.78%",
+            "mem": "66MiB"
+          },
+          "warden-sbx-799db2d3-22c1-4b65-b559-c09c68f64504": {
+            "cpu": "0.84%",
+            "mem": "65.87MiB"
+          },
+          "warden-sbx-bb92118f-8f63-4b04-a323-8db662b96061": {
+            "cpu": "0.84%",
+            "mem": "66.02MiB"
+          },
+          "warden-gateway-1": {
+            "cpu": "0.25%",
+            "mem": "842.2MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.48MiB"
+          },
+          "warden-api-1": {
+            "cpu": "0.84%",
+            "mem": "149.2MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.06%",
+            "mem": "14.11MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "3.79%",
+            "mem": "1011MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "11.74%",
+            "mem": "941.1MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "8.621MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.24%",
+            "mem": "51.58MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "7.04%",
+            "mem": "51.62MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.23%",
+            "mem": "51.61MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.20%",
+            "mem": "51.59MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "7.38%",
+            "mem": "51.65MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.21%",
+            "mem": "51.62MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "7.15%",
+            "mem": "51.68MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.27%",
+            "mem": "69.15MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.10%",
+            "mem": "178MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "5.82%",
+            "mem": "1.334GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.55%",
+            "mem": "4.629MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "0.96%",
+            "mem": "500.5MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.55%",
+            "mem": "17.38MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.49%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.20%",
+            "mem": "13.12MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.03%",
+            "mem": "21.83MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.20%",
+            "mem": "43.86MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.16%",
+            "mem": "51.6MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.17%",
+            "mem": "86.68MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.17%",
+            "mem": "86.68MiB"
+          }
+        },
+        {
+          "warden-sbx-59c4e3d1-50b7-4424-a20d-c362163fcb05": {
+            "cpu": "0.50%",
+            "mem": "65.77MiB"
+          },
+          "warden-sbx-c95c3339-e2db-4e04-9205-34d9fe7a6b93": {
+            "cpu": "0.54%",
+            "mem": "66MiB"
+          },
+          "warden-sbx-bd0c4f6d-6eaf-4c8f-bbad-4bade438cc80": {
+            "cpu": "0.58%",
+            "mem": "66.04MiB"
+          },
+          "warden-sbx-3fd3f215-1ba1-474c-b528-6e50537088bd": {
+            "cpu": "0.46%",
+            "mem": "66MiB"
+          },
+          "warden-sbx-b0a40741-83ca-40e8-b116-d708c8f6a993": {
+            "cpu": "0.54%",
+            "mem": "65.99MiB"
+          },
+          "warden-sbx-fa50a535-3429-40e4-b63f-b0d8852e0b69": {
+            "cpu": "0.58%",
+            "mem": "65.86MiB"
+          },
+          "warden-sbx-34520f9f-5dd4-4e62-8e28-c66fc1c2b34e": {
+            "cpu": "0.72%",
+            "mem": "66.1MiB"
+          },
+          "warden-sbx-c6a100e6-dd94-40a6-94be-f8e073814ca9": {
+            "cpu": "0.65%",
+            "mem": "65.96MiB"
+          },
+          "warden-sbx-34881153-94d2-4bc8-9b6c-dd8e0f3df447": {
+            "cpu": "0.63%",
+            "mem": "65.81MiB"
+          },
+          "warden-sbx-e9a24902-1f92-47d2-b195-f49ed4170cae": {
+            "cpu": "0.69%",
+            "mem": "66MiB"
+          },
+          "warden-sbx-85466d7d-7220-48d1-aa43-2f1b7ce48a21": {
+            "cpu": "0.78%",
+            "mem": "66.02MiB"
+          },
+          "warden-sbx-8ac678bb-ec9e-4b85-ad29-71934d97c1d1": {
+            "cpu": "0.63%",
+            "mem": "65.72MiB"
+          },
+          "warden-gateway-1": {
+            "cpu": "0.16%",
+            "mem": "842.2MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.48MiB"
+          },
+          "warden-api-1": {
+            "cpu": "0.52%",
+            "mem": "149.3MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.35%",
+            "mem": "14.64MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "4.55%",
+            "mem": "1011MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "5.02%",
+            "mem": "937.9MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "8.801MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.14%",
+            "mem": "51.6MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "7.14%",
+            "mem": "51.64MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.16%",
+            "mem": "51.63MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.11%",
+            "mem": "51.61MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "7.36%",
+            "mem": "51.67MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.13%",
+            "mem": "51.64MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "7.64%",
+            "mem": "51.7MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.18%",
+            "mem": "69.1MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.05%",
+            "mem": "180.2MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "20.22%",
+            "mem": "1.335GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.44%",
+            "mem": "4.629MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "3.77%",
+            "mem": "509.6MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.71%",
+            "mem": "17.7MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.35%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.10%",
+            "mem": "13.12MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "7.32%",
+            "mem": "21.84MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "8.15%",
+            "mem": "43.88MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "6.40%",
+            "mem": "51.61MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.13%",
+            "mem": "86.7MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.14%",
+            "mem": "86.69MiB"
+          }
+        },
+        {
+          "warden-sbx-1bce3463-6f76-4bdb-8d83-098094e4b7ab": {
+            "cpu": "0.53%",
+            "mem": "65.88MiB"
+          },
+          "warden-sbx-8866f42a-864c-4b5f-a071-18a032ca4460": {
+            "cpu": "0.48%",
+            "mem": "65.93MiB"
+          },
+          "warden-sbx-02bb34da-f5b4-4583-962f-e5330e83ff5c": {
+            "cpu": "0.42%",
+            "mem": "65.64MiB"
+          },
+          "warden-sbx-ce1595e4-26b7-497e-98ef-ac10ac7d6e2d": {
+            "cpu": "0.42%",
+            "mem": "65.71MiB"
+          },
+          "warden-sbx-9f82a883-95bb-475b-a308-a7e5dd9396cd": {
+            "cpu": "0.53%",
+            "mem": "65.96MiB"
+          },
+          "warden-sbx-beb039a1-699d-4b81-8da3-a229d4798969": {
+            "cpu": "0.44%",
+            "mem": "66.06MiB"
+          },
+          "warden-sbx-4405c43a-8fba-4e90-a281-c068420f33b9": {
+            "cpu": "0.47%",
+            "mem": "65.89MiB"
+          },
+          "warden-sbx-805e6cc3-5edd-4fa6-ae09-3cd11505dc9a": {
+            "cpu": "0.48%",
+            "mem": "65.96MiB"
+          },
+          "warden-sbx-d63e4751-c509-48ed-9a59-4154915cb31b": {
+            "cpu": "0.50%",
+            "mem": "65.79MiB"
+          },
+          "warden-sbx-463e19ac-e0e9-4db5-bfd1-337543e6f81d": {
+            "cpu": "0.47%",
+            "mem": "65.95MiB"
+          },
+          "warden-sbx-56f56cb5-710f-4ac0-9048-c508a0e19b98": {
+            "cpu": "0.42%",
+            "mem": "66MiB"
+          },
+          "warden-sbx-4abd1e07-a95c-4808-97c3-834f472db2bf": {
+            "cpu": "0.52%",
+            "mem": "65.91MiB"
+          },
+          "warden-sbx-6a451097-a6b1-4a68-9f99-7e1b415245fd": {
+            "cpu": "0.43%",
+            "mem": "66.02MiB"
+          },
+          "warden-sbx-ab7ee87d-695f-4b74-921b-710014fe27ab": {
+            "cpu": "0.46%",
+            "mem": "65.84MiB"
+          },
+          "warden-sbx-f979a98b-13f6-4fc3-95c5-d5582c37ebe9": {
+            "cpu": "0.41%",
+            "mem": "65.87MiB"
+          },
+          "warden-sbx-2cc1e69c-e731-4459-b3bc-28ac04ba9ffd": {
+            "cpu": "0.39%",
+            "mem": "65.86MiB"
+          },
+          "warden-sbx-05d49cba-c88a-4ac9-9759-be6b750290f5": {
+            "cpu": "0.46%",
+            "mem": "66.06MiB"
+          },
+          "warden-sbx-c7d25d35-aaad-476f-8fa5-e7b3dabb8311": {
+            "cpu": "0.46%",
+            "mem": "65.92MiB"
+          },
+          "warden-gateway-1": {
+            "cpu": "0.98%",
+            "mem": "842.2MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "1.18%",
+            "mem": "2.488MiB"
+          },
+          "warden-api-1": {
+            "cpu": "2.33%",
+            "mem": "149.3MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.14%",
+            "mem": "16.2MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "1.09%",
+            "mem": "1011MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "3.06%",
+            "mem": "937.7MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.23%",
+            "mem": "8.883MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.14%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "5.77%",
+            "mem": "63.15MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.17%",
+            "mem": "51.66MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "9.47%",
+            "mem": "51.66MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "6.66%",
+            "mem": "63.37MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.19%",
+            "mem": "51.69MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "3.35%",
+            "mem": "61.64MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.15%",
+            "mem": "51.71MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.21%",
+            "mem": "69.05MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.53%",
+            "mem": "183.6MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "27.05%",
+            "mem": "1.288GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "1.66%",
+            "mem": "4.629MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "1.29%",
+            "mem": "511.6MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "1.83%",
+            "mem": "17.43MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "1.35%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.11%",
+            "mem": "13.14MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.02%",
+            "mem": "21.86MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.13%",
+            "mem": "43.89MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.12%",
+            "mem": "51.63MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.10%",
+            "mem": "86.71MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "5.87%",
+            "mem": "97.79MiB"
+          }
+        },
+        {
+          "warden-sbx-c31fbe03-55e1-4294-85b0-b301fac57d8a": {
+            "cpu": "0.44%",
+            "mem": "66.02MiB"
+          },
+          "warden-sbx-87aad8f0-cf62-4f90-8d7a-83ce3216b336": {
+            "cpu": "0.41%",
+            "mem": "65.96MiB"
+          },
+          "warden-sbx-8ef71e59-0f74-4c5a-87db-6e461f72fe4b": {
+            "cpu": "0.44%",
+            "mem": "66.04MiB"
+          },
+          "warden-sbx-7e3bec6c-b779-44bd-83d0-865c7682a614": {
+            "cpu": "0.35%",
+            "mem": "65.74MiB"
+          },
+          "warden-sbx-e9ea8a81-3f9e-41b3-a9a0-2a161ca76a18": {
+            "cpu": "0.54%",
+            "mem": "66.04MiB"
+          },
+          "warden-sbx-b4863888-0260-4db6-b8fd-ca0743fe37c0": {
+            "cpu": "0.34%",
+            "mem": "65.99MiB"
+          },
+          "warden-sbx-e04366de-621e-490f-b909-e96ac65bc192": {
+            "cpu": "0.42%",
+            "mem": "65.74MiB"
+          },
+          "warden-sbx-0e8541f5-5875-4ae0-9673-501f4472bb36": {
+            "cpu": "0.40%",
+            "mem": "66MiB"
+          },
+          "warden-sbx-1b96bc11-4413-4d6c-892d-2251bf21cdbd": {
+            "cpu": "0.53%",
+            "mem": "65.96MiB"
+          },
+          "warden-sbx-fb22978d-0cf0-459e-b635-98f82aee33ad": {
+            "cpu": "0.42%",
+            "mem": "65.91MiB"
+          },
+          "warden-sbx-fd3505c4-8bc8-4f45-9d7a-aec117467d84": {
+            "cpu": "0.49%",
+            "mem": "65.97MiB"
+          },
+          "warden-sbx-1266a703-6231-48cb-9fe9-4748ba7d30f7": {
+            "cpu": "0.60%",
+            "mem": "65.95MiB"
+          },
+          "warden-sbx-b940abd4-f02a-474c-8cf3-596b08514df7": {
+            "cpu": "0.61%",
+            "mem": "66.1MiB"
+          },
+          "warden-sbx-694c41c9-736e-4fca-86e2-1be77fc324fb": {
+            "cpu": "0.52%",
+            "mem": "65.73MiB"
+          },
+          "warden-sbx-6fc50324-d2a5-4016-9878-35ac1ce512b2": {
+            "cpu": "0.53%",
+            "mem": "65.98MiB"
+          },
+          "warden-sbx-537fb416-e529-421a-b620-afb8dc951e7a": {
+            "cpu": "0.66%",
+            "mem": "65.46MiB"
+          },
+          "warden-sbx-f36d5ae4-55fa-4ae8-9766-569accba22c7": {
+            "cpu": "0.39%",
+            "mem": "65.88MiB"
+          },
+          "warden-sbx-7c704e0b-ae38-47ee-aa9d-8ec16193b1c0": {
+            "cpu": "0.51%",
+            "mem": "65.71MiB"
+          },
+          "warden-sbx-863c64eb-f886-4483-b6c9-a02e2632a199": {
+            "cpu": "0.42%",
+            "mem": "65.89MiB"
+          },
+          "warden-sbx-a3a5c88a-70b0-458a-93b2-d71776ada344": {
+            "cpu": "0.44%",
+            "mem": "66.21MiB"
+          },
+          "warden-sbx-82425966-d30e-4dd9-8cc8-7280b2f3f24f": {
+            "cpu": "0.51%",
+            "mem": "66.02MiB"
+          },
+          "warden-sbx-c5ab0065-26a0-4094-a7c1-2e361f8dbff9": {
+            "cpu": "0.43%",
+            "mem": "65.96MiB"
+          },
+          "warden-sbx-c1414ff0-1644-4356-bf07-6c055a0c6241": {
+            "cpu": "0.42%",
+            "mem": "65.98MiB"
+          },
+          "warden-sbx-c92f36b4-dffa-4709-92d1-5e0aa9621ac4": {
+            "cpu": "0.54%",
+            "mem": "65.98MiB"
+          },
+          "warden-gateway-1": {
+            "cpu": "0.92%",
+            "mem": "842.2MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.488MiB"
+          },
+          "warden-api-1": {
+            "cpu": "9.59%",
+            "mem": "149.3MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "1.37%",
+            "mem": "16.97MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "1.24%",
+            "mem": "1012MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "0.67%",
+            "mem": "938.9MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "9.023MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.12%",
+            "mem": "51.64MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "2.67%",
+            "mem": "61.1MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.11%",
+            "mem": "51.68MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.12%",
+            "mem": "51.66MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "3.32%",
+            "mem": "61.41MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.11%",
+            "mem": "51.69MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "8.44%",
+            "mem": "63.99MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.11%",
+            "mem": "69.08MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "4.15%",
+            "mem": "157.8MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "3.70%",
+            "mem": "1.307GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.35%",
+            "mem": "4.633MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "0.23%",
+            "mem": "511.9MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.39%",
+            "mem": "17.46MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.31%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.07%",
+            "mem": "13.15MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "8.76%",
+            "mem": "21.89MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "8.26%",
+            "mem": "43.93MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "7.83%",
+            "mem": "51.66MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.11%",
+            "mem": "86.74MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.12%",
+            "mem": "86.73MiB"
+          }
+        },
+        {
+          "warden-sbx-6ce911eb-f81c-4509-8dc6-8b29597a700e": {
+            "cpu": "0.43%",
+            "mem": "65.86MiB"
+          },
+          "warden-sbx-ece80677-51c9-41f5-a946-e19dfc933134": {
+            "cpu": "0.48%",
+            "mem": "65.96MiB"
+          },
+          "warden-sbx-04c77124-aa8e-407a-ae90-144332b151b3": {
+            "cpu": "0.49%",
+            "mem": "65.94MiB"
+          },
+          "warden-sbx-c1b2e7b4-42ce-490b-ac41-b28a0c79c542": {
+            "cpu": "0.44%",
+            "mem": "66.03MiB"
+          },
+          "warden-sbx-a1e70e48-e0a7-4877-b24c-4411ce8e5699": {
+            "cpu": "0.52%",
+            "mem": "65.95MiB"
+          },
+          "warden-sbx-2a0fee94-c185-42f3-aa4a-56f42bf111c7": {
+            "cpu": "0.54%",
+            "mem": "66.13MiB"
+          },
+          "warden-sbx-187de0aa-1049-45e5-bccf-a493cfda2aa9": {
+            "cpu": "0.47%",
+            "mem": "65.93MiB"
+          },
+          "warden-sbx-0d500dce-6ece-4b24-a2cb-6d57cd27e374": {
+            "cpu": "0.39%",
+            "mem": "65.8MiB"
+          },
+          "warden-sbx-8b136330-e92e-4366-97bd-6a3bf2ef55ae": {
+            "cpu": "0.55%",
+            "mem": "65.93MiB"
+          },
+          "warden-sbx-5990b257-7b00-439c-be51-6e69991a73ca": {
+            "cpu": "0.48%",
+            "mem": "66.12MiB"
+          },
+          "warden-sbx-81d54302-5690-4de0-808d-09b5e0ef4fad": {
+            "cpu": "0.65%",
+            "mem": "65.88MiB"
+          },
+          "warden-sbx-79f34ae7-31f6-4690-ba22-3c3c879e131b": {
+            "cpu": "0.42%",
+            "mem": "65.84MiB"
+          },
+          "warden-sbx-082c16c9-39d7-4857-97dd-2ce1520f39db": {
+            "cpu": "0.44%",
+            "mem": "65.88MiB"
+          },
+          "warden-sbx-384462b1-f7e7-439f-b264-58802852f298": {
+            "cpu": "0.58%",
+            "mem": "66.01MiB"
+          },
+          "warden-sbx-ca356cad-6cd4-432f-a899-502d85309829": {
+            "cpu": "0.44%",
+            "mem": "66.01MiB"
+          },
+          "warden-sbx-929fe7aa-c749-4645-9ec8-99d10b32be7a": {
+            "cpu": "0.46%",
+            "mem": "65.93MiB"
+          },
+          "warden-sbx-827bad3d-173a-4d3f-88b1-71d6d2f3d1b6": {
+            "cpu": "0.45%",
+            "mem": "65.65MiB"
+          },
+          "warden-sbx-92bf3345-86ce-4959-b79c-d0820a0040f6": {
+            "cpu": "0.47%",
+            "mem": "65.92MiB"
+          },
+          "warden-sbx-5e7e391e-fe70-4985-9840-d74d8b1574e7": {
+            "cpu": "0.49%",
+            "mem": "66.01MiB"
+          },
+          "warden-sbx-96c15c3e-c7c3-4836-9258-e94332e698cf": {
+            "cpu": "0.45%",
+            "mem": "65.82MiB"
+          },
+          "warden-sbx-0a3b69a2-ba0b-4b12-84c9-2405a9389948": {
+            "cpu": "0.37%",
+            "mem": "65.98MiB"
+          },
+          "warden-sbx-b32d8f7f-da19-4011-a482-b3d88d995e0f": {
+            "cpu": "0.49%",
+            "mem": "66.04MiB"
+          },
+          "warden-sbx-b88bb463-4059-479d-bea2-1331cd1271b9": {
+            "cpu": "0.43%",
+            "mem": "66.1MiB"
+          },
+          "warden-sbx-fcc7530b-7e20-4036-9bc9-badbaa53f036": {
+            "cpu": "0.42%",
+            "mem": "65.85MiB"
+          },
+          "warden-sbx-e79c1dd7-e540-4fb4-9713-ff33f727a262": {
+            "cpu": "0.50%",
+            "mem": "66MiB"
+          },
+          "warden-gateway-1": {
+            "cpu": "0.57%",
+            "mem": "842.5MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.5MiB"
+          },
+          "warden-api-1": {
+            "cpu": "11.08%",
+            "mem": "149.3MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "2.02%",
+            "mem": "17.96MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "8.85%",
+            "mem": "1012MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "22.93%",
+            "mem": "941.5MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "9.227MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.12%",
+            "mem": "51.67MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.10%",
+            "mem": "51.7MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.10%",
+            "mem": "51.7MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.11%",
+            "mem": "51.68MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.15%",
+            "mem": "51.73MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.11%",
+            "mem": "51.71MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.17%",
+            "mem": "51.76MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.12%",
+            "mem": "69.11MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "2.51%",
+            "mem": "171MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "32.47%",
+            "mem": "1.367GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.33%",
+            "mem": "4.641MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "7.62%",
+            "mem": "512.1MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "0.77%",
+            "mem": "17.48MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.30%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.09%",
+            "mem": "13.18MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.02%",
+            "mem": "21.91MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.12%",
+            "mem": "43.94MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.11%",
+            "mem": "51.68MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.12%",
+            "mem": "86.77MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.13%",
+            "mem": "86.76MiB"
+          }
+        }
+      ]
+    },
+    "control": {
+      "knee": 4,
+      "limit": 3,
+      "p95_limit_s": {
+        "control": 1
+      },
+      "levels": [
+        {
+          "parallel": 1,
+          "requests": 2533,
+          "throughput_per_s": 422.149,
+          "p50_s": 0.002,
+          "p95_s": 0.004,
+          "errors": 0
+        },
+        {
+          "parallel": 2,
+          "requests": 4129,
+          "throughput_per_s": 687.683,
+          "p50_s": 0.002,
+          "p95_s": 0.006,
+          "errors": 0
+        },
+        {
+          "parallel": 3,
+          "requests": 4754,
+          "throughput_per_s": 791.72,
+          "p50_s": 0.003,
+          "p95_s": 0.009,
+          "errors": 0
+        },
+        {
+          "parallel": 4,
+          "requests": 8488,
+          "throughput_per_s": 1414.275,
+          "p50_s": 0.002,
+          "p95_s": 0.006,
+          "errors": 0
+        },
+        {
+          "parallel": 6,
+          "requests": 9013,
+          "throughput_per_s": 1501.651,
+          "p50_s": 0.003,
+          "p95_s": 0.008,
+          "errors": 0
+        },
+        {
+          "parallel": 8,
+          "requests": 3756,
+          "throughput_per_s": 625.697,
+          "p50_s": 0.008,
+          "p95_s": 0.039,
+          "errors": 0
+        }
+      ],
+      "containers": [
+        {
+          "warden-sbx-6ce911eb-f81c-4509-8dc6-8b29597a700e": {
+            "cpu": "0.34%",
+            "mem": "65.89MiB"
+          },
+          "warden-sbx-ece80677-51c9-41f5-a946-e19dfc933134": {
+            "cpu": "0.40%",
+            "mem": "66MiB"
+          },
+          "warden-sbx-04c77124-aa8e-407a-ae90-144332b151b3": {
+            "cpu": "0.35%",
+            "mem": "65.96MiB"
+          },
+          "warden-sbx-c1b2e7b4-42ce-490b-ac41-b28a0c79c542": {
+            "cpu": "0.48%",
+            "mem": "66.07MiB"
+          },
+          "warden-sbx-a1e70e48-e0a7-4877-b24c-4411ce8e5699": {
+            "cpu": "0.40%",
+            "mem": "65.98MiB"
+          },
+          "warden-sbx-2a0fee94-c185-42f3-aa4a-56f42bf111c7": {
+            "cpu": "0.46%",
+            "mem": "66.16MiB"
+          },
+          "warden-sbx-187de0aa-1049-45e5-bccf-a493cfda2aa9": {
+            "cpu": "0.43%",
+            "mem": "65.98MiB"
+          },
+          "warden-sbx-0d500dce-6ece-4b24-a2cb-6d57cd27e374": {
+            "cpu": "0.37%",
+            "mem": "65.85MiB"
+          },
+          "warden-sbx-8b136330-e92e-4366-97bd-6a3bf2ef55ae": {
+            "cpu": "0.45%",
+            "mem": "65.98MiB"
+          },
+          "warden-sbx-5990b257-7b00-439c-be51-6e69991a73ca": {
+            "cpu": "0.52%",
+            "mem": "66.15MiB"
+          },
+          "warden-sbx-81d54302-5690-4de0-808d-09b5e0ef4fad": {
+            "cpu": "0.46%",
+            "mem": "65.93MiB"
+          },
+          "warden-sbx-79f34ae7-31f6-4690-ba22-3c3c879e131b": {
+            "cpu": "0.37%",
+            "mem": "65.91MiB"
+          },
+          "warden-sbx-082c16c9-39d7-4857-97dd-2ce1520f39db": {
+            "cpu": "0.37%",
+            "mem": "65.89MiB"
+          },
+          "warden-sbx-384462b1-f7e7-439f-b264-58802852f298": {
+            "cpu": "0.66%",
+            "mem": "66.05MiB"
+          },
+          "warden-sbx-ca356cad-6cd4-432f-a899-502d85309829": {
+            "cpu": "0.52%",
+            "mem": "66.05MiB"
+          },
+          "warden-sbx-929fe7aa-c749-4645-9ec8-99d10b32be7a": {
+            "cpu": "0.40%",
+            "mem": "65.96MiB"
+          },
+          "warden-sbx-827bad3d-173a-4d3f-88b1-71d6d2f3d1b6": {
+            "cpu": "0.66%",
+            "mem": "65.67MiB"
+          },
+          "warden-sbx-92bf3345-86ce-4959-b79c-d0820a0040f6": {
+            "cpu": "0.44%",
+            "mem": "65.97MiB"
+          },
+          "warden-sbx-5e7e391e-fe70-4985-9840-d74d8b1574e7": {
+            "cpu": "0.37%",
+            "mem": "66.04MiB"
+          },
+          "warden-sbx-96c15c3e-c7c3-4836-9258-e94332e698cf": {
+            "cpu": "0.41%",
+            "mem": "65.88MiB"
+          },
+          "warden-sbx-0a3b69a2-ba0b-4b12-84c9-2405a9389948": {
+            "cpu": "0.44%",
+            "mem": "66.02MiB"
+          },
+          "warden-sbx-b32d8f7f-da19-4011-a482-b3d88d995e0f": {
+            "cpu": "0.51%",
+            "mem": "66.07MiB"
+          },
+          "warden-sbx-b88bb463-4059-479d-bea2-1331cd1271b9": {
+            "cpu": "0.41%",
+            "mem": "66.11MiB"
+          },
+          "warden-sbx-fcc7530b-7e20-4036-9bc9-badbaa53f036": {
+            "cpu": "0.42%",
+            "mem": "65.88MiB"
+          },
+          "warden-sbx-e79c1dd7-e540-4fb4-9713-ff33f727a262": {
+            "cpu": "0.42%",
+            "mem": "66.05MiB"
+          },
+          "warden-gateway-1": {
+            "cpu": "0.12%",
+            "mem": "842.2MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.512MiB"
+          },
+          "warden-api-1": {
+            "cpu": "0.48%",
+            "mem": "149.3MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.04%",
+            "mem": "19.46MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "0.62%",
+            "mem": "1017MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "124.71%",
+            "mem": "975.9MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "1.00%",
+            "mem": "9.227MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.14%",
+            "mem": "51.69MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.10%",
+            "mem": "51.72MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.11%",
+            "mem": "51.72MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.15%",
+            "mem": "51.7MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.10%",
+            "mem": "51.75MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.15%",
+            "mem": "51.73MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.17%",
+            "mem": "51.78MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.14%",
+            "mem": "69.12MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.04%",
+            "mem": "172.4MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "166.21%",
+            "mem": "1.551GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.30%",
+            "mem": "4.641MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "56.21%",
+            "mem": "542.1MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "4.77%",
+            "mem": "18.12MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.26%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.06%",
+            "mem": "13.12MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.02%",
+            "mem": "21.92MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.13%",
+            "mem": "43.96MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.09%",
+            "mem": "51.69MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.10%",
+            "mem": "86.79MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "10.55%",
+            "mem": "86.78MiB"
+          }
+        },
+        {
+          "warden-sbx-6ce911eb-f81c-4509-8dc6-8b29597a700e": {
+            "cpu": "0.55%",
+            "mem": "65.91MiB"
+          },
+          "warden-sbx-ece80677-51c9-41f5-a946-e19dfc933134": {
+            "cpu": "0.47%",
+            "mem": "66.04MiB"
+          },
+          "warden-sbx-04c77124-aa8e-407a-ae90-144332b151b3": {
+            "cpu": "0.54%",
+            "mem": "65.99MiB"
+          },
+          "warden-sbx-c1b2e7b4-42ce-490b-ac41-b28a0c79c542": {
+            "cpu": "0.39%",
+            "mem": "66.1MiB"
+          },
+          "warden-sbx-a1e70e48-e0a7-4877-b24c-4411ce8e5699": {
+            "cpu": "0.46%",
+            "mem": "66MiB"
+          },
+          "warden-sbx-2a0fee94-c185-42f3-aa4a-56f42bf111c7": {
+            "cpu": "0.45%",
+            "mem": "66.21MiB"
+          },
+          "warden-sbx-187de0aa-1049-45e5-bccf-a493cfda2aa9": {
+            "cpu": "0.51%",
+            "mem": "66.01MiB"
+          },
+          "warden-sbx-0d500dce-6ece-4b24-a2cb-6d57cd27e374": {
+            "cpu": "0.52%",
+            "mem": "65.88MiB"
+          },
+          "warden-sbx-8b136330-e92e-4366-97bd-6a3bf2ef55ae": {
+            "cpu": "0.45%",
+            "mem": "66.01MiB"
+          },
+          "warden-sbx-5990b257-7b00-439c-be51-6e69991a73ca": {
+            "cpu": "0.52%",
+            "mem": "66.18MiB"
+          },
+          "warden-sbx-81d54302-5690-4de0-808d-09b5e0ef4fad": {
+            "cpu": "0.55%",
+            "mem": "65.96MiB"
+          },
+          "warden-sbx-79f34ae7-31f6-4690-ba22-3c3c879e131b": {
+            "cpu": "0.60%",
+            "mem": "65.93MiB"
+          },
+          "warden-sbx-082c16c9-39d7-4857-97dd-2ce1520f39db": {
+            "cpu": "0.44%",
+            "mem": "65.89MiB"
+          },
+          "warden-sbx-384462b1-f7e7-439f-b264-58802852f298": {
+            "cpu": "0.56%",
+            "mem": "66.07MiB"
+          },
+          "warden-sbx-ca356cad-6cd4-432f-a899-502d85309829": {
+            "cpu": "0.46%",
+            "mem": "66.07MiB"
+          },
+          "warden-sbx-929fe7aa-c749-4645-9ec8-99d10b32be7a": {
+            "cpu": "0.46%",
+            "mem": "66MiB"
+          },
+          "warden-sbx-827bad3d-173a-4d3f-88b1-71d6d2f3d1b6": {
+            "cpu": "0.47%",
+            "mem": "65.67MiB"
+          },
+          "warden-sbx-92bf3345-86ce-4959-b79c-d0820a0040f6": {
+            "cpu": "0.51%",
+            "mem": "65.98MiB"
+          },
+          "warden-sbx-5e7e391e-fe70-4985-9840-d74d8b1574e7": {
+            "cpu": "0.51%",
+            "mem": "66.06MiB"
+          },
+          "warden-sbx-96c15c3e-c7c3-4836-9258-e94332e698cf": {
+            "cpu": "0.52%",
+            "mem": "65.91MiB"
+          },
+          "warden-sbx-0a3b69a2-ba0b-4b12-84c9-2405a9389948": {
+            "cpu": "0.51%",
+            "mem": "66.05MiB"
+          },
+          "warden-sbx-b32d8f7f-da19-4011-a482-b3d88d995e0f": {
+            "cpu": "0.53%",
+            "mem": "66.09MiB"
+          },
+          "warden-sbx-b88bb463-4059-479d-bea2-1331cd1271b9": {
+            "cpu": "0.55%",
+            "mem": "66.13MiB"
+          },
+          "warden-sbx-fcc7530b-7e20-4036-9bc9-badbaa53f036": {
+            "cpu": "0.49%",
+            "mem": "65.91MiB"
+          },
+          "warden-sbx-e79c1dd7-e540-4fb4-9713-ff33f727a262": {
+            "cpu": "0.55%",
+            "mem": "66.07MiB"
+          },
+          "warden-gateway-1": {
+            "cpu": "11.12%",
+            "mem": "842.1MiB"
+          },
+          "warden-web-1": {
+            "cpu": "1.90%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "1.44%",
+            "mem": "2.52MiB"
+          },
+          "warden-api-1": {
+            "cpu": "3.43%",
+            "mem": "149.4MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.18%",
+            "mem": "20.03MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "1.33%",
+            "mem": "1.001GiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "78.10%",
+            "mem": "998.3MiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "1.29%",
+            "mem": "9.246MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.18%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.15%",
+            "mem": "51.7MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "8.99%",
+            "mem": "51.73MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.20%",
+            "mem": "51.73MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.14%",
+            "mem": "51.71MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "13.54%",
+            "mem": "51.77MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.18%",
+            "mem": "51.74MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.15%",
+            "mem": "51.79MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.15%",
+            "mem": "69.13MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "1.71%",
+            "mem": "173.7MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "487.64%",
+            "mem": "1.662GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "1.14%",
+            "mem": "4.641MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "11.68%",
+            "mem": "576.9MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "3.24%",
+            "mem": "22.23MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "1.26%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.09%",
+            "mem": "13.13MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.02%",
+            "mem": "21.94MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.14%",
+            "mem": "43.97MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.13%",
+            "mem": "51.71MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.14%",
+            "mem": "86.79MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.13%",
+            "mem": "86.79MiB"
+          }
+        },
+        {
+          "warden-sbx-6ce911eb-f81c-4509-8dc6-8b29597a700e": {
+            "cpu": "0.56%",
+            "mem": "65.95MiB"
+          },
+          "warden-sbx-ece80677-51c9-41f5-a946-e19dfc933134": {
+            "cpu": "0.49%",
+            "mem": "66.07MiB"
+          },
+          "warden-sbx-04c77124-aa8e-407a-ae90-144332b151b3": {
+            "cpu": "0.49%",
+            "mem": "66.03MiB"
+          },
+          "warden-sbx-c1b2e7b4-42ce-490b-ac41-b28a0c79c542": {
+            "cpu": "0.46%",
+            "mem": "66.12MiB"
+          },
+          "warden-sbx-a1e70e48-e0a7-4877-b24c-4411ce8e5699": {
+            "cpu": "0.78%",
+            "mem": "66.04MiB"
+          },
+          "warden-sbx-2a0fee94-c185-42f3-aa4a-56f42bf111c7": {
+            "cpu": "0.88%",
+            "mem": "66.23MiB"
+          },
+          "warden-sbx-187de0aa-1049-45e5-bccf-a493cfda2aa9": {
+            "cpu": "0.96%",
+            "mem": "66.04MiB"
+          },
+          "warden-sbx-0d500dce-6ece-4b24-a2cb-6d57cd27e374": {
+            "cpu": "0.50%",
+            "mem": "65.9MiB"
+          },
+          "warden-sbx-8b136330-e92e-4366-97bd-6a3bf2ef55ae": {
+            "cpu": "0.78%",
+            "mem": "66.03MiB"
+          },
+          "warden-sbx-5990b257-7b00-439c-be51-6e69991a73ca": {
+            "cpu": "0.81%",
+            "mem": "66.21MiB"
+          },
+          "warden-sbx-81d54302-5690-4de0-808d-09b5e0ef4fad": {
+            "cpu": "0.89%",
+            "mem": "66MiB"
+          },
+          "warden-sbx-79f34ae7-31f6-4690-ba22-3c3c879e131b": {
+            "cpu": "0.91%",
+            "mem": "65.96MiB"
+          },
+          "warden-sbx-082c16c9-39d7-4857-97dd-2ce1520f39db": {
+            "cpu": "0.47%",
+            "mem": "65.89MiB"
+          },
+          "warden-sbx-384462b1-f7e7-439f-b264-58802852f298": {
+            "cpu": "0.69%",
+            "mem": "66.11MiB"
+          },
+          "warden-sbx-ca356cad-6cd4-432f-a899-502d85309829": {
+            "cpu": "0.44%",
+            "mem": "66.09MiB"
+          },
+          "warden-sbx-929fe7aa-c749-4645-9ec8-99d10b32be7a": {
+            "cpu": "0.55%",
+            "mem": "66.03MiB"
+          },
+          "warden-sbx-827bad3d-173a-4d3f-88b1-71d6d2f3d1b6": {
+            "cpu": "0.65%",
+            "mem": "65.67MiB"
+          },
+          "warden-sbx-92bf3345-86ce-4959-b79c-d0820a0040f6": {
+            "cpu": "0.55%",
+            "mem": "66.01MiB"
+          },
+          "warden-sbx-5e7e391e-fe70-4985-9840-d74d8b1574e7": {
+            "cpu": "0.56%",
+            "mem": "66.09MiB"
+          },
+          "warden-sbx-96c15c3e-c7c3-4836-9258-e94332e698cf": {
+            "cpu": "0.57%",
+            "mem": "65.92MiB"
+          },
+          "warden-sbx-0a3b69a2-ba0b-4b12-84c9-2405a9389948": {
+            "cpu": "0.50%",
+            "mem": "66.07MiB"
+          },
+          "warden-sbx-b32d8f7f-da19-4011-a482-b3d88d995e0f": {
+            "cpu": "0.61%",
+            "mem": "66.11MiB"
+          },
+          "warden-sbx-b88bb463-4059-479d-bea2-1331cd1271b9": {
+            "cpu": "0.58%",
+            "mem": "66.14MiB"
+          },
+          "warden-sbx-fcc7530b-7e20-4036-9bc9-badbaa53f036": {
+            "cpu": "0.60%",
+            "mem": "66.2MiB"
+          },
+          "warden-sbx-e79c1dd7-e540-4fb4-9713-ff33f727a262": {
+            "cpu": "0.56%",
+            "mem": "66.1MiB"
+          },
+          "warden-gateway-1": {
+            "cpu": "0.44%",
+            "mem": "842.1MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.523MiB"
+          },
+          "warden-api-1": {
+            "cpu": "11.99%",
+            "mem": "149.4MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.38%",
+            "mem": "20.23MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "1.27%",
+            "mem": "1009MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "93.40%",
+            "mem": "1.143GiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "9.25MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.19%",
+            "mem": "51.71MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.18%",
+            "mem": "51.75MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.20%",
+            "mem": "51.75MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.20%",
+            "mem": "51.73MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.22%",
+            "mem": "51.78MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.22%",
+            "mem": "51.76MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.13%",
+            "mem": "51.8MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.22%",
+            "mem": "69.35MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.89%",
+            "mem": "173.9MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "270.59%",
+            "mem": "1.631GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.41%",
+            "mem": "4.641MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "65.07%",
+            "mem": "619.7MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "2.00%",
+            "mem": "27.19MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.31%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.37%",
+            "mem": "13.14MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "11.18%",
+            "mem": "21.96MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.17%",
+            "mem": "43.98MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "10.95%",
+            "mem": "51.73MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.11%",
+            "mem": "86.81MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.23%",
+            "mem": "86.8MiB"
+          }
+        },
+        {
+          "warden-sbx-6ce911eb-f81c-4509-8dc6-8b29597a700e": {
+            "cpu": "0.39%",
+            "mem": "65.98MiB"
+          },
+          "warden-sbx-ece80677-51c9-41f5-a946-e19dfc933134": {
+            "cpu": "0.58%",
+            "mem": "66.11MiB"
+          },
+          "warden-sbx-04c77124-aa8e-407a-ae90-144332b151b3": {
+            "cpu": "0.44%",
+            "mem": "66.05MiB"
+          },
+          "warden-sbx-c1b2e7b4-42ce-490b-ac41-b28a0c79c542": {
+            "cpu": "0.56%",
+            "mem": "66.15MiB"
+          },
+          "warden-sbx-a1e70e48-e0a7-4877-b24c-4411ce8e5699": {
+            "cpu": "0.47%",
+            "mem": "66.07MiB"
+          },
+          "warden-sbx-2a0fee94-c185-42f3-aa4a-56f42bf111c7": {
+            "cpu": "0.45%",
+            "mem": "66.26MiB"
+          },
+          "warden-sbx-187de0aa-1049-45e5-bccf-a493cfda2aa9": {
+            "cpu": "0.40%",
+            "mem": "66.05MiB"
+          },
+          "warden-sbx-0d500dce-6ece-4b24-a2cb-6d57cd27e374": {
+            "cpu": "0.49%",
+            "mem": "65.93MiB"
+          },
+          "warden-sbx-8b136330-e92e-4366-97bd-6a3bf2ef55ae": {
+            "cpu": "0.50%",
+            "mem": "66.05MiB"
+          },
+          "warden-sbx-5990b257-7b00-439c-be51-6e69991a73ca": {
+            "cpu": "0.51%",
+            "mem": "66.24MiB"
+          },
+          "warden-sbx-81d54302-5690-4de0-808d-09b5e0ef4fad": {
+            "cpu": "0.40%",
+            "mem": "66.02MiB"
+          },
+          "warden-sbx-79f34ae7-31f6-4690-ba22-3c3c879e131b": {
+            "cpu": "0.59%",
+            "mem": "65.98MiB"
+          },
+          "warden-sbx-082c16c9-39d7-4857-97dd-2ce1520f39db": {
+            "cpu": "0.47%",
+            "mem": "65.89MiB"
+          },
+          "warden-sbx-384462b1-f7e7-439f-b264-58802852f298": {
+            "cpu": "0.45%",
+            "mem": "66.12MiB"
+          },
+          "warden-sbx-ca356cad-6cd4-432f-a899-502d85309829": {
+            "cpu": "0.38%",
+            "mem": "66.12MiB"
+          },
+          "warden-sbx-929fe7aa-c749-4645-9ec8-99d10b32be7a": {
+            "cpu": "0.51%",
+            "mem": "66.04MiB"
+          },
+          "warden-sbx-827bad3d-173a-4d3f-88b1-71d6d2f3d1b6": {
+            "cpu": "0.44%",
+            "mem": "65.7MiB"
+          },
+          "warden-sbx-92bf3345-86ce-4959-b79c-d0820a0040f6": {
+            "cpu": "0.42%",
+            "mem": "66.04MiB"
+          },
+          "warden-sbx-5e7e391e-fe70-4985-9840-d74d8b1574e7": {
+            "cpu": "0.43%",
+            "mem": "66.11MiB"
+          },
+          "warden-sbx-96c15c3e-c7c3-4836-9258-e94332e698cf": {
+            "cpu": "0.38%",
+            "mem": "65.94MiB"
+          },
+          "warden-sbx-0a3b69a2-ba0b-4b12-84c9-2405a9389948": {
+            "cpu": "0.44%",
+            "mem": "66.09MiB"
+          },
+          "warden-sbx-b32d8f7f-da19-4011-a482-b3d88d995e0f": {
+            "cpu": "0.42%",
+            "mem": "66.14MiB"
+          },
+          "warden-sbx-b88bb463-4059-479d-bea2-1331cd1271b9": {
+            "cpu": "0.42%",
+            "mem": "66.15MiB"
+          },
+          "warden-sbx-fcc7530b-7e20-4036-9bc9-badbaa53f036": {
+            "cpu": "0.54%",
+            "mem": "65.97MiB"
+          },
+          "warden-sbx-e79c1dd7-e540-4fb4-9713-ff33f727a262": {
+            "cpu": "0.46%",
+            "mem": "66.11MiB"
+          },
+          "warden-gateway-1": {
+            "cpu": "0.14%",
+            "mem": "842.1MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.555MiB"
+          },
+          "warden-api-1": {
+            "cpu": "0.62%",
+            "mem": "149.4MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.00%",
+            "mem": "20.45MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "1.62%",
+            "mem": "1023MiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "105.39%",
+            "mem": "1.223GiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "1.07%",
+            "mem": "9.258MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "9.20%",
+            "mem": "51.73MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.24%",
+            "mem": "51.76MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "10.05%",
+            "mem": "51.76MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "9.95%",
+            "mem": "51.74MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.10%",
+            "mem": "51.8MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "9.70%",
+            "mem": "51.77MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.11%",
+            "mem": "51.82MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "4.81%",
+            "mem": "69.37MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "3.58%",
+            "mem": "175.1MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "319.82%",
+            "mem": "1.759GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.35%",
+            "mem": "4.641MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "59.60%",
+            "mem": "664.1MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "3.71%",
+            "mem": "35.69MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.28%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.11%",
+            "mem": "13.14MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.02%",
+            "mem": "21.97MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.11%",
+            "mem": "44MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.09%",
+            "mem": "51.74MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "3.92%",
+            "mem": "86.83MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "9.77%",
+            "mem": "86.82MiB"
+          }
+        },
+        {
+          "warden-sbx-6ce911eb-f81c-4509-8dc6-8b29597a700e": {
+            "cpu": "0.62%",
+            "mem": "66.01MiB"
+          },
+          "warden-sbx-ece80677-51c9-41f5-a946-e19dfc933134": {
+            "cpu": "1.16%",
+            "mem": "66.13MiB"
+          },
+          "warden-sbx-04c77124-aa8e-407a-ae90-144332b151b3": {
+            "cpu": "0.51%",
+            "mem": "66.08MiB"
+          },
+          "warden-sbx-c1b2e7b4-42ce-490b-ac41-b28a0c79c542": {
+            "cpu": "0.38%",
+            "mem": "66.17MiB"
+          },
+          "warden-sbx-a1e70e48-e0a7-4877-b24c-4411ce8e5699": {
+            "cpu": "0.41%",
+            "mem": "66.1MiB"
+          },
+          "warden-sbx-2a0fee94-c185-42f3-aa4a-56f42bf111c7": {
+            "cpu": "0.36%",
+            "mem": "66.3MiB"
+          },
+          "warden-sbx-187de0aa-1049-45e5-bccf-a493cfda2aa9": {
+            "cpu": "0.38%",
+            "mem": "66.09MiB"
+          },
+          "warden-sbx-0d500dce-6ece-4b24-a2cb-6d57cd27e374": {
+            "cpu": "0.43%",
+            "mem": "65.96MiB"
+          },
+          "warden-sbx-8b136330-e92e-4366-97bd-6a3bf2ef55ae": {
+            "cpu": "0.63%",
+            "mem": "66.09MiB"
+          },
+          "warden-sbx-5990b257-7b00-439c-be51-6e69991a73ca": {
+            "cpu": "0.42%",
+            "mem": "66.27MiB"
+          },
+          "warden-sbx-81d54302-5690-4de0-808d-09b5e0ef4fad": {
+            "cpu": "0.40%",
+            "mem": "66.04MiB"
+          },
+          "warden-sbx-79f34ae7-31f6-4690-ba22-3c3c879e131b": {
+            "cpu": "0.43%",
+            "mem": "66.01MiB"
+          },
+          "warden-sbx-082c16c9-39d7-4857-97dd-2ce1520f39db": {
+            "cpu": "0.39%",
+            "mem": "65.89MiB"
+          },
+          "warden-sbx-384462b1-f7e7-439f-b264-58802852f298": {
+            "cpu": "0.42%",
+            "mem": "66.15MiB"
+          },
+          "warden-sbx-ca356cad-6cd4-432f-a899-502d85309829": {
+            "cpu": "0.46%",
+            "mem": "66.15MiB"
+          },
+          "warden-sbx-929fe7aa-c749-4645-9ec8-99d10b32be7a": {
+            "cpu": "0.53%",
+            "mem": "66.07MiB"
+          },
+          "warden-sbx-827bad3d-173a-4d3f-88b1-71d6d2f3d1b6": {
+            "cpu": "0.53%",
+            "mem": "65.71MiB"
+          },
+          "warden-sbx-92bf3345-86ce-4959-b79c-d0820a0040f6": {
+            "cpu": "0.62%",
+            "mem": "66.08MiB"
+          },
+          "warden-sbx-5e7e391e-fe70-4985-9840-d74d8b1574e7": {
+            "cpu": "0.57%",
+            "mem": "66.15MiB"
+          },
+          "warden-sbx-96c15c3e-c7c3-4836-9258-e94332e698cf": {
+            "cpu": "0.52%",
+            "mem": "65.98MiB"
+          },
+          "warden-sbx-0a3b69a2-ba0b-4b12-84c9-2405a9389948": {
+            "cpu": "0.35%",
+            "mem": "66.13MiB"
+          },
+          "warden-sbx-b32d8f7f-da19-4011-a482-b3d88d995e0f": {
+            "cpu": "0.62%",
+            "mem": "66.17MiB"
+          },
+          "warden-sbx-b88bb463-4059-479d-bea2-1331cd1271b9": {
+            "cpu": "0.39%",
+            "mem": "66.17MiB"
+          },
+          "warden-sbx-fcc7530b-7e20-4036-9bc9-badbaa53f036": {
+            "cpu": "0.37%",
+            "mem": "65.99MiB"
+          },
+          "warden-sbx-e79c1dd7-e540-4fb4-9713-ff33f727a262": {
+            "cpu": "0.48%",
+            "mem": "66.17MiB"
+          },
+          "warden-gateway-1": {
+            "cpu": "0.19%",
+            "mem": "842.1MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.00%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "0.00%",
+            "mem": "2.555MiB"
+          },
+          "warden-api-1": {
+            "cpu": "0.38%",
+            "mem": "149.4MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.01%",
+            "mem": "20.33MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "0.68%",
+            "mem": "1.015GiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "104.75%",
+            "mem": "1.31GiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.00%",
+            "mem": "9.258MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.00%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.14%",
+            "mem": "51.74MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "0.11%",
+            "mem": "51.78MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.12%",
+            "mem": "51.77MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.10%",
+            "mem": "51.75MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "0.11%",
+            "mem": "51.81MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.11%",
+            "mem": "51.79MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "0.12%",
+            "mem": "51.84MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.16%",
+            "mem": "69.38MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "0.10%",
+            "mem": "176.3MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "383.03%",
+            "mem": "1.932GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "0.30%",
+            "mem": "4.641MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "69.90%",
+            "mem": "689.8MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "3.28%",
+            "mem": "46.1MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "0.30%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.11%",
+            "mem": "13.15MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "0.02%",
+            "mem": "21.98MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "0.12%",
+            "mem": "44.02MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "0.13%",
+            "mem": "51.75MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.11%",
+            "mem": "86.84MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.10%",
+            "mem": "86.83MiB"
+          }
+        },
+        {
+          "warden-sbx-6ce911eb-f81c-4509-8dc6-8b29597a700e": {
+            "cpu": "0.56%",
+            "mem": "66.03MiB"
+          },
+          "warden-sbx-ece80677-51c9-41f5-a946-e19dfc933134": {
+            "cpu": "0.50%",
+            "mem": "66.14MiB"
+          },
+          "warden-sbx-04c77124-aa8e-407a-ae90-144332b151b3": {
+            "cpu": "0.53%",
+            "mem": "66.1MiB"
+          },
+          "warden-sbx-c1b2e7b4-42ce-490b-ac41-b28a0c79c542": {
+            "cpu": "0.46%",
+            "mem": "66.23MiB"
+          },
+          "warden-sbx-a1e70e48-e0a7-4877-b24c-4411ce8e5699": {
+            "cpu": "0.60%",
+            "mem": "66.12MiB"
+          },
+          "warden-sbx-2a0fee94-c185-42f3-aa4a-56f42bf111c7": {
+            "cpu": "0.57%",
+            "mem": "66.33MiB"
+          },
+          "warden-sbx-187de0aa-1049-45e5-bccf-a493cfda2aa9": {
+            "cpu": "0.66%",
+            "mem": "66.13MiB"
+          },
+          "warden-sbx-0d500dce-6ece-4b24-a2cb-6d57cd27e374": {
+            "cpu": "0.41%",
+            "mem": "66.25MiB"
+          },
+          "warden-sbx-8b136330-e92e-4366-97bd-6a3bf2ef55ae": {
+            "cpu": "0.60%",
+            "mem": "66.12MiB"
+          },
+          "warden-sbx-5990b257-7b00-439c-be51-6e69991a73ca": {
+            "cpu": "0.62%",
+            "mem": "66.31MiB"
+          },
+          "warden-sbx-81d54302-5690-4de0-808d-09b5e0ef4fad": {
+            "cpu": "0.42%",
+            "mem": "66.08MiB"
+          },
+          "warden-sbx-79f34ae7-31f6-4690-ba22-3c3c879e131b": {
+            "cpu": "0.81%",
+            "mem": "66.04MiB"
+          },
+          "warden-sbx-082c16c9-39d7-4857-97dd-2ce1520f39db": {
+            "cpu": "0.46%",
+            "mem": "65.89MiB"
+          },
+          "warden-sbx-384462b1-f7e7-439f-b264-58802852f298": {
+            "cpu": "0.59%",
+            "mem": "66.18MiB"
+          },
+          "warden-sbx-ca356cad-6cd4-432f-a899-502d85309829": {
+            "cpu": "0.54%",
+            "mem": "66.18MiB"
+          },
+          "warden-sbx-929fe7aa-c749-4645-9ec8-99d10b32be7a": {
+            "cpu": "0.53%",
+            "mem": "66.1MiB"
+          },
+          "warden-sbx-827bad3d-173a-4d3f-88b1-71d6d2f3d1b6": {
+            "cpu": "0.54%",
+            "mem": "65.72MiB"
+          },
+          "warden-sbx-92bf3345-86ce-4959-b79c-d0820a0040f6": {
+            "cpu": "0.63%",
+            "mem": "66.11MiB"
+          },
+          "warden-sbx-5e7e391e-fe70-4985-9840-d74d8b1574e7": {
+            "cpu": "0.75%",
+            "mem": "66.17MiB"
+          },
+          "warden-sbx-96c15c3e-c7c3-4836-9258-e94332e698cf": {
+            "cpu": "0.96%",
+            "mem": "66.01MiB"
+          },
+          "warden-sbx-0a3b69a2-ba0b-4b12-84c9-2405a9389948": {
+            "cpu": "0.78%",
+            "mem": "66.16MiB"
+          },
+          "warden-sbx-b32d8f7f-da19-4011-a482-b3d88d995e0f": {
+            "cpu": "0.75%",
+            "mem": "66.21MiB"
+          },
+          "warden-sbx-b88bb463-4059-479d-bea2-1331cd1271b9": {
+            "cpu": "0.94%",
+            "mem": "66.19MiB"
+          },
+          "warden-sbx-fcc7530b-7e20-4036-9bc9-badbaa53f036": {
+            "cpu": "0.72%",
+            "mem": "66.01MiB"
+          },
+          "warden-sbx-e79c1dd7-e540-4fb4-9713-ff33f727a262": {
+            "cpu": "2.62%",
+            "mem": "66.2MiB"
+          },
+          "warden-gateway-1": {
+            "cpu": "0.17%",
+            "mem": "842.1MiB"
+          },
+          "warden-web-1": {
+            "cpu": "0.98%",
+            "mem": "7.465MiB"
+          },
+          "warden-egress-1": {
+            "cpu": "1.41%",
+            "mem": "2.562MiB"
+          },
+          "warden-api-1": {
+            "cpu": "14.25%",
+            "mem": "149.4MiB"
+          },
+          "warden-firewall-1": {
+            "cpu": "0.23%",
+            "mem": "20.59MiB"
+          },
+          "warden-langfuse-web-1": {
+            "cpu": "1.37%",
+            "mem": "1.016GiB"
+          },
+          "warden-langfuse-worker-1": {
+            "cpu": "101.76%",
+            "mem": "1.335GiB"
+          },
+          "warden-sandboxmgr-1": {
+            "cpu": "0.71%",
+            "mem": "9.309MiB"
+          },
+          "warden-notifier-1": {
+            "cpu": "0.34%",
+            "mem": "31.67MiB"
+          },
+          "warden-tools-directory-1": {
+            "cpu": "0.17%",
+            "mem": "51.76MiB"
+          },
+          "warden-tools-banking-1": {
+            "cpu": "12.55%",
+            "mem": "51.8MiB"
+          },
+          "warden-tools-calendar-1": {
+            "cpu": "0.15%",
+            "mem": "51.79MiB"
+          },
+          "warden-tools-hr-1": {
+            "cpu": "0.14%",
+            "mem": "51.77MiB"
+          },
+          "warden-tools-github-1": {
+            "cpu": "10.14%",
+            "mem": "51.83MiB"
+          },
+          "warden-tools-slack-1": {
+            "cpu": "0.16%",
+            "mem": "51.8MiB"
+          },
+          "warden-tools-mail-1": {
+            "cpu": "14.40%",
+            "mem": "51.86MiB"
+          },
+          "warden-model-serving-1": {
+            "cpu": "0.17%",
+            "mem": "69.4MiB"
+          },
+          "warden-postgres-1": {
+            "cpu": "1.35%",
+            "mem": "176.3MiB"
+          },
+          "warden-clickhouse-1": {
+            "cpu": "294.54%",
+            "mem": "1.88GiB"
+          },
+          "warden-redis-1": {
+            "cpu": "1.10%",
+            "mem": "4.641MiB"
+          },
+          "warden-objectstore-1": {
+            "cpu": "57.13%",
+            "mem": "704.6MiB"
+          },
+          "warden-langfuse-redis-1": {
+            "cpu": "3.64%",
+            "mem": "52.21MiB"
+          },
+          "warden-cache-redis-1": {
+            "cpu": "1.33%",
+            "mem": "3.742MiB"
+          },
+          "warden-edge-1": {
+            "cpu": "0.15%",
+            "mem": "13.16MiB"
+          },
+          "warden-evil-io-1": {
+            "cpu": "10.60%",
+            "mem": "22MiB"
+          },
+          "warden-mock-backend-1": {
+            "cpu": "16.14%",
+            "mem": "44.04MiB"
+          },
+          "warden-tools-weather-1": {
+            "cpu": "10.22%",
+            "mem": "51.77MiB"
+          },
+          "warden-tools-web-1": {
+            "cpu": "0.16%",
+            "mem": "86.86MiB"
+          },
+          "warden-tools-docs-1": {
+            "cpu": "0.16%",
+            "mem": "86.85MiB"
+          }
+        }
+      ]
+    }
+  }
+}

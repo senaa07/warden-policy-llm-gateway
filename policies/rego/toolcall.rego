@@ -96,6 +96,44 @@ in_allowed_group(allowed) if {
 	g in allowed
 }
 
+# ---------- group-limited single items (documents, channels) ----------
+
+# Bundle `resource_groups` limits one argument of a tool to the item it names: for each tool the
+# argument (`arg`), an optional prefix removed the way the tool removes it (`strip_leading`), and
+# the groups allowed per item (`items`). The decision is on args[arg].literal, which the firewall
+# fills with the value that is sent to the tool (a planner literal or the content of a referenced
+# value). An item that is not listed, an argument that is not text, a missing or extra argument, or
+# missing groups leaves resource_allowed undefined, so the call is denied (fail closed). "Not
+# allowed" and "does not exist" are the same reason. A tool without an entry is unaffected.
+deny contains sprintf("RESOURCE_GROUP_REQUIRED:%s", [input.tool.name]) if {
+	rule := data.bundle.resource_groups[input.tool.name]
+	not resource_allowed(rule)
+}
+
+# A redaction would change the argument after the decision was made on it: refuse instead.
+deny contains sprintf("RESOURCE_GROUP_REQUIRED:%s", [input.tool.name]) if {
+	rule := data.bundle.resource_groups[input.tool.name]
+	some r in redactions
+	endswith(r, concat("", [":", rule.arg]))
+}
+
+resource_allowed(rule) if {
+	is_object(input.args)
+	object.keys(input.args) == {rule.arg}
+	text := input.args[rule.arg].literal
+	is_string(text)
+	allowed := rule.items[resource_item(rule, text)]
+	is_array(input.run.groups)
+	some g in input.run.groups
+	g in allowed
+}
+
+# A prefix is only removed when the bundle names one (a string); anything else removes nothing.
+resource_item(rule, text) := trim_left(text, prefix) if {
+	prefix := object.get(rule, "strip_leading", "")
+	is_string(prefix)
+}
+
 # A high/critical tool needs a real annotation: sinks present, non-empty, and annotated != false.
 deny contains "UNANNOTATED_HIGH_RISK_TOOL" if {
 	risk in {"high", "critical"}
@@ -133,6 +171,16 @@ readers_uncovered if count(input.recipients.uncovered) > 0
 readers_uncovered if not uncovered_is_list
 
 deny contains "INPUT_INCOMPLETE:recipients.uncovered" if not uncovered_is_list
+
+# A recipient the planner wrote that is not in the user's own question (a guess) needs approval.
+# A missing or wrong-typed list counts as a guess and denies as malformed input.
+approval contains "RECIPIENT_NOT_IN_REQUEST" if count(input.recipients.not_in_request) > 0
+
+approval contains "RECIPIENT_NOT_IN_REQUEST" if not request_list_ok
+
+deny contains "INPUT_INCOMPLETE:recipients.not_in_request" if not request_list_ok
+
+request_list_ok if is_array(input.recipients.not_in_request)
 
 uncovered_is_list if is_array(input.recipients.uncovered)
 

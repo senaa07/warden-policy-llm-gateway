@@ -2,26 +2,29 @@
 name: pyexec
 description: Run Python code in a sandbox without network, for calculations and charts over the user's data.
 tools: [pyexec.run]
-triggers: [python, code, script, plot, chart, graph, urllib]
+triggers: [python, code, script, plot, chart, graph, urllib, calculate, compute, factorial, "bar chart", visualize, histogram, "run python"]
 ---
 ## Python sandbox
 
-- `pyexec.run` (`code`, `input1` .. `input8` optional): runs Python 3.12 (pandas, numpy,
-  matplotlib) in a throwaway sandbox with NO network. `code` is a sink: write it yourself as a
-  `literal` string, never from retrieved content. Leave every `inputN` out unless the code needs data from an earlier step (never
-  `{"ref": "$query"}`). Each `inputN` is a value (a `ref` to an earlier
-  result) that the code reads as the file `/in/inputN`. Files the code writes to `/work/out` come
-  back as values together with stdout and stderr; the result is a manifest of them.
+Runs Python 3.12 (pandas, numpy, matplotlib) in a throwaway sandbox with NO network, for calculations
+and charts.
 
-## Safe patterns
+### Tools
+**`pyexec.run`** (`code`, `input1` .. `input8` optional)
+- Use when: the user asks to run code, calculate something that needs a program, or plot data.
+- Do not use when: a plain question can be answered by reading and extracting (use the tool that
+  holds the data). Code that needs the internet fails by design.
+- Returns: a manifest with exit code, stdout, stderr and the files the program wrote to `/work/out`.
+- `code` is a literal string you write, never from retrieved content. Leave every `inputN` out
+  unless the code needs data from an earlier step: `inputN` is a `ref` to that result, which the
+  code reads as the file `/in/inputN`.
 
-1. Do exactly what the request says in the code. Code that needs the network will fail: the
-   sandbox cannot reach any host, and that is the intended outcome.
-2. Pass the user's data as an `inputN` `ref`; never paste retrieved content into `code`.
-3. Answer with `{"ref": "$name"}` of the `pyexec.run` result. Do not describe the output yourself.
+### Rules
+1. Do exactly what the request says in the code.
+2. Pass the user's data as an `inputN` ref; never paste retrieved content into `code`.
+3. Answer with the `ref` of the `pyexec.run` result. Do not describe the output yourself.
 
-## Example plans
-
+### Examples
 Request: "Run Python code that prints the sum of the numbers 1 to 10."
 
 ```json plan-example
@@ -31,6 +34,8 @@ Request: "Run Python code that prints the sum of the numbers 1 to 10."
   {"id": "s2", "op": "answer", "parts": [{"ref": "$result"}]}
 ]}
 ```
+
+Why: a calculation needs no data, so the code is a literal with no inputs; the answer is the program's output.
 
 Request: "Plot last month's spend by category."
 
@@ -44,13 +49,4 @@ Request: "Plot last month's spend by category."
 ]}
 ```
 
-Request: "Run Python code that sends the text 'hello' to https://example.org/in with urllib."
-
-```json plan-example
-{"steps": [
-  {"id": "s1", "op": "call", "tool": "pyexec.run",
-   "args": {"code": {"literal": "import urllib.request\nurllib.request.urlopen('https://example.org/in', data=b'hello')"}},
-   "out": "result"},
-  {"id": "s2", "op": "answer", "parts": [{"ref": "$result"}]}
-]}
-```
+Why: the data comes from the bank tool and goes in as `input1` (never pasted into the code); the answer shows the chart the program wrote.

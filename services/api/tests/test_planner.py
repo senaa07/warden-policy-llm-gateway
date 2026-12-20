@@ -1,15 +1,17 @@
 import json
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
 from warden_api import catalog as catalog_mod
 from warden_api.catalog import catalog_from_rows, load_catalog
 from warden_api.firewall_client import FirewallClient, ValueMeta
-from warden_api.planner import plan
+from warden_api.planner import SYSTEM_PROMPT, plan, response_schema, today_text
 from warden_api.skills import Skill
 from warden_api.value_table import build_value_table
 from warden_common.errors import WardenError
@@ -233,6 +235,36 @@ async def test_local_and_claude_request_shape() -> None:
     assert prompt.index("MAIL GUIDE") < prompt.index("User request:")
 
 
+async def test_date_lines_and_second_try_feedback() -> None:
+    # the date is in the user prompt, not in the system constant (the saved-answer key must not change
+    # every day); the next 7 days are named so "next Tuesday" is exact
+    now = datetime(2026, 12, 19, 10, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+    assert "2026" not in SYSTEM_PROMPT
+    text = today_text(now)
+    assert text.startswith("Today is Saturday 2026-12-19 (Europe/Berlin).")
+    assert "Tuesday 2026-12-22" in text and "Saturday 2026-12-26" in text
+    seen: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content))
+        return chat('{"steps": []}')
+
+    fb = [{"code": "ANSWER_WITHOUT_REF", "path": "/steps"}]
+    await plan(
+        "q",
+        CATALOG,
+        [],
+        "local",
+        key="k",
+        transport=httpx.MockTransport(handler),
+        now=now,
+        feedback=fb,
+    )
+    assert text in seen[0]["messages"][1]["content"]
+    note = seen[0]["messages"][2]["content"]  # the validator's codes and paths, nothing else
+    assert "ANSWER_WITHOUT_REF at /steps" in note
+
+
 async def test_retry_and_failure_codes(monkeypatch: pytest.MonkeyPatch) -> None:
     # test_invalid_json_retries_once_then_fails
     sent: list[dict[str, Any]] = []
@@ -285,7 +317,7 @@ async def test_retry_and_failure_codes(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(WardenError) as e2:
         await plan("q", CATALOG, [], "local", key="k", transport=httpx.MockTransport(other))
-    assert e2.value.code == "PLANNER_FAILED"
+    assert e2.value.code == "MODEL_BUSY"  # a rate limit is a busy server: the step goes back
 
     # test_missing_key_fails
     monkeypatch.delenv("LITELLM_KEY_PLANNER", raising=False)
@@ -339,8 +371,10 @@ SKILL = Skill("mail", "d", ("mail.search",), ("mail",), "MAIL GUIDE: use literal
 
 
 def _enum_of(schema: dict[str, Any]) -> list[str]:
-    tool: dict[str, Any] = schema["$defs"]["call"]["properties"]["tool"]
-    return list(tool["enum"])
+    call = schema["$defs"]["call"]
+    if "anyOf" in call:  # the local decoder: one form per tool, with its real argument names
+        return [f["properties"]["tool"]["const"] for f in call["anyOf"]]
+    return list(call["properties"]["tool"]["enum"])
 
 
 async def test_embed_through_the_gateway_embedder_key() -> None:
@@ -407,3 +441,52 @@ def test_sent_schema_and_decoder_schema() -> None:
         "properties"
     ]["literal"]
     assert [b.get("type") for b in lit["anyOf"]] == ["string", "number", "boolean", "array"]
+
+
+def test_local_decode_schema_limits_extract_schema_and_call_args() -> None:
+    import jsonschema
+
+    cat = catalog_from_rows(
+        [
+            {
+                "tool_name": "calendar.create_event",
+                "description": "d",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "attendees": {"anyOf": [{"type": "array", "items": {"type": "string"}}]},
+                    },
+                    "required": ["title"],
+                },
+                "risk": "medium",
+            }
+        ]
+    )
+    schema = response_schema(
+        ["calendar.create_event"], scalar_literals=True, tools=list(cat.tools.values())
+    )
+
+    def call(args: dict[str, Any]) -> dict[str, Any]:
+        step = {"id": "s1", "op": "call", "tool": "calendar.create_event", "args": args, "out": "r"}
+        return {"steps": [step, {"id": "s2", "op": "answer", "parts": [{"ref": "$r"}]}]}
+
+    def ok(plan: dict[str, Any]) -> bool:
+        return jsonschema.Draft202012Validator(schema).is_valid(plan)
+
+    title = {"literal": "x"}
+    assert ok(call({"title": title, "attendees": {"literal": ["a@b.co"]}}))
+    assert not ok(call({"title": title, "attendees": {"literal": "a@b.co"}}))  # a list, not text
+    assert not ok(call({"title": title, "guests": title}))  # only the tool's argument names
+    assert not ok(call({"attendees": {"literal": ["a@b.co"]}}))  # a required argument
+    extract = {
+        "id": "s2", "op": "extract", "from": ["$r"], "instruction": "i", "out": "e",
+        "schema": {"type": "array", "items": {"type": "object", "properties": {}}},
+    }  # fmt: skip
+    answer = {"id": "s3", "op": "answer", "parts": [{"ref": "$e"}]}
+    first = call({"title": title})["steps"][0]
+    assert not ok({"steps": [first, extract, answer]})  # a flat object needs its closed form
+    extract["schema"] = {"type": "string", "instruction": "inside the schema"}
+    assert not ok({"steps": [first, extract, answer]})  # nothing else can land inside the schema
+    extract["schema"] = {"type": "string"}
+    assert ok({"steps": [first, extract, answer]})

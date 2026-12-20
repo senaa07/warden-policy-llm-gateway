@@ -58,6 +58,7 @@ var countsTowardHalt = map[string]bool{
 	"BUDGET_EXCEEDED":     false,
 	CodeRunNotFound:       false,
 	CodeRunHalted:         false,
+	CodeStepAlreadyUsed:   false, // a repeat of one step is a retry, not a policy verdict
 }
 
 // CountsTowardHalt reports whether a stage-level denial with this code counts. A code missing

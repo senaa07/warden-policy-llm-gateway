@@ -69,6 +69,12 @@ def parse(text: str, known_principals: set[str], path: str = "") -> tuple[DocMet
         raise bad("readers must be a non-empty list of principal ids")
     if len(readers) > 1 and PUBLIC in readers:  # same rule as the firewall's annotation validation
         raise bad("readers token public cannot be combined with others")
+    people = [r for r in readers if r != PUBLIC and not r.startswith("group:")]
+    if people:  # access comes from groups and rules, never from a name (also for a position)
+        raise bad(
+            f"reader(s) {', '.join(sorted(people))} name a person: use a group (group:<name>);"
+            " a position is a group such as group:ceo, a combination is a rule-based group"
+        )
     unknown = [r for r in readers if r != PUBLIC and r not in known_principals]
     if unknown:
         raise bad(f"unknown reader principal(s): {', '.join(sorted(unknown))}")

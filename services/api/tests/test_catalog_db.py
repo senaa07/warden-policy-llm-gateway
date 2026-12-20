@@ -89,5 +89,15 @@ async def test_catalog_pins_and_plans_record_skills(tx: asyncpg.Connection) -> N
     row = await tx.fetchrow("SELECT skills, skills_method FROM plans WHERE id = 'zz-plan'")
     assert row is not None and list(row["skills"]) == ["mail", "calendar"]
     assert row["skills_method"] == "embedding"
+    # every method the skill choice really returns must be storable
+    from warden_api.skills import SkillIndex, load_skills, select_skills
+
+    allt = ["rag.search", "mail.send_email"]
+    for n, question in enumerate(("send a mail to a@acme.test", "qqq zzz")):
+        sel = await select_skills(question, SkillIndex(load_skills()), allt, allt)
+        assert sel.method == ("trigger", "default")[n]
+        await tx.execute(
+            PLAN_INSERT, f"zz-m{n}", "zz-run", 10 + n, "{}", "m", True, "[]", [], sel.method
+        )
     with pytest.raises(asyncpg.CheckViolationError):
         await tx.execute(PLAN_INSERT, "zz-p2", "zz-run", 2, "{}", "m", True, "[]", [], "guess")

@@ -1,10 +1,10 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { badgeFor, mergeEvents } from "./events";
+import { badgeFor, mergeEvents, workingText } from "./events";
 import type { RunEvent } from "./events";
 import { RunTimeline } from "./RunTimeline";
 import { labelLines, schemaRows } from "@/pages/admin/toolView";
-import { classifyRevealed, parseSources, sourceLabel } from "./format";
+import { agoText, classifyRevealed, codeText, parseSources, queueText, sourceLabel } from "./format";
 
 function ev(seq: number, over: Partial<RunEvent> = {}): RunEvent {
   return {
@@ -117,5 +117,58 @@ describe("tool definition view helpers", () => {
     expect(lines).toContain("Field national_id: blocked, never stored");
     expect(lines).toContain("Sinks: to (recipient)");
     expect(labelLines({ server: null, tool: null })).toBeNull();
+  });
+});
+
+describe("queue and saved answer texts", () => {
+  it("a waiting run shows no place in line", () => {
+    expect(queueText()).toBe("Waiting to start.");
+  });
+
+  it("a list of records is a table with text cells, one record is a field list", () => {
+    const c = classifyRevealed('[{"id":"m-1","subject":"<b>Hi</b>"},{"id":"m-2","from":"a@x.test"}]');
+    expect(c).toEqual({
+      kind: "table",
+      columns: ["id", "subject", "from"],
+      rows: [["m-1", "<b>Hi</b>", ""], ["m-2", "", "a@x.test"]],
+    });
+    expect(classifyRevealed('{"a":1,"b":"x"}').kind).toBe("fields");
+  });
+
+  it("the codes named in the spec have a sentence", () => {
+    for (const c of ["RECIPIENT_NOT_IN_REQUEST", "TOOL_OUTCOME_UNKNOWN", "READER_DENIED", "RUN_TIMEOUT", "STEP_FAILED", "STEP_ALREADY_USED", "CAPABILITY_REVOKED"])
+      expect(codeText(c)).toBeTruthy();
+    expect(codeText("RECIPIENT_NOT_IN_REQUEST")).toBe("The address was not in your question, so someone must approve it first.");
+  });
+
+  it("age of a saved answer, also with a clock that is off", () => {
+    const now = Date.parse("2026-12-19T12:00:00Z");
+    expect(agoText("2026-12-19T11:48:00Z", now)).toBe("12 minutes ago");
+    expect(agoText("2026-12-19T11:00:00Z", now)).toBe("1 hour ago");
+    expect(agoText("2026-12-19T12:00:30Z", now)).toBe("just now"); // the clock is behind the server
+    expect(agoText(null, now)).toBe("earlier");
+  });
+
+  it("plain words for the codes, suffix ignored", () => {
+    for (const c of ["QUEUE_FULL", "QUEUE_USER_LIMIT", "RUN_CANCELLED", "RUN_EXPIRED", "RUN_LIMIT", "USER_DISABLED", "QUESTION_UNREADABLE"])
+      expect(codeText(c)).toBeTruthy();
+    expect(codeText("RESOURCE_GROUP_REQUIRED:slack.read_channel")).toContain("can't read");
+    expect(codeText("SOMETHING_ELSE")).toBeUndefined();
+  });
+});
+
+describe("what the run is doing now", () => {
+  it("names the step from the newest working event, tool name only, and keeps it out of the timeline", () => {
+    const plan = ev(1, { kind: "working", decision: "plan" });
+    const call = ev(3, { kind: "working", decision: "call", tool: "mail.send" });
+    const read = ev(5, { kind: "working", decision: "extract" });
+    expect(workingText([])).toBeNull();
+    expect(workingText([plan])).toBe("Planning");
+    expect(workingText([plan, ev(2), call])).toBe("Checking and calling mail.send");
+    expect(workingText([plan, call, read])).toBe("Reading the result");
+    expect(workingText(mergeEvents([plan, call], call))).toBe("Checking and calling mail.send"); // a replay shows once
+    render(<RunTimeline events={[plan, call]} />);
+    expect(screen.queryByText("working")).toBeNull();
+    expect(screen.getByText("No events yet.")).toBeTruthy();
   });
 });

@@ -86,8 +86,8 @@ Take *"Email the 2027 budget summary to marcus@partner.example"*, asked by Priya
 
 | | Count |
 |---|---|
-| Rego rules | 27: 19 deny, 7 approval, 1 redaction |
-| Rego tests | 135, with 100% rule coverage |
+| Rego rules | 29: 21 deny, 7 approval, 1 redaction |
+| Rego tests | 165, with 100% rule coverage |
 | Policy bundles | 3: one for the assistant, two for evaluation |
 | Governed tools | 22: 14 low risk, 2 medium, 5 high, 1 critical |
 | Groups / demo users | 12 / 14 |
@@ -115,6 +115,8 @@ To change a policy, edit the bundle, raise its `version`, run `make opa-test`, t
 | Data | PostgreSQL with pgvector, Redis, SeaweedFS |
 | Tracing | Langfuse, self-hosted |
 | Runtime | Docker Compose on Colima with gVisor |
+
+Repeated document questions are answered from saved answers, kept for 5 hours and checked against the asker's access each time. When many runs start at once, they wait in a fair queue and the person sees their place.
 
 The firewall is in Go because it sits on every tool call. OPA is a Go library, so policy runs inside the process with no extra network hop, and the service ships as one static binary. A policy evaluation takes about 0.22 ms on an M4 Pro.
 

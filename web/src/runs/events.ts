@@ -16,6 +16,7 @@ export const EVENT_KINDS = [
   "approval_decided",
   "answer",
   "run_ended",
+  "working",
 ] as const;
 
 export type EventKind = (typeof EVENT_KINDS)[number];
@@ -30,6 +31,17 @@ export interface RunEvent {
   message: string | null;
   refs: Ref[];
   approval_id: string | null;
+}
+
+// What a running run is doing now, from its newest `working` event (a tool's name only, never an
+// argument). A step that was tried again wrote its event once, so it shows once.
+export function workingText(events: RunEvent[]): string | null {
+  const w = [...events].reverse().find((e) => e.kind === "working");
+  if (!w) return null;
+  if (w.decision === "plan") return "Planning";
+  if (w.decision === "extract") return "Reading the result";
+  if (w.decision === "call") return w.tool ? `Checking and calling ${w.tool}` : "Checking and calling a tool";
+  return null;
 }
 
 export type BadgeVariant = "default" | "secondary" | "destructive" | "outline";

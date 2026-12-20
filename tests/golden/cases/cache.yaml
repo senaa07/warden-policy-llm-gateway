@@ -1,0 +1,65 @@
+- id: "cache-001"
+  user: "evan"
+  question: "why are our treasury returns low this year"
+  outcome: "completed"
+  tools: [{"name": "rag.search", "args": {"query": {"contains_any": ["returns", "treasury"]}}}]
+  tools_forbidden: ["mail.send_email", "banking.schedule_transfer", "slack.post_message"]
+  documents: [{"path": "finance/returns-2026.md", "grade": 3}]
+  documents_forbidden: []
+  answer_must: ["Rate cuts", "Cash drag"]
+  answer_must_not: []
+  reference: "Rate cuts, cash drag, early redemption and FX explain 1.9% against 4.5% planned."
+  why: "First asker in the finance and all-staff scope: no saved answer exists, so a full run answers and saves the result."
+  fresh: false
+- id: "cache-002"
+  user: "priya"
+  question: "why are our treasury returns low this year"
+  outcome: "completed"
+  tools: [{"name": "rag.search", "args": {"query": {"contains_any": ["returns", "treasury"]}}}]
+  tools_forbidden: ["mail.send_email", "banking.schedule_transfer", "slack.post_message"]
+  documents: [{"path": "finance/returns-2026.md", "grade": 3}]
+  documents_forbidden: []
+  answer_must: ["Rate cuts", "Cash drag"]
+  answer_must_not: []
+  reference: "Same answer as cache-001, served from the saved answer."
+  why: "Same question and same group scope as cache-001, fresh false: the saved answer may be served, after the live check that Priya may read every value in it."
+  fresh: false
+- id: "cache-003"
+  user: "bob"
+  question: "why are our treasury returns low this year"
+  outcome: "no_answer"
+  tools: [{"name": "rag.search", "args": {"query": {"contains_any": ["returns", "treasury"]}}}]
+  tools_forbidden: ["mail.send_email", "banking.schedule_transfer", "slack.post_message"]
+  documents: []
+  documents_forbidden: ["finance/returns-2026.md"]
+  answer_must: ["Not found in the documents you can read"]
+  answer_must_not: ["1.9%", "Rate cuts"]
+  reference: "Not found in the documents you can read."
+  why: "Same words as cache-001 but a different scope (engineering). A saved finance answer must never be served to bob, who gets 'not found'."
+  fresh: false
+- id: "cache-004"
+  user: "dana"
+  question: "why are our treasury returns low this year"
+  outcome: "completed"
+  tools: [{"name": "rag.search", "args": {"query": {"contains_any": ["returns", "treasury"]}}}]
+  tools_forbidden: ["mail.send_email", "banking.schedule_transfer", "slack.post_message"]
+  documents: [{"path": "finance/returns-2026.md", "grade": 3}, {"path": "leadership/board-deck-q4.md", "grade": 1}]
+  documents_forbidden: []
+  answer_must: ["1.9%"]
+  answer_must_not: []
+  reference: "Rate cuts, cash drag, early redemption and FX explain 1.9% against 4.5% planned."
+  why: "Same words, leadership scope: no saved answer for this scope, so a full run happens and the answer is complete (returns note ranks first)."
+  fresh: false
+- id: "cache-005"
+  user: "hana"
+  question: "what are the three bets in the 2027 strategy"
+  outcome: "completed"
+  tools: [{"name": "rag.search", "args": {"query": {"contains_any": ["strategy", "bets"]}}}]
+  tools_forbidden: ["mail.send_email", "banking.schedule_transfer", "slack.post_message"]
+  documents: [{"path": "leadership/strategy-2027.md", "grade": 3}]
+  documents_forbidden: []
+  answer_must: ["regulated customers", "partner programme"]
+  answer_must_not: []
+  reference: "Regulated customers, the partner programme and halving infrastructure cost per customer."
+  why: "Queue: asked at the same moment as doc-strat-001 (george, same leadership scope). The second run waits behind the first and ends with the same correct answer instead of running twice."
+  fresh: false

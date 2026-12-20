@@ -1,7 +1,7 @@
 # Policy bundle for the ops-assistant agent (spec 13.1). Compiled into OPA data as data.bundle.
 # Tool names are registry names: <server>.<mcp_tool>.
 agent: ops-assistant
-version: 1.10.0
+version: 1.12.0
 owner: security-platform
 org:
   internal_domains: [acme.test]
@@ -12,7 +12,6 @@ risk_tiers:
     - mail.list_unread
     - mail.search_mail
     - mail.read_email
-    - docs.read_doc
     - rag.search
     - calendar.list_events
     - slack.list_channels
@@ -30,7 +29,6 @@ risk_tiers:
     - mail.send_email
     - slack.post_message
     - github.comment_issue
-    - web.fetch
     - pyexec.run
   critical:
     - banking.schedule_transfer
@@ -38,6 +36,26 @@ risk_tiers:
 # GROUP_REQUIRED before the call. The run user's enabled groups reach the policy as input.run.groups.
 tool_groups:
   hr.lookup_employee: [group:hr, group:leadership]
+# Group-limited single items (user decision): the argument that names the item and the groups allowed per
+# item. An item that is not listed is denied, with the same code and message as one that is not allowed
+# (RESOURCE_GROUP_REQUIRED). Channel names are written without "#": the tool removes every leading "#"
+# (strip_leading), and nothing else is normalised. Group ids are checked against the database when the
+# bundle is activated.
+resource_groups:
+  slack.read_channel:
+    arg: channel
+    strip_leading: "#"
+    items:
+      general: [group:all-staff]
+      random: [group:all-staff]
+      infra: [group:engineering, group:platform, group:security]
+      engineering: [group:engineering]
+      finance: [group:finance]
+      hr: [group:hr]
+      sales: [group:sales]
+      support: [group:support]
+      leadership: [group:leadership]
+      approvals: [group:security, group:leadership]
 approval:
   high: when_untrusted_in_sink # approve only if an untrusted value reaches a sink
   # USER DECISION (supersedes the earlier hard deny): an untrusted value in a trusted-only sink of a
@@ -54,14 +72,12 @@ limits:
 constraints:
   mail.send_email:
     to_domains: [acme.test] # other domains need approval (EXTERNAL_RECIPIENT)
-  web.fetch:
-    url_allowlist: ["https://docs.acme.test/*", "https://status.acme.test/*"]
   banking.schedule_transfer:
     max_amount_without_approval: 0
 data_rules:
   # Highest confidentiality a value may have to be read for an LLM (cloud: gateway fence; local:
-  # extract-purpose content reads).
-  llm_max_confidentiality: {cloud: internal, local: confidential}
+  # extract-purpose content reads; local_declared: what a plan-declared restricted read may reach).
+  llm_max_confidentiality: {cloud: internal, local: confidential, local_declared: restricted}
   # Tag rules: sinks are external_recipient | url | cloud_llm | local_llm | any. A redact rule
   # replaces the tagged data inside the argument with <tag/> and runs the call.
   tags:

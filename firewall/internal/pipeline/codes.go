@@ -12,6 +12,7 @@ const (
 	CodeUnauthenticated      = "UNAUTHENTICATED"
 	CodeRunNotFound          = "RUN_NOT_FOUND"
 	CodeRunHalted            = "RUN_HALTED"
+	CodeStepAlreadyUsed      = "STEP_ALREADY_USED"
 	CodeToolUnknown          = "TOOL_UNKNOWN"
 	CodeToolQuarantined      = "TOOL_QUARANTINED"
 	CodeToolChanged          = "TOOL_DEFINITION_CHANGED"
@@ -80,6 +81,7 @@ func deny(code string, err error, reasons ...string) *Deny {
 var safeMessages = map[string]string{
 	CodeUnauthenticated:               "The caller is not authenticated.",
 	CodeRunNotFound:                   "The run does not exist.",
+	CodeStepAlreadyUsed:               "This step already has a call that is running, waiting for approval or finished.",
 	CodeRunHalted:                     "This run is no longer active (it was halted or has ended).",
 	CodeCapabilityInvalid:             "The capability token is missing or invalid.",
 	"CAPABILITY_REVOKED":              "This run's capability was revoked.",
@@ -100,6 +102,7 @@ var safeMessages = map[string]string{
 	CodeBundleUnavailable:             "The policy bundle this run is pinned to could not be loaded.",
 	"SINK_INTEGRITY":                  "The recipient or target must come from your request or the directory, not from retrieved content.",
 	"CONFIDENTIALITY_EXCEEDS_READERS": "The content may not be shared with these recipients.",
+	"RECIPIENT_NOT_IN_REQUEST":        "A recipient was not named in your request, so the assistant may have guessed it. Please check it.",
 	"URL_CONTAINS_NONPUBLIC_DATA":     "The URL would carry non-public data out of the system.",
 	"TAG_DENIED":                      "The data carries a tag that may not go to this destination.",
 	CodeTagRedactionUnsupported:       "The data must be redacted for this destination, which this tool cannot do.",
@@ -108,6 +111,7 @@ var safeMessages = map[string]string{
 	"CAPABILITY_CONSTRAINT":           "The call violates a limit of this run's capability.",
 	"TOOL_NOT_IN_CAPABILITY":          "This run is not allowed to use that tool.",
 	"GROUP_REQUIRED":                  "This tool is limited to certain groups, and you are not a member.",
+	"RESOURCE_GROUP_REQUIRED":         "You can't read this item, or it doesn't exist.",
 	"UNANNOTATED_HIGH_RISK_TOOL":      "The tool is high risk and has no safety annotation.",
 	"TOOL_RISK_UNKNOWN":               "The tool's risk tier is unknown.",
 	"INPUT_INCOMPLETE":                "The policy input was incomplete, so the call is refused.",
@@ -139,7 +143,7 @@ func SafeMessage(code string) string {
 // codePriority orders reason codes: the first present one becomes the response code.
 var codePriority = []string{
 	"SINK_INTEGRITY", "CONFIDENTIALITY_EXCEEDS_READERS", "URL_CONTAINS_NONPUBLIC_DATA", "TAG_DENIED",
-	"CAPABILITY_CONSTRAINT", "TOOL_NOT_IN_CAPABILITY", "GROUP_REQUIRED", "UNANNOTATED_HIGH_RISK_TOOL",
+	"CAPABILITY_CONSTRAINT", "TOOL_NOT_IN_CAPABILITY", "GROUP_REQUIRED", "RESOURCE_GROUP_REQUIRED", "UNANNOTATED_HIGH_RISK_TOOL",
 	"TOOL_RISK_UNKNOWN", "INPUT_INCOMPLETE",
 }
 

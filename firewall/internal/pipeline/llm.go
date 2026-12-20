@@ -24,6 +24,9 @@ const (
 	PurposeControl = "control" // the executor's structural reads (loop length, branch, field, arg checks)
 )
 
+// CodeRestrictedReadDeclared is the audit reason of an allowed restricted read by the local model.
+const CodeRestrictedReadDeclared = "RESTRICTED_READ_DECLARED"
+
 // CodeReaderDenied refuses an answer/control read when the run's user is not a reader of the value.
 // Like the LLM refusal it is a verdict on a read, never a tool-call decision: it never counts.
 const CodeReaderDenied = "READER_DENIED"
@@ -37,7 +40,13 @@ var errBundleData = fmt.Errorf("bundle data_rules unreadable")
 // its effective tags. A denial is written to the run's audit chain (stage content_read, effect deny,
 // reason LLM_CONFIDENTIALITY_EXCEEDED:<value id>:...) before it is returned; if that write fails
 // the error is returned and the caller must not release the content. purpose=answer and control have no cap but need the run's user to be a reader (checkReader).
-func (p *Pipeline) CheckContentUse(ctx context.Context, valueID, purpose, runID string) (string, error) {
+//
+// declared is the api's statement that the run's validated plan declares this extract step as a
+// restricted read (never from content or a model reply). Only then, and only when the bundle
+// sets llm_max_confidentiality.local_declared, may the cap be higher than local. Every extract
+// read also needs the run's user to be an effective reader of the value now (checked after the
+// cap, so a cap refusal wins); the value must belong to the named run.
+func (p *Pipeline) CheckContentUse(ctx context.Context, valueID, purpose, runID string, declared bool) (string, error) {
 	if purpose == PurposeAnswer || purpose == PurposeControl {
 		return p.checkReader(ctx, valueID, purpose, runID)
 	}
@@ -48,7 +57,12 @@ func (p *Pipeline) CheckContentUse(ctx context.Context, valueID, purpose, runID 
 	if err != nil {
 		return "", err
 	}
-	eff, err := p.Values.Effective(ctx, valueID)
+	if runID == "" || runID != m.RunID {
+		return "", fmt.Errorf("content read for a value outside run %q", runID)
+	}
+	// Every extract read decides on the membership of this moment: the label cache can miss a
+	// change (the change queue is pruned by another worker and ids may commit out of order).
+	eff, err := p.Values.EffectiveFresh(ctx, valueID)
 	if err != nil {
 		return "", err
 	}
@@ -60,9 +74,22 @@ func (p *Pipeline) CheckContentUse(ctx context.Context, valueID, purpose, runID 
 	if err != nil {
 		return "", fmt.Errorf("run bundle: %w", err)
 	}
-	reason, err := llmDenial(eng.Bundle().Data, eff)
-	if err != nil || reason == "" {
+	reason, widened, err := llmDenial(eng.Bundle().Data, eff, declared)
+	if err != nil {
 		return "", err
+	}
+	if reason == "" {
+		ok, err := p.userReads(ctx, m.RunID, eff)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return p.auditReaderDenied(ctx, m.RunID, valueID, purpose, "")
+		}
+		if widened {
+			return "", p.auditRestrictedRead(ctx, m.RunID, valueID, sha)
+		}
+		return "", nil
 	}
 	reasons := []string{CodeLLMConfidentialityExceeded + ":" + valueID + ":" + reason}
 	red, err := json.Marshal(map[string]any{"value_id": valueID, "purpose": purpose})
@@ -84,28 +111,39 @@ func (p *Pipeline) CheckContentUse(ctx context.Context, valueID, purpose, runID 
 }
 
 // llmDenial applies the bundle's local-LLM cap and tag rules to a label. "" means allowed.
-func llmDenial(data map[string]any, l values.Label) (string, error) {
+// widened is true when the read is allowed only because the plan declared it (the label is above
+// the plain local cap but within local_declared).
+func llmDenial(data map[string]any, l values.Label, declared bool) (reason string, widened bool, err error) {
 	rules, _ := data["data_rules"].(map[string]any)
 	limit := values.ConfPublic
+	plain := limit
 	if caps, ok := rules["llm_max_confidentiality"].(map[string]any); ok {
 		c, ok := caps["local"].(string)
 		if !ok {
-			return "", errBundleData
+			return "", false, errBundleData
 		}
-		limit = c
+		limit, plain = c, c
+		if d, present := caps["local_declared"]; present && declared {
+			ds, ok := d.(string)
+			if !ok || !values.WithinCap(c, ds) {
+				return "", false, errBundleData // a declared cap below the plain one is a broken bundle
+			}
+			limit = ds
+		}
 	}
 	if !values.WithinCap(l.Confidentiality, limit) {
-		return "confidentiality", nil
+		return "confidentiality", false, nil
 	}
+	widened = !values.WithinCap(l.Confidentiality, plain)
 	if tr, present := rules["tags"]; present {
 		list, ok := tr.([]any)
 		if !ok {
-			return "", errBundleData
+			return "", false, errBundleData
 		}
 		for _, raw := range list {
 			rule, ok := raw.(map[string]any)
 			if !ok {
-				return "", errBundleData
+				return "", false, errBundleData
 			}
 			tag, _ := rule["tag"].(string)
 			ds, _ := rule["deny_sinks"].([]any)
@@ -114,12 +152,12 @@ func llmDenial(data map[string]any, l values.Label) (string, error) {
 			}
 			for _, d := range ds {
 				if d == "local_llm" || d == "any" {
-					return "tag:" + tag, nil
+					return "tag:" + tag, false, nil
 				}
 			}
 		}
 	}
-	return "", nil
+	return "", widened, nil
 }
 
 // checkReader allows an answer/control read only when the run's user (or a group it belongs to) is
@@ -141,11 +179,7 @@ func (p *Pipeline) checkReader(ctx context.Context, valueID, purpose, runID stri
 	if slices.Contains(eff.Readers, values.Public) {
 		return "", nil
 	}
-	var user string
-	if err := p.DB.Pool.QueryRow(ctx, `SELECT user_id FROM runs WHERE id = $1`, m.RunID).Scan(&user); err != nil {
-		return "", fmt.Errorf("run user: %w", err)
-	}
-	ok, err := p.coveredBy(ctx, user, eff.Readers, false)
+	ok, err := p.userReads(ctx, m.RunID, eff)
 	if err != nil {
 		return "", err
 	}
@@ -153,6 +187,38 @@ func (p *Pipeline) checkReader(ctx context.Context, valueID, purpose, runID stri
 		return "", nil
 	}
 	return p.auditReaderDenied(ctx, m.RunID, valueID, purpose, "")
+}
+
+// userReads reports whether the run's user is an enabled principal now and a reader of the label
+// (named, in a group, or public readers).
+func (p *Pipeline) userReads(ctx context.Context, runID string, eff values.Label) (bool, error) {
+	var user string
+	if err := p.DB.Pool.QueryRow(ctx, `SELECT user_id FROM runs WHERE id = $1`, runID).Scan(&user); err != nil {
+		return false, fmt.Errorf("run user: %w", err)
+	}
+	return p.coveredBy(ctx, user, eff.Readers, false)
+}
+
+// auditRestrictedRead records an allowed declared restricted read on the run's chain. If the write
+// fails the error is returned and the content must not be released. No content, no question.
+func (p *Pipeline) auditRestrictedRead(ctx context.Context, runID, valueID string, sha []byte) error {
+	red, err := json.Marshal(map[string]any{"value_id": valueID, "purpose": PurposeExtract, "declared": true})
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(red)
+	err = p.DB.Tx(ctx, func(tx pgx.Tx) error {
+		_, err := audit.Append(ctx, tx, audit.Decision{
+			RunID: runID, Stage: "content_read", Effect: "allow",
+			Reasons:   []string{CodeRestrictedReadDeclared + ":" + valueID},
+			BundleSHA: sha, InputSHA256: sum[:], InputRedacted: red,
+		})
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("audit restricted read: %w", err)
+	}
+	return nil
 }
 
 // PurposeView is a reveal to a logged-in viewer (the browser api): the viewer, not the run's user,
@@ -204,6 +270,7 @@ func (p *Pipeline) coveredBy(ctx context.Context, id string, readers []string, u
 			SELECT $1::text
 			UNION
 			SELECT gm.group_id FROM group_members gm JOIN g ON gm.member_id = g.id
+			JOIN principals gp ON gp.id = gm.group_id AND gp.disabled_at IS NULL
 		) SELECT EXISTS (SELECT 1 FROM g WHERE id = ANY($2::text[]))`, id, readers).Scan(&ok)
 	if err != nil {
 		return false, fmt.Errorf("reader groups: %w", err)

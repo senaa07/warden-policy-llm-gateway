@@ -1,5 +1,6 @@
 import { Badge } from "@/components/ui/badge";
 import { badgeFor } from "@/runs/events";
+import { codeText } from "@/runs/format";
 import type { Ref, RunEvent } from "@/runs/events";
 
 export function RefBadges({ r }: { r: Ref }) {
@@ -14,7 +15,8 @@ export function RefBadges({ r }: { r: Ref }) {
 }
 
 // Every server string below is a React text child: never markup.
-export function RunTimeline({ events }: { events: RunEvent[] }) {
+export function RunTimeline({ events: all }: { events: RunEvent[] }) {
+  const events = all.filter((e) => e.kind !== "working"); // progress notes show as the status line
   if (events.length === 0) return <p className="text-sm text-muted-foreground">No events yet.</p>;
   return (
     <ol className="flex flex-col gap-2">
@@ -29,6 +31,7 @@ export function RunTimeline({ events }: { events: RunEvent[] }) {
               <Badge variant={b.variant}>{b.text}</Badge>
               <span className="text-xs text-muted-foreground">{e.at}</span>
             </div>
+            {codeText(e.code) && <p>{codeText(e.code)}</p>}
             {e.message !== null && <p className="whitespace-pre-wrap">{e.message}</p>}
             {e.refs.length > 0 && (
               <div className="flex flex-col gap-1">

@@ -402,7 +402,7 @@ func TestExecuteLifecycle(t *testing.T) {
 		extReq := func(step int, to string, body ArgSpec) Request {
 			return Request{RunID: x.run, Step: step, Tool: x.tool("send_email"), Args: mailArgs(lit(to), body), Executor: "external"}
 		}
-		out := x.pipe.Decide(ctx, extReq(1, "alice@acme.test", lit("b")), x.token)
+		out := x.pipe.Decide(ctx, extReq(101, "alice@acme.test", lit("b")), x.token)
 		if out.Status != StatusAllowed || out.OutputValueID != "" || x.n.Load() != 0 {
 			t.Fatalf("external call must not execute: %+v", out)
 		}
@@ -420,11 +420,11 @@ func TestExecuteLifecycle(t *testing.T) {
 		}
 		// A blocked call has a tool_calls row (denies carry no tool_call_id in the response) and takes no result.
 		secret := x.val("salary table", "text", confExec)
-		blk := x.pipe.Decide(ctx, extReq(2, "x@evil.io", ref(secret)), x.token)
+		blk := x.pipe.Decide(ctx, extReq(102, "x@evil.io", ref(secret)), x.token)
 		if blk.Status != StatusBlocked {
 			t.Fatalf("setup: %+v", blk)
 		}
-		blockedID := x.q(`SELECT id FROM tool_calls WHERE run_id=$1 AND step_index=2`, x.run)
+		blockedID := x.q(`SELECT id FROM tool_calls WHERE run_id=$1 AND step_index=102`, x.run)
 		if st := x.q(`SELECT status FROM tool_calls WHERE id=$1`, blockedID); st != "blocked" {
 			t.Fatalf("status %s", st)
 		}
@@ -432,7 +432,7 @@ func TestExecuteLifecycle(t *testing.T) {
 			t.Fatalf("blocked result: %v", err)
 		}
 		// A wrong token is refused; an error result is stored as failed.
-		ext := x.pipe.Decide(ctx, extReq(3, "alice@acme.test", lit("b")), x.token)
+		ext := x.pipe.Decide(ctx, extReq(103, "alice@acme.test", lit("b")), x.token)
 		if _, err := x.x.Result(ctx, ext.ToolCallID, "garbage", "x", true); !errors.As(err, &re) || re.Status != 403 {
 			t.Fatalf("bad token: %v", err)
 		}
