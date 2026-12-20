@@ -17,8 +17,17 @@ const QUEUE_POLL_MS = 4000; // calm: only while waiting to start
 const REFETCH_ON = new Set(["working", "plan", "approval_decided", "answer", "run_ended"]);
 
 // `onAskAgain` is given only where the question text is still known (the Chat page); the API does
-// not return the question, so a reloaded run has no "Ask again".
-export function RunView({ runId, onAskAgain }: { runId: string; onAskAgain?: () => void }) {
+// not return the question, so a reloaded run has no "Ask again". The same holds for
+// `onConfirmRestricted` (ask again with the local model reading restricted data).
+export function RunView({
+  runId,
+  onAskAgain,
+  onConfirmRestricted,
+}: {
+  runId: string;
+  onAskAgain?: () => void;
+  onConfirmRestricted?: () => void;
+}) {
   const qc = useQueryClient();
   const { events, ended, error } = useRunEvents(runId);
   const run = useQuery({
@@ -99,6 +108,17 @@ export function RunView({ runId, onAskAgain }: { runId: string; onAskAgain?: () 
             <Button variant="outline" size="sm" className="self-start" onClick={onAskAgain}>
               Ask again
             </Button>
+          )}
+          {r?.can_confirm_restricted && onConfirmRestricted && (
+            <div className="flex flex-col gap-2">
+              <p>
+                This answer needs restricted data. Only the local model on this machine will read
+                it, and the read is recorded.
+              </p>
+              <Button variant="outline" size="sm" className="self-start" onClick={onConfirmRestricted}>
+                Read restricted data with the local model
+              </Button>
+            </div>
           )}
           {r && !queued && (
             <>

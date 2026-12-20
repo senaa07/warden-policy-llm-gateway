@@ -89,6 +89,7 @@ export const CODE_TEXT: Record<string, string> = {
     RUN_CANCELLED: "This run was cancelled before it started.",
     RUN_EXPIRED: "This question waited too long, so it was not run. Ask it again.",
     RUN_LIMIT: "You started too many runs recently. Try again later.",
+    RESTRICTED_REFUSED: "This could not be started again with restricted data. Ask the question again.",
     USER_DISABLED: "Your account is switched off, so this run did not start.",
     QUESTION_UNREADABLE: "The saved question could not be read. Ask it again.",
     RESOURCE_GROUP_REQUIRED: NO_ACCESS,

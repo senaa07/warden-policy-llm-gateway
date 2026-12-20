@@ -49,6 +49,7 @@ export interface RunView extends RunSummary {
   approvals: RunApproval[];
   cached: boolean;
   cached_at: string | null;
+  can_confirm_restricted: boolean;
 }
 
 export interface CacheStats {

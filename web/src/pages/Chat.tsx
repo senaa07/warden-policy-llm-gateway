@@ -14,6 +14,7 @@ const MESSAGES: Record<string, string> = {
   RUN_LIMIT: "You started too many runs recently. Try again later.",
   QUEUE_FULL: "Too many runs are waiting right now. Try again in a minute.",
   QUEUE_USER_LIMIT: "You already have several questions waiting. Let one finish or cancel one.",
+  RESTRICTED_REFUSED: "This could not be started again with restricted data. Ask the question again.",
   STARTING: "The service is starting. Try again shortly.",
 };
 
@@ -24,15 +25,19 @@ export function Chat() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
-  async function start(e: FormEvent | null, fresh = false) {
+  async function start(e: FormEvent | null, fresh = false, restrictedFrom?: string) {
     e?.preventDefault();
     setBusy(true);
     setError(null);
-    const q = fresh ? asked : query;
+    const q = fresh || restrictedFrom ? asked : query;
     try {
       const r = await api<{ run_id: string }>("/api/v1/runs", {
         method: "POST",
-        body: fresh ? { query: q, fresh: true } : { query: q },
+        body: restrictedFrom
+          ? { query: q, restricted_from: restrictedFrom }
+          : fresh
+            ? { query: q, fresh: true }
+            : { query: q },
       });
       setAsked(q);
       setRunId(r.run_id);
@@ -74,7 +79,12 @@ export function Chat() {
           <ErrorState error={error} />
         ))}
       {runId && (
-        <RunView key={runId} runId={runId} onAskAgain={busy ? undefined : () => void start(null, true)} />
+        <RunView
+          key={runId}
+          runId={runId}
+          onAskAgain={busy ? undefined : () => void start(null, true)}
+          onConfirmRestricted={busy ? undefined : () => void start(null, false, runId)}
+        />
       )}
     </div>
   );
