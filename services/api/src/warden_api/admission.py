@@ -129,7 +129,10 @@ class Admission:
                 )
             return Admitted(row["user_id"], row["agent_id"], bool(row["expired"]))
 
-    async def enqueue(self, run_id: str, agent: str, user: str, sha: bytes, sealed: bytes) -> None:
+    async def enqueue(
+        self, run_id: str, agent: str, user: str, sha: bytes, sealed: bytes,
+        restricted_from: str | None = None,
+    ) -> None:  # fmt: skip
         """Insert a waiting row. QUEUE_USER_LIMIT / QUEUE_FULL are decided in this transaction."""
         async with self._pool.acquire() as conn, conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1)", LOCK_KEY)
@@ -144,13 +147,14 @@ class Admission:
                 raise WardenError("QUEUE_FULL", "too many questions are waiting", 503)
             await conn.execute(
                 "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode, source, status,"
-                " queued_query, queued_at) VALUES ($1, $2, $3, $4, 'warden', 'web', 'queued', $5,"
-                " now())",
+                " queued_query, queued_at, restricted_from) VALUES ($1, $2, $3, $4, 'warden', 'web',"
+                " 'queued', $5, now(), $6)",
                 run_id,
                 agent,
                 user,
                 sha,
                 sealed,
+                restricted_from,
             )
         self.kick()
 

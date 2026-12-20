@@ -139,14 +139,22 @@ class WardenRuns:
         if not await (await self.runtime()).deps.firewall.ready():
             raise WardenError("FIREWALL_UNAVAILABLE", "firewall not ready", 503)
 
-    async def record_queued(self, user: str, seal: Callable[[str], bytes], admission: Any) -> str:
+    async def record_queued(
+        self,
+        user: str,
+        seal: Callable[[str], bytes],
+        admission: Any,
+        restricted_from: str | None = None,
+    ) -> str:
         """A web run that waits for its turn: the row exists as `queued` with its question sealed
         (`seal(run_id)`, the run id is the associated data), the limits decided in the same
         transaction (`Admission.enqueue`). The bundle sha is the one in force now; the start updates
         it to the one in force then."""
         _, bundle, _ = await self._validate(user)
         run_id = f"run_{uuid.uuid4().hex[:16]}"
-        await admission.enqueue(run_id, self._agent_id, user, bundle["sha256"], seal(run_id))
+        await admission.enqueue(
+            run_id, self._agent_id, user, bundle["sha256"], seal(run_id), restricted_from
+        )
         return run_id
 
     async def prepare(

@@ -35,6 +35,8 @@ class RunBody(BaseModel):
     model_config = ConfigDict(extra="forbid")  # a `user` field is a 422, never a principal
     query: str = Field(min_length=1, max_length=QUERY_MAX)
     fresh: bool = False  # skip the saved answer and replace it
+    # the user's confirmation after a stop for LLM_CONFIDENTIALITY_EXCEEDED; checked in the database
+    restricted_from: Annotated[str | None, Field(pattern=r"^run_[0-9a-f]{16}$")] = None
 
 
 def runs_key(user: str) -> str:
@@ -62,7 +64,9 @@ async def create_run(
     # The slot is taken before the run is recorded: a refusal below (SKILLS_INVALID,
     # RUN_NOT_RECORDED) still counts against the user's window.
     await admit(request.app.state.redis, user.principal_id, s.run_limit, s.run_window_s)
-    run_id = await request.app.state.web_runs.start_web_run(user, body.query, body.fresh)
+    run_id = await request.app.state.web_runs.start_web_run(
+        user, body.query, body.fresh, body.restricted_from
+    )
     return JSONResponse({"run_id": run_id}, status_code=202)
 
 

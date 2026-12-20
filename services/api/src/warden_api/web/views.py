@@ -138,6 +138,15 @@ async def get_run(
     cached_at = await pool.fetchval(
         "SELECT o.ended_at FROM runs r JOIN runs o ON o.id = r.cached_from WHERE r.id = $1", run_id
     )
+    # the owner of a run that stopped on LLM_CONFIDENTIALITY_EXCEEDED may ask again with the local model
+    # reading restricted data; never for another user's run, nor for a run that was itself confirmed
+    confirm = run["user_id"] == user.principal_id and bool(
+        await pool.fetchval(
+            "SELECT status = 'failed' AND error = 'LLM_CONFIDENTIALITY_EXCEEDED'"
+            " AND source = 'web' AND restricted_from IS NULL FROM runs WHERE id = $1",
+            run_id,
+        )
+    )
     return {
         "run_id": run["id"],
         "user_id": run["user_id"],
@@ -150,6 +159,7 @@ async def get_run(
         "started_at": _iso(run["started_at"]),
         "ended_at": _iso(run["ended_at"]),
         "error_code": ended["code"] if ended else None,
+        "can_confirm_restricted": confirm,
         "answer_parts": _refs(answer["refs"]) if answer else [],
         "approvals": [
             {

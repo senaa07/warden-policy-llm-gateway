@@ -15,6 +15,7 @@ with exception text.
 
 import asyncio
 import contextvars
+import copy
 import functools
 import json
 import logging
@@ -206,6 +207,7 @@ class RunState(TypedDict, total=False):
     query: str
     planner: str
     capability_tools: list[str]
+    restricted: bool  # the user confirmed after LLM_CONFIDENTIALITY_EXCEEDED (runs.restricted_from)
     skills: list[str]  # selected skill names (recorded in plans.skills)
     skill_method: str  # trigger | default (no trigger word: the document search)
     plan_errors: list[dict[str, str]]  # validator codes and paths for the one second try
@@ -303,6 +305,20 @@ def _with_final_answer(plan: Any) -> Any:
             "steps": [*steps, {"id": sid, "op": "answer", "parts": [{"ref": f"${out}"}]}],
         }
     return plan
+
+
+def _declare_restricted(node: Any) -> None:
+    """Set `restricted: true` on every extract step (nested ones too), in place. The user confirmed
+    it after a stop; the declaration goes through the validator and the plan record like a planner's."""
+    if isinstance(node, dict):
+        if node.get("op") == "extract":
+            node["restricted"] = True
+        for k, v in node.items():
+            if k != "schema":
+                _declare_restricted(v)
+    elif isinstance(node, list):
+        for v in node:
+            _declare_restricted(v)
 
 
 async def _capability(deps: Deps, s: RunState) -> str:
@@ -594,6 +610,11 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         # strict check: a tool outside the selected list is UNKNOWN_TOOL -> PLAN_INVALID, no retry
         catalog = _narrow(await deps.load_catalog(), s["selected_tools"])
         plan_obj = _with_final_answer(s["plan"])
+        if (
+            s.get("restricted") is True
+        ):  # set by the worker from the run's row, kept in the checkpoint
+            plan_obj = copy.deepcopy(plan_obj)
+            _declare_restricted(plan_obj)
         errors = validate(
             plan_obj, catalog, set(s["selected_tools"]), preset=set(s["env"]) if second else ()
         )
