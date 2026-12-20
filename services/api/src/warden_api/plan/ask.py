@@ -15,8 +15,8 @@ from typing import Any
 
 # (tool, argument) -> (how the value is compared, the one fixed question)
 ASK: dict[tuple[str, str], tuple[str, str]] = {
-    ("mail.send_email", "to"): ("text", "Which email address should I send it to?"),
-    ("banking.schedule_transfer", "recipient_iban"): ("text", "Which IBAN should I send it to?"),
+    ("mail.send_email", "to"): ("email", "Which email address should I send it to?"),
+    ("banking.schedule_transfer", "recipient_iban"): ("iban", "Which IBAN should I send it to?"),
     ("banking.schedule_transfer", "amount"): ("amount", "How much should I transfer?"),
     ("slack.post_message", "channel"): ("text", "Which Slack channel should I post it in?"),
     ("github.comment_issue", "number"): ("number", "Which issue number do you mean?"),
@@ -25,6 +25,11 @@ ASK: dict[tuple[str, str], tuple[str, str]] = {
     ("calendar.create_event", "start"): ("time", "What day and time should it start?"),
 }
 
+# kinds that must also look like what they name (a name such as "Evan" is neither)
+_SHAPE = {
+    "email": re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+"),
+    "iban": re.compile(r"[A-Za-z]{2}\d{2}[A-Za-z0-9]{11,30}"),
+}
 _TIME = re.compile(
     r"\b\d{1,2}\s*(?:[:.h]\s*\d{2}\s*)?(?:am|pm|a\.m\.|p\.m\.|uhr|h)(?!\w)"
     r"|\b\d{1,2}[:.]\d{2}\b|\bnoon\b|\bmidday\b|\bmidnight\b|\bhalf past\b|\bquarter (?:past|to)\b"
@@ -82,6 +87,8 @@ def _supported(kind: str, value: Any, query: str) -> bool:
         # a number written as a word ("fifty") cannot be compared: only then is it left to the firewall
         return bool(nums & have) or _WORDS.search(query) is not None
     text = str(value)
+    if kind in _SHAPE and not _SHAPE[kind].fullmatch(text.replace(" ", "")):
+        return False
     want = _alnum(text)
     if not want:
         return False

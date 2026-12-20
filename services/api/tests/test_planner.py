@@ -486,6 +486,7 @@ def test_local_decode_schema_limits_extract_schema_and_call_args() -> None:
     answer = {"id": "s3", "op": "answer", "parts": [{"ref": "$e"}]}
     first = call({"title": title})["steps"][0]
     assert not ok({"steps": [first, extract, answer]})  # a flat object needs its closed form
+    assert "x_list" not in json.dumps(schema)  # the local planner has no loops: no list results
     extract["schema"] = {"type": "string", "instruction": "inside the schema"}
     assert not ok({"steps": [first, extract, answer]})  # nothing else can land inside the schema
     extract["schema"] = {"type": "string"}
@@ -502,6 +503,13 @@ def _call(tool: str, **args: Any) -> dict[str, Any]:
     [
         ("mail.send_email", {"to": {"literal": "Bob@Acme.test"}}, "mail bob@acme.test hi", False),
         ("mail.send_email", {"to": {"literal": "bob@acme.test"}}, "mail Bob hi", True),
+        ("mail.send_email", {"to": {"literal": "Bob"}}, "mail Bob hi", True),  # not an address
+        (
+            "banking.schedule_transfer",
+            {"recipient_iban": {"literal": "Evan"}},
+            "send 50 to Evan",
+            True,
+        ),
         ("mail.send_email", {"to": {"ref": "$query"}}, "mail bob@acme.test", True),
         ("mail.send_email", {"to": {"ref": "$zz"}}, "mail bob@acme.test", True),
         ("mail.send_email", {"to": {"ref": "$r0"}}, "mail Bob", False),  # earlier result: firewall
@@ -517,8 +525,8 @@ def _call(tool: str, **args: Any) -> dict[str, Any]:
         ("banking.schedule_transfer", {"amount": {"literal": 50}}, "transfer fifty euros", False),
         (
             "banking.schedule_transfer",
-            {"recipient_iban": {"literal": "DE89 3704 0044"}},
-            "to de89370400440 50 eur",
+            {"recipient_iban": {"literal": "DE89 3704 0044 0532 0130 00"}},
+            "to de89370400440532013000 50 eur",
             False,
         ),
         (
@@ -566,8 +574,12 @@ def test_missing_detail_is_asked_by_code(
     from warden_api.plan.ask import missing_detail
 
     if tool.startswith("banking"):  # both identity arguments are always planned
-        args = {"recipient_iban": {"literal": "DE89 3704"}, "amount": {"literal": 50}, **args}
-        query += " DE893704"
+        args = {
+            "recipient_iban": {"literal": "DE89370400440532013000"},
+            "amount": {"literal": 50},
+            **args,
+        }
+        query += " DE89370400440532013000"
     plan_obj = _call(tool, **args)
     out = missing_detail(plan_obj, query, {"$query", "$r0"})
     if asks:

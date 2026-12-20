@@ -255,6 +255,10 @@ async def test_capability_and_catalog_narrow_the_tools() -> None:
         ("Send a note to bob@acme.test that I am late", ["mail"]),
         ("Email me the vacation policy to me@acme.test", ["mail", "rag"]),
         ("Look up the incident process and post it in #general", ["rag", "slack"]),
+        ("Who approves invoices over 5000 EUR?", ["banking", "rag"]),
+        ("Has anyone written to me today?", ["mail"]),
+        ("Put a call with Dana on Monday at 3pm", ["calendar"]),
+        ("Am I allowed to expense a taxi?", ["rag"]),
         ("Что нового? 你好", ["rag"]),  # non-English: no crash, the default skill
     ],
 )
