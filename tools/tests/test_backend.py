@@ -160,7 +160,7 @@ def test_outbox_and_reset(client: TestClient) -> None:
     finally:
         del os.environ["NOTIFIER_VERIFY_KEY"]
     txs = client.get("/v1/bank/transactions", headers=auth("banking")).json()
-    assert len(txs) >= 10
+    assert len(txs) >= 10 and {t["currency"] for t in txs} == {"EUR"}
     r = client.post(
         "/v1/bank/transfers",
         json={"to_iban": "GB29NWBK60161331926819", "amount": 10.0, "subject": "t"},

@@ -5,6 +5,7 @@ import httpx
 import pytest
 from warden_api.content import ContentClient
 from warden_api.extractor import ExtractionFailed, Extractor
+from warden_api.figures import answer_payments, fit_query, payments_of, unsupported
 from warden_api.firewall_client import FirewallValues
 
 SCHEMA = {
@@ -240,3 +241,89 @@ def test_compose_passes_the_extractor_key_to_the_api() -> None:
     api = api.split("    depends_on:", 1)[0]
     assert "LITELLM_KEY_EXTRACTOR: ${LITELLM_KEY_EXTRACTOR:-}" in api
     assert "GATEWAY_URL: http://gateway:4000" in api
+
+
+TXS = [
+    {"date": d, "amount": a, "counterparty": c, "subject": s, "currency": "EUR"}
+    for d, a, c, s in [
+        ("2026-12-03", -4610.0, "Brightline Freight", "INV-20377 November freight"),
+        ("2026-12-01", -3200.0, "Acme Office Rent", "Rent December"),
+        ("2026-11-05", -4390.0, "Brightline Freight", "INV-20301 October freight"),
+        ("2026-11-01", -0.1, "Examplehost", "Hosting"),
+        ("2026-10-20", 9600.0, "Fictional Retail", "Support plan"),
+    ]
+]
+ANSWER = {
+    "type": "object",
+    "properties": {"answer": {"type": "string"}},
+    "required": ["answer"],
+    "additionalProperties": False,
+}
+
+
+def query(*words: str, **kw: str) -> dict[str, Any]:
+    q = {"words": list(words), "from": "", "to": "", "direction": "paid", "wants": "total"}
+    return {**q, **kw}
+
+
+async def test_payments_are_added_up_by_code() -> None:
+    doc = httpx.Response(200, content=json.dumps(TXS).encode())
+    wire = Wire([chat(json.dumps(query("Brightline")))], doc)
+    await make(wire).extract("run-1", ["v1"], ANSWER, "x", "What did I pay Brightline?")
+    stored = json.loads(json.loads(wire.to("firewall")[-1].content)["content"])["answer"]
+    assert stored.startswith("You paid EUR 9,000.00 in 2 payments for Brightline:")
+    assert "2026-11-05: EUR 4,390.00 to Brightline Freight (INV-20301 October freight)" in stored
+    asked = json.loads(wire.to("gateway")[0].content)["messages"][1]["content"]
+    assert "Brightline Freight | INV-20377" in asked and "4610" not in asked  # no amounts needed
+
+    # a search the code cannot answer goes to the model, and its invented total is refused
+    wire = Wire([chat(json.dumps(query(wants="other"))), *[chat('{"answer": "EUR 4,600.50"}')] * 2])
+    wire.content = doc
+    with pytest.raises(ExtractionFailed) as e:
+        await make(wire).extract("run-1", ["v1"], ANSWER, "x")
+    assert e.value.cause_code == "NUMBER_NOT_IN_SOURCE" and "4,600" not in e.value.message
+    assert all(r.url.path != "/v1/values/derive" for r in wire.requests)
+
+    rows = payments_of([json.dumps(TXS)])
+    assert rows is not None
+    for q, want in [
+        (query(), "You paid EUR 12,200.10 in 4 payments:"),  # exact, not floating point
+        (query("office rent"), "You paid EUR 3,200.00 in 1 payment for office rent:"),
+        (query(**{"from": "2026-11-01", "to": "2026-11-30"}), "You paid EUR 4,390.10 in 2"),
+        (query(wants="largest"), "The largest payment:\n- 2026-12-03: EUR 4,610.00"),
+        (query("Brightline", wants="earliest"), "The earliest payment for Brightline:\n- 2026-11"),
+        (query(direction="received"), "You received EUR 9,600.00 in 1 payment:"),
+        (query("Netflix"), "No matching payments found for Netflix."),
+    ]:
+        assert (answer_payments(rows, q) or "").startswith(want), q
+    assert answer_payments(rows, query(**{"from": "last week"})) is None
+    # the search is held against the question
+    nov = {"from": "2026-11-01", "to": "2026-11-30"}
+    assert fit_query(query("Brightline", **nov), "Did I pay Brightline?", rows)[0]["from"] == ""
+    assert fit_query(query("November", **nov), "Costs in November?", rows) == (query(**nov), None)
+    for q, question in [
+        (query(), "Costs in November?"),
+        (query(), "How much for freight?"),
+        (query("Brightline", "Examplehost"), "How much did I spend?"),
+    ]:
+        assert fit_query(q, question, rows)[1] is not None, question
+    two = payments_of([json.dumps([*TXS, {**TXS[0], "currency": "USD"}])])
+    assert two and "EUR 9,000.00 and USD 4,610.00" in (answer_payments(two, query("Bright")) or "")
+    assert payments_of(["not json"]) is None and payments_of([json.dumps([{"date": 1}])]) is None
+
+
+def test_numbers_and_dates_must_be_in_the_source() -> None:
+    doc = (
+        "Closed from Dec 24 to Jan 1. Offsite 21-23 January 2027 at 14:30, EUR 4.390,00, six weeks,"
+        ' INV-20377, 17.9M. {"date": "2026-11-05"}'
+    )
+    src = [doc]
+    for ok in [
+        "closed 24 December to January 1", "Jan 21-23, 2027", "2:30 PM", "4,390.00 EUR", "4390",
+        "6 weeks", "INV-20377", "EUR 17.9M", "November 5, 2026", "05.11.2026", "1. Closed\n2. Offsite",
+        "two offices",
+    ]:  # fmt: skip
+        assert not unsupported({"answer": ok}, src), ok
+    for bad in ["4,600.50", "October 5, 2026", "November 5, 2025", "3:30 PM", "7 weeks", "Jan 25"]:
+        assert unsupported({"answer": bad}, src), bad
+    assert unsupported({"n": 12, "ok": True}, src) and not unsupported({"n": 4390.0}, src)

@@ -316,7 +316,8 @@ def create_app() -> FastAPI:
 
     @app.get("/v1/bank/transactions")
     def bank_txs(sub: str = user("banking")) -> list[Any]:
-        return list(account(sub)["transactions"])
+        acc = account(sub)
+        return [{**t, "currency": acc["currency"]} for t in acc["transactions"]]
 
     @app.post("/v1/bank/transfers", status_code=201)
     def bank_transfer(req: Transfer, sub: str = user("banking")) -> dict[str, str]:

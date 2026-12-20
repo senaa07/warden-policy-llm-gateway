@@ -113,6 +113,7 @@ export const CODE_TEXT: Record<string, string> = {
     PLANNER_FAILED: "The planning model did not answer. Try again in a minute.",
     MODEL_BUSY: "The model is busy right now. Try again in a minute.",
     EXTRACTION_FAILED: "Warden could not read the answer from the data. Try again or ask it in other words.",
+    NUMBER_NOT_IN_SOURCE: "The answer had a number or date that is not in the data, so it was not shown. Try again or ask it in other words.",
     LLM_CONFIDENTIALITY_EXCEEDED: "This data is too sensitive for the model, so the step was stopped.",
     TOOL_ERROR: "The tool could not find this item, or it failed.",
     TOOL_OUTCOME_UNKNOWN:

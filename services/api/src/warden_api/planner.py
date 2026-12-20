@@ -82,7 +82,7 @@ def today_text(now: datetime) -> str:
     )
 
 
-def _now() -> datetime:
+def now_local() -> datetime:
     return datetime.now(ZoneInfo(os.environ.get("WARDEN_TIMEZONE") or DEFAULT_TIMEZONE))
 
 
@@ -376,7 +376,7 @@ async def plan(
                 skills,
                 schema_in_prompt=claude,
                 raw_context=raw_context,
-                today=today_text(now or _now()),
+                today=today_text(now or now_local()),
             ),
         },
     ]
