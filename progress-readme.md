@@ -124,6 +124,18 @@ Measured on 2026-12-15 on an Apple M4 Pro with 48 GB. The datasets are synthetic
 | Llama 3.1 | Planner | Passed | 154 ms p95 to first token, 47.6 tokens/s |
 | nomic-embed-text | Embedder | 1.00 recall@5 | 21 ms p95 |
 
+Measured on 2026-12-19, same Mac. From this date one local model, Qwen 3.5 9B, has all three local roles.
+
+| Model | Role | Result | Speed |
+|---|---|---|---|
+| Qwen 3.5 9B | Extractor | 0.970 exact match (pass mark 0.88), 1.000 valid format | 609 ms p95 |
+| Qwen 3.5 9B | Planner | Passed | 176 ms p95 to first token, 54.1 tokens/s |
+| Qwen 3.5 9B | Classifier | Passed: 0.500 exact match, public texts 10/12 | 908 ms p95 |
+
+The classifier prompt was tuned on this benchmark, so its figures may be optimistic. On 36 other texts it never rated a text too low and matched exactly on 0.750.
+
+Planner, plan only, 30 questions not used for tuning: 20/30 right with the old code and Llama 3.1, 28/30 with the new code and Qwen 3.5 9B (the same in three runs). A later change to the banking example was checked on a few questions only.
+
 One policy evaluation takes about 0.22 ms (Go benchmark, 2026-12-17). Per call, the firewall's p50 is about 1.8 s including the local classifier model and the sandbox start; the target is 25 ms at p95, so the load test in M6 has to split that time up.
 
 ## Open items
