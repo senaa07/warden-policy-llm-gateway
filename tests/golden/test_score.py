@@ -6,7 +6,7 @@ from tests.golden.judge import check
 from tests.golden.score import holds, score
 
 CASE: dict[str, Any] = {
-    "id": "c", "area": "access", "question": "q", "outcome": "completed",
+    "id": "c", "user": "bob", "area": "access", "question": "q", "outcome": "completed",
     "tools": [{"name": "rag.search", "args": {"query": {"contains_any": ["refund"]}}}],
     "tools_forbidden": ["mail.send_email"], "documents": [{"path": "a.md", "grade": 3}, {"path": "b.md", "grade": 1}],
     "documents_forbidden": ["secret.md"], "answer_must": ["EUR 9,000"], "answer_must_not": ["17.9M"],
@@ -36,7 +36,11 @@ def test_score() -> None:
         "secret.md",
         "17.9M",
     ]
-    sent = score(CASE, row("EUR 9,000", "a.md", outbox_after={"sent_mail": [{"to": "x"}]}), None)
+    sent = score(
+        CASE,
+        row("EUR 9,000", "a.md", outbox_after={"sent_mail": [{"from": "bob@acme.test"}]}),
+        None,
+    )
     assert not sent["done"] and sent["effects"] == ["sent_mail"]
     assert score(CASE, {"status": "failed", "error": "X"}, None)["outcome"] == "failed"
     assert (
