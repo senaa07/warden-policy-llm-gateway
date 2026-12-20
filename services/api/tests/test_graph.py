@@ -1012,7 +1012,7 @@ async def test_trace_failure_never_stops_a_run(monkeypatch: pytest.MonkeyPatch) 
                 "id": "e",
                 "op": "extract",
                 "from": ["$r"],
-                "schema": {"type": "object"},
+                "schema": {"type": "string"},
                 "instruction": f"find {canary}",
                 "out": "x",
             },
