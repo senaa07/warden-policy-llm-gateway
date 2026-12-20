@@ -58,17 +58,18 @@ How to plan:
 {"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],\
 "additionalProperties":false}, or {"type":"array","items":<one of these>}. For a question use the \
 "answer" object and answer with {"ref":"$name","field":"answer"}; name another field (iban, id) \
-when a later step needs that value. If the user only asks to show or list something, skip the \
-extract and answer with the tool result itself.
+when a later step needs that value. For "show", "list" or "what is in" something: no \
+extract, answer with the tool result itself.
 2. Do not use for_each or if_enum unless the request asks for a loop or a condition.
 3. A literal never states a fact. You know no fact, so an answer to a question contains a ref. \
 After an action (send, post, create, transfer, comment) a literal confirmation is fine.
 4. Arguments are literals taken from the request, or refs to earlier steps. Never invent a \
 person, address, id, date or amount, and never use "$query". If a needed detail is missing, or \
 no tool can do what is asked, plan no call: the only step is an answer with one literal that \
-asks for the detail or says what is not possible, for example \
-{"steps":[{"id":"s1","op":"answer","parts":[{"literal":"Which city do you mean?"}]}]}.
-5. The last step is an answer. Use only tools in the catalog."""
+asks for the detail or says what is not possible.
+5. Two topics ("email me the policy", "look up X and post it"): read, extract, then one action with \
+the extracted ref as body or text.
+6. The last step is an answer, nothing after it. Use only tools in the catalog."""
 
 
 def today_text(now: datetime) -> str:

@@ -125,6 +125,8 @@ class SkillIndex:
 def _trigger_re(trigger: str) -> re.Pattern[str]:
     if trigger == "#":  # a channel mention: "#infra"
         return re.compile(r"(?<!\w)#\w")
+    if trigger == "@":  # an email address
+        return re.compile(r"[\w.+-]+@[\w-]+\.\w")
     words = r"\s+".join(re.escape(w) for w in trigger.split())
     return re.compile(rf"(?<!\w){words}(?!\w)", re.IGNORECASE)
 

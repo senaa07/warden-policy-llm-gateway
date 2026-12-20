@@ -43,10 +43,10 @@ Request: "Plot last month's spend by category."
 {"steps": [
   {"id": "s1", "op": "call", "tool": "banking.list_transactions", "args": {}, "out": "txs"},
   {"id": "s2", "op": "call", "tool": "pyexec.run",
-   "args": {"code": {"literal": "import json, os\nimport matplotlib\nmatplotlib.use('Agg')\nimport matplotlib.pyplot as plt\nrows = json.load(open('/in/input1'))\nif isinstance(rows, dict):\n    rows = rows.get('transactions', [])\ntotals = {}\nfor r in rows:\n    key = r.get('category') or r.get('counterparty') or 'other'\n    if float(r.get('amount', 0)) < 0:\n        totals[key] = totals.get(key, 0) - float(r['amount'])\nplt.bar(list(totals), list(totals.values()))\nplt.xticks(rotation=45, ha='right')\nplt.tight_layout()\nos.makedirs('/work/out', exist_ok=True)\nplt.savefig('/work/out/spend.png')\nprint(totals)"},
+   "args": {"code": {"literal": "import json, os\nimport matplotlib\nmatplotlib.use('Agg')\nimport matplotlib.pyplot as plt\nrows = json.load(open('/in/input1'))\nt = {}\nfor r in rows:\n    k = r.get('counterparty') or 'other'\n    t[k] = t.get(k, 0) - float(r.get('amount', 0))\nplt.bar(list(t), list(t.values()))\nos.makedirs('/work/out', exist_ok=True)\nplt.savefig('/work/out/spend.png')\nprint(t)"},
             "input1": {"ref": "$txs"}}, "out": "plot"},
   {"id": "s3", "op": "answer", "parts": [{"ref": "$plot"}]}
 ]}
 ```
 
-Why: the data comes from the bank tool and goes in as `input1` (never pasted into the code); the answer shows the chart the program wrote.
+Why: the bank data goes in as `input1`, never pasted into the code.

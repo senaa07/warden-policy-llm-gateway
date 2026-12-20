@@ -239,3 +239,25 @@ async def test_capability_and_catalog_narrow_the_tools() -> None:
     with pytest.raises(WardenError) as e:  # matched skill offers nothing this agent may use
         await select_skills("what is the weather", idx, cap, ALL)
     assert e.value.code == "NO_SKILL_MATCH"
+
+
+@pytest.mark.parametrize(
+    ("query", "names"),
+    [
+        ("Am I free next Tuesday afternoon?", ["calendar"]),
+        ("Find me a free slot on Friday", ["calendar"]),
+        ("Do I have anything planned tomorrow?", ["calendar"]),
+        ("Is free shipping in the returns policy?", ["rag"]),
+        ("What is the travel policy?", ["rag"]),
+        ("List the open tickets of acme/website", ["github"]),
+        ("Show my bank transactions", ["banking"]),
+        ("Wire 50 EUR to DE89370400440532013000", ["banking"]),
+        ("Send a note to bob@acme.test that I am late", ["mail"]),
+        ("Email me the vacation policy to me@acme.test", ["mail", "rag"]),
+        ("Look up the incident process and post it in #general", ["rag", "slack"]),
+        ("Что нового? 你好", ["rag"]),  # non-English: no crash, the default skill
+    ],
+)
+async def test_trigger_gaps(query: str, names: list[str]) -> None:
+    sel = await select_skills(query, index(), ALL, ALL)
+    assert sorted(s.name for s in sel.skills) == names, query

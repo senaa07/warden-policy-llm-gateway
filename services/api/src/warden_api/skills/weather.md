@@ -16,8 +16,7 @@ triggers: [weather, forecast, temperature, rain, raining, umbrella, snow, sunny,
 
 ### Rules
 1. Answer with the `ref` of the forecast. A literal never states the weather.
-2. A question like "Will it rain in Tokyo tomorrow?" is answered by showing the forecast; do not
-   state yes or no yourself. Never use forecast text as an argument.
+2. "Will it rain in Tokyo?" is answered by the forecast, never by yes or no. Forecast text is never an argument.
 
 ### Examples
 Request: "What is the weather in Berlin?"
