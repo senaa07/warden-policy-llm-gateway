@@ -70,7 +70,7 @@ func TestValuesEndpoints(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &e)
 		return e.Code
 	}
-	good := map[string]any{"parents": []string{untrustedConf, trustedPub}, "content": "2026-12-20", "value_type": "date", "producer_kind": "extractor", "run_id": run}
+	good := map[string]any{"parents": []string{untrustedConf, trustedPub}, "content": "1987-06-05", "value_type": "date", "producer_kind": "extractor", "run_id": run}
 
 	rec := do("POST", "/v1/values/derive", good)
 	if rec.Code != http.StatusCreated {
@@ -83,7 +83,7 @@ func TestValuesEndpoints(t *testing.T) {
 	if m.RunID != run || m.Label.Integrity != "untrusted" || m.Label.Confidentiality != "confidential" || !slices.Equal(m.Label.Readers, []string{"alice", "bob"}) {
 		t.Fatalf("derived label %+v", m)
 	}
-	if m.ContentLen == nil || *m.ContentLen != int64(len("2026-12-20")) {
+	if m.ContentLen == nil || *m.ContentLen != int64(len("1987-06-05")) {
 		t.Fatalf("derive content_len %v", m.ContentLen)
 	}
 	var view struct {
@@ -131,7 +131,7 @@ func TestValuesEndpoints(t *testing.T) {
 	}
 
 	rec = do("GET", "/v1/values/"+m.ID, nil)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"effective_label"`) || strings.Contains(rec.Body.String(), "2026-12-20") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"effective_label"`) || strings.Contains(rec.Body.String(), "1987-06-05") {
 		t.Fatalf("get: %d %s", rec.Code, rec.Body)
 	}
 	if rec := do("GET", "/v1/values/v_nope", nil); rec.Code != 404 || code(rec) != "VALUE_NOT_FOUND" {
@@ -143,7 +143,7 @@ func TestValuesEndpoints(t *testing.T) {
 			t.Fatalf("content purpose %q: %d %s", q, rec.Code, rec.Body)
 		}
 	}
-	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=extract&run_id="+m.RunID, nil); rec.Code != 403 || code(rec) != "LLM_CONFIDENTIALITY_EXCEEDED" || strings.Contains(rec.Body.String(), "2026-12-20") {
+	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=extract&run_id="+m.RunID, nil); rec.Code != 403 || code(rec) != "LLM_CONFIDENTIALITY_EXCEEDED" || strings.Contains(rec.Body.String(), "1987-06-05") {
 		t.Fatalf("gate refusal: %d %s", rec.Code, rec.Body)
 	}
 	// extract, answer and control reads name the run that owns the value.
@@ -161,16 +161,16 @@ func TestValuesEndpoints(t *testing.T) {
 			t.Fatalf("%s foreign run: %d %s", p, rec.Code, rec.Body)
 		}
 	}
-	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=control&run_id="+run, nil); rec.Code != 200 || rec.Body.String() != "2026-12-20" {
+	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=control&run_id="+run, nil); rec.Code != 200 || rec.Body.String() != "1987-06-05" {
 		t.Fatalf("control: %d %s", rec.Code, rec.Body)
 	}
 	denied = m.ID
-	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=answer&run_id="+run, nil); rec.Code != 403 || code(rec) != "READER_DENIED" || strings.Contains(rec.Body.String(), "2026-12-20") {
+	if rec := do("GET", "/v1/values/"+m.ID+"/content?purpose=answer&run_id="+run, nil); rec.Code != 403 || code(rec) != "READER_DENIED" || strings.Contains(rec.Body.String(), "1987-06-05") {
 		t.Fatalf("reader denied: %d %s", rec.Code, rec.Body)
 	}
 	denied = ""
 	rec = do("GET", "/v1/values/"+m.ID+"/content?purpose=answer&run_id="+run, nil)
-	if rec.Code != 200 || rec.Body.String() != "2026-12-20" {
+	if rec.Code != 200 || rec.Body.String() != "1987-06-05" {
 		t.Fatalf("content: %d %s", rec.Code, rec.Body)
 	}
 	if l := logs.String(); !strings.Contains(l, "value content read") || !strings.Contains(l, m.ID) || !strings.Contains(l, run) || !strings.Contains(l, `"caller":"api"`) {
@@ -193,10 +193,10 @@ func TestValuesEndpoints(t *testing.T) {
 	if rec := doAs(viewPath, ""); rec.Code != 400 || code(rec) != "BAD_REQUEST" {
 		t.Fatalf("view without viewer: %d %s", rec.Code, rec.Body)
 	}
-	if rec := doAs(viewPath, "stranger"); rec.Code != 403 || code(rec) != "READER_DENIED" || strings.Contains(rec.Body.String(), "2026-12-20") {
+	if rec := doAs(viewPath, "stranger"); rec.Code != 403 || code(rec) != "READER_DENIED" || strings.Contains(rec.Body.String(), "1987-06-05") {
 		t.Fatalf("view denied: %d %s", rec.Code, rec.Body)
 	}
-	if rec := doAs(viewPath, "alice"); rec.Code != 200 || rec.Body.String() != "2026-12-20" {
+	if rec := doAs(viewPath, "alice"); rec.Code != 200 || rec.Body.String() != "1987-06-05" {
 		t.Fatalf("view: %d %s", rec.Code, rec.Body)
 	}
 	if !strings.Contains(logs.String(), `"viewer":"alice"`) {
