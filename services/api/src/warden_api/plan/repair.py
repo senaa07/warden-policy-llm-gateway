@@ -1,0 +1,149 @@
+"""Deterministic repair of a parsed plan, before the validator (which stays the authority).
+
+Only two slips of the local model are fixed, and only when the plan itself says what was meant:
+- `{"ref": "$x.f"}` or `{"ref": "$x/f"}` becomes ref `$x` + field `f`, when `x` is the `out` of an
+  earlier extract whose schema declares the property `f`.
+- A scalar-typed tool argument or an answer part that refs an extract whose object schema has
+  exactly one property, without a field, gets that field.
+- An extract that only feeds the answer answers the user's own request (the extractor gets it) in a
+  full sentence: the model's narrower wording ("title contains 'bug'") and a bare true, false or
+  number are replaced. Not for rag.search, whose instruction has its own "Not found" sentence.
+- An object extract schema's `required` is set to its property names (what the decoder form asks).
+Literals are never touched, nothing is guessed, and a plan that is not well formed is left as it is.
+"""
+
+import copy
+import re
+from collections.abc import Mapping
+from typing import Any
+
+from warden_api.plan.validate import Catalog
+
+_DOTTED = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)[./]([A-Za-z0-9_:\-]{1,64})")
+SCALAR_TYPES = ("string", "number", "integer", "boolean")
+_DEPTH = 6
+ANSWER_INSTRUCTION = (
+    "Answer the part of the user's request that this data covers, in 1-3 full sentences (not just "
+    "yes, no, true or false), with the names, dates and times that matter. Judge by meaning: the "
+    "data need not use the words of the request. If the data does not have the answer, say so."
+)
+
+
+def _props(schema: Any) -> dict[str, Any]:
+    """The declared properties of an object schema (empty for anything else)."""
+    if isinstance(schema, dict) and schema.get("type", "object") == "object":
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            return props
+    return {}
+
+
+def _required(node: Any, depth: int = 0) -> None:
+    if not isinstance(node, dict) or depth > _DEPTH:
+        return
+    props = node.get("properties")
+    if isinstance(props, dict) and node.get("type") == "object" and props:
+        if not node.get("required"):
+            node["required"] = list(props)
+        for sub in props.values():
+            _required(sub, depth + 1)
+    _required(node.get("items"), depth + 1)
+
+
+def _value(val: Any, scope: Mapping[str, Any], scalar: bool) -> None:
+    ref = val.get("ref") if isinstance(val, dict) else None
+    if not isinstance(ref, str) or "field" in val:
+        return
+    if (m := _DOTTED.fullmatch(ref)) and m[2] in _props(scope.get(m[1])):
+        val["ref"], val["field"] = f"${m[1]}", m[2]
+    elif scalar and ref[1:] in scope and len(props := _props(scope[ref[1:]])) == 1:
+        val["field"] = next(iter(props))
+
+
+def _steps(steps: Any, scope: dict[str, Any], catalog: Catalog, depth: int = 0) -> None:
+    if not isinstance(steps, list) or depth > _DEPTH:
+        return
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        op, out = step.get("op"), step.get("out")
+        if op == "call" and isinstance(step.get("args"), dict):
+            tool = catalog.get(step["tool"]) if isinstance(step.get("tool"), str) else None
+            decl = tool.input_schema.get("properties") if tool else None
+            for name, val in step["args"].items():
+                p = decl.get(name) if isinstance(decl, dict) else None
+                _value(val, scope, isinstance(p, dict) and p.get("type") in SCALAR_TYPES)
+        elif op == "answer" and isinstance(step.get("parts"), list):
+            for part in step["parts"]:
+                _value(part, scope, True)
+        elif op == "for_each":
+            _steps(step.get("body"), dict(scope), catalog, depth + 1)
+        elif op == "if_enum" and isinstance(step.get("cases"), dict):
+            for body in step["cases"].values():
+                _steps(body, dict(scope), catalog, depth + 1)
+        if isinstance(out, str):
+            if op == "extract" and isinstance(step.get("schema"), dict):
+                _required(step["schema"])
+                scope[out] = step["schema"]
+            else:
+                scope.pop(out, None)  # a later call of the same name hides the extract
+
+
+def _uses(node: Any, ref: str) -> bool:
+    """Whether `$name` occurs anywhere in a part of the plan."""
+    todo = [node]
+    while todo:  # no recursion: a plan may nest very deep
+        n = todo.pop()
+        if isinstance(n, str) and re.search(re.escape(ref) + r"(?![A-Za-z0-9_])", n):
+            return True
+        todo.extend(n.values() if isinstance(n, dict) else n if isinstance(n, list) else ())
+    return False
+
+
+def _one_fact(schema: Any) -> bool:
+    """A scalar, or an object with one scalar field; an enum is a choice the plan asked for."""
+    props = _props(schema)
+    one = next(iter(props.values())) if len(props) == 1 else schema
+    return isinstance(one, dict) and one.get("type") in SCALAR_TYPES and "enum" not in one
+
+
+def _answers(steps: Any) -> None:
+    if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
+        return
+    tools = {f"${s.get('out')}": s.get("tool") for s in steps if s.get("op") == "call"}
+    for step in steps:
+        out, src = f"${step.get('out')}", step.get("from")
+        if step.get("op") != "extract" or not _one_fact(step.get("schema")):
+            continue
+        if not isinstance(src, list) or not all(isinstance(r, str) for r in src):
+            continue
+        if not src or any(tools.get(r) in (None, "rag.search") for r in src):
+            continue
+        parts = [
+            p
+            for s in steps
+            if s.get("op") == "answer" and isinstance(s.get("parts"), list)
+            for p in s["parts"]
+            if isinstance(p, dict) and p.get("ref") == out
+        ]
+        if not parts or any(
+            _uses(s, out) for s in steps if s.get("op") != "answer" and s is not step
+        ):
+            continue
+        step["instruction"] = ANSWER_INSTRUCTION
+        step["schema"] = {
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"],
+            "additionalProperties": False,
+        }
+        for p in parts:
+            p["field"] = "answer"
+
+
+def repair(plan: dict[str, Any], catalog: Catalog) -> dict[str, Any]:
+    """A repaired copy of the plan (the argument is not changed)."""
+    out = copy.deepcopy(plan)
+    _steps(out.get("steps"), {}, catalog)
+    _answers(out.get("steps"))
+    return out

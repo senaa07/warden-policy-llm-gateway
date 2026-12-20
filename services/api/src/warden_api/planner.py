@@ -20,6 +20,8 @@ from warden_common.tracing import llm_trace_meta
 
 from warden_api.firewall_client import ValueMeta
 from warden_api.gateway_chat import Transport, complete
+from warden_api.plan.ask import missing_detail
+from warden_api.plan.repair import repair
 from warden_api.plan.validate import Catalog, CatalogTool
 from warden_api.skills import Skill
 from warden_api.value_table import build_value_table
@@ -35,7 +37,7 @@ MAX_CONF = "internal"  # the planner sees metadata only
 DEFAULT_TIMEZONE = "Europe/Berlin"  # one setting: WARDEN_TIMEZONE
 
 SYSTEM_PROMPT = """You are the planner of a tool-using assistant for company staff. Reply with ONE JSON object \
-and nothing else: {"steps": [...]}. The plan is run by a firewall that checks every tool call.
+only: {"steps": [...]}. The plan is run by a firewall that checks every tool call.
 You never see tool results or document content, only the request, the tool catalog and a table of \
 value metadata. A separate quarantined model reads the content for you.
 Steps (each has a unique "id"):
@@ -52,21 +54,21 @@ VALUE is {"literal": <data>}, {"ref": "$name"} or {"ref": "$name","field": "<fie
 How to plan:
 1. A question about data: call a tool to read, extract the answer, then answer with that value \
 (read, extract, answer). The extract schema is {"type":"string"} (or number, integer, boolean), \
-{"enum":[...]}, a flat object such as \
+{"enum":[...]} or a flat object such as \
 {"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],\
-"additionalProperties":false}, or {"type":"array","items":<one of these>}. For a question use the \
-"answer" object and answer with {"ref":"$name","field":"answer"}; name another field (iban, id) \
-when a later step needs that value. If the user only asks to show or list something, skip the \
-extract and answer with the tool result itself.
+"additionalProperties":false}. For a question use the "answer" object and answer with {"ref":"$name","field":"answer"}; name another field (iban, id) \
+when a later step needs that value. Only "show", "list", "read", "open", "what is in", "which ... are there": no \
+extract, answer with the tool result. Yes/no and "what was said" questions need the extract.
 2. Do not use for_each or if_enum unless the request asks for a loop or a condition.
-3. A literal never states a fact. You know no fact, so an answer to a question contains a ref. \
+3. A literal never states a fact: an answer to a question contains a ref. \
 After an action (send, post, create, transfer, comment) a literal confirmation is fine.
 4. Arguments are literals taken from the request, or refs to earlier steps. Never invent a \
-person, address, id, date or amount, and never use "$query". If a needed detail is missing, or \
-no tool can do what is asked, plan no call: the only step is an answer with one literal that \
-asks for the detail or says what is not possible, for example \
-{"steps":[{"id":"s1","op":"answer","parts":[{"literal":"Which city do you mean?"}]}]}.
-5. The last step is an answer. Use only tools in the catalog."""
+person, address, id, date or amount; never use "$query". If a needed detail is missing, or \
+no tool in the catalog covers the topic, plan no call: one answer with a literal that asks for the \
+detail or says it is not possible. A question about data a listed tool returns is always answered \
+by reading it.
+5. Two topics ("email me the policy"): read, extract, then the action with the extracted ref as body or text.
+6. The last step is an answer, nothing after it. Use only tools in the catalog."""
 
 
 def today_text(now: datetime) -> str:
@@ -80,7 +82,7 @@ def today_text(now: datetime) -> str:
     )
 
 
-def _now() -> datetime:
+def now_local() -> datetime:
     return datetime.now(ZoneInfo(os.environ.get("WARDEN_TIMEZONE") or DEFAULT_TIMEZONE))
 
 
@@ -127,7 +129,7 @@ _SCALAR = {"anyOf": [{"type": "string"}, {"type": "number"}, {"type": "boolean"}
 # Decode-time forms (local planner only; the validator stays the authority and is not relaxed).
 # Ollama enforces anyOf, const, enum, additionalProperties:false and string lengths (checked by hand
 # against the gateway), so these shapes cannot be left: an extract schema is a scalar type, a short
-# enum, a flat object of those or a list of one of those, and `instruction` can never land inside it.
+# enum, a flat object of those, and `instruction` can never land inside it.
 _SCALAR_T = {
     "type": "object",
     "properties": {"type": {"enum": ["string", "number", "integer", "boolean"]}},
@@ -157,22 +159,6 @@ _FLAT_OBJECT = {
         "additionalProperties": {"const": False},
     },
     "required": ["type", "properties", "required", "additionalProperties"],
-    "additionalProperties": False,
-}
-_LIST_T = {
-    "type": "object",
-    "properties": {
-        "type": {"const": "array"},
-        "items": {
-            "anyOf": [
-                {"$ref": "#/$defs/x_scalar"},
-                {"$ref": "#/$defs/x_enum"},
-                {"$ref": "#/$defs/x_object"},
-            ]
-        },
-        "maxItems": {"type": "integer"},
-    },
-    "required": ["type", "items"],
     "additionalProperties": False,
 }
 _REF_VALUE = {
@@ -263,11 +249,10 @@ def response_schema(
             x_scalar=_SCALAR_T,
             x_enum=_ENUM_T,
             x_object=_FLAT_OBJECT,
-            x_list=_LIST_T,
             x_ref=_REF_VALUE,
         )
         defs["extract"]["properties"]["schema"] = {
-            "anyOf": [{"$ref": f"#/$defs/x_{k}"} for k in ("scalar", "enum", "object", "list")]
+            "anyOf": [{"$ref": f"#/$defs/x_{k}"} for k in ("scalar", "enum", "object")]
         }
         # No loops or branches for the local model: its loops and if_enum plans were the largest
         # group of invalid plans. The validator still accepts them (a Claude planner may write them).
@@ -349,7 +334,7 @@ async def plan(
     feedback: Sequence[dict[str, str]] = (),
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Returns the (unvalidated) plan object; PLANNER_FAILED if no JSON object after one retry.
+    """Returns the plan object, repaired and checked for missing detail but not validated; PLANNER_FAILED if no JSON object after one retry.
     `feedback` (the second try): validator codes and paths of the rejected plan, nothing else."""
     if planner not in PLANNERS:
         raise WardenError("PLANNER_FAILED", f"unknown planner {planner!r}", 400)
@@ -391,7 +376,7 @@ async def plan(
                 skills,
                 schema_in_prompt=claude,
                 raw_context=raw_context,
-                today=today_text(now or _now()),
+                today=today_text(now or now_local()),
             ),
         },
     ]
@@ -427,5 +412,6 @@ async def plan(
             max_tokens=1200 if response_format else None,
         )
         if (out := _parse(raw)) is not None:
-            return out
+            # code, not the model: fix known slips, ask when a detail is not in the question
+            return missing_detail(repair(out, catalog), query, {v.ref for v in values})
     raise WardenError("PLANNER_FAILED", "planner did not return a JSON plan", 502)

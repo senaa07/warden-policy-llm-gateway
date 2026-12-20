@@ -111,7 +111,7 @@ To change a policy, edit the bundle, raise its `version`, run `make opa-test`, t
 | Web app | React, TypeScript, Vite, Tailwind, nginx |
 | Tools | MCP servers in Python |
 | Model gateway | LiteLLM with Warden's own hooks |
-| Models | Claude through a Max subscription; Llama 3.1 and nomic-embed-text through Ollama |
+| Models | Claude through a Max subscription; Qwen 3.5 9B and nomic-embed-text through Ollama |
 | Data | PostgreSQL with pgvector, Redis, SeaweedFS |
 | Tracing | Langfuse, self-hosted |
 | Runtime | Docker Compose on Colima with gVisor |
@@ -151,16 +151,14 @@ make images                 # build and pin the sandbox images
 **3. Approve the local models.** Warden refuses any model nobody has approved.
 
 ```bash
-ollama pull llama3.1
+make models ARGS="pull qwen3.5:9b"              # needs a current Ollama (0.40 works)
 make models ARGS="pull nomic-embed-text"
-make models ARGS="register llama3.1 --roles planner_local"
+make models ARGS="register qwen3.5:9b --roles planner_local,extractor,classifier"
 make models ARGS="register nomic-embed-text --roles embedder"
-make models ARGS="benchmark llama3.1"
+make models ARGS="benchmark qwen3.5:9b"
 make models ARGS="benchmark nomic-embed-text"
-make models ARGS="approve llama3.1 --by sec"
+make models ARGS="approve qwen3.5:9b --by sec"
 make models ARGS="approve nomic-embed-text --by sec"
-make models ARGS="add-role llama3.1:latest extractor"
-make models ARGS="add-role llama3.1:latest classifier"
 ```
 
 Model serving picks up approvals within 60 seconds. `curl -s localhost:8090/readyz` shows when it is ready.

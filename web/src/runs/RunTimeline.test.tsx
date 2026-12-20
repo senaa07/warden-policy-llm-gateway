@@ -1,5 +1,7 @@
 import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { describe, expect, it, vi } from "vitest";
+import { RunView } from "./RunView";
 import { badgeFor, mergeEvents, workingText } from "./events";
 import type { RunEvent } from "./events";
 import { RunTimeline } from "./RunTimeline";
@@ -20,6 +22,51 @@ function ev(seq: number, over: Partial<RunEvent> = {}): RunEvent {
     ...over,
   };
 }
+
+const view = vi.hoisted(() => ({ confirm: false }));
+vi.mock("./useRunEvents", () => ({ useRunEvents: () => ({ events: [], ended: true, error: null }) }));
+vi.mock("@/api/client", async (orig) => ({
+  ...(await orig<typeof import("@/api/client")>()),
+  api: async () => ({
+    run_id: "run_0123456789abcdef",
+    status: "failed",
+    error_code: "LLM_CONFIDENTIALITY_EXCEEDED",
+    plan_tools: [],
+    answer_parts: [],
+    approvals: [],
+    cached: false,
+    can_confirm_restricted: view.confirm,
+  }),
+}));
+
+describe("restricted confirmation", () => {
+  const show = (confirm: boolean, handler?: () => void) => {
+    view.confirm = confirm;
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <RunView runId="run_0123456789abcdef" onConfirmRestricted={handler} />
+      </QueryClientProvider>,
+    );
+  };
+  it("shows the button only when the server allows it and the question is known", async () => {
+    const on = vi.fn();
+    show(true, on);
+    (await screen.findByRole("button", { name: "Read restricted data with the local model" })).click();
+    expect(on).toHaveBeenCalledOnce();
+    expect(screen.getByText(/the read is recorded/)).toBeTruthy();
+  });
+  it("hides it otherwise", async () => {
+    show(false, () => {});
+    await screen.findByText("failed");
+    expect(screen.queryByRole("button", { name: /restricted/ })).toBeNull();
+  });
+  it("hides it after a reload, when the question is not known", async () => {
+    show(true);
+    await screen.findByText("failed");
+    expect(screen.queryByRole("button", { name: /restricted/ })).toBeNull();
+  });
+});
 
 describe("run timeline", () => {
   it("renders hostile text as text", () => {

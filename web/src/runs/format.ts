@@ -89,6 +89,7 @@ export const CODE_TEXT: Record<string, string> = {
     RUN_CANCELLED: "This run was cancelled before it started.",
     RUN_EXPIRED: "This question waited too long, so it was not run. Ask it again.",
     RUN_LIMIT: "You started too many runs recently. Try again later.",
+    RESTRICTED_REFUSED: "This could not be started again with restricted data. Ask the question again.",
     USER_DISABLED: "Your account is switched off, so this run did not start.",
     QUESTION_UNREADABLE: "The saved question could not be read. Ask it again.",
     RESOURCE_GROUP_REQUIRED: NO_ACCESS,
@@ -112,6 +113,7 @@ export const CODE_TEXT: Record<string, string> = {
     PLANNER_FAILED: "The planning model did not answer. Try again in a minute.",
     MODEL_BUSY: "The model is busy right now. Try again in a minute.",
     EXTRACTION_FAILED: "Warden could not read the answer from the data. Try again or ask it in other words.",
+    NUMBER_NOT_IN_SOURCE: "The answer had a number or date that is not in the data, so it was not shown. Try again or ask it in other words.",
     LLM_CONFIDENTIALITY_EXCEEDED: "This data is too sensitive for the model, so the step was stopped.",
     TOOL_ERROR: "The tool could not find this item, or it failed.",
     TOOL_OUTCOME_UNKNOWN:

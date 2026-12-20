@@ -36,7 +36,7 @@ CREATE TYPE run_status AS ENUM ('queued','running','waiting_approval','completed
 CREATE TABLE runs (
   id text PRIMARY KEY, agent_id text, user_id text, policy_bundle_sha bytea, mode text, source text,
   status run_status NOT NULL DEFAULT 'running', queued_query bytea, queued_at timestamptz,
-  started_at timestamptz, ended_at timestamptz, error text);
+  started_at timestamptz, ended_at timestamptz, error text, restricted_from text);
 """
 
 

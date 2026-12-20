@@ -22,6 +22,9 @@ Semantics fixed here (the executor must agree):
   except when its last call is a pure action (send, post, create, schedule, comment): then a
   literal confirmation is normal (ANSWER_WITHOUT_REF otherwise, only reported when the plan has no
   other error).
+- A scalar-typed tool argument (string, number, integer, boolean) that refs an extract with an object or
+  array schema needs a `field` (ARGS_INVALID). No step may follow the first top-level answer
+  (STEP_AFTER_ANSWER), and an object extract schema needs at least one property (SCHEMA).
 - Resolved ref values are NOT validated here (they do not exist yet). The executor must validate
   the resolved args at call time against the pinned input schema, enforce `for_each.max` against
   the actual length of `over`, and fail closed on an `if_enum` value that has no case. The
@@ -53,6 +56,7 @@ IF_ENUM_NOT_ENUM = "IF_ENUM_NOT_ENUM"
 DUPLICATE_OUT = "DUPLICATE_OUT"
 IF_ENUM_CASES = "IF_ENUM_CASES"
 ANSWER_WITHOUT_REF = "ANSWER_WITHOUT_REF"
+STEP_AFTER_ANSWER = "STEP_AFTER_ANSWER"
 
 MAX_DEPTH = 8  # nested step lists (for_each bodies, if_enum cases); top level is depth 1
 MAX_NODES = 200  # total steps in the plan, nested ones included, before expansion
@@ -195,7 +199,9 @@ class _Validator:
             self.err(REF_UNDEFINED, path, "ref is not bound by an earlier step in scope")
         return bound
 
-    def check_value(self, val: Mapping[str, Any], scope: dict[str, _Bound], path: str) -> None:
+    def check_value(
+        self, val: Mapping[str, Any], scope: dict[str, _Bound], path: str, scalar: bool = False
+    ) -> None:
         """Static checks for a `{ref}` / `{ref, field}` value (a `{literal}` needs none).
 
         Refs cannot be type-checked statically. We check that the ref is bound and, for `field`,
@@ -207,7 +213,13 @@ class _Validator:
         if "ref" not in val:
             return
         bound = self.lookup(val["ref"], scope, _sub(path, "ref"))
-        if bound is None or "field" not in val or bound.kind != "extract" or bound.schema is None:
+        if bound is None or bound.kind != "extract" or bound.schema is None:
+            return
+        if "field" not in val:
+            t = bound.schema.get("type")
+            container = {"object", "array"} & set([t] if isinstance(t, str) else t or [])
+            if scalar and (container or "properties" in bound.schema or "items" in bound.schema):
+                self.err(ARGS_INVALID, _sub(path, "ref"), "a scalar argument needs a field")
             return
         props = bound.schema.get("properties")
         if _is_object_schema(bound.schema) is False or not (
@@ -248,9 +260,17 @@ class _Validator:
     def call(self, step: dict[str, Any], scope: dict[str, _Bound], path: str) -> None:
         args: dict[str, Any] = step["args"]
         self.last_call = step["tool"]
-        for name, val in args.items():
-            self.check_value(val, scope, _sub(path, "args", name))
         tool = self.catalog.get(step["tool"])
+        decl = tool.input_schema.get("properties") if tool else None
+        for name, val in args.items():
+            p = decl.get(name) if isinstance(decl, dict) else None
+            scalar = isinstance(p, dict) and p.get("type") in (
+                "string",
+                "number",
+                "integer",
+                "boolean",
+            )
+            self.check_value(val, scope, _sub(path, "args", name), scalar)
         if tool is None:
             self.err(UNKNOWN_TOOL, _sub(path, "tool"), "tool is not in the approved catalog")
         else:
@@ -307,6 +327,8 @@ class _Validator:
                 jsonschema.Draft202012Validator.check_schema(schema)
             except jsonschema.SchemaError:
                 problem = "extract schema is not a valid JSON schema"
+        if problem is None and _is_object_schema(schema) and not schema.get("properties"):
+            problem = "an object extract schema needs at least one property"
         if problem is not None:
             self.err(SCHEMA, _sub(path, "schema"), problem)
         self.bind(step["out"], _Bound("extract", schema), scope, _sub(path, "out"))
@@ -369,6 +391,11 @@ def validate(
         total = v.steps(plan["steps"], {n: _Bound("call") for n in preset}, "/steps")
     except RecursionError:  # e.g. a pathologically nested extract schema
         return [ValidationError(SCHEMA, "", "plan nesting too deep")]
+    top = plan["steps"]
+    first = next((i for i, st in enumerate(top) if st["op"] == "answer"), len(top))
+    for i in range(first + 1, len(top)):
+        if top[i]["op"] != "answer":
+            v.err(STEP_AFTER_ANSWER, _ptr("steps", i), "no step may follow the answer step")
     if total > max_steps:
         v.err(TOO_MANY_STEPS, "/steps", f"expanded step count {total} exceeds limit {max_steps}")
     if (

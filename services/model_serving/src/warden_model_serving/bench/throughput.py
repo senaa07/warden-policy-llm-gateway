@@ -35,6 +35,7 @@ def _one(ollama_url: str, tag: str, prompt: str) -> tuple[float | None, float, i
             "messages": [{"role": "user", "content": prompt}],
             "options": {"temperature": 0, "seed": 0, "num_predict": 128},
             "stream": True,
+            "think": False,  # as served
         },
         timeout=httpx.Timeout(300, connect=5),
     ) as r:

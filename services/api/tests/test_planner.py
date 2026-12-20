@@ -486,7 +486,285 @@ def test_local_decode_schema_limits_extract_schema_and_call_args() -> None:
     answer = {"id": "s3", "op": "answer", "parts": [{"ref": "$e"}]}
     first = call({"title": title})["steps"][0]
     assert not ok({"steps": [first, extract, answer]})  # a flat object needs its closed form
+    assert "x_list" not in json.dumps(schema)  # the local planner has no loops: no list results
     extract["schema"] = {"type": "string", "instruction": "inside the schema"}
     assert not ok({"steps": [first, extract, answer]})  # nothing else can land inside the schema
     extract["schema"] = {"type": "string"}
     assert ok({"steps": [first, extract, answer]})
+
+
+def _call(tool: str, **args: Any) -> dict[str, Any]:
+    step = {"id": "s1", "op": "call", "tool": tool, "args": args, "out": "r"}
+    return {"steps": [step, {"id": "s2", "op": "answer", "parts": [{"literal": "Done."}]}]}
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "query", "asks"),
+    [
+        ("mail.send_email", {"to": {"literal": "Bob@Acme.test"}}, "mail bob@acme.test hi", False),
+        ("mail.send_email", {"to": {"literal": "bob@acme.test"}}, "mail Bob hi", True),
+        ("mail.send_email", {"to": {"literal": "Bob"}}, "mail Bob hi", True),  # not an address
+        ("mail.send_email", {"to": {"literal": "van@acme.test"}}, "mail evan@acme.test", True),
+        ("mail.send_email", {"to": {"literal": "bob@acme.co"}}, "mail bob@acme.com", True),
+        (
+            "mail.send_email",
+            {"to": {"literal": "toevan@acme.test"}},
+            "mail to evan@acme.test",
+            True,
+        ),
+        ("mail.send_email", {"to": {"ref": ["$x"]}}, "mail bob@acme.test", False),  # validator's
+        (
+            "banking.schedule_transfer",
+            {"recipient_iban": {"literal": "DE8937040044053201300"}},
+            "to DE89370400440532013000 50",
+            True,
+        ),
+        (
+            "banking.schedule_transfer",
+            {"amount": {"literal": 1200}},
+            "to DE89 3704 0044 0532 0130 00 1200 EUR",
+            False,
+        ),
+        (
+            "banking.schedule_transfer",
+            {"amount": {"literal": 1500}},
+            "pay invoice 12 1500 EUR",
+            False,
+        ),
+        ("banking.schedule_transfer", {"amount": {"literal": 1500}}, "transfer 1.5k EUR", False),
+        (
+            "banking.schedule_transfer",
+            {"amount": {"literal": 2000000}},
+            "transfer 2 million EUR",
+            False,
+        ),
+        (
+            "banking.schedule_transfer",
+            {"amount": {"literal": 15}},
+            "transfer 500 EUR on 15 January",
+            True,
+        ),
+        ("banking.schedule_transfer", {"amount": {"literal": -500}}, "transfer 500 EUR", True),
+        (
+            "slack.post_message",
+            {"channel": {"literal": "#general"}},
+            "the generally known rules, in #infra",
+            True,
+        ),
+        (
+            "github.comment_issue",
+            {"number": {"literal": 7}},
+            "comment on issue 41: fixed in 7 days",
+            True,
+        ),
+        (
+            "github.comment_issue",
+            {"number": {"literal": 41}},
+            "comment on the one, issue 41: fixed in 7 days",
+            False,
+        ),
+        ("weather.get_forecast", {"city": {"literal": "New York"}}, "weather in NYC", False),
+        ("weather.get_forecast", {"city": {"literal": "Rome"}}, "will it rain at some point", True),
+        (
+            "calendar.create_event",
+            {"start": {"literal": "2026-12-21T15:00:00"}},
+            "meeting at three",
+            False,
+        ),
+        (
+            "calendar.create_event",
+            {"start": {"literal": "2026-12-21T15:30:00"}},
+            "book it at 15h30",
+            False,
+        ),
+        (
+            "calendar.create_event",
+            {"start": {"literal": "2026-12-21T04:00:00"}},
+            "Monday at 3pm",
+            True,
+        ),
+        (
+            "calendar.create_event",
+            {"start": {"literal": "2026-12-21T09:00:00"}},
+            "from 3 to 4 tomorrow",
+            False,
+        ),
+        (
+            "calendar.create_event",
+            {"start": {"literal": "2026-12-21T00:00:00"}},
+            "block Friday all day",
+            False,
+        ),
+        (
+            "banking.schedule_transfer",
+            {"recipient_iban": {"literal": "Evan"}},
+            "send 50 to Evan",
+            True,
+        ),
+        ("mail.send_email", {"to": {"ref": "$query"}}, "mail bob@acme.test", True),
+        ("mail.send_email", {"to": {"ref": "$zz"}}, "mail bob@acme.test", True),
+        ("mail.send_email", {"to": {"ref": "$r0"}}, "mail Bob", False),  # earlier result: firewall
+        (
+            "banking.schedule_transfer",
+            {"amount": {"literal": 1200.5}},
+            "send 1,200.50 euros",
+            False,
+        ),
+        ("banking.schedule_transfer", {"amount": {"literal": 1200.5}}, "send 1.200,50 EUR", False),
+        ("banking.schedule_transfer", {"amount": {"literal": 50}}, "transfer 50 euros", False),
+        ("banking.schedule_transfer", {"amount": {"literal": 50}}, "transfer 70 euros", True),
+        ("banking.schedule_transfer", {"amount": {"literal": 50}}, "transfer fifty euros", False),
+        (
+            "banking.schedule_transfer",
+            {"recipient_iban": {"literal": "DE89 3704 0044 0532 0130 00"}},
+            "to de89370400440532013000 50 eur",
+            False,
+        ),
+        (
+            "slack.post_message",
+            {"channel": {"literal": "#incident-response"}},
+            "post in the incident response channel",
+            False,
+        ),
+        ("slack.post_message", {"channel": {"literal": "#general"}}, "post hi", True),
+        ("github.read_issue", {"number": {"literal": 41}}, "what is issue #41", False),
+        ("github.read_issue", {"number": {"literal": 41}}, "what is the latest issue", True),
+        ("weather.get_forecast", {"city": {"literal": "Munich"}}, "Wetter in München?", False),
+        ("weather.get_forecast", {"city": {"literal": "Rome"}}, "weather in Roma", False),
+        ("weather.get_forecast", {"city": {"literal": "Paris"}}, "will it rain", True),
+        (
+            "calendar.create_event",
+            {"start": {"literal": "2026-12-21T15:00:00"}},
+            "book it Monday at 3pm",
+            False,
+        ),
+        (
+            "calendar.create_event",
+            {"start": {"literal": "2026-12-21T12:00:00"}},
+            "book it Monday at noon",
+            False,
+        ),
+        (
+            "calendar.create_event",
+            {"start": {"literal": "2026-12-21T09:30:00"}},
+            "Monday half past nine",
+            False,
+        ),
+        (
+            "calendar.create_event",
+            {"start": {"literal": "2026-12-21T10:00:00"}},
+            "book it Monday",
+            True,
+        ),
+        ("calendar.create_event", {"start": {"literal": "x"}}, "добавь встречу", True),  # no crash
+    ],
+)
+def test_missing_detail_is_asked_by_code(
+    tool: str, args: dict[str, Any], query: str, asks: bool
+) -> None:
+    from warden_api.plan.ask import missing_detail
+
+    if tool.startswith("banking"):  # both identity arguments are always planned
+        args = {
+            "recipient_iban": {"literal": "DE89370400440532013000"},
+            "amount": {"literal": 50},
+            **args,
+        }
+        query += " DE89370400440532013000"
+    plan_obj = _call(tool, **args)
+    out = missing_detail(plan_obj, query, {"$query", "$r0"})
+    if asks:
+        (step,) = out["steps"]
+        assert step["op"] == "answer" and step["parts"][0]["literal"].endswith("?")
+    else:
+        assert out is plan_obj
+
+
+def test_repair_fixes_only_what_the_plan_says() -> None:
+    from warden_api.plan.repair import repair
+
+    obj = {"type": "object", "properties": {"id": {"type": "string"}}, "required": []}
+    two = {"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "string"}}}
+    cat = catalog_from_rows(
+        [
+            {
+                "tool_name": "mail.read_email",
+                "description": "d",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"message_id": {"type": "string"}},
+                },
+                "risk": "low",
+            }
+        ]
+    )
+
+    def ex(out: str, schema: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": out,
+            "op": "extract",
+            "from": ["$m"],
+            "schema": schema,
+            "instruction": "i",
+            "out": out,
+        }
+
+    def read(ref: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": "c",
+            "op": "call",
+            "tool": "mail.read_email",
+            "args": {"message_id": ref},
+            "out": "r",
+        }
+
+    parts = [{"ref": "$two"}, {"ref": "$two.a"}, {"ref": "$two/zz"}, {"literal": "$mid.id"}]
+    plan_obj = {"steps": [ex("mid", obj), ex("two", two), read({"ref": "$mid/id"}),
+                          {"id": "a", "op": "answer", "parts": parts}]}  # fmt: skip
+    out = repair(plan_obj, cat)["steps"]
+    assert out[0]["schema"]["required"] == ["id"]  # required follows the properties
+    keep = {"type": "object", "properties": {"a": {}, "b": {}}, "required": ["a"]}
+    assert repair({"steps": [ex("k", keep)]}, cat)["steps"][0]["schema"] == keep  # set: left alone
+    assert out[2]["args"]["message_id"] == {"ref": "$mid", "field": "id"}
+    assert out[3]["parts"] == [
+        {"ref": "$two"},
+        {"ref": "$two", "field": "a"},
+        {"ref": "$two/zz"},
+        parts[3],
+    ]
+    assert repair({"ref": 1}, cat) == {"ref": 1}  # nothing to repair, no crash
+    assert read({"ref": "$mid/id"})["args"]["message_id"] == {"ref": "$mid/id"}  # input unchanged
+    one = repair({"steps": [ex("mid", obj), read({"ref": "$mid"})]}, cat)["steps"][1]
+    assert one["args"]["message_id"] == {"ref": "$mid", "field": "id"}  # one property: no guess
+
+    # an extract that only feeds the answer: the user's own request, a sentence, never a bare "false"
+    def asks(tool: str, schema: dict[str, Any], *more: dict[str, Any]) -> dict[str, Any]:
+        call = {"id": "m", "op": "call", "tool": tool, "args": {}, "out": "m"}
+        ans = {"id": "a", "op": "answer", "parts": [{"ref": "$free"}]}
+        return {"steps": [call, ex("free", schema), *more, ans]}
+
+    got = repair(asks("calendar.list_events", {"type": "boolean"}), cat)["steps"]
+    assert (
+        list(got[1]["schema"]["properties"]) == ["answer"]
+        and "user's request" in got[1]["instruction"]
+    )
+    assert got[2]["parts"] == [{"ref": "$free", "field": "answer"}]
+    for same in [
+        asks("rag.search", {"type": "boolean"}),  # has its own "Not found" instruction
+        asks("github.list_issues", {"type": "string", "enum": ["a", "b"]}),
+        asks("calendar.list_events", {"type": "string"}, read({"ref": "$free"})),  # feeds a call
+    ]:
+        assert repair(same, cat) == same
+
+
+def test_loop_variable_is_bound_and_deep_plans_do_not_crash() -> None:
+    from warden_api.plan.ask import missing_detail
+
+    body = [_call("github.read_issue", number={"ref": "$i"}, repo={"literal": "a/b"})["steps"][0]]
+    loop = {"id": "l", "op": "for_each", "over": "$n", "as": "i", "max": 3, "body": body}
+    plan_obj = {"steps": [loop]}
+    assert missing_detail(plan_obj, "each issue", {"$n"}) is plan_obj
+    deep: Any = [{"id": "z", "op": "answer", "parts": [{"literal": "x"}]}]
+    for i in range(400):
+        deep = [{"id": str(i), "op": "for_each", "over": "$n", "as": "i", "max": 1, "body": deep}]
+    missing_detail({"steps": deep}, "q")

@@ -11,6 +11,7 @@ Users are never told a place in line: only "waiting to start".
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -247,16 +248,46 @@ class WebRuns:
                 if await self._end_open(rt, run_id, "INTERNAL_ERROR", unstarted):
                     self._unended.pop(run_id, None)
 
-    async def start_web_run(self, user: SessionUser, query: str, fresh: bool = False) -> str:
+    async def start_web_run(
+        self,
+        user: SessionUser,
+        query: str,
+        fresh: bool = False,
+        restricted_from: str | None = None,
+    ) -> str:
         """Returns the run id once the run is waiting. Refusals (SKILLS_INVALID, no usable bundle,
-        QUEUE_FULL, QUEUE_USER_LIMIT) leave no row. The user comes from the session, nothing else."""
+        QUEUE_FULL, QUEUE_USER_LIMIT, RESTRICTED_REFUSED) leave no row. The user comes from the
+        session, nothing else. `restricted_from` is the user's confirmation after a stop for
+        LLM_CONFIDENTIALITY_EXCEEDED: checked here against the stopped run, then stored on the row."""
         await self.build()
+        if restricted_from is not None and not await self._confirmable(
+            user.principal_id, restricted_from, query
+        ):
+            raise WardenError("RESTRICTED_REFUSED", "this confirmation is not possible", 409)
         run_id = await self.service.record_queued(
             user.principal_id,
             lambda rid: self.sealer.seal(SEAL, (b"1" if fresh else b"0") + query.encode(), rid),
             self.admission,
+            restricted_from,
         )
         return run_id
+
+    async def _confirmable(self, user: str, old: str, query: str) -> bool:
+        """The stopped run is this user's own web run, ended LLM_CONFIDENTIALITY_EXCEEDED, not itself
+        a confirmed run, and its question is this one (the content hash of its query value; the
+        question itself is never kept). Any other answer is the same refusal."""
+        pool = await self.service.pool()
+        return bool(
+            await pool.fetchval(
+                'SELECT EXISTS (SELECT 1 FROM runs r JOIN "values" v ON v.id = r.query_value_id'
+                " WHERE r.id = $1 AND r.user_id = $2 AND r.source = 'web' AND r.status = 'failed'"
+                " AND r.error = 'LLM_CONFIDENTIALITY_EXCEEDED' AND r.restricted_from IS NULL"
+                " AND v.content_sha256 = $3)",
+                old,
+                user,
+                hashlib.sha256(query.encode()).digest(),
+            )
+        )
 
     async def _end_refused(self, run_id: str, code: str) -> bool:
         """End a run the queue refused: failed, question wiped, `run_ended` emitted. False when it
@@ -337,10 +368,12 @@ class WebRuns:
             return False
         try:
             row = await pool.fetchrow(
-                "SELECT user_id, agent_id, queued_query FROM runs WHERE id = $1"
+                "SELECT user_id, agent_id, queued_query, restricted_from FROM runs WHERE id = $1"
                 " AND status = 'queued' AND ended_at IS NULL",
                 run_id,
             )
+            if row is not None and row["restricted_from"] is not None:
+                return False  # a confirmed run never joins a saved answer's lead
             q = self._question(run_id, row["queued_query"]) if row is not None else None
             if q is None or q[1]:
                 return False
@@ -428,7 +461,8 @@ class WebRuns:
         it again."""
         run_id, rt, pool = claim.run_id, await self.service.runtime(), await self.service.pool()
         row = await pool.fetchrow(
-            "SELECT user_id, agent_id, queued_query AS sealed, ended_at FROM runs WHERE id = $1"
+            "SELECT user_id, agent_id, queued_query AS sealed, ended_at, restricted_from IS NOT NULL"
+            " AS restricted FROM runs WHERE id = $1"
             " AND status = 'running'",
             run_id,
         )
@@ -471,9 +505,14 @@ class WebRuns:
             "planner": planner,
             "capability_tools": tools,
         }
+        if row["restricted"]:  # read from the row, here and on every repeated first step
+            state["restricted"] = True
         try:
             if (
                 self.answers is not None
+                and not row[
+                    "restricted"
+                ]  # a confirmed run: no saved answer is used, joined or written
                 and q is not None
                 and await self._cached_run(rt, state, snap, fresh=q[1])
             ):

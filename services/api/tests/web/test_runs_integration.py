@@ -1,5 +1,6 @@
 # ruff: noqa: F811, F401
 import asyncio
+import hashlib
 import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -858,11 +859,51 @@ async def settle(pool: asyncpg.Pool) -> None:
     await asyncio.sleep(0.4)
 
 
-async def ask(h: Harness, c: httpx.AsyncClient, query: str = Q, fresh: bool = False) -> str:
+async def stopped(
+    pool: asyncpg.Pool,
+    user: str,
+    query: str,
+    error: str = "LLM_CONFIDENTIALITY_EXCEEDED",
+    restricted_from: str | None = None,
+) -> str:
+    """A web run that ended failed with `error`, its query value as the firewall keeps it."""
+    rid, vid = f"run_{uuid.uuid4().hex[:16]}", f"v_{uuid.uuid4().hex[:12]}"
+    await pool.execute(
+        "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, source, status, error, ended_at,"
+        " restricted_from) SELECT $1, (SELECT id FROM agents LIMIT 1), $2, '\\x00', 'web',"
+        " 'failed', $3, now(), $4",
+        rid,
+        user,
+        error,
+        restricted_from,
+    )
+    await pool.execute(
+        'INSERT INTO "values" (id, run_id, producer_kind, integrity, confidentiality, readers,'
+        " value_type, inline_content, content_sha256, content_len, expires_at) VALUES ($1, $2,"
+        " 'user_query', 'trusted', 'internal', '{}', 'text', '\\x00', $3, 1,"
+        " now() + interval '1 day')",
+        vid,
+        rid,
+        hashlib.sha256(query.encode()).digest(),
+    )
+    await pool.execute("UPDATE runs SET query_value_id = $2 WHERE id = $1", rid, vid)
+    return rid
+
+
+async def ask(
+    h: Harness,
+    c: httpx.AsyncClient,
+    query: str = Q,
+    fresh: bool = False,
+    restricted_from: str | None = None,
+) -> str:
     await settle(
         h.pool
     )  # a change made just before must not land between the run's snapshot and save
-    r = await c.post("/api/v1/runs", json={"query": query, "fresh": fresh}, headers=await csrf(c))
+    body: dict[str, Any] = {"query": query, "fresh": fresh}
+    if restricted_from:
+        body["restricted_from"] = restricted_from
+    r = await c.post("/api/v1/runs", json=body, headers=await csrf(c))
     assert r.status_code == 202, r.text
     await h.idle()
     return str(r.json()["run_id"])
@@ -947,6 +988,42 @@ async def test_saved_answers(
             # another group scope never finds it
             other = await ask(h, d)
             assert other in h.planners and (await row(pool, other))["cached_from"] is None
+            # a run the user confirmed after LLM_CONFIDENTIALITY_EXCEEDED never uses, joins or writes
+            # a saved answer; another user, another error, another question, a confirmed run and a
+            # missing run are one and the same refusal
+            await h.redis.delete("warden:runs:zz-sa", "warden:runs:zz-sb")
+            stop = await stopped(pool, "zz-sa", Q)
+            wrong = await stopped(pool, "zz-sa", Q, "PLAN_INVALID")
+            again = await stopped(pool, "zz-sa", Q, restricted_from=stop)
+            assert (await a.get(f"/api/v1/runs/{stop}")).json()["can_confirm_restricted"] is True
+            assert (await b.get(f"/api/v1/runs/{stop}")).status_code == 404
+            for who, old, text in (
+                (b, stop, Q), (a, wrong, Q), (a, stop, "another question"), (a, again, Q),
+                (a, "run_0123456789abcdef", Q),
+            ):  # fmt: skip
+                r = await who.post(
+                    "/api/v1/runs",
+                    json={"query": text, "restricted_from": old},
+                    headers=await csrf(who),
+                )
+                assert (r.status_code, r.json()["code"]) == (409, "RESTRICTED_REFUSED"), r.text
+            r = await a.post(  # unknown fields stay refused, an id of another form is a 422
+                "/api/v1/runs", json={"query": Q, "restricted_from": "x"}, headers=await csrf(a)
+            )
+            assert r.status_code == 422
+            await h.redis.delete("warden:runs:zz-sa", "warden:runs:zz-sb")  # refusals count too
+            planned = len(h.planners)
+            conf = await ask(h, a, Q, restricted_from=stop)
+            assert await pool.fetchval("SELECT restricted_from FROM runs WHERE id=$1", conf) == stop
+            r = await row(pool, conf)
+            assert (r["s"], r["cached_from"]) == ("completed", None)
+            assert (
+                conf in h.planners and len(h.planners) == planned + 1
+            )  # the saved answer is not used
+            stop2 = await stopped(pool, "zz-sa", "restricted only")
+            await ask(h, a, "restricted only", restricted_from=stop2)
+            assert (await ask(h, b, "restricted only")) in h.planners  # and nothing was written
+            assert (await a.get(f"/api/v1/runs/{conf}")).json()["can_confirm_restricted"] is False
             # upper and lower case stay distinct in the key
             assert (await ask(h, b, "what is the refund limit?")) in h.planners
             # a value whose content expired is a miss; a hit that fails after its start continues

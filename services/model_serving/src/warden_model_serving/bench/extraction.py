@@ -72,6 +72,7 @@ def run(
                     "format": it["schema"],
                     "options": {"temperature": 0, "seed": 0},
                     "stream": False,
+                    "think": False,  # as served
                 },
             )
             r.raise_for_status()

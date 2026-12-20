@@ -1012,7 +1012,7 @@ async def test_trace_failure_never_stops_a_run(monkeypatch: pytest.MonkeyPatch) 
                 "id": "e",
                 "op": "extract",
                 "from": ["$r"],
-                "schema": {"type": "object"},
+                "schema": {"type": "string"},
                 "instruction": f"find {canary}",
                 "out": "x",
             },
@@ -1341,6 +1341,28 @@ def test_a_restricted_plan_is_never_saved_as_an_answer() -> None:
     assert restricted_plan(None)  # an unreadable plan is not saved either
 
 
+async def test_a_confirmed_run_declares_every_extract_restricted_before_the_plan_is_recorded() -> (
+    None
+):
+    ext = {"op": "extract", "from": ["$r"], "schema": {"type": "string"}, "instruction": "x"}
+    plan = {"steps": [search("r"), {"id": "e", "out": "x", **ext}]}
+    for run_id, confirmed in (("run_c", True), ("run_n", False)):
+        g, deps, _, pool, _, _ = make([plan], [allowed("v1")], {"v1": "d"})
+        await run_graph(g, deps, cast(Any, dict(inputs(run_id), restricted=confirmed)))
+        recorded = json.loads(pool.plans()[0][3])
+        extracts = [x for x in recorded["steps"] if x["op"] == "extract"]
+        assert [x.get("restricted") for x in extracts] == [True if confirmed else None]
+        assert plan["steps"][1].get("restricted") is None  # the planner's own plan is not changed
+    from warden_api.graph import _declare_restricted
+
+    nested: dict[str, Any] = {
+        "steps": [{"op": "for_each", "body": [dict(ext, schema={"op": "extract"}), {"op": "call"}]}]
+    }
+    _declare_restricted(nested)
+    body = nested["steps"][0]["body"]
+    assert body[0]["restricted"] is True and "restricted" not in body[1]
+
+
 class CountingFW(FirewallClient):
     """The firewall as seen by one tool step: counts the calls that would reach the tool."""
 
@@ -1536,6 +1558,8 @@ async def test_an_extract_over_nothing_fits_its_schema_and_never_feeds_a_call() 
         "additionalProperties": False,
     }
     assert json.loads(cast(str, _nothing_found(schema))) == {"answer": NOTHING_FOUND, "items": []}
+    free = json.loads(cast(str, _nothing_found(schema, ["calendar.list_events"])))["answer"]
+    assert NOTHING_FOUND in free and "no events" in free  # still caught by the guard below
     assert _nothing_found({"type": "object", "properties": {"n": {"type": "number"}}}) is None
     assert _nothing_found({"type": "object", "properties": {"k": {"enum": ["a"]}}}) is None
 

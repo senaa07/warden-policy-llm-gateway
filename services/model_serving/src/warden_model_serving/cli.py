@@ -538,7 +538,11 @@ def cmd_benchmark(args: argparse.Namespace, ollama: str, db: Db) -> int:
         if r.per_kind:
             print(
                 f"{r.role}/{r.suite} per kind: "
-                + " ".join(f"{k}={v['exact']}/{v['n']}" for k, v in r.per_kind.items())
+                # extraction: exact/n per kind; classifier: public/items of the public guard
+                + " ".join(
+                    f"{k}={v.get('exact', v.get('public'))}/{v.get('n', v.get('items'))}"
+                    for k, v in r.per_kind.items()
+                )
             )
     print(json.dumps([dataclasses.asdict(r) for r in results]))
     print("plan_agentdojo_subset: skipped (M3)")
