@@ -425,7 +425,9 @@ async def run_level(make: Req, c: int, n: int, min_s: float = 0.0) -> Level:
 
 def docker_stats() -> dict[str, dict[str, str]]:
     try:
-        out = sh(["docker", "stats", "--no-stream", "--format", "{{json .}}"])
+        # this project's containers only: the result file is committed
+        own = sh(["docker", "ps", "-q", "--filter", "name=^warden-"]).split()
+        out = sh(["docker", "stats", "--no-stream", "--format", "{{json .}}", *own])
     except (RuntimeError, OSError):
         return {}
     rows = [json.loads(x) for x in out.splitlines() if x.strip()]

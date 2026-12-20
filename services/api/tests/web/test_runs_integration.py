@@ -43,7 +43,7 @@ from warden_api.approval_watch import fail_orphans
 from warden_api.cache import Cache, OutboxWorker, main_redis
 from warden_api.content import ContentViewer
 from warden_api.firewall_client import ToolCallResult
-from warden_api.graph import Deps, build_graph
+from warden_api.graph import Deps, LostClaim, _set_status, build_graph
 from warden_api.main import create_app
 from warden_api.run_steps import Claim
 from warden_api.runtime import Runtime
@@ -504,6 +504,26 @@ async def test_startup_sweep(h: Harness, pool: asyncpg.Pool, agent: str, pw_hash
     assert [(e["kind"], e["code"]) for e in evs] == [("run_ended", "RUN_INTERRUPTED")]
     assert await pool.fetchval("SELECT count(*) FROM run_events WHERE run_id=$1", ids["wait"]) == 0
     assert ids["run"] in ended and ids["wait"] not in ended
+
+    # stopped between the firewall's end (stamps ended_at) and the status: the repeated first step
+    # ends the run, it does not stay open
+    cut, wr = f"run_zz_{tag}_cut", h.web.state.web_runs
+    await pool.execute(
+        "INSERT INTO runs (id, agent_id, user_id, policy_bundle_sha, mode, source, status, ended_at)"
+        " VALUES ($1, $2, 'sec', '\\x00', 'warden', 'web', 'running', now())",
+        cut,
+        agent,
+    )
+    assert await wr.steps.create(cut, 1, "control")
+    await wr.runner.broker.publish("control", cut, 1)
+    await h.idle()
+    got = await pool.fetchrow("SELECT status::text AS s, error FROM runs WHERE id = $1", cut)
+    assert got is not None and (got["s"], got["error"]) == ("failed", "RUN_INTERRUPTED")
+    # an ended run is never opened again by a late step
+    rt = await wr.service.runtime()
+    with pytest.raises(LostClaim):
+        await _set_status(rt.deps, cut, "waiting_approval")
+    assert await pool.fetchval("SELECT status::text FROM runs WHERE id = $1", cut) == "failed"
 
     # a run posted before the sweep is done is refused with nothing recorded (so the sweep can
     # never fail a live run of this process); after it, runs start normally

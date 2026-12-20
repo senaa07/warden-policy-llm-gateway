@@ -428,8 +428,8 @@ class WebRuns:
         it again."""
         run_id, rt, pool = claim.run_id, await self.service.runtime(), await self.service.pool()
         row = await pool.fetchrow(
-            "SELECT user_id, agent_id, queued_query AS sealed FROM runs WHERE id = $1"
-            " AND status = 'running' AND ended_at IS NULL",
+            "SELECT user_id, agent_id, queued_query AS sealed, ended_at FROM runs WHERE id = $1"
+            " AND status = 'running'",
             run_id,
         )
         if row is None:
@@ -438,6 +438,9 @@ class WebRuns:
             "SELECT EXISTS (SELECT 1 FROM run_events WHERE run_id = $1 AND kind = 'answer')", run_id
         ):  # a stop after a saved answer's event: end the run, never answer a second time
             await self._end_served(rt.deps, pool, run_id)
+            return None
+        if row["ended_at"] is not None:  # a stop between the firewall's end and the status
+            await self._settle(rt, run_id, "RUN_INTERRUPTED")
             return None
         # The cache snapshot comes FIRST, before this run reads the user, the bundle, the groups or
         # anything else: a change after it makes the final save fail, a change before it is read by

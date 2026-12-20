@@ -858,8 +858,16 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
 
 
 async def _set_status(deps: Deps, run_id: str, status: str) -> None:
+    """Only an open run changes: one that was ended or halted meanwhile stays so, this step stops."""
     await fence()
-    await deps.pool.execute("UPDATE runs SET status = $2::run_status WHERE id = $1", run_id, status)
+    done = await deps.pool.execute(
+        "UPDATE runs SET status = $2::run_status WHERE id = $1"
+        " AND status IN ('running', 'waiting_approval')",
+        run_id,
+        status,
+    )
+    if done == "UPDATE 0":
+        raise LostClaim()
 
 
 def _summary(deps: Deps, result: dict[str, Any]) -> dict[str, Any]:
@@ -1062,7 +1070,7 @@ async def resume_graph(
                 code = e.code if isinstance(e, WardenError) else "RUN_NOT_RESUMABLE"
                 failed = await deps.pool.fetchval(
                     "UPDATE runs SET status = 'failed', error = $2, ended_at = now(),"
-                    " queued_query = NULL WHERE id = $1 AND status = ANY($3::run_status[]) AND ended_at IS NULL"
+                    " queued_query = NULL WHERE id = $1 AND status = ANY($3::run_status[])"
                     " RETURNING id",
                     run_id,
                     code,
