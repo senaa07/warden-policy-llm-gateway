@@ -59,7 +59,7 @@ ms_ready() {
   code="$(curl -s -o "$body" -w '%{http_code}' --max-time 10 "http://127.0.0.1:$MS_PORT/readyz")"
   if [ "$code" = 200 ]; then rm -f "$body"; return 0; fi
   if grep -q "no approved model" "$body"; then
-    echo "hint: no approved model yet; see README section 'Approve the local models' (extractor: warden-models add-role llama3.1:latest extractor)"
+    echo "hint: no approved model yet; see README section 'Approve the local models'"
   fi
   rm -f "$body"; return 1
 }
@@ -190,9 +190,9 @@ import sys, json
 sys.exit(0 if len(json.load(sys.stdin)["data"][0]["embedding"]) == 768 else 1)' 2>/dev/null || { echo "$out" | head -c 400; return 1; }
 }
 check "embedder returns 768 dims" embedder_check
-# The extractor (llama3.1, bar 0.88, ADR-0026) must be approved: the local `extractor` route answers
+# The extractor (qwen3.5:9b, bar 0.88, ADR-0026) must be approved: the local `extractor` route answers
 # a json_schema request with valid JSON. The route is local only (gateway config has no Claude
-# route or fallback for it); needs `warden-models add-role llama3.1:latest extractor` once.
+# route or fallback for it); needs the model approved for the role once (README).
 extractor_check() {
   local out
   out="$(local_post EXTRACTOR /v1/chat/completions '{"model":"extractor","max_tokens":64,"messages":[{"role":"user","content":"Extract the city from: I live in Paris."}],"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}}')" || { echo "$out"; return 1; }

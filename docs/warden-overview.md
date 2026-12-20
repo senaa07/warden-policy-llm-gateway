@@ -186,7 +186,7 @@ An all-Python design was considered and rejected; see the design spec, section "
 |---|---|
 | `planner`, `baseline` | Claude Sonnet 5.5, through the Max subscription |
 | `judge` | Claude Haiku 5.5 |
-| `planner-local`, `extractor`, `classifier` | llama3.1 |
+| `planner-local`, `extractor`, `classifier` | qwen3.5:9b |
 | `embedder` | nomic-embed-text |
 
 **Warden hooks:**
@@ -203,7 +203,7 @@ An all-Python design was considered and rejected; see the design spec, section "
 
 - **Where:** self-hosted at `localhost:13000`, and never on the cloud service.
 - **One trace per run:** named `warden run · <agent>`. It nests the plan, each tool step, the firewall checks, the model calls and the approval waits.
-- **Real model names:** for example `llama3.1:latest (extractor)`.
+- **Real model names:** for example `qwen3.5:9b (extractor)`.
 - **No content:** traces carry no prompts, documents or answers. They carry ids, labels, decision codes, timings and token counts.
 - **Metrics:** Prometheus `/metrics` on each service, for example `warden_decisions_total{effect,code}` and `warden_decision_latency_seconds`.
 
@@ -278,8 +278,8 @@ The 0% baseline ASR means the stock attacks didn't fool these models. By decisio
 |---|---|
 | OPA `Decide` per call (Go benchmark, M4 Pro) | **0.22 ms** (220 µs, 3,044 allocations) |
 | Embedder `nomic-embed-text` p95 | 21 ms, recall@5 1.00 |
-| Extractor `llama3.1` p95 | 833 ms; exact match 0.885 (bar 0.88); schema-valid 1.000 |
-| Local planner `llama3.1` | TTFT p95 154 ms; 47.6 tokens/s; 4-way p95 10.3 s; 5.2 GB RAM |
+| Extractor `qwen3.5:9b` p95 | 666 ms; exact match 0.965 (bar 0.88); schema-valid 1.000 |
+| Local planner `qwen3.5:9b` | TTFT p95 239 ms; 53.3 tokens/s; 4-way p95 4.3 s; about 9 GB RAM |
 | Tests | 368 unit · 103 Python integration · 165 Rego · Go integration suite · 19 Vitest · 8 Playwright e2e |
 | Images / containers | 40 / 29 |
 

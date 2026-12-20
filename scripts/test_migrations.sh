@@ -99,7 +99,7 @@ dbmate up; dbmate up
 psql -c "DELETE FROM chunks WHERE id = 'mig-c1'; DELETE FROM documents WHERE id LIKE 'mig-d%'"
 echo "rule-based groups: refuses an unknown person reader, rewrites the four documents, down restores them: ok"
 
-for m in plans_skills_default_validate plans_skills_default run_steps_worked runs_live_idx run_events_one_per_step_idx runs_wipe_sealed_question run_events_working_validate run_events_working tool_calls_started_backfill tool_calls_started run_events_step run_steps group_rules_hardening group_rules runs_cached_from run_queue cache_outbox settings drop_group_approvers run_events m5_auth rag m5_org annotation_hash egress_event_reason m4_sandboxes; do dbmate down; done
+for m in runs_restricted_from plans_skills_default_validate plans_skills_default run_steps_worked runs_live_idx run_events_one_per_step_idx runs_wipe_sealed_question run_events_working_validate run_events_working tool_calls_started_backfill tool_calls_started run_events_step run_steps group_rules_hardening group_rules runs_cached_from run_queue cache_outbox settings drop_group_approvers run_events m5_auth rag m5_org annotation_hash egress_event_reason m4_sandboxes; do dbmate down; done
 left=$(psql -c "SELECT (SELECT count(*) FROM egress_events) || ',' || (SELECT count(*) FROM sandbox_executions) || ',' || (SELECT count(*) FROM pg_roles WHERE rolname = 'warden_sandboxmgr')")
 [ "$left" = "0,0,0" ] || { echo "after the down migrations: egress_events,sandbox_executions,role = $left, want 0,0,0" >&2; exit 1; }
 echo "rolled back M4 with egress rows present: ok"
