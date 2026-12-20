@@ -7,7 +7,7 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: capacity test-web web purge-test-principals recreate test-web-live test-db test-db-reset test-integration-py db-restore check-migrations test-web-isolation ui-users labels-invalidate rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: eval-golden capacity test-web web purge-test-principals recreate test-web-live test-db test-db-reset test-integration-py db-restore check-migrations test-web-isolation ui-users labels-invalidate rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
 	uv run pytest -m "not integration and not live and not sandbox"
@@ -55,6 +55,11 @@ test-integration-py: test-db
 
 # Measure each stage's capacity on this machine (needs the stack up; see docs/runbooks/message-broker.md).
 # The gateway keys come from the env files, the service secret from the api container; never printed.
+# The 200 golden questions on the running stack, between a backup and a restore of the data (M6). Never in CI.
+# Then: uv run python -m tests.golden.judge claude-opus-5-5 <run>.jsonl, and tests.golden.report <run>.jsonl <result>.json
+eval-golden:
+	COMPOSE="$(COMPOSE)" ./scripts/eval_golden.sh
+
 capacity:
 	@set -a; . ./env.example; [ ! -f .env ] || . ./.env; [ ! -f .env.local ] || . ./.env.local; set +a; \
 	unset WARDEN_SERVICE_SECRET; uv run python scripts/capacity.py $(ARGS)
