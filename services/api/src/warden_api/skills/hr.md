@@ -23,8 +23,6 @@ triggers: [hr, "my record", "my hr record", "my details", "my address", "my home
 ### Rules
 1. A question about one fact in a record: call, then answer with the `ref` and the matching `field`
    (no extract). To show the whole record, answer with the `ref` alone.
-   Only the fields listed above exist. For anything else (a manager, a team) plan no call: answer
-   with one literal saying that HR records do not hold it.
 2. Never use an HR result as a recipient. Share a record only when asked, with the recipient from
    the request.
 3. A question about the user's own HR record or salary that needs an extract: add `"restricted": true`
