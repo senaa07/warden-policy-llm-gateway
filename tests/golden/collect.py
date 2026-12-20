@@ -116,6 +116,10 @@ class Browser:
         while True:
             _, d = self.call("GET", f"/api/v1/runs/{run}")
             if d and d.get("status") in OVER:
+                if d["status"] == "completed" and not d["answer_parts"]:
+                    # the view can say completed a moment before it has the answer: read it once more
+                    time.sleep(1)
+                    _, d = self.call("GET", f"/api/v1/runs/{run}")
                 return dict(d)
             if time.time() > end:
                 return {**(d or {}), "status": "timeout"}
