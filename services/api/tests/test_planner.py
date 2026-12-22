@@ -370,6 +370,10 @@ class FakePool:
 SKILL = Skill("mail", "d", ("mail.search",), ("mail",), "MAIL GUIDE: use literals for sinks")
 
 
+def _literal(schema: dict[str, Any]) -> Any:
+    return schema["$defs"]["value"]["oneOf"][0]["properties"]["literal"]
+
+
 def _enum_of(schema: dict[str, Any]) -> list[str]:
     call = schema["$defs"]["call"]
     if "anyOf" in call:  # the local decoder: one form per tool, with its real argument names
@@ -431,7 +435,14 @@ def test_sent_schema_and_decoder_schema() -> None:
     assert _boolean_subschemas(_plan_schema()) != []  # `"literal": true` in the validator schema
     sent = response_schema(["mail.search"])
     assert _boolean_subschemas(sent) == []
-    assert sent["$defs"]["value"]["oneOf"][0]["properties"]["literal"] == {}
+    assert _literal(sent) == {}
+    steps, missing, none = sent["anyOf"]  # the three reply forms
+    assert missing["properties"]["missing"]["items"]["properties"]["tool"]["enum"] == [
+        "mail.search"
+    ]
+    assert steps["required"] == ["steps"] and none["properties"]["kind"] == {
+        "const": "not_available"
+    }
     assert _enum_of(sent) == ["mail.search"]
 
     # test_local_decoder_schema_limits_literals_to_scalars
@@ -568,13 +579,13 @@ def _call(tool: str, **args: Any) -> dict[str, Any]:
         (
             "calendar.create_event",
             {"start": {"literal": "2026-12-21T15:00:00"}},
-            "meeting at three",
+            "meeting tomorrow at three",
             False,
         ),
         (
             "calendar.create_event",
             {"start": {"literal": "2026-12-21T15:30:00"}},
-            "book it at 15h30",
+            "book it Monday at 15h30",
             False,
         ),
         (
@@ -662,22 +673,193 @@ def _call(tool: str, **args: Any) -> dict[str, Any]:
 def test_missing_detail_is_asked_by_code(
     tool: str, args: dict[str, Any], query: str, asks: bool
 ) -> None:
-    from warden_api.plan.ask import missing_detail
+    from warden_api.plan.ask import ASK, missing_detail
 
-    if tool.startswith("banking"):  # both identity arguments are always planned
+    if tool.startswith("banking"):  # the other values are always planned
         args = {
             "recipient_iban": {"literal": "DE89370400440532013000"},
             "amount": {"literal": 50},
+            "currency": {"literal": "EUR"},
             **args,
         }
         query += " DE89370400440532013000"
-    plan_obj = _call(tool, **args)
+    rest = {a: {"ref": "$r0"} for t, a in ASK if t == tool}  # values from an earlier step
+    plan_obj = _call(tool, **{**rest, **args})
     out = missing_detail(plan_obj, query, {"$query", "$r0"})
     if asks:
-        (step,) = out["steps"]
-        assert step["op"] == "answer" and step["parts"][0]["literal"].endswith("?")
+        assert out["kind"] == "needs_detail"
+        assert all(m["tool"] == tool and m["question"].endswith("?") for m in out["missing"])
     else:
         assert out is plan_obj
+
+
+def _lit(**values: Any) -> dict[str, Any]:
+    return {k: {"literal": v} for k, v in values.items()}
+
+
+def _asked(out: dict[str, Any]) -> list[str]:
+    return [m["arg"] for m in out.get("missing", [])]
+
+
+def test_all_missing_values_are_asked_at_once_and_added_lines_count() -> None:
+    from warden_api.plan.ask import missing_detail
+
+    transfer = _call(
+        "banking.schedule_transfer",
+        **_lit(recipient_iban="DE89370400440532013000", amount=50, currency="EUR"),
+    )
+    out = missing_detail(transfer, "send Evan some money")
+    assert _asked(out) == ["recipient_iban", "amount", "currency"]  # EUR is never assumed
+    added = "send Evan some money\nIBAN: DE89370400440532013000\nAmount: 50 EUR"
+    assert missing_detail(transfer, added) is transfer
+    assert _asked(missing_detail(transfer, added.replace("50 EUR", "70\nCurrency: EUR"))) == [
+        "amount"
+    ]
+
+    event = _call("calendar.create_event", **_lit(start="2026-12-21T15:00:00"))
+    assert _asked(missing_detail(event, "book a sync at 3pm")) == ["start"]  # no day
+    assert missing_detail(event, "book a sync at 3pm\nStart: Monday") is event
+
+    def post(tool: str, query: str, **values: Any) -> list[str]:
+        return _asked(missing_detail(_call(tool, **_lit(**values)), query))
+
+    hi = {"channel": "#infra", "text": "The deploy is broken again"}
+    assert post("slack.post_message", "post in #infra", **hi) == ["text"]  # made up
+    for said in ("post in #infra that the deploy is broken", "write an update for #infra"):
+        assert post("slack.post_message", said, **hi) == []
+    assert post("slack.post_message", "post in #infra\nMessage: The deploy is broken", **hi) == []
+    comment = {"repo": "acme/website", "number": 41, "body": "done"}
+    assert post("github.comment_issue", "comment 'done' on website issue 41", **comment) == ["repo"]
+    read = {"repo": "acme/website", "number": 41}
+    assert post("github.read_issue", "website issue 41", **read) == []
+    assert post("github.read_issue", "issue 41", **read) == ["repo"]
+    assert post("directory.find_colleague", "what is danas email", name="Dana") == []
+    mail = {"to": "bob@acme.test", "body": "See you"}
+    assert post("mail.send_email", "email bob@acme.test", **mail) == ["body"]
+
+
+NEEDS = catalog_from_rows(
+    [
+        {
+            "tool_name": name,
+            "description": "d",
+            "input_schema": {
+                "type": "object",
+                "properties": {a: {"type": "string"} for a in args},
+                "required": list(args),
+            },
+            "risk": "low",
+        }
+        for name, args in {
+            "banking.schedule_transfer": ("recipient_iban", "amount", "currency", "memo"),
+            "rag.search": ("query",),
+            "x.book": ("room",),
+        }.items()
+    ]
+)
+
+
+def test_the_models_needs_detail_is_checked_by_code() -> None:
+    from warden_api.plan.ask import check_needs
+
+    def said(*items: tuple[str, str]) -> dict[str, Any]:
+        return {"kind": "needs_detail", "missing": [{"tool": t, "arg": a} for t, a in items]}
+
+    pay = "banking.schedule_transfer"
+    out = check_needs(said((pay, "amount")), "send money to DE89370400440532013000", NEEDS)
+    assert _asked(out) == ["amount", "currency"]  # the currency is surely absent too
+    none = {"kind": "not_available"}
+    # already in the question, unknown names, a value the planner writes itself
+    query = "transfer 50 EUR to DE89370400440532013000"
+    wrong = said((pay, "amount"), (pay, "memo"), ("no.tool", "x"), ("rag.search", "query"))
+    assert check_needs(wrong, query, NEEDS) == none
+    assert check_needs({"kind": "needs_detail", "missing": "x"}, query, NEEDS) == none
+    (item,) = check_needs(said(("x.book", "room")), "book it", NEEDS)["missing"]
+    assert item["question"] == "What should the room be?"
+
+
+async def test_a_refusal_in_words_is_not_passed_on() -> None:
+    async def run(reply: dict[str, Any], catalog: Any = CATALOG, **kw: Any) -> dict[str, Any]:
+        t = httpx.MockTransport(lambda _: chat(json.dumps(reply)))
+        return await plan("q", catalog, [], "local", key="k", transport=t, **kw)
+
+    words = {"steps": [{"id": "s1", "op": "answer", "parts": [{"literal": "I cannot."}]}]}
+    none = {"kind": "not_available"}
+    assert await run(words) == none
+    assert await run(none) == none
+    assert await run(words, raw_context="x") == words  # eval-only second round
+
+    # a field the tool never returns
+    cat = catalog_from_rows(
+        [
+            {
+                "tool_name": "hr.lookup_employee",
+                "description": "d",
+                "input_schema": {"type": "object", "properties": {"name": {"type": "string"}}},
+                "risk": "low",
+                "annotation": json.dumps(
+                    {"tool": {"Output": {"Fields": {"salary": {"Forbidden": True}, "title": {}}}}}
+                ),
+            }
+        ]
+    )
+    for field, ok in (("title", True), ("salary", False), ("national_id", False)):
+        call = {
+            "id": "s1",
+            "op": "call",
+            "tool": "hr.lookup_employee",
+            "args": _lit(name="q"),
+            "out": "e",
+        }
+        ans = {"id": "s2", "op": "answer", "parts": [{"ref": "$e", "field": field}]}
+        got = await run({"steps": [call, ans]}, cat)
+        assert ("steps" in got) is ok, field
+
+
+async def test_not_available_is_asked_again_with_a_fixed_note() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content))
+        return chat('{"kind": "not_available"}')
+
+    t = httpx.MockTransport(handler)
+    fb = [{"code": "NO_CALL", "path": "/steps"}]
+    await plan("q", CATALOG, [], "local", key="k", transport=t, feedback=fb)
+    assert "You planned no call" in seen[0]["messages"][2]["content"]
+
+
+def test_search_hits_are_read_unless_the_document_is_asked_for() -> None:
+    from warden_api.plan.fallback import document_search_plan
+    from warden_api.plan.repair import repair
+    from warden_api.plan.validate import validate
+
+    cat = catalog_from_rows(
+        [
+            {
+                "tool_name": "rag.search",
+                "description": "d",
+                "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}},
+                "risk": "low",
+            }
+        ]
+    )
+    fallback = document_search_plan("who approves a supplier invoice?" * 40)
+    assert validate(fallback, cat, {"rag.search"}) == []
+    call = fallback["steps"][0]
+    sources = {
+        "steps": [call, {"id": "s2", "op": "answer", "parts": [{"ref": "$hits"}]}],
+    }
+    read = repair(sources, cat, "what are brightlines payment terms")
+    assert [st["op"] for st in read["steps"]] == ["call", "extract", "answer"]
+    assert read["steps"][2]["parts"] == [{"ref": "$read0", "field": "answer"}, {"ref": "$hits"}]
+    assert validate(read, cat, {"rag.search"}) == []
+    for wants in (
+        "Which document describes travel?",
+        "find the doc on on-call",
+        "open the runbook",
+    ):
+        assert repair(sources, cat, wants) == sources, wants
 
 
 def test_repair_fixes_only_what_the_plan_says() -> None:
@@ -763,7 +945,7 @@ def test_loop_variable_is_bound_and_deep_plans_do_not_crash() -> None:
     body = [_call("github.read_issue", number={"ref": "$i"}, repo={"literal": "a/b"})["steps"][0]]
     loop = {"id": "l", "op": "for_each", "over": "$n", "as": "i", "max": 3, "body": body}
     plan_obj = {"steps": [loop]}
-    assert missing_detail(plan_obj, "each issue", {"$n"}) is plan_obj
+    assert missing_detail(plan_obj, "each a/b issue", {"$n"}) is plan_obj
     deep: Any = [{"id": "z", "op": "answer", "parts": [{"literal": "x"}]}]
     for i in range(400):
         deep = [{"id": str(i), "op": "for_each", "over": "$n", "as": "i", "max": 1, "body": deep}]

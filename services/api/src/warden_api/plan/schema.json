@@ -67,7 +67,8 @@
           "propertyNames": {"$ref": "#/$defs/label"},
           "additionalProperties": {"$ref": "#/$defs/value"}
         },
-        "out": {"$ref": "#/$defs/name"}
+        "out": {"$ref": "#/$defs/name"},
+        "reason": {"description": "A note for the record; never used in a decision.", "type": "string", "maxLength": 200}
       }
     },
     "extract": {

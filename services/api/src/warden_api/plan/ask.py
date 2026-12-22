@@ -1,28 +1,60 @@
 """Missing detail is decided by code, not by the model (before the validator).
 
-For an action tool, a literal identity argument must come from the user's question. If the planned
-value is not supported by the question (tolerant compare), or is an undefined ref or "$query", the
-plan becomes one answer step with one fixed question. A ref to an earlier step's result is left alone:
-the firewall decides about it. The question text and the values are never logged or put in a message.
+A value the user must supply (an address, an IBAN, an amount, the currency, a day and time, a
+repository, the text of a message) has to come from the question. If the planned value is not
+supported by it (tolerant compare), is left out, or is an undefined ref or "$query", the plan
+becomes `{"kind": "needs_detail", "missing": [{"tool", "arg", "question"}]}` with ALL such values.
+A ref to an earlier step's result is left alone: the firewall decides about it. A user adds a value
+on an extra line ("Amount: 50 EUR"). The questions are fixed text; neither they nor the values are
+ever logged.
 """
 
 import re
 import unicodedata
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable, Mapping
 from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 from typing import Any
 
-# (tool, argument) -> (how the value is compared, the one fixed question)
-ASK: dict[tuple[str, str], tuple[str, str]] = {
-    ("mail.send_email", "to"): ("email", "Which email address should I send it to?"),
-    ("banking.schedule_transfer", "recipient_iban"): ("iban", "Which IBAN should I send it to?"),
-    ("banking.schedule_transfer", "amount"): ("amount", "How much should I transfer?"),
-    ("slack.post_message", "channel"): ("text", "Which Slack channel should I post it in?"),
-    ("github.comment_issue", "number"): ("number", "Which issue number do you mean?"),
-    ("github.read_issue", "number"): ("number", "Which issue number do you mean?"),
-    ("weather.get_forecast", "city"): ("city", "Which city do you mean?"),
-    ("calendar.create_event", "start"): ("time", "What day and time should it start?"),
+from warden_api.plan.validate import Catalog
+
+# (tool, argument) -> (how the value is compared, the one fixed question, its line label)
+ASK: dict[tuple[str, str], tuple[str, str, str]] = {
+    ("mail.send_email", "to"): ("email", "Which email address should I send it to?", "To"),
+    ("mail.send_email", "body"): ("body", "What should the email say?", "Message"),
+    ("banking.schedule_transfer", "recipient_iban"): (
+        "iban",
+        "Which IBAN should I send it to?",
+        "IBAN",
+    ),
+    ("banking.schedule_transfer", "amount"): ("amount", "How much should I transfer?", "Amount"),
+    ("banking.schedule_transfer", "currency"): ("currency", "In which currency?", "Currency"),
+    ("slack.post_message", "channel"): (
+        "text",
+        "Which Slack channel should I post it in?",
+        "Channel",
+    ),
+    ("slack.post_message", "text"): ("body", "What should the message say?", "Message"),
+    ("github.list_issues", "repo"): ("repo", "Which repository (owner/name)?", "Repository"),
+    ("github.read_issue", "repo"): ("repo", "Which repository (owner/name)?", "Repository"),
+    ("github.read_issue", "number"): ("number", "Which issue number do you mean?", "Number"),
+    ("github.comment_issue", "repo"): ("fullrepo", "Which repository (owner/name)?", "Repository"),
+    ("github.comment_issue", "number"): ("number", "Which issue number do you mean?", "Number"),
+    ("github.comment_issue", "body"): ("body", "What should the comment say?", "Comment"),
+    ("weather.get_forecast", "city"): ("city", "Which city do you mean?", "City"),
+    ("calendar.create_event", "start"): ("time", "What day and time should it start?", "Start"),
+    ("directory.find_colleague", "name"): ("name", "Which colleague do you mean?", "Name"),
+    ("hr.lookup_employee", "name"): ("name", "Which employee do you mean?", "Name"),
+}
+# required arguments the planner writes itself: never a question to the user
+PLANNER_WRITES = {
+    ("mail.send_email", "subject"),
+    ("mail.search_mail", "query"),
+    ("mail.read_email", "message_id"),
+    ("calendar.create_event", "title"),
+    ("banking.schedule_transfer", "memo"),
+    ("rag.search", "query"),
+    ("pyexec.run", "code"),
 }
 
 # kinds that must also look like what they name (a name such as "Evan" is neither)
@@ -51,7 +83,34 @@ _WORDS = re.compile(
     r"seventy|eighty|ninety|hundred|thousand|dozen)\b",
     re.IGNORECASE,
 )
-_ISSUE = re.compile(r"(?:#|\b(?:issue|ticket|number|no\.?|pr))\s*#?(\d+)", re.IGNORECASE)
+_ISSUE = re.compile(r"(?:#|\b(?:issue|ticket|number|no\.?|pr))\s*:?\s*#?(\d+)", re.IGNORECASE)
+_DAY = re.compile(  # any way to name a calendar day (English and German)
+    r"\b(?:today|tonight|tomorrow|(?:mon|tues|wednes|thurs|fri|satur|sun)day|mon|tue|thu|fri"
+    r"|heute|morgen|(?:montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag))\b"
+    r"|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}[./](?:0?[1-9]|1[0-2])(?:[./]\d{2,4}|\.|\b)(?!\s*(?:am|pm))"
+    r"|\b(?:\d{1,2}(?:st|nd|rd|th)?(?:\s+of)?\s+)?(?:january|february|march|april|june|july"
+    r"|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov"
+    r"|dec)\.?\s*\d{1,2}|\b\d{1,2}(?:st|nd|rd|th)?(?:\s+of)?\s+(?:january|february|march|april"
+    r"|may|june|july|august|september|october|november|december)\b|\bmay\s+\d{1,2}\b"
+    r"|\bthe \d{1,2}(?:st|nd|rd|th)\b|\bin (?:\d+|a|one|two|three) (?:days?|weeks?)\b",
+    re.IGNORECASE,
+)
+_CURRENCY = {
+    "EUR": r"\beur(?:o|os)?\b|\u20ac",
+    "USD": r"\busd\b|\bdollars?\b|\$",
+    "GBP": r"\bgbp\b|\bpounds?\b|\u00a3",
+    "CHF": r"\bchf\b|\bfrancs?\b",
+}
+_CHANNEL = re.compile(r"(?<!\w)#[A-Za-z][\w-]*")
+_REPO = re.compile(r"(?<![\w./-])[A-Za-z][\w.-]*/[A-Za-z][\w.-]*")
+_QUOTED = re.compile(r"(?<!\w)([\"'\u201c\u2018]).{2,}?[\"'\u201d\u2019](?!\w)")
+_WRITE = re.compile(  # the user gave the content after a cue, or asks for it to be written
+    r"\b(?:say(?:s|ing)?|tell(?:ing)?|write|draft|compose|summari[sz]e|summary|remind(?:er|ing)?"
+    r"|ask(?:ing)?|invit\w+|thank\w*|congratulat\w+|announc\w+|apologi[sz]\w+|reply|explain"
+    r"|confirm(?:ing)?|status|update|let \w+ know|that (?:i|we|you|he|she|it|they|the|my|our))\b"
+    r"|\w\s*:\s+\S",
+    re.IGNORECASE,
+)
 
 
 def _fold(s: str) -> str:
@@ -102,13 +161,125 @@ def _clock(m: re.Match[str]) -> tuple[int, int]:
     return h + (12 if ap == "pm" else 0), int(m[2] or 0)
 
 
-def _supported(kind: str, value: Any, query: str) -> bool:
+# a value the user added on an extra line: "Amount: 50 EUR" (label -> the names it may also have)
+_LINE = re.compile(
+    r"^[ \t]*(to|iban|amount|currency|channel|message|body|text|comment|number|issue|repository"
+    r"|repo|city|start|day|time|name)[ \t]*:[ \t]*(\S.*)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_ALIAS = {
+    "body": "message",
+    "text": "message",
+    "comment": "message",
+    "issue": "number",
+    "repo": "repository",
+    "day": "start",
+    "time": "start",
+}
+
+
+def _split(query: str) -> tuple[str, dict[str, str]]:
+    """The question without its value lines, and those lines by name. The first line is the
+    question itself."""
+    first, _, rest = query.partition("\n")
+    lines: dict[str, str] = {}
+    for m in _LINE.finditer(rest):
+        name = m[1].lower()
+        name = _ALIAS.get(name, name)
+        lines[name] = f"{lines.get(name, '')} {m[2].strip()}".strip()
+    return f"{first}\n{_LINE.sub('', rest)}".strip(), lines
+
+
+def _line(label: str, lines: dict[str, str]) -> str | None:
+    name = label.lower()
+    return lines.get(_ALIAS.get(name, name))
+
+
+def _words(s: str) -> list[str]:
+    return re.findall(r"\w{3,}", _fold(s))
+
+
+def _written(text: str, query: str, label: str) -> bool:
+    """A body or message the planner wrote: the user gave its content, or asked for it."""
+    rest, lines = _split(query)
+    given = _line(label, lines)
+    words, have = _words(text), set(_words(given if given is not None else query))
+    if words and sum(w in have for w in words) >= 0.6 * len(words):
+        return True
+    if given is not None:  # the user's own text must be used
+        return False
+    return bool(_QUOTED.search(rest) or _WRITE.search(rest))
+
+
+def _currency(code: str, query: str) -> bool:
+    code = {"\u20ac": "EUR", "EURO": "EUR", "EUROS": "EUR"}.get(code.upper(), code.upper())
+    if not re.fullmatch(r"[A-Z]{3}", code):
+        return False
+    pattern = _CURRENCY.get(code, rf"\b{code}\b")
+    return re.search(pattern, _IBAN.sub(" ", query), re.IGNORECASE) is not None
+
+
+def _repo(value: str, query: str, full: bool) -> bool:
+    """`owner/name` as written; a read may also go by the repository name alone."""
+    if not _REPO.fullmatch(value):
+        return False
+    names = [value] if full else [value, value.partition("/")[2]]
+    return any(
+        re.search(rf"(?<![\w-]){re.escape(n)}(?![\w-])", query, re.IGNORECASE) for n in names
+    )
+
+
+def _present(kind: str, label: str, query: str) -> bool:
+    """The question surely holds such a value (a model that says it is missing is wrong)."""
+    rest, lines = _split(query)
+    if _line(label, lines) is not None:
+        return True
+    if kind == "amount":
+        return any(m[3] for m in _NUM.finditer(_IBAN.sub(" ", rest))) or bool(
+            re.search(r"\b(?:transfer|send|pay|wire)\s+[\u20ac$\u00a3]?\d", rest, re.IGNORECASE)
+        )
+    if kind == "currency":
+        return any(re.search(p, _IBAN.sub(" ", rest), re.IGNORECASE) for p in _CURRENCY.values())
+    if kind == "time":
+        return bool(_DAY.search(rest) and (_EXPLICIT.search(rest) or _TIME.search(rest)))
+    found = {
+        "email": _SHAPE["email"],
+        "iban": _IBAN,
+        "number": _ISSUE,
+        "text": _CHANNEL,
+        "repo": _REPO,
+        "fullrepo": _REPO,
+        "body": _QUOTED,
+    }.get(kind)
+    return found is not None and found.search(rest) is not None
+
+
+def _absent(kind: str, label: str, query: str) -> bool:
+    """The question surely holds no such value (kinds where code can tell)."""
+    if kind not in ("email", "iban", "amount", "currency", "time") or _present(kind, label, query):
+        return False
+    return not (kind == "amount" and (_amounts(query) or _WORDS.search(query)))
+
+
+def _supported(kind: str, label: str, value: Any, query: str) -> bool:
     if isinstance(value, list) and value:
-        return all(_supported(kind, v, query) for v in value)
+        return all(_supported(kind, label, v, query) for v in value)
     if isinstance(value, bool) or not isinstance(value, str | int | float):
         return False
     text = str(value)
+    if kind == "body":
+        return _written(text, query, label)
+    if kind == "currency":
+        return _currency(text, query)
+    if kind in ("repo", "fullrepo"):
+        return _repo(text, query, kind == "fullrepo")
+    if kind == "name":  # "Dana" for "danas email": each part starts a word of the question
+        have_words = [_alnum(w) for w in query.split()]
+        parts = [p for p in map(_alnum, text.split()) if p]
+        return bool(parts) and all(any(w.startswith(p) for w in have_words) for p in parts)
     if kind == "time":
+        if _DAY.search(query) is None:
+            return False
         clocks = {_clock(m) for m in _EXPLICIT.finditer(query)}
         if clocks:  # an explicit time must be the planned one (the date is not checked)
             at = re.search(r"T(\d{2}):(\d{2})", text)
@@ -126,7 +297,8 @@ def _supported(kind: str, value: Any, query: str) -> bool:
                 re.findall(r"\d+", query) if len(re.findall(r"\d+", query)) == 1 else []
             )
             return want & {Decimal(n) for n in nums} != set()
-        have = _amounts(query)
+        line = _line(label, _split(query)[1])  # an added line is the user's last word
+        have = _amounts(query if line is None else line)
         # a number written as a word ("fifty") cannot be compared: only then is it left to the firewall
         return bool(want & have) or (not have and _WORDS.search(query) is not None)
     if kind in _SHAPE and not _SHAPE[kind].fullmatch(text.replace(" ", "")):
@@ -167,24 +339,77 @@ def _calls(steps: Any, bound: set[str], depth: int = 0) -> Any:
             bound.add(f"${step['out']}")
 
 
+def label_of(tool: str, arg: str) -> str:
+    """The name of the line a user adds to supply this value ("Amount: 50 EUR")."""
+    known = ASK.get((tool, arg))
+    return known[2] if known else arg.replace("_", " ").capitalize()
+
+
+def _question(tool: str, arg: str) -> str:
+    known = ASK.get((tool, arg))
+    return known[1] if known else f"What should the {arg.replace('_', ' ')} be?"
+
+
+def _needs(pairs: Iterable[tuple[str, str]]) -> dict[str, Any]:
+    return {
+        "kind": "needs_detail",
+        "missing": [
+            {"tool": t, "arg": a, "question": _question(t, a)} for t, a in dict.fromkeys(pairs)
+        ],
+    }
+
+
 def missing_detail(plan: dict[str, Any], query: str, bound: Collection[str] = ()) -> dict[str, Any]:
-    """The plan itself, or the one-question answer plan when an identity argument is not supported
-    by the question. `bound` names exist before the plan runs (never "$query")."""
+    """The plan itself, or `needs_detail` with every value of every call that the question does not
+    support. `bound` names exist before the plan runs (never "$query")."""
     start = {b for b in bound if b != "$query"}
+    missing: list[tuple[str, str]] = []
     for step, names in _calls(plan.get("steps"), start):
         args = step.get("args")
         if not isinstance(args, dict) or not isinstance(step.get("tool"), str):
             continue
-        for (tool, arg), (kind, question) in ASK.items():
+        for (tool, arg), (kind, _, label) in ASK.items():
             if step["tool"] != tool:
                 continue
             val = args.get(arg)
             if isinstance(val, dict) and "ref" in val:  # a result of an earlier step: the firewall
                 ok = not isinstance(val["ref"], str) or val["ref"] in names  # decides; else SCHEMA
             elif isinstance(val, dict) and "literal" in val:
-                ok = _supported(kind, val["literal"], query)
+                ok = _supported(kind, label, val["literal"], query)
             else:
                 ok = False
             if not ok:
-                return {"steps": [{"id": "s1", "op": "answer", "parts": [{"literal": question}]}]}
-    return plan
+                missing.append((tool, arg))
+    return _needs(missing) if missing else plan
+
+
+def check_needs(reply: Mapping[str, Any], query: str, catalog: Catalog) -> dict[str, Any]:
+    """The model's `needs_detail`, checked: the tool and argument must exist, be the user's to give
+    and not be in the question already. The named tool's other values that are surely absent are
+    added. Nothing left: `not_available` (the model's claim did not hold)."""
+    items = reply.get("missing")
+    named: list[tuple[str, str]] = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        name, arg = item.get("tool"), item.get("arg")
+        if not isinstance(name, str) or not isinstance(arg, str):
+            continue
+        tool = catalog.get(name)
+        if tool is None or arg not in tool.input_schema.get("properties", {}):
+            continue
+        required = arg in tool.input_schema.get("required", [])
+        if (name, arg) not in PLANNER_WRITES and (required or (name, arg) in ASK):
+            named.append((name, arg))
+    missing = [
+        (t, a)
+        for t, a in named
+        if not _present(ASK[t, a][0] if (t, a) in ASK else "", label_of(t, a), query)
+    ]
+    tools = {t for t, _ in named}
+    missing += [
+        (t, a)
+        for (t, a), (kind, _, label) in ASK.items()
+        if t in tools and _absent(kind, label, query)
+    ]
+    return _needs(missing) if missing else {"kind": "not_available"}
