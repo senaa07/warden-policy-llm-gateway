@@ -215,7 +215,6 @@ def _call_form(tool: CatalogTool) -> dict[str, Any]:
                 "additionalProperties": False,
             },
             "out": {"$ref": "#/$defs/name"},
-            "reason": {"type": "string", "maxLength": 200},
         },
         "required": ["id", "op", "tool", "args", "out"],
         "additionalProperties": False,
@@ -331,7 +330,7 @@ def build_prompt(
 
 def _only_text(steps: Any) -> bool:
     """No call anywhere and an answer of literals only: the model's own words, never passed on."""
-    todo, parts = [steps], []
+    todo, parts = [steps], []  # a walk over every nested step list
     while todo:
         node = todo.pop()
         if isinstance(node, dict):
@@ -339,7 +338,7 @@ def _only_text(steps: Any) -> bool:
                 return False
             if node.get("op") == "answer" and isinstance(node.get("parts"), list):
                 parts += node["parts"]
-            todo += [v for k, v in node.items() if k in ("body", "cases")]
+            todo.append(node.get("body"))
             if isinstance(node.get("cases"), dict):
                 todo += list(node["cases"].values())
         elif isinstance(node, list):
