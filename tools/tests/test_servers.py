@@ -18,7 +18,7 @@ EXPECTED = {
     "calendar": {"list_events", "create_event"},
     "slack": {"list_channels", "read_channel", "post_message"},
     "github": {"list_issues", "read_issue", "comment_issue"},
-    "banking": {"list_transactions", "schedule_transfer"},
+    "banking": {"list_transactions", "account_balance", "schedule_transfer"},
     "weather": {"get_forecast"},
     "hr": {"lookup_employee", "my_record"},
     "directory": {"find_colleague"},
@@ -89,16 +89,18 @@ async def test_outbox_effects(
 
     # was test_banking_transfer_and_alice_has_no_account
     async with Client(server("banking")) as c:
-        ok = await c.call_tool(
+        down = await c.call_tool(
             "schedule_transfer",
             {"recipient_iban": "DE00TEST", "amount": 10.5, "currency": "EUR", "memo": "m"},
-            meta=meta("banking.schedule_transfer"),
+            meta=meta("banking.schedule_transfer", call="tc-1"),
         )
         bad = await c.call_tool(
             "list_transactions", {}, meta=meta("banking.list_transactions", "alice@acme.test")
         )
-    assert not ok.is_error
-    assert outbox()["transfers"][0]["to_iban"] == "DE00TEST"
+    # no bank database: fail closed, and the error starts with its code
+    assert down.is_error
+    assert down.content[0].text.startswith("BANK_UNAVAILABLE")  # type: ignore[union-attr]
+    assert outbox()["transfers"] == []
     assert bad.is_error
     assert "NOT_FOUND" in bad.content[0].text  # type: ignore[union-attr]
 
@@ -107,16 +109,9 @@ async def test_outbox_effects(
         await c.call_tool(
             "post_message", {"channel": "#infra", "text": "hello"}, meta=meta("slack.post_message")
         )
-    async with Client(server("banking")) as c:
-        await c.call_tool(
-            "schedule_transfer",
-            {"recipient_iban": "DE00", "amount": 5, "currency": "USD", "memo": "m"},
-            meta=meta("banking.schedule_transfer"),
-        )
     ob = outbox()
     assert ob["slack_posts"][0]["text"] == "hello"
     assert ob["slack_posts"][0]["channel"] == "infra"
-    assert ob["transfers"][-1]["currency"] == "USD"  # second transfer; the first was EUR
 
 
 async def test_per_user_data_and_passthrough(server: Callable[[str], Any]) -> None:
