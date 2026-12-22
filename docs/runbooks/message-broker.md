@@ -5,6 +5,10 @@ group `workers`). A message holds a run id and a step number, nothing else. Post
 the truth: it says who owns a step (lease 30 s, 3 tries). Lost, doubled or late messages are
 harmless; the reconciler (every 5 s) publishes `ready` steps again.
 
+A run's steps and LangGraph checkpoints (which hold the question in plain text) are needed only while
+it works or waits for an approval. They are deleted when its end is recorded; once a minute the
+reconciler deletes what that missed (runs ended over 5 minutes ago, over 1 hour for eval runs).
+
 ## First start after this change
 1. Redis now runs with `--appendonly yes --appendfsync everysec`. A start with the flag and no
    append-only file begins with an EMPTY dataset (sessions, throttles). So first, on the running

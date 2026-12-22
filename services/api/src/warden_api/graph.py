@@ -11,7 +11,8 @@ State is plain JSON and is checkpointed (Postgres in production). It holds handl
 only: never the capability and never rendered value content (the answer is a list of descriptors,
 rendered at response time). The capability lives in `Deps.capabilities`, in this process only, so
 the api must run as ONE worker (services/api/Dockerfile does) and a run cannot be resumed after a
-restart: it fails closed with RUN_NOT_RESUMABLE. Failures end the run with a stable code, never
+restart: it fails closed with RUN_NOT_RESUMABLE. The checkpoints of a run are deleted once it has
+ended (`run_cleanup`). Failures end the run with a stable code, never
 with exception text.
 """
 
@@ -71,6 +72,7 @@ from warden_api.plan.fallback import document_search_plan
 from warden_api.plan.validate import Catalog, validate
 from warden_api.planner import PLANNERS
 from warden_api.results import Result, fixed_text, result_of
+from warden_api.run_cleanup import forget_quietly
 from warden_api.second_round import SecondRound, is_eval_agent
 from warden_api.skills import Selection, Skill
 from warden_api.spans import code_of_reason, flag_message, span
@@ -1304,6 +1306,7 @@ async def resume_graph(
                     except WardenError as end_err:
                         log.warning("end_run %s failed: %s", run_id, end_err.code)
                     await _emit(deps, run_id, "run_ended", decision="failed", code=code)
+                    await forget_quietly(deps.pool, run_id)
                 if isinstance(e, WardenError):
                     raise
                 raise WardenError(code, "the run's capability is lost; run failed", 409) from None
