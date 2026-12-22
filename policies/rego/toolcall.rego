@@ -396,6 +396,16 @@ approval contains sprintf("TAG_APPROVAL:%s:%s", [rule.tag, sink.param]) if {
 	some target in rule.approval_sinks
 	target_covers(target, sink)
 	arg_has_tag(sink.param, rule.tag)
+	not own_memo(sink.param)
+}
+
+# A payment's memo in the user's own words needs no approver (user decision): it is always about
+# money, and the user confirms the exact text. Text from a document (a ref, not a planner literal)
+# is not covered, and the deny and redact tag rules still apply.
+own_memo("memo") if {
+	payment
+	input.args.memo.planner_literal == true
+	input.args.memo.label.integrity == "trusted"
 }
 
 # ---------- planner literals (Task 8b) ----------
@@ -454,6 +464,7 @@ approval contains sprintf("LITERAL_SENSITIVE:%s:%s:%s", [sink.param, level_of(ar
 	arg.planner_literal == true
 	literal_sensitive(arg)
 	literal_unhandled(arg, sink)
+	not own_memo(sink.param)
 }
 
 # Strict `== true`: a string "false" in the bundle must not enable external mail.
