@@ -174,6 +174,10 @@ class QueryEmbedder:
         return [vec(t) for t in texts]
 
 
+async def titles_far(conn: asyncpg.Connection, user: str, q: str) -> set[str]:
+    return {h.title for h in await search(conn, QueryEmbedder(), q, user, 5)}
+
+
 class MidEmbedder:
     """Distance ~0.55 from every document: past the 0.50 vector bound, inside the 0.60 text bound."""
 
@@ -185,8 +189,14 @@ async def test_close_and_keyword_hits(conn: asyncpg.Connection) -> None:
     # test_close_query_returns_hits
     assert await search(conn, QueryEmbedder(), "close zzqx", "dana") != []
 
-    # test_keyword_only_match_needs_a_vector_bound: far (distance 1) -> no hit; 0.55 -> hit
-    assert await search(conn, QueryEmbedder(), "payroll", "priya") == []
+    # an exact term is found however far its meaning is; only for a reader, and only when every word is there
+    assert await titles_far(conn, "priya", "payroll") == {"Payroll"}
+    assert await titles_far(conn, "bob", "payroll") == set()
+    assert await titles_far(conn, "priya", "payroll zzqx") == set()
+    # a word of many chunks, or a long query, is no exact term: the vector bound holds
+    assert await titles_far(conn, "dana", "budget") == set()
+    assert await titles_far(conn, "priya", "vendor payment terms") == {"Vendor terms"}
+    assert await titles_far(conn, "priya", "vendor payment terms budget vendor") == set()
     hits = await search(conn, MidEmbedder(), "payroll", "priya")
     assert {h.title for h in hits} == {"Payroll"}
 
@@ -210,7 +220,7 @@ async def test_close_and_keyword_hits(conn: asyncpg.Connection) -> None:
 async def test_vector_index_is_usable_and_never_costs_results(
     conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    args = (["group:finance"], "fake-embed:1@sha256:aaa", str([0.5] * 768), 20)
+    args = (["group:finance"], "fake-embed:1@sha256:aaa", str([0.5] * 768), 100, "budget")
     for off in ("enable_seqscan", "enable_bitmapscan", "enable_sort"):
         await conn.execute(f"SET LOCAL {off} = off")
     plan = "\n".join(

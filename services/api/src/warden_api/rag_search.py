@@ -1,7 +1,12 @@
-"""Hybrid retrieval over `chunks`: cosine top-20 + full-text top-20, RRF (k=60), top-k (default 3).
+"""Hybrid retrieval over `chunks`: cosine top-20 + keyword top-20, RRF (k=60), top-k (default 3).
 
-Three distance rules keep a shared word ("policy") from pulling in an unrelated document: a vector
-candidate must be within max_distance(); a text-only candidate must still be within
+Keywords, two ways, neither of which reads every chunk that has a common word:
+- a short query (at most RARE_WORDS words) whose words are all in at most RARE_MAX readable chunks is an
+  exact term (an invoice number, a name): those chunks are hits whatever their distance;
+- otherwise keywords only rank the NEAR nearest chunks of the vector search.
+
+Three distance rules keep a shared common word ("policy") from pulling in an unrelated document: a vector
+candidate must be within max_distance(); a keyword candidate that is not an exact term must be within
 max_distance() + TEXT_EXTRA; and every hit must be within RELATIVE_MARGIN of the best candidate.
 
 Vector ranking walks the HNSW index (iterative scan: it goes on until enough readable chunks are found).
@@ -39,6 +44,8 @@ TEXT_EXTRA = 0.10
 # related refund runbook (0.38).
 RELATIVE_MARGIN = 0.12
 DEFAULT_K = 3
+NEAR = 100  # nearest chunks the keywords rank
+RARE_MAX, RARE_WORDS = 5, 4
 
 
 class RagError(WardenError):
@@ -103,8 +110,8 @@ async def principals_of(conn: Any, user_id: str) -> list[str]:
 # The order is the bare distance: with a second sort key Postgres cannot use the HNSW index. The distance
 # limit and the tie-break are applied by the caller, a limit inside would make the index scan on for nothing.
 _VECTOR_SQL = """
-SELECT c.id, c.embedding <=> $3::vector AS dist FROM chunks c
-  JOIN documents d ON d.id = c.document_id
+SELECT c.id, c.embedding <=> $3::vector AS dist, c.tsv @@ q AS matched, ts_rank(c.tsv, q) AS rank
+FROM chunks c JOIN documents d ON d.id = c.document_id, plainto_tsquery('english', $5) q
 WHERE c.readers && $1::text[] AND d.deleted_at IS NULL AND d.embed_model = $2
 ORDER BY c.embedding <=> $3::vector LIMIT $4
 """
@@ -117,12 +124,13 @@ _SETTINGS_SQL = """
 SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true), set_config('hnsw.ef_search', '100', true),
   set_config('plan_cache_mode', 'force_custom_plan', true), set_config('jit', 'off', true)
 """
-_TEXT_SQL = """
-SELECT c.id, c.embedding <=> $5::vector AS dist FROM chunks c
-  JOIN documents d ON d.id = c.document_id, plainto_tsquery('english', $3) q
+# Chunks with every word of a short query (a number, a name, a code), at most RARE_MAX + 1 of them.
+# A query of n words has 2n - 1 nodes; one with stop words only has none and matches nothing.
+_RARE_SQL = """
+SELECT c.id, c.embedding <=> $3::vector AS dist FROM chunks c
+  JOIN documents d ON d.id = c.document_id, plainto_tsquery('english', $4) q
 WHERE c.readers && $1::text[] AND d.deleted_at IS NULL AND d.embed_model = $2
-  AND c.tsv @@ q AND c.embedding <=> $5::vector <= $6
-ORDER BY ts_rank(c.tsv, q) DESC, c.id LIMIT $4
+  AND numnode(q) < 2 * $5 AND c.tsv @@ q LIMIT $6
 """
 _MISMATCH_SQL = """
 SELECT EXISTS (SELECT 1 FROM documents d
@@ -155,22 +163,31 @@ async def search(
     vector = "[" + ",".join(repr(float(x)) for x in vec) + "]"
     async with conn.transaction():  # the settings last for this transaction only
         await conn.execute(_SETTINGS_SQL)
-        args = (principals, model, vector, CANDIDATES)
+        args = (principals, model, vector, NEAR, query)
         near = await conn.fetch(_VECTOR_SQL, *args)
         if len(near) < CANDIDATES:
             near = await conn.fetch(_EXACT_SQL, *args)
-        text_rows = await conn.fetch(
-            _TEXT_SQL, principals, model, query, CANDIDATES, vector, threshold + TEXT_EXTRA
+        rare = await conn.fetch(
+            _RARE_SQL, principals, model, vector, query, RARE_WORDS, RARE_MAX + 1
         )
-    vec_rows = sorted(
-        (r for r in near if r["dist"] <= threshold), key=lambda r: (r["dist"], r["id"])
+    if len(rare) > RARE_MAX:
+        rare = []
+    exact = {r["id"] for r in rare}
+    vec_rows = sorted(near, key=lambda r: (r["dist"], r["id"]))[:CANDIDATES]
+    vec_rows = [r for r in vec_rows if r["dist"] <= threshold]
+    text_rows = (
+        sorted(rare, key=lambda r: (r["dist"], r["id"]))
+        or sorted(
+            (r for r in near if r["matched"] and r["dist"] <= threshold + TEXT_EXTRA),
+            key=lambda r: (-r["rank"], r["id"]),
+        )[:CANDIDATES]
     )
     dist = {r["id"]: float(r["dist"]) for r in [*text_rows, *vec_rows]}
     if not dist:
         return []
     cutoff = min(dist.values()) + RELATIVE_MARGIN
     by_vec = [r["id"] for r in vec_rows if dist[r["id"]] <= cutoff]
-    by_text = [r["id"] for r in text_rows if dist[r["id"]] <= cutoff]
+    by_text = [r["id"] for r in text_rows if r["id"] in exact or dist[r["id"]] <= cutoff]
     scores = _rrf_scores([by_vec, by_text])
     top = sorted(scores, key=lambda i: -scores[i])[:k]
     if not top:
