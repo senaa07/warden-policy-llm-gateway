@@ -138,8 +138,8 @@ class Browser:
                 for a in (d or {}).get("approvals") or []
             )
             if d and d.get("status") in OVER and not (d["status"] == "waiting_approval" and stale):
-                if d["status"] == "completed" and not d["answer_parts"]:
-                    # the view can say completed a moment before it has the answer: read it once more
+                if d["status"] in ("completed", "failed") and not d["answer_parts"]:
+                    # the view can say it is over a moment before it has the answer: read it once more
                     time.sleep(1)
                     _, d = self.call("GET", f"/api/v1/runs/{run}")
                 return dict(d)
