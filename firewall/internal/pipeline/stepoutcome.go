@@ -18,6 +18,7 @@ type StepResult struct {
 	OutputValueID string `json:"output_value_id,omitempty"`
 	Code          string `json:"code,omitempty"`
 	ApprovalID    string `json:"approval_id,omitempty"`
+	Kind          string `json:"kind,omitempty"`
 }
 
 type stepCall struct {
@@ -102,6 +103,9 @@ func (p *Pipeline) StepOutcome(ctx context.Context, runID string, step int) (Ste
 			res.Outcome, res.Code = "unknown", ""
 		case pick.Status == "pending_approval" && pick.Approval != "":
 			res.Outcome, res.ApprovalID = "pending_approval", pick.Approval
+			if err := tx.QueryRow(ctx, `SELECT kind FROM approvals WHERE id = $1`, pick.Approval).Scan(&res.Kind); err != nil {
+				return fmt.Errorf("approval kind: %w", err)
+			}
 		case pick.Status == "decided":
 			tag, err := tx.Exec(ctx, `UPDATE tool_calls SET status = 'failed', error_code = $2, finished_at = now() WHERE id = $1 AND status = 'decided'`,
 				pick.ID, CodeNotExecutable)

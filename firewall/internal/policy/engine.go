@@ -30,6 +30,8 @@ type Decision struct {
 	// Redactions are "<tag>:<param>" pairs: sink arguments whose tagged data the firewall replaces
 	// with <tag/> before the call runs (only meaningful when the call is allowed).
 	Redactions []string `json:"redactions"`
+	// Confirm says the run's user must confirm this exact call before it runs.
+	Confirm bool `json:"confirm"`
 }
 
 // Engine evaluates tool calls against one compiled bundle.
@@ -81,7 +83,13 @@ func (e *Engine) Decide(ctx context.Context, input map[string]any) (Decision, er
 			return Decision{}, err
 		}
 	}
-	return Decision{Effect: effect, Reasons: reasons, Redactions: redactions}, nil
+	var confirm bool
+	if v, present := m["confirm"]; present {
+		if confirm, ok = v.(bool); !ok {
+			return Decision{}, fmt.Errorf("%w: confirm is not a boolean", ErrUnavailable)
+		}
+	}
+	return Decision{Effect: effect, Reasons: reasons, Redactions: redactions, Confirm: confirm}, nil
 }
 
 func decodeStrings(raw []any, what string) ([]string, error) {

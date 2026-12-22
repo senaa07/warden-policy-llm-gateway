@@ -61,6 +61,7 @@ type transferIn struct {
 	Recipient string  `json:"recipient_iban"`
 	Amount    float64 `json:"amount"`
 	Memo      string  `json:"memo"`
+	Currency  string  `json:"currency"`
 }
 
 // hrJSON is what the synthetic hr tool returns (synthetic data only).
@@ -298,6 +299,15 @@ func newEnv(t testing.TB, o envOpts) *env {
 			}
 		})
 	}
+	// The bundle lets only finance and leadership send money: the run's user is in finance.
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO group_members (group_id, member_id) SELECT 'group:finance', user_id FROM runs WHERE id=$1`, e.run); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { // runs before Run's own cleanup deletes the user
+		if _, err := db.Pool.Exec(context.Background(), `DELETE FROM group_members WHERE member_id=$1`, e.user); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	var agent string
 	if err := db.Pool.QueryRow(ctx, `SELECT agent_id, user_id FROM runs WHERE id=$1`, e.run).Scan(&agent, &e.user); err != nil {
 		t.Fatal(err)

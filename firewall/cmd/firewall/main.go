@@ -259,7 +259,7 @@ func run(log *slog.Logger) error {
 	}
 	go executor.Sweep(ctx, time.Minute)
 	toolCallsAPI := &api.ToolCalls{Pipe: pipe, Log: log, Admin: toolsAdmin, Audit: auditLog, Results: executor}
-	approvalSvc := &approvals.Service{DB: sdb, FourEyes: pipe.FourEyes, Content: valueStore.Content, LiteralContent: pipe.LiteralContent, Log: log}
+	approvalSvc := &approvals.Service{DB: sdb, FourEyes: pipe.FourEyes, Content: valueStore.Content, LiteralContent: pipe.LiteralContent, CallArgs: pipe.CallArgs, Log: log}
 	go approvalSvc.Sweep(ctx, 30*time.Second)
 	egressAPI := &api.Egress{DB: sdb, Halt: pipe.HaltRun, Log: log}
 	approvalsAPI := &api.ApprovalsAPI{Svc: approvalSvc, Admin: toolsAdmin, Log: log}

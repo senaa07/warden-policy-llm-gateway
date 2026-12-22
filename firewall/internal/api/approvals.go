@@ -16,8 +16,9 @@ import (
 const maxApprovalBody = 16 << 10
 
 // ApprovalsAPI serves GET /v1/approvals, GET /v1/approvals/{id} and POST /v1/approvals/{id}/decide.
-// Every route needs a service token of the cli or api and an approver principal: the records
-// carry the literal text of the arguments, which the agent caller must never see.
+// Every route needs a service token of the cli or api: the records carry the literal text of the
+// arguments, which the agent caller must never see. The principal needs the approver role, except for
+// get and decide on a confirmation of their own run.
 type ApprovalsAPI struct {
 	Svc   *approvals.Service
 	Admin *ToolsAdmin
@@ -38,12 +39,12 @@ func (a *ApprovalsAPI) logger() *slog.Logger {
 	return slog.Default()
 }
 
-// gate answers the caller/role checks; it returns the approver principal or "".
+// principal answers the caller check; it returns the acting principal or "".
 //
 // X-Warden-Principal is trusted because only cli/api service-token callers reach this point. The
 // api (M3/M5) must therefore never forward a principal an end user supplied: it sets the header
 // from its own authenticated session. Four-eyes is only as strong as that rule.
-func (a *ApprovalsAPI) gate(w http.ResponseWriter, r *http.Request) string {
+func (a *ApprovalsAPI) principal(w http.ResponseWriter, r *http.Request) string {
 	if caller := auth.Caller(r.Context()); caller != "cli" && caller != "api" {
 		httpx.WriteError(w, http.StatusForbidden, "FORBIDDEN", "only the cli or api service may use approvals")
 		return ""
@@ -51,6 +52,15 @@ func (a *ApprovalsAPI) gate(w http.ResponseWriter, r *http.Request) string {
 	p := r.Header.Get(PrincipalHeader)
 	if p == "" {
 		httpx.WriteError(w, http.StatusForbidden, "APPROVER_REQUIRED", "missing "+PrincipalHeader)
+		return ""
+	}
+	return p
+}
+
+// gate is principal plus the approver role.
+func (a *ApprovalsAPI) gate(w http.ResponseWriter, r *http.Request) string {
+	p := a.principal(w, r)
+	if p == "" {
 		return ""
 	}
 	ok, err := a.Admin.hasRole(r.Context(), p, "approver")
@@ -64,6 +74,24 @@ func (a *ApprovalsAPI) gate(w http.ResponseWriter, r *http.Request) string {
 		return ""
 	}
 	return p
+}
+
+// decider lets the run's user through to their own confirmation; anyone else needs the approver
+// role, so another user's confirmation answers exactly like an unknown id.
+func (a *ApprovalsAPI) decider(w http.ResponseWriter, r *http.Request) (p string, own bool) {
+	if p = a.principal(w, r); p == "" {
+		return "", false
+	}
+	own, err := a.Svc.IsOwnConfirmation(r.Context(), r.PathValue("id"), p)
+	if err != nil {
+		a.logger().Error("confirmation lookup", "err", err)
+		httpx.WriteError(w, http.StatusServiceUnavailable, "UNAVAILABLE", "approval cannot be read")
+		return "", false
+	}
+	if own {
+		return p, true
+	}
+	return a.gate(w, r), false
 }
 
 func (a *ApprovalsAPI) list(w http.ResponseWriter, r *http.Request) {
@@ -92,11 +120,17 @@ func (a *ApprovalsAPI) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *ApprovalsAPI) get(w http.ResponseWriter, r *http.Request) {
-	viewer := a.gate(w, r)
+	viewer, own := a.decider(w, r)
 	if viewer == "" {
 		return
 	}
-	v, err := a.Svc.Get(r.Context(), r.PathValue("id"), viewer)
+	var v approvals.View
+	var err error
+	if own {
+		v, err = a.Svc.Confirmation(r.Context(), r.PathValue("id"), viewer)
+	} else {
+		v, err = a.Svc.Get(r.Context(), r.PathValue("id"), viewer)
+	}
 	switch {
 	case err == nil:
 		httpx.WriteJSON(w, http.StatusOK, v)
@@ -114,7 +148,7 @@ type decideBody struct {
 }
 
 func (a *ApprovalsAPI) decide(w http.ResponseWriter, r *http.Request) {
-	p := a.gate(w, r)
+	p, own := a.decider(w, r)
 	if p == "" {
 		return
 	}
@@ -143,7 +177,11 @@ func (a *ApprovalsAPI) decide(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, approvals.ErrAlreadyDecided):
 		httpx.WriteError(w, http.StatusConflict, "ALREADY_DECIDED", "the approval was already decided")
 	case errors.Is(err, approvals.ErrExpired):
-		httpx.WriteError(w, http.StatusConflict, "APPROVAL_TIMEOUT", "the approval timed out")
+		code := approvals.CodeTimeout
+		if own {
+			code = approvals.CodeConfirmTimeout
+		}
+		httpx.WriteError(w, http.StatusConflict, code, "the approval timed out")
 	default:
 		a.logger().Error("decide approval", "err", err)
 		httpx.WriteError(w, http.StatusServiceUnavailable, "UNAVAILABLE", "the decision could not be recorded")

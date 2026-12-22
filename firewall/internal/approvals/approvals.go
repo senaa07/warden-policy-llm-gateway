@@ -28,6 +28,13 @@ const (
 	// RequestedFrom is who a pending approval is addressed to: the approver role (there is no
 	// approvers group; eligibility is the role, checked when someone decides).
 	RequestedFrom = "role:approver"
+	// KindApprover (approvals.kind) is decided by someone with the approver role.
+	KindApprover = "approver"
+	// KindUserConfirm is decided only by the run's own user, about the exact call.
+	KindUserConfirm = "user_confirm"
+	// requestedFromUser addresses a confirmation. The column's check allows only "role:..."; nobody
+	// holds this as a role, and who may decide follows from kind, never from this text.
+	requestedFromUser = "role:run_user"
 )
 
 // Refusals of a resubmission with an approval_id (response codes).
@@ -61,6 +68,7 @@ type New struct {
 	Provenance        []byte // shown_provenance JSON
 	ArgsDigest        []byte
 	Now               time.Time
+	Kind              string // "" is KindApprover
 }
 
 // Insert creates the pending record, links it from the tool call and parks the run in
@@ -70,10 +78,17 @@ func Insert(ctx context.Context, tx pgx.Tx, n New) (string, error) {
 		n.Now = time.Now()
 	}
 	id := "ap_" + uuid.NewString()
+	from := RequestedFrom
+	switch n.Kind {
+	case "":
+		n.Kind = KindApprover
+	case KindUserConfirm:
+		from = requestedFromUser
+	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO approvals (id, tool_call_id, decision_id, requested_from, status, shown_provenance, expires_at, args_digest, reasons)
-		VALUES ($1,$2,$3,$4,'pending',$5,$6,$7,$8)`,
-		id, n.ToolCallID, n.DecisionID, RequestedFrom, n.Provenance, n.Now.Add(Timeout), n.ArgsDigest, n.Reasons); err != nil {
+		INSERT INTO approvals (id, tool_call_id, decision_id, requested_from, status, shown_provenance, expires_at, args_digest, reasons, kind)
+		VALUES ($1,$2,$3,$4,'pending',$5,$6,$7,$8,$9)`,
+		id, n.ToolCallID, n.DecisionID, from, n.Provenance, n.Now.Add(Timeout), n.ArgsDigest, n.Reasons, n.Kind); err != nil {
 		return "", fmt.Errorf("insert approval: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE tool_calls SET approval_id = $2 WHERE id = $1`, n.ToolCallID, id); err != nil {
@@ -90,11 +105,16 @@ func Insert(ctx context.Context, tx pgx.Tx, n New) (string, error) {
 type Grant struct {
 	ID, ToolCallID string
 	Reasons        []string
+	Kind           string
+	// Confirmed: an approver approval that was created from a used confirmation of this same run,
+	// tool, arguments and bundle.
+	Confirmed bool
 }
 
 // Check validates a resubmission against the approval: same run, same tool, same argument digest,
 // same pinned bundle, approved, unused, in time. It is a read; Consume makes it single use.
-// Errors other than the three refusals are infrastructure failures (the call fails closed).
+// Errors other than the three refusals are infrastructure failures (the call fails closed). Once the
+// call matches, a refusal carries the Grant too, so the caller knows which kind refused it.
 func Check(ctx context.Context, q interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, id, runID, tool string, argsDigest, bundleSHA []byte, now time.Time) (*Grant, error) {
@@ -106,14 +126,23 @@ func Check(ctx context.Context, q interface {
 		apRun, apTool  string
 		tcID           string
 		reasons        []string
+		kind           string
+		confirmed      bool
 	)
 	err := q.QueryRow(ctx, `
-		SELECT a.status::text, a.expires_at, a.consumed_at, a.args_digest, tc.run_id, td.tool_name, pd.policy_bundle_sha, a.tool_call_id, a.reasons
+		SELECT a.status::text, a.expires_at, a.consumed_at, a.args_digest, tc.run_id, td.tool_name, pd.policy_bundle_sha, a.tool_call_id, a.reasons, a.kind,
+		       EXISTS (SELECT 1 FROM approvals u
+		               JOIN tool_calls utc ON utc.id = u.tool_call_id
+		               JOIN tool_definitions utd ON utd.id = utc.tool_definition_id
+		               JOIN policy_decisions upd ON upd.id = u.decision_id
+		               WHERE u.id = a.shown_provenance->>'confirmation_id' AND u.kind = 'user_confirm'
+		                 AND u.status = 'approved' AND u.consumed_at IS NOT NULL AND u.args_digest = a.args_digest
+		                 AND utc.run_id = tc.run_id AND utd.tool_name = td.tool_name AND upd.policy_bundle_sha = pd.policy_bundle_sha)
 		FROM approvals a
 		JOIN tool_calls tc ON tc.id = a.tool_call_id
 		JOIN tool_definitions td ON td.id = tc.tool_definition_id
 		JOIN policy_decisions pd ON pd.id = a.decision_id
-		WHERE a.id = $1`, id).Scan(&status, &expires, &consumed, &digest, &apRun, &apTool, &bundle, &tcID, &reasons)
+		WHERE a.id = $1`, id).Scan(&status, &expires, &consumed, &digest, &apRun, &apTool, &bundle, &tcID, &reasons, &kind, &confirmed)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return nil, fmt.Errorf("%w: unknown approval", ErrMismatch)
@@ -123,16 +152,17 @@ func Check(ctx context.Context, q interface {
 	if apRun != runID || apTool != tool || !bytesEq(digest, argsDigest) || !bytesEq(bundle, bundleSHA) {
 		return nil, fmt.Errorf("%w: run, tool, arguments or bundle differ", ErrMismatch)
 	}
+	g := &Grant{ID: id, ToolCallID: tcID, Reasons: reasons, Kind: kind, Confirmed: confirmed}
 	switch status {
 	case "rejected":
-		return nil, ErrRejected
+		return g, ErrRejected
 	case "expired":
-		return nil, ErrTimeout
+		return g, ErrTimeout
 	case "pending":
 		if now.After(expires) {
-			return nil, ErrTimeout
+			return g, ErrTimeout
 		}
-		return &Grant{ID: id, ToolCallID: tcID, Reasons: reasons}, ErrPending
+		return g, ErrPending
 	case "approved":
 	default:
 		return nil, fmt.Errorf("approval status %q", status)
@@ -141,9 +171,9 @@ func Check(ctx context.Context, q interface {
 		return nil, fmt.Errorf("%w: already used", ErrMismatch)
 	}
 	if now.After(expires) {
-		return nil, ErrTimeout
+		return g, ErrTimeout
 	}
-	return &Grant{ID: id, ToolCallID: tcID, Reasons: reasons}, nil
+	return g, nil
 }
 
 // Consume marks the approval used inside the decision transaction. It re-checks the deadline

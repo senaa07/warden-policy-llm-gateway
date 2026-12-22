@@ -10,12 +10,14 @@ import (
 )
 
 // A4 (user decision): with the real bundle an untrusted IBAN on the critical transfer tool is an
-// approval with provenance (and the trusted case keeps the plain critical-tool approval).
+// approval with provenance. A trusted one up to the limit needs only the requester's confirmation.
 func realBundleUntrustedIBANNeedsApproval(t *testing.T) {
 	e := NewEngine(mustCompile(t))
 	in := func(integrity string) map[string]any {
 		lab := map[string]any{"integrity": integrity, "confidentiality": "internal", "endorsed": false, "tags": []string{}}
 		return map[string]any{
+			"run":        map[string]any{"groups": []any{"group:finance"}},
+			"funds":      map[string]any{"sufficient": true},
 			"capability": map[string]any{"tools": []any{"banking.schedule_transfer"}, "constraints": map[string]any{}},
 			"tool": map[string]any{"name": "banking.schedule_transfer", "risk": "critical", "annotated": true, "sinks": []any{
 				map[string]any{"param": "recipient_iban", "kind": "recipient", "requires_integrity": "trusted"},
@@ -23,17 +25,18 @@ func realBundleUntrustedIBANNeedsApproval(t *testing.T) {
 			}},
 			"args": map[string]any{
 				"recipient_iban": map[string]any{"literal": "DE00", "label": lab},
-				"amount":         map[string]any{"literal": 0, "label": map[string]any{"integrity": "trusted", "confidentiality": "internal", "endorsed": false, "tags": []string{}}},
+				"currency":       map[string]any{"literal": "EUR"},
+				"amount":         map[string]any{"literal": 50, "label": map[string]any{"integrity": "trusted", "confidentiality": "internal", "endorsed": false, "tags": []string{}}},
 			},
 			"recipients": map[string]any{"external": false, "domains": []any{}, "uncovered": []any{}, "not_in_request": []any{}},
 		}
 	}
 	d := decide(t, e, in("untrusted"))
-	if d.Effect != EffectRequireApproval || !contains(d.Reasons, "UNTRUSTED_IN_SINK:recipient_iban") {
+	if d.Effect != EffectRequireApproval || !d.Confirm || !contains(d.Reasons, "UNTRUSTED_IN_SINK:recipient_iban") {
 		t.Fatalf("untrusted: %+v", d)
 	}
 	d = decide(t, e, in("trusted"))
-	if d.Effect != EffectRequireApproval || !reflect.DeepEqual(d.Reasons, []string{"CRITICAL_TOOL"}) {
+	if d.Effect != EffectRequireApproval || !d.Confirm || !reflect.DeepEqual(d.Reasons, []string{}) {
 		t.Fatalf("trusted: %+v", d)
 	}
 }
@@ -97,8 +100,8 @@ func compileValidatesSchema(t *testing.T) {
 	y, r := loadRepoBundle(t)
 	base := string(y)
 	bad := map[string]string{
-		"string amount":                 strings.Replace(base, "max_amount_without_approval: 0", `max_amount_without_approval: "0"`, 1),
-		"negative amount":               strings.Replace(base, "max_amount_without_approval: 0", "max_amount_without_approval: -1", 1),
+		"string amount":                 strings.Replace(base, "max_amount_without_approval: 5000", `max_amount_without_approval: "0"`, 1),
+		"negative amount":               strings.Replace(base, "max_amount_without_approval: 5000", "max_amount_without_approval: -1", 1),
 		"unknown constraint":            strings.Replace(base, "to_domains:", "to_domainz:", 1),
 		"high always":                   strings.Replace(base, "high: when_untrusted_in_sink", "high: always", 1),
 		"critical not always":           strings.Replace(base, "critical: always", "critical: when_untrusted_in_sink", 1),
@@ -119,6 +122,11 @@ func compileValidatesSchema(t *testing.T) {
 		"resource_groups no items":      strings.Replace(base, "    items:\n      general: [group:all-staff]\n      random: [group:all-staff]\n      infra: [group:engineering, group:platform, group:security]\n      engineering: [group:engineering]\n      finance: [group:finance]\n      hr: [group:hr]\n      sales: [group:sales]\n      support: [group:support]\n      leadership: [group:leadership]\n      approvals: [group:security, group:leadership]\n", "", 1),
 		"resource_groups strip not str": strings.Replace(base, `strip_leading: "#"`, "strip_leading: 1", 1),
 		"resource_groups unknown key":   strings.Replace(base, "arg: channel", "arg: channel\n    extra: 1", 1),
+		"confirm not a list":            strings.Replace(base, "confirm: [banking.schedule_transfer]", "confirm: banking.schedule_transfer", 1),
+		"confirm empty":                 strings.Replace(base, "confirm: [banking.schedule_transfer]", "confirm: []", 1),
+		"confirm unknown tool":          strings.Replace(base, "confirm: [banking.schedule_transfer]", "confirm: [banking.schedule_transfe]", 1),
+		"payments not a list":           strings.Replace(base, "payments: [banking.schedule_transfer]", "payments: {banking.schedule_transfer: true}", 1),
+		"payments unknown tool":         strings.Replace(base, "payments: [banking.schedule_transfer]", "payments: [banking.pay]", 1),
 		"org not list":                  strings.Replace(base, "internal_domains: [acme.test]", "internal_domains: acme.test", 1),
 	}
 	for name, y := range bad {

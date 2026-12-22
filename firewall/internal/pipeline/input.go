@@ -86,6 +86,9 @@ func (p *Pipeline) stageS5(ctx context.Context, c *Call) *Deny {
 		"args":       args,
 		"recipients": rec,
 	}
+	if d := p.addFunds(ctx, c, eng.Bundle().Data); d != nil {
+		return d
+	}
 	// The input must be exactly what OPA sees: normalize through JSON so numbers and nested
 	// types are the ones OPA decodes (and the digest covers them).
 	norm, err := normalize(c.Input)
@@ -229,4 +232,29 @@ func (p *Pipeline) runGroups(ctx context.Context, user string) ([]string, error)
 		out = append(out, g)
 	}
 	return out, rows.Err()
+}
+
+// addFunds puts input.funds.sufficient into the input of a tool the bundle lists under `payments`:
+// whether the company account holds the amount. The balance is read at every decision, compared by
+// the database, and never enters the input or the audit row. An amount that is not a positive number
+// adds nothing (the policy denies it as invalid). A failed read refuses the call.
+func (p *Pipeline) addFunds(ctx context.Context, c *Call, bundle map[string]any) *Deny {
+	payments, _ := bundle["payments"].([]any)
+	a, ok := c.Args["amount"]
+	if !ok || !slices.Contains(payments, any(c.Req.Tool)) {
+		return nil
+	}
+	if f, isNum := a.JSON.(float64); !isNum || f <= 0 {
+		return nil
+	}
+	amount, err := json.Marshal(a.JSON)
+	if err != nil {
+		return deny(CodeBalanceUnavailable, err)
+	}
+	var sufficient bool
+	if err := p.DB.Pool.QueryRow(ctx, `SELECT balance >= $1::text::numeric FROM bank_accounts WHERE id = 'company'`, string(amount)).Scan(&sufficient); err != nil {
+		return deny(CodeBalanceUnavailable, fmt.Errorf("company balance: %w", err))
+	}
+	c.Input["funds"] = map[string]any{"sufficient": sufficient}
+	return nil
 }

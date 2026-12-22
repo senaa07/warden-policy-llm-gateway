@@ -25,6 +25,9 @@ import (
 
 const defaultMaxDenials = 3
 
+// reasonUserConfirmation is the audit and approval reason of a confirmation.
+const reasonUserConfirmation = "USER_CONFIRMATION"
+
 func isNoRows(err error) bool { return errors.Is(err, pgx.ErrNoRows) }
 
 // blockedNoAudit answers a call that cannot be audited (unknown run, or Postgres down).
@@ -78,10 +81,41 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 	if dn != nil {
 		stage = dn.Stage
 	}
-	if dn == nil && c.Approval != nil {
+	// kind is the approval to create when the call stays pending; confirmed is the confirmation this
+	// call uses up to ask an approver.
+	kind, confirmed := approvals.KindApprover, ""
+	mismatch := func() {
+		effect, reasons, code, stage = policy.EffectDeny, []string{CodeApprovalMismatch}, CodeApprovalMismatch, "S8"
+	}
+	switch {
+	case dn != nil:
+	case c.Approval == nil:
+		// The requester confirms first, whatever else is needed: an approver is asked only afterwards.
+		if effect == policy.EffectRequireApproval && c.Decision.Confirm {
+			kind, reasons = approvals.KindUserConfirm, append([]string{reasonUserConfirmation}, reasons...)
+		}
+	case c.Approval.Kind == approvals.KindUserConfirm:
+		// The confirmation answers only the confirmation. Nothing was endorsed, so every approver
+		// reason is still there and needs an approver's own approval.
+		switch {
+		case effect != policy.EffectRequireApproval:
+			if effect == policy.EffectAllow {
+				mismatch()
+			}
+		case !c.Decision.Confirm:
+			mismatch()
+		case len(reasons) == 0:
+			effect, reasons = policy.EffectAllow, []string{approvals.CodeGranted + ":" + c.Approval.ID}
+		default:
+			confirmed = c.Approval.ID
+		}
+	default:
 		granted := approvals.CodeGranted + ":" + c.Approval.ID
-		switch effect {
-		case policy.EffectRequireApproval:
+		switch {
+		case effect == policy.EffectDeny:
+		case c.Decision.Confirm && !c.Approval.Confirmed:
+			mismatch() // an approver's approval never replaces the requester's confirmation
+		case effect == policy.EffectRequireApproval:
 			// A valid approval of this exact call satisfies the policy's approval requirement (S8),
 			// but only for the reasons the approver was shown: a reason that was not part of the
 			// approved request is a different call. It never overrides a deny and is consumed in
@@ -89,9 +123,9 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 			if subset(reasons, c.Approval.Reasons) {
 				effect, reasons = policy.EffectAllow, []string{granted}
 			} else {
-				effect, reasons, code, stage = policy.EffectDeny, []string{CodeApprovalMismatch}, CodeApprovalMismatch, "S8"
+				mismatch()
 			}
-		case policy.EffectAllow:
+		default:
 			// Endorsement made the policy allow outright: the audit row still records that the
 			// allow relied on this approval.
 			reasons = append(reasons, granted)
@@ -100,7 +134,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 	var provenance []byte
 	if effect == policy.EffectRequireApproval {
 		var perr error
-		if provenance, perr = c.provenanceFor(reasons); perr != nil {
+		if provenance, perr = c.provenanceFor(reasons, confirmed); perr != nil {
 			return p.blockedNoAudit(c, deny(CodeAuditUnavailable, perr))
 		}
 	}
@@ -148,7 +182,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 			}
 		}
 		var approvalUsed *string
-		if c.Approval != nil && effect == policy.EffectAllow {
+		if c.Approval != nil && (effect == policy.EffectAllow || (effect == policy.EffectRequireApproval && confirmed != "")) {
 			switch err := approvals.Consume(ctx, tx, c.Approval.ID); {
 			case errors.Is(err, approvals.ErrMismatch):
 				// A concurrent resubmission used it first.
@@ -156,8 +190,10 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 			case err != nil:
 				return err
 			default:
-				id := c.Approval.ID
-				approvalUsed = &id
+				if effect == policy.EffectAllow {
+					id := c.Approval.ID
+					approvalUsed = &id
+				}
 			}
 		}
 		toolCallStatus := map[string]string{policy.EffectDeny: "blocked", policy.EffectRequireApproval: "pending_approval", policy.EffectAllow: "decided"}[effect]
@@ -209,7 +245,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 			}
 			approvalID, err = approvals.Insert(ctx, tx, approvals.New{
 				ToolCallID: c.ToolCallID, RunID: c.Req.RunID, DecisionID: decisionID, Reasons: reasons,
-				Provenance: provenance, ArgsDigest: digest,
+				Provenance: provenance, ArgsDigest: digest, Kind: kind,
 			})
 			if err != nil {
 				return err
@@ -284,7 +320,7 @@ func (p *Pipeline) persist(ctx context.Context, c *Call, dn *Deny) Outcome {
 	case policy.EffectDeny:
 		return Outcome{Status: StatusBlocked, Code: code, SafeMessage: SafeMessage(code), DecisionID: decisionID}
 	case policy.EffectRequireApproval:
-		return Outcome{Status: StatusPendingApproval, ToolCallID: c.ToolCallID, ApprovalID: approvalID, DecisionID: decisionID}
+		return Outcome{Status: StatusPendingApproval, ToolCallID: c.ToolCallID, ApprovalID: approvalID, Kind: kind, DecisionID: decisionID}
 	}
 	return Outcome{Status: StatusAllowed, ToolCallID: c.ToolCallID, DecisionID: decisionID}
 }

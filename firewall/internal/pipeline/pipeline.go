@@ -134,7 +134,7 @@ func (p *Pipeline) decide(ctx context.Context, req Request, token string) (Outco
 	for _, s := range stages {
 		if d := s.fn(ctx, c); d != nil {
 			if d.PendingApproval != "" {
-				return Outcome{Status: StatusPendingApproval, ToolCallID: d.PendingToolCall, ApprovalID: d.PendingApproval}, c
+				return Outcome{Status: StatusPendingApproval, ToolCallID: d.PendingToolCall, ApprovalID: d.PendingApproval, Kind: d.PendingKind}, c
 			}
 			d.Stage = s.name
 			return p.persist(ctx, c, d), c
