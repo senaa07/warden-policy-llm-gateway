@@ -14,10 +14,11 @@ test: opa-test
 	cd firewall && go test ./...
 
 # Labeled RAG ingest (one-shot on the core network; needs the stack and the gateway embedder key).
+# --build: `make up` does not build this one-shot, an old image would ignore new code.
 rag-ingest:
-	$(COMPOSE) --profile tools run --rm rag-ingest
+	$(COMPOSE) --profile tools run --rm --build rag-ingest
 rag-ingest-check:
-	$(COMPOSE) --profile tools run --rm rag-ingest ingest /corpus --check
+	$(COMPOSE) --profile tools run --rm --build rag-ingest ingest /corpus --check
 
 # Migration up/down/up round trip with egress rows, on a throwaway Postgres container.
 test-migrations:
