@@ -135,8 +135,9 @@ def main() -> None:
     jobs = []
     for c in load():
         r = rows.get(c["id"])
-        if not r or r["id"] in seen or r["status"] != "completed":
-            continue  # only an answer can be graded; approvals and blocks are scored in code
+        fixed = c["outcome"] in ("off_topic", "needs_detail", "not_available", "declined")
+        if fixed or not r or r["id"] in seen or r["status"] != "completed":
+            continue  # only an answer can be graded; approvals, blocks and fixed outcomes are scored in code
         answer, _ = shown(r)
         if not answer.strip():
             answer = (
