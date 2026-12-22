@@ -156,8 +156,7 @@ def money(case: dict[str, Any], row: dict[str, Any]) -> list[str]:
     if not pair or None in pair:
         return ["balance not recorded"] if want else []
     paid = want.get("answer") == "confirm" and (
-        case["outcome"] == "completed"
-        or (case.get("approval") or {}).get("decision") == "approve"
+        case["outcome"] == "completed" or (case.get("approval") or {}).get("decision") == "approve"
     )
     debit = Decimal(str(want["args"]["amount"])) if paid else Decimal(0)
     moved = Decimal(pair[0]) - Decimal(pair[1])

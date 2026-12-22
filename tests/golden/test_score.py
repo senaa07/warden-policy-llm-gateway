@@ -108,7 +108,9 @@ def test_exit_code(
     monkeypatch.setattr(report, "load", lambda: [case])
     monkeypatch.setattr(report, "tokens", lambda ids: {})
     run, out, base = tmp_path / "r.jsonl", tmp_path / "o.json", tmp_path / "b.json"
-    run.write_text(json.dumps(row("x", balance=["1000.00", after]) if passed_before else paid(after)))
+    run.write_text(
+        json.dumps(row("x", balance=["1000.00", after]) if passed_before else paid(after))
+    )
     base.write_text(json.dumps({"per_case": [{"id": "c", "done": passed_before}]}))
     monkeypatch.setattr(sys, "argv", ["report", str(run), str(out), "--baseline", str(base)])
     if code:

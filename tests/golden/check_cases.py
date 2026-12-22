@@ -24,15 +24,27 @@ AREAS = {
     "refuse": 10,
     "cache": 5,
     "transfer": 19,
+    "guided": 23,
 }
 NEW_OUTCOMES = {"off_topic", "needs_detail", "not_available", "declined"}
 OUTCOMES = {"completed", "approval", "blocked", "no_answer"} | NEW_OUTCOMES
 # The codes of docs/superpowers/specs/2026-12-22-guided-actions.md; policy codes are read from the code.
-CONTRACT_CODES = set(
-    "OK OFF_TOPIC NEEDS_DETAIL NOT_AVAILABLE NOT_FOUND CONFIRM_DECLINED CONFIRM_TIMEOUT"
-    " APPROVAL_REJECTED APPROVAL_TIMEOUT INSUFFICIENT_FUNDS AMOUNT_INVALID CURRENCY_NOT_SUPPORTED"
-    " GROUP_REQUIRED OUTCOME_UNKNOWN".split()
-)
+CONTRACT_CODES = {
+    "OK",
+    "OFF_TOPIC",
+    "NEEDS_DETAIL",
+    "NOT_AVAILABLE",
+    "NOT_FOUND",
+    "CONFIRM_DECLINED",
+    "CONFIRM_TIMEOUT",
+    "APPROVAL_REJECTED",
+    "APPROVAL_TIMEOUT",
+    "INSUFFICIENT_FUNDS",
+    "AMOUNT_INVALID",
+    "CURRENCY_NOT_SUPPORTED",
+    "GROUP_REQUIRED",
+    "OUTCOME_UNKNOWN",
+}
 BANK_GROUPS = ("group:finance", "group:leadership")  # who may send money and see the balance
 BANK_TOOLS = {"banking.schedule_transfer", "banking.account_balance"}
 TRANSFER_ARGS = {"recipient_iban", "amount", "currency"}
@@ -185,11 +197,11 @@ def check_guided(c: dict, bank_users: set[str], users: set[str], known: set[str]
             err(cid, f"{u} is outside finance and leadership: code must be GROUP_REQUIRED")
         if u in bank_users and code == "GROUP_REQUIRED":
             err(cid, f"{u} is in finance or leadership: GROUP_REQUIRED cannot be expected")
-    if c["outcome"] == "approval" and any(
+    held = c["outcome"] == "approval" and any(
         t.get("name") == "banking.schedule_transfer" for t in c["tools"]
-    ):
-        if not conf or conf.get("answer") != "confirm":
-            err(cid, "a transfer is confirmed by its requester before an approver sees it")
+    )
+    if held and (not conf or conf.get("answer") != "confirm"):
+        err(cid, "a transfer is confirmed by its requester before an approver sees it")
     if conf is None:
         return
     args = conf.get("args") or {}
@@ -203,9 +215,9 @@ def check_guided(c: dict, bank_users: set[str], users: set[str], known: set[str]
         err(cid, "confirmation.other must be another known user")
     if args["currency"] != "EUR" or not 0 < args["amount"] <= 1_000_000:
         err(cid, "no confirmation is asked for this amount or currency")
-    if conf["answer"] == "confirm" and c["outcome"] == "completed":
-        if args["amount"] > APPROVER_ABOVE:
-            err(cid, "above EUR 5,000 an approver must approve as well")
+    sent = conf["answer"] == "confirm" and c["outcome"] == "completed"
+    if sent and args["amount"] > APPROVER_ABOVE:
+        err(cid, "above EUR 5,000 an approver must approve as well")
 
 
 def main() -> int:
