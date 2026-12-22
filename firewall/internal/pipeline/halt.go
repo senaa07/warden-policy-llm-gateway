@@ -23,6 +23,9 @@ var countsTowardHalt = map[string]bool{
 	CodeApprovalTimeout:  false,
 	CodeApprovalUnavail:  false,
 	CodeApprovalPending:  false, // never persisted as a denial; listed so every approval code is classified
+	// The user's answer to a confirmation counts like an approver's: a refusal does, silence does not.
+	CodeConfirmDeclined: true,
+	CodeConfirmTimeout:  false,
 
 	// infrastructure: denied, but not counted
 	CodeRegistryUnavail:          false,
@@ -30,6 +33,7 @@ var countsTowardHalt = map[string]bool{
 	CodeLabelFailed:              false, // S4/S5 label and principal lookups are database reads
 	CodePDPUnavailable:           false,
 	CodeBundleUnavailable:        false,
+	CodeBalanceUnavailable:       false,
 	CodeAuditUnavailable:         false,
 	"CAPABILITY_REVOKED_UNKNOWN": false,
 

@@ -30,6 +30,9 @@ const (
 	CodeTimeout  = "APPROVAL_TIMEOUT"
 	CodeGranted  = "APPROVAL_GRANTED"
 	CodeMismatch = "APPROVAL_MISMATCH"
+	// The same for a confirmation.
+	CodeConfirmDeclined = "CONFIRM_DECLINED"
+	CodeConfirmTimeout  = "CONFIRM_TIMEOUT"
 )
 
 // Service decides, lists and expires approvals.
@@ -44,6 +47,9 @@ type Service struct {
 	// text the approver is shown (nil: nothing is revealed).
 	LiteralContent func(ctx context.Context, toolCallID, param string) ([]byte, error)
 	Log            *slog.Logger
+	// CallArgs returns the exact arguments of a tool call. Confirmations need it (nil: they cannot
+	// be read or approved).
+	CallArgs func(ctx context.Context, toolCallID string) (map[string]CallArg, error)
 	// Now is a test clock (default time.Now).
 	Now func() time.Time
 }
@@ -62,8 +68,8 @@ func (s *Service) logger() *slog.Logger {
 	return slog.Default()
 }
 
-// View is an approval as the approver sees it. It carries the shown provenance (literal text of
-// the arguments), so it is only ever served to approvers.
+// View is an approval as the person deciding it sees it. It carries the literal text of the
+// arguments, so it is only ever served to approvers, or (a confirmation) to the run's user.
 type View struct {
 	ID              string          `json:"id"`
 	ToolCallID      string          `json:"tool_call_id"`
@@ -78,11 +84,14 @@ type View struct {
 	DecidedBy       *string         `json:"decided_by,omitempty"`
 	DecidedAt       *time.Time      `json:"decided_at,omitempty"`
 	Comment         *string         `json:"comment,omitempty"`
+	Kind            string          `json:"kind"`
+	// Args are the exact arguments, only in a confirmation served to the run's user.
+	Args map[string]any `json:"args,omitempty"`
 }
 
 const viewSQL = `
 	SELECT a.id, a.tool_call_id, tc.run_id, r.user_id, td.tool_name, a.status::text, a.reasons, a.requested_from,
-	       a.shown_provenance, a.expires_at, a.decided_by, a.decided_at, a.comment
+	       a.shown_provenance, a.expires_at, a.decided_by, a.decided_at, a.comment, a.kind
 	FROM approvals a
 	JOIN tool_calls tc ON tc.id = a.tool_call_id
 	JOIN runs r ON r.id = tc.run_id
@@ -91,7 +100,7 @@ const viewSQL = `
 func scanView(row pgx.Row) (View, error) {
 	var v View
 	err := row.Scan(&v.ID, &v.ToolCallID, &v.RunID, &v.RunUser, &v.Tool, &v.Status, &v.Reasons, &v.RequestedFrom,
-		&v.ShownProvenance, &v.ExpiresAt, &v.DecidedBy, &v.DecidedAt, &v.Comment)
+		&v.ShownProvenance, &v.ExpiresAt, &v.DecidedBy, &v.DecidedAt, &v.Comment, &v.Kind)
 	return v, err
 }
 
@@ -109,7 +118,7 @@ func (s *Service) List(ctx context.Context, status, viewer string) ([]View, erro
 	if !ValidStatus(status) {
 		return nil, fmt.Errorf("unknown status %q", status)
 	}
-	rows, err := s.DB.Pool.Query(ctx, viewSQL+` WHERE ($1 = '' OR a.status::text = $1) ORDER BY a.expires_at DESC, a.id LIMIT 500`, status)
+	rows, err := s.DB.Pool.Query(ctx, viewSQL+` WHERE a.kind = 'approver' AND ($1 = '' OR a.status::text = $1) ORDER BY a.expires_at DESC, a.id LIMIT 500`, status)
 	if err != nil {
 		return nil, err
 	}
@@ -134,9 +143,9 @@ func (s *Service) List(ctx context.Context, status, viewer string) ([]View, erro
 	return out, nil
 }
 
-// Get returns one approval as viewer may see it.
+// Get returns one approver approval as viewer may see it. A confirmation is not found here.
 func (s *Service) Get(ctx context.Context, id, viewer string) (View, error) {
-	v, err := scanView(s.DB.Pool.QueryRow(ctx, viewSQL+` WHERE a.id = $1`, id))
+	v, err := scanView(s.DB.Pool.QueryRow(ctx, viewSQL+` WHERE a.id = $1 AND a.kind = 'approver'`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return View{}, ErrNotFound
 	}
@@ -146,22 +155,82 @@ func (s *Service) Get(ctx context.Context, id, viewer string) (View, error) {
 	return v, s.reveal(ctx, &v, viewer)
 }
 
+// Confirmation returns the confirmation id of a run of userID, with the exact arguments. Every other
+// case (unknown id, an approver approval, another user's run) is ErrNotFound.
+func (s *Service) Confirmation(ctx context.Context, id, userID string) (View, error) {
+	v, err := scanView(s.DB.Pool.QueryRow(ctx, viewSQL+` WHERE a.id = $1 AND a.kind = 'user_confirm' AND r.user_id = $2`, id, userID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return View{}, ErrNotFound
+	}
+	if err != nil {
+		return View{}, err
+	}
+	if v.Args, err = s.confirmArgs(ctx, v.ToolCallID, userID); err != nil {
+		return View{}, fmt.Errorf("confirmation args: %w", err)
+	}
+	return v, nil
+}
+
+// CallArg is one argument as the tool receives it. Referenced says it comes from a stored value,
+// which only its Readers may see; the other arguments are the planner's own literals.
+type CallArg struct {
+	Value      any
+	Referenced bool
+	Readers    []string
+}
+
+// confirmArgs is the arguments as userID may see them. One the user cannot read is an error:
+// nobody confirms what they cannot see.
+func (s *Service) confirmArgs(ctx context.Context, toolCallID, userID string) (map[string]any, error) {
+	if s.CallArgs == nil {
+		return nil, errors.New("call arguments cannot be read")
+	}
+	args, err := s.CallArgs(ctx, toolCallID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]any, len(args))
+	for name, a := range args {
+		if a.Referenced {
+			ok, err := s.covers(ctx, userID, a.Readers)
+			if err != nil {
+				return nil, fmt.Errorf("readers of %s: %w", name, err)
+			}
+			if !ok {
+				return nil, fmt.Errorf("argument %s: the run's user is not a reader", name)
+			}
+		}
+		out[name] = a.Value
+	}
+	return out, nil
+}
+
+// IsOwnConfirmation reports whether id is a confirmation of a run of userID.
+func (s *Service) IsOwnConfirmation(ctx context.Context, id, userID string) (bool, error) {
+	var ok bool
+	err := s.DB.Pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM approvals a JOIN tool_calls tc ON tc.id = a.tool_call_id
+		JOIN runs r ON r.id = tc.run_id JOIN principals p ON p.id = r.user_id AND p.disabled_at IS NULL
+		WHERE a.id = $1 AND a.kind = 'user_confirm' AND r.user_id = $2)`, id, userID).Scan(&ok)
+	return ok, err
+}
+
 type locked struct {
-	toolCallID, runID, runUser, tool, status string
-	expires                                  time.Time
-	bundle                                   []byte
+	toolCallID, runID, runUser, tool, status, kind string
+	expires                                        time.Time
+	bundle                                         []byte
 }
 
 func lock(ctx context.Context, tx pgx.Tx, id string) (locked, error) {
 	var l locked
 	err := tx.QueryRow(ctx, `
-		SELECT a.tool_call_id, tc.run_id, r.user_id, td.tool_name, a.status::text, a.expires_at, pd.policy_bundle_sha
+		SELECT a.tool_call_id, tc.run_id, r.user_id, td.tool_name, a.status::text, a.expires_at, pd.policy_bundle_sha, a.kind
 		FROM approvals a
 		JOIN tool_calls tc ON tc.id = a.tool_call_id
 		JOIN runs r ON r.id = tc.run_id
 		JOIN tool_definitions td ON td.id = tc.tool_definition_id
 		JOIN policy_decisions pd ON pd.id = a.decision_id
-		WHERE a.id = $1 FOR UPDATE OF a`, id).Scan(&l.toolCallID, &l.runID, &l.runUser, &l.tool, &l.status, &l.expires, &l.bundle)
+		WHERE a.id = $1 FOR UPDATE OF a`, id).Scan(&l.toolCallID, &l.runID, &l.runUser, &l.tool, &l.status, &l.expires, &l.bundle, &l.kind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return l, ErrNotFound
 	}
@@ -195,34 +264,62 @@ const unparkRun = `
 	AND NOT EXISTS (SELECT 1 FROM approvals a JOIN tool_calls tc ON tc.id = a.tool_call_id
 	                WHERE tc.run_id = $1 AND a.status = 'pending')`
 
-// expire marks a pending approval expired, blocks its call and appends DENY / APPROVAL_TIMEOUT.
+// refusedCode and timedOutCode are the codes of a refused and of an unanswered approval.
+func (l locked) refusedCode() string {
+	if l.kind == KindUserConfirm {
+		return CodeConfirmDeclined
+	}
+	return CodeRejected
+}
+
+func (l locked) timedOutCode() string {
+	if l.kind == KindUserConfirm {
+		return CodeConfirmTimeout
+	}
+	return CodeTimeout
+}
+
+// expire marks a pending approval expired, blocks its call and appends a deny with its timeout code.
 func expire(ctx context.Context, tx pgx.Tx, l locked, id string, at time.Time) error {
 	if _, err := tx.Exec(ctx, `UPDATE approvals SET status = 'expired' WHERE id = $1`, id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE tool_calls SET status = 'blocked', error_code = $2, finished_at = now() WHERE id = $1`, l.toolCallID, CodeTimeout); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE tool_calls SET status = 'blocked', error_code = $2, finished_at = now() WHERE id = $1`, l.toolCallID, l.timedOutCode()); err != nil {
 		return err
 	}
-	if err := auditRow(ctx, tx, l, id, "deny", CodeTimeout, "", at); err != nil {
+	if err := auditRow(ctx, tx, l, id, "deny", l.timedOutCode(), "", at); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, unparkRun, l.runID)
 	return err
 }
 
-// Decide records an approver's decision. The caller has already checked the approver role.
+// Decide records a decision. For an approver approval the caller has already checked the approver
+// role; a confirmation is decided by the run's user only, and is not found for anyone else.
 // Order of refusals: unknown, four-eyes, already decided, timed out (the timeout is recorded).
 func (s *Service) Decide(ctx context.Context, id, principal, decision, comment string) (View, error) {
 	if decision != "approve" && decision != "reject" {
 		return View{}, ErrBadDecision
 	}
 	var timedOut bool
+	var kind string
 	err := s.DB.Tx(ctx, func(tx pgx.Tx) error {
 		l, err := lock(ctx, tx, id)
 		if err != nil {
 			return err
 		}
-		if principal == l.runUser {
+		kind = l.kind
+		switch {
+		case l.kind == KindUserConfirm:
+			if principal != l.runUser {
+				return ErrNotFound
+			}
+			if decision == "approve" {
+				if _, err := s.confirmArgs(ctx, l.toolCallID, principal); err != nil {
+					return fmt.Errorf("confirmation args: %w", err)
+				}
+			}
+		case principal == l.runUser:
 			fe, err := s.FourEyes(ctx, l.bundle, l.tool)
 			if err != nil {
 				return fmt.Errorf("four-eyes lookup: %w", err)
@@ -243,10 +340,10 @@ func (s *Service) Decide(ctx context.Context, id, principal, decision, comment s
 			if _, err := tx.Exec(ctx, `UPDATE approvals SET status='rejected', decided_by=$2, decided_at=$3, comment=$4 WHERE id=$1`, id, principal, now, nullIfEmpty(comment)); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE tool_calls SET status='blocked', error_code=$2, finished_at=now() WHERE id=$1`, l.toolCallID, CodeRejected); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE tool_calls SET status='blocked', error_code=$2, finished_at=now() WHERE id=$1`, l.toolCallID, l.refusedCode()); err != nil {
 				return err
 			}
-			if err := auditRow(ctx, tx, l, id, "deny", CodeRejected, principal, now); err != nil {
+			if err := auditRow(ctx, tx, l, id, "deny", l.refusedCode(), principal, now); err != nil {
 				return err
 			}
 		} else {
@@ -267,6 +364,9 @@ func (s *Service) Decide(ctx context.Context, id, principal, decision, comment s
 	}
 	if timedOut {
 		return View{}, ErrExpired
+	}
+	if kind == KindUserConfirm {
+		return s.Confirmation(ctx, id, principal)
 	}
 	return s.Get(ctx, id, principal)
 }

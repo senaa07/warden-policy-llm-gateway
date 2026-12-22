@@ -75,9 +75,11 @@ type Outcome struct {
 	ToolCallID    string `json:"tool_call_id,omitempty"`
 	OutputValueID string `json:"output_value_id,omitempty"`
 	ApprovalID    string `json:"approval_id,omitempty"`
-	Code          string `json:"code,omitempty"`
-	SafeMessage   string `json:"safe_message,omitempty"`
-	DecisionID    int64  `json:"decision_id,omitempty"`
+	// Kind of a pending approval: user_confirm or approver.
+	Kind        string `json:"kind,omitempty"`
+	Code        string `json:"code,omitempty"`
+	SafeMessage string `json:"safe_message,omitempty"`
+	DecisionID  int64  `json:"decision_id,omitempty"`
 }
 
 type runRow struct {

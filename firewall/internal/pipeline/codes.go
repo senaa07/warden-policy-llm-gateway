@@ -35,6 +35,11 @@ const (
 	// CodeApprovalPending is not a denial: a resubmission while the approval is undecided is answered
 	// pending_approval for the same approval (never persisted, never counted).
 	CodeApprovalPending = "APPROVAL_PENDING"
+	// The run's user refused, or did not answer, the confirmation of the call.
+	CodeConfirmDeclined = "CONFIRM_DECLINED"
+	CodeConfirmTimeout  = "CONFIRM_TIMEOUT"
+	// CodeBalanceUnavailable: the company balance could not be read (infrastructure).
+	CodeBalanceUnavailable = "BALANCE_UNAVAILABLE"
 )
 
 // Execution failure codes (tool_calls.error_code and the status=failed response). They follow an
@@ -65,7 +70,7 @@ type Deny struct {
 	Stage   string   // S1..S6, set by the pipeline
 	Halt    bool     // halt the run (TOOL_DEFINITION_CHANGED)
 	// PendingApproval/PendingToolCall: the answer is pending_approval for an existing approval.
-	PendingApproval, PendingToolCall string
+	PendingApproval, PendingToolCall, PendingKind string
 }
 
 func (d *Deny) Error() string { return d.Code }
@@ -127,6 +132,12 @@ var safeMessages = map[string]string{
 	CodeApprovalTimeout:               "The approval timed out; the call was not run.",
 	CodeApprovalMismatch:              "The approval does not match this call (it may be unused, undecided, already used, or for different arguments).",
 	CodeApprovalUnavail:               "The approval cannot be checked, so the call is refused.",
+	CodeConfirmDeclined:               "You declined this call, so it was not run.",
+	CodeConfirmTimeout:                "The confirmation timed out; the call was not run.",
+	CodeBalanceUnavailable:            "The account balance cannot be checked, so the call is refused.",
+	"INSUFFICIENT_FUNDS":              "The company account does not hold enough money for this transfer.",
+	"AMOUNT_INVALID":                  "The amount must be a positive number with at most two decimals.",
+	"CURRENCY_NOT_SUPPORTED":          "Only transfers in EUR are supported.",
 	"approval_required":               "A human approval is required before this call runs.",
 }
 
@@ -145,6 +156,8 @@ var codePriority = []string{
 	"SINK_INTEGRITY", "CONFIDENTIALITY_EXCEEDS_READERS", "URL_CONTAINS_NONPUBLIC_DATA", "TAG_DENIED",
 	"CAPABILITY_CONSTRAINT", "TOOL_NOT_IN_CAPABILITY", "GROUP_REQUIRED", "RESOURCE_GROUP_REQUIRED", "UNANNOTATED_HIGH_RISK_TOOL",
 	"TOOL_RISK_UNKNOWN", "INPUT_INCOMPLETE",
+	// the user's own mistakes, after every security verdict
+	"AMOUNT_INVALID", "CURRENCY_NOT_SUPPORTED", "INSUFFICIENT_FUNDS",
 }
 
 // CodeOfReason strips the ":detail" suffix of a reason.
