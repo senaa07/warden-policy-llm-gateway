@@ -158,3 +158,9 @@ async def test_money_that_moved_is_named_even_when_a_later_step_fails() -> None:
     g, deps, *_ = bank([plan], [allowed("v_b")], data)
     out = await run_graph(g, deps, ask())
     assert out["answer"] == "The company account holds 1000000.00 EUR."
+
+    # a tool that returned nothing is "not found", not a finished request
+    for text in ("Nothing found.", "Not found in the documents you can read."):
+        g, deps, _, pool, _, _ = bank([plan], [allowed("v_b")], {"v_b": text})
+        out = await run_graph(g, deps, ask())
+        assert out["status"] == "completed" and stored(pool)["code"] == "NOT_FOUND"

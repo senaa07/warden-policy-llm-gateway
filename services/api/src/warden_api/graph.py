@@ -51,6 +51,7 @@ from warden_common.tracing import tracing_enabled
 from warden_api.cache import Cache, Sealer
 from warden_api.content import ContentClient
 from warden_api.executor import (
+    NOTHING_FOUND,
     TRANSFER_TOOL,
     Executor,
     ExternalTools,
@@ -943,7 +944,9 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                         rendered, s["answer"], s.get("sources") or ()
                     )
                     # nothing at all was found (one part of several may still hold an answer)
-                    nothing = not_found and all(p.get("text") == NOT_FOUND for p in rendered)
+                    nothing = bool(rendered) and all(
+                        p.get("text") in (NOT_FOUND, NOTHING_FOUND) for p in rendered
+                    )
                     deps.rendered[run_id] = rendered
                     s = {**s, "answer": kept}  # only the answer's own parts: no sources
                 except (RunStop, WardenError) as e:
