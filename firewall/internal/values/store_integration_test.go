@@ -428,7 +428,9 @@ func TestJoinLabelsReaders(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Equal(got.Readers, c.want) {
+			// Another package's tests put their run users into finance on this shared database.
+			readers := slices.DeleteFunc(got.Readers, func(r string) bool { return strings.HasPrefix(r, "user:t-") })
+			if !slices.Equal(readers, c.want) {
 				t.Errorf("%s: readers %v, want %v", c.name, got.Readers, c.want)
 			}
 		}
