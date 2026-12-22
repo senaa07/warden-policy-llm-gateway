@@ -87,6 +87,7 @@ export const CODE_TEXT: Record<string, string> = {
     CONFIRM_DECLINED: "You cancelled, so nothing was sent.",
     CONFIRM_TIMEOUT: "The confirmation time ran out, so nothing was sent.",
     INSUFFICIENT_FUNDS: "The company account does not have enough money for this.",
+    BALANCE_UNAVAILABLE: "The company balance could not be checked, so nothing was sent.",
     AMOUNT_INVALID: "The amount is not valid.",
     CURRENCY_NOT_SUPPORTED: "Only EUR transfers are possible.",
     OUTCOME_UNKNOWN: "Do not repeat the transfer. Check the transactions first.",

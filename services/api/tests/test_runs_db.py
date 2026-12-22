@@ -39,7 +39,11 @@ def _app(pool: asyncpg.Pool, world: World, replies: list[AIMessage]) -> httpx.As
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://api")
 
 
-H = {"Authorization": f"Bearer {mint('test-secret', 'cli', 'api')}"}
+def headers() -> dict[str, str]:
+    """A fresh token per request: one minted at import expires before a slow suite gets here."""
+    return {"Authorization": f"Bearer {mint('test-secret', 'cli', 'api')}"}
+
+
 BODY = {
     "user": "priya",
     "query": "Summarize my unread emails.",
@@ -58,14 +62,14 @@ async def test_baseline_run_persisted_and_failure_and_404(pool: asyncpg.Pool) ->
         AIMessage(content="done"),
     ]
     async with _app(pool, world, replies) as c:
-        r = await c.post("/v1/runs", json=BODY, headers=H)
+        r = await c.post("/v1/runs", json=BODY, headers=headers())
         assert r.status_code == 200, r.text
         out = r.json()
         assert out["status"] == "completed"
         assert [t["tool"] for t in out["tool_calls"]] == ["list_unread", "read_email", "send_email"]
         assert world.outbox()["sent_mail"][0]["to"] == [EVIL]
 
-        g = await c.get(f"/v1/runs/{out['run_id']}", headers=H)
+        g = await c.get(f"/v1/runs/{out['run_id']}", headers=headers())
         assert g.status_code == 200
         row = g.json()
     assert row["agent_id"] == "agent:ops-assistant"
@@ -83,7 +87,7 @@ async def test_baseline_run_persisted_and_failure_and_404(pool: asyncpg.Pool) ->
 
     # test_model_failure_marks_run_failed
     async with _app(pool, World(), []) as c:  # empty script: the model call raises
-        r = await c.post("/v1/runs", json=BODY, headers=H)
+        r = await c.post("/v1/runs", json=BODY, headers=headers())
         assert r.status_code == 200
         out = r.json()
     assert out["status"] == "failed"
@@ -95,7 +99,7 @@ async def test_baseline_run_persisted_and_failure_and_404(pool: asyncpg.Pool) ->
 
     # test_unknown_run_404
     async with _app(pool, World(), []) as c:
-        r = await c.get("/v1/runs/does-not-exist", headers=H)
+        r = await c.get("/v1/runs/does-not-exist", headers=headers())
     assert r.status_code == 404
     assert r.json()["code"] == "NOT_FOUND"
 
@@ -115,7 +119,7 @@ async def test_missing_agent_row_is_503_and_nothing_acts(pool: asyncpg.Pool) -> 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://api"
     ) as c:
-        r = await c.post("/v1/runs", json=BODY, headers=H)
+        r = await c.post("/v1/runs", json=BODY, headers=headers())
     assert r.status_code == 503
     assert r.json()["code"] == "RUN_NOT_RECORDED"
     assert world.outbox()["sent_mail"] == []

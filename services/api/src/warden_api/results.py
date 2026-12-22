@@ -100,6 +100,7 @@ TEXTS: dict[str, str] = {
     "INSUFFICIENT_FUNDS": "The company account does not have enough money. Nothing was sent.",
     "AMOUNT_INVALID": "That amount is not valid. Nothing was sent.",
     "CURRENCY_NOT_SUPPORTED": "Only EUR can be sent. Nothing was sent.",
+    "BALANCE_UNAVAILABLE": f"The company balance could not be checked. {_NOTHING}",
     "OUTCOME_UNKNOWN": (
         "I do not know whether the transfer was made. Do not send it again; "
         "check the account or ask finance first."
