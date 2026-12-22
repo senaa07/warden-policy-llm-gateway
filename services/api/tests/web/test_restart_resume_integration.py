@@ -154,15 +154,17 @@ async def test_paused_runs_survive_an_api_restart(
 async def test_refused_reissue_fails_the_run_with_the_firewalls_code(
     h: Harness, pool: asyncpg.Pool, pw_hash: str
 ) -> None:
-    run_id = await pause_a_run(h, pool, pw_hash)
+    ap = f"ap_zz_{uuid.uuid4().hex[:10]}"
+    run_id = await pause_a_run(h, pool, pw_hash, ap)
+    await seed_approval(pool, run_id, ap, "approved")
     fw2 = FakeFW([])
     fw2.pool = pool
     fw2.reissue_error = WardenError("AGENT_SUSPENDED", "agent is suspended", 403)
     app2, _ = h.rebuild(fw2)
     async with app2.router.lifespan_context(app2):
-        with pytest.raises(WardenError) as e:
-            await app2.state.run_service.resume_run(run_id, "ap_1", "approved")
-    assert e.value.code == "AGENT_SUSPENDED"
+        # the resume is a step: that step asks for the capability and ends the run on the refusal
+        await app2.state.run_service.resume_run(run_id, ap, "approved")
+        assert await wait_status(pool, run_id, "failed") == "failed"
     row = await pool.fetchrow(
         "SELECT status::text s, error, ended_at FROM runs WHERE id=$1", run_id
     )

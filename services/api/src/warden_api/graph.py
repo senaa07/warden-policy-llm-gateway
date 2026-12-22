@@ -10,7 +10,8 @@ run with its code.
 State is plain JSON and is checkpointed (Postgres in production). It holds handles and metadata
 only: never the capability and never rendered value content (the answer is a list of descriptors,
 rendered at response time). The capability waits in `Deps.capabilities` (`capability_store`: sealed
-in Redis, shared by every copy of the api), never in the state. The checkpoints of a run are deleted once it has
+in Redis, shared by every copy of the api), never in the state. The checkpoints of a run are deleted
+once it has
 ended (`run_cleanup`). Failures end the run with a stable code, never
 with exception text.
 """
@@ -1307,8 +1308,10 @@ async def _resume(
     if waiting[0].get("approval_id") != approval_id:
         raise WardenError("APPROVAL_MISMATCH", "the run waits on another approval", 409)
     # None stored (it expired while the run waited, or Redis lost it): only an approved call
-    # needs one (the resubmit). A rejected or expired approval ends the run without it.
-    if decision == "approved" and await deps.capabilities.get(run_id) is None:
+    # needs one (the resubmit). A rejected or expired approval ends the run without it. With the
+    # broker the step asks for it (`_capability`): here another copy may be a moment ahead, and the
+    # firewall's refusal between its status change and its step would end a run that goes on.
+    if launch is None and decision == "approved" and await deps.capabilities.get(run_id) is None:
         values = snap.values
         try:
             await deps.capabilities.put(

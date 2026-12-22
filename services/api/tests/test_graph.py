@@ -1621,3 +1621,21 @@ async def test_a_revoked_token_is_renewed_once_and_a_real_stop_still_blocks() ->
     fw.reissue_error = WardenError("AGENT_SUSPENDED", "suspended", 403)
     out = await run_graph(g, deps, inputs())
     assert out["error_code"] == "CAPABILITY_REVOKED" and len(fw.calls) == 1 and fw.ended == 1
+
+
+async def test_a_copy_that_comes_second_never_ends_the_resumed_run() -> None:
+    """Two copies watch one approval. The first has set the run running, its step is not there yet:
+    the firewall refuses a reissue at that moment. The second must leave the run alone."""
+    pend = ToolCallResult("pending_approval", approval_id="ap_1")
+    g, deps, fw, pool, _, _ = make([pending_plan()], [pend])
+    await run_graph(g, deps, inputs())
+    deps.capabilities = MemoryCapabilities()  # the token expired while the run waited
+    fw.reissue_error = WardenError("RUN_NOT_RUNNING", "no live step", 409)
+    pool.status["run_1"] = "running"
+
+    async def busy(_run_id: str) -> None:
+        raise WardenError("RUN_BUSY", "the run is already being executed", 409)
+
+    with pytest.raises(WardenError) as e:
+        await resume_graph(g, deps, "run_1", "ap_1", "approved", launch=busy)
+    assert e.value.code == "RUN_BUSY" and pool.status["run_1"] == "running" and fw.ended == 0
