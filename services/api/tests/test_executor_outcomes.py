@@ -3,7 +3,8 @@
 from typing import Any, cast
 
 import pytest
-from warden_api.executor import NOT_FOUND, TRANSFER_TOOL, Executor, RunStop, receipt_of
+from warden_api.executor import TRANSFER_TOOL, Executor, RunStop, receipt_of
+from warden_api.extractor import NOT_FOUND
 from warden_api.firewall_client import CallOutcome, ToolCallResult
 from warden_common.errors import WardenError
 
