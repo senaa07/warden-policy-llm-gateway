@@ -76,7 +76,8 @@ _TIME = re.compile(  # any way to name a time of day
     r"|\bquarter (?:past|to)\b|\bo[\'\u2019]?clock\b",
     re.IGNORECASE,
 )
-_NUM = re.compile(
+_NUM = re.compile(  # a sign counts only when written against the number: -50, not "INV-20377"
+    r"(?P<sign>(?:(?<![\w-])[-\u2212][\u20ac$\u00a3]?|\bminus\s+))?"
     r"(\d{1,3}(?:[ ,.\']\d{3})+(?!\d)(?:[.,]\d{1,2})?|\d+(?:[.,]\d+)?)"
     r"(?:\s*(k|m|mio|million|thousand)\b)?(\s*(?:eur\w*|usd|gbp|dollars?)\b|(?<=[\u20ac$\u00a3]\d))?",
     re.IGNORECASE,
@@ -104,6 +105,10 @@ _CURRENCY = {
     "USD": r"\busd\b|\bdollars?\b|\$",
     "GBP": r"\bgbp\b|\bpounds?\b|\u00a3",
     "CHF": r"\bchf\b|\bfrancs?\b",
+    "JPY": r"\bjpy\b|\byen\b",
+    "CNY": r"\bcny\b|\byuan\b",
+    "INR": r"\binr\b|\brupees?\b",
+    **{c: rf"\b{c}\b" for c in ("SEK", "NOK", "DKK", "PLN", "CZK", "HUF", "AUD", "CAD")},
 }
 _CHANNEL = re.compile(r"(?<!\w)#[A-Za-z][\w-]*")
 _REPO = re.compile(r"(?<![\w./-])[A-Za-z][\w.-]*/[A-Za-z][\w.-]*")
@@ -142,7 +147,7 @@ def _readings(tok: str) -> set[Decimal]:
     last = max(t.rfind("."), t.rfind(","))
     head, tail = re.sub(r"[.,]", "", t[:last]), t[last + 1 :]
     out = {Decimal(f"{head}.{tail}")}  # the last separator as the decimal point
-    if len(tail) == 3:  # "1.200": thousands as well
+    if len(tail) == 3 and not head.lstrip("-").startswith("0"):  # "1.200": thousands as well
         out.add(Decimal(head + tail))
     return out
 
@@ -152,8 +157,8 @@ def _amounts(text: str) -> set[Decimal]:
     else every number. IBAN-shaped text is not read."""
     found: list[tuple[set[Decimal], bool]] = []
     for m in _NUM.finditer(_IBAN.sub(" ", text)):
-        mult = _MULT.get((m[2] or "").lower(), 1)
-        found.append(({r * mult for r in _readings(m[1])}, bool(m[3])))
+        mult = _MULT.get((m[3] or "").lower(), 1) * (-1 if m["sign"] else 1)
+        found.append(({r * mult for r in _readings(m[2])}, bool(m[4])))
     near = [r for r, cur in found if cur]
     return {d for r in (near or [r for r, _ in found]) for d in r}
 
@@ -205,11 +210,17 @@ def _words(s: str) -> list[str]:
     return re.findall(r"\w{3,}", _fold(s))
 
 
+# words that name the action, not its content
+_COMMAND = {"send", "email", "mail", "message", "post", "comment", "issue", "reply", "channel"}
+_ADDRESS = re.compile(r"\S+@\S+|(?<!\w)#[\w-]+|\b[\w.-]+/[\w.-]+")
+
+
 def _written(text: str, query: str, label: str) -> bool:
     """A body or message the planner wrote: the user gave its content, or asked for it."""
     rest, lines = _split(query)
     given = _line(label, lines)
-    words, have = _words(text), set(_words(given if given is not None else query))
+    said = given if given is not None else _ADDRESS.sub(" ", query)
+    words, have = _words(text), set(_words(said)) - (_COMMAND if given is None else set())
     if given is not None and _alnum(text) == _alnum(given):  # also a text too short for words
         return True
     if words and sum(w in have for w in words) >= 0.6 * len(words):
@@ -243,8 +254,8 @@ def _present(kind: str, label: str, query: str) -> bool:
     if _line(label, lines) is not None:
         return True
     if kind == "amount":
-        return any(m[3] for m in _NUM.finditer(_IBAN.sub(" ", rest))) or bool(
-            re.search(r"\b(?:transfer|send|pay|wire)\s+[\u20ac$\u00a3]?\d", rest, re.IGNORECASE)
+        return any(m[4] for m in _NUM.finditer(_IBAN.sub(" ", rest))) or bool(
+            re.search(r"\b(?:transfer|send|pay|wire)\s+-?[\u20ac$\u00a3]?\d", rest, re.IGNORECASE)
         )
     if kind == "currency":
         return any(re.search(p, _IBAN.sub(" ", rest), re.IGNORECASE) for p in _CURRENCY.values())
@@ -298,9 +309,9 @@ def _supported(kind: str, label: str, value: Any, query: str) -> bool:
             want = _readings(text)
         except InvalidOperation:
             return False
-        if min(want) <= 0:
-            return False
-        if kind == "number":  # after "#", issue, ticket, number, no., PR, or the only number
+        if kind == "number":
+            if min(want) <= 0:
+                return False  # after "#", issue, ticket, number, no., PR, or the only number
             nums = _ISSUE.findall(query) or (
                 re.findall(r"\d+", query) if len(re.findall(r"\d+", query)) == 1 else []
             )

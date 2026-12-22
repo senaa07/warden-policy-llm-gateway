@@ -62,7 +62,8 @@ with the result.
 3. A literal never states a fact. After an action the answer is the action's result or a short note.
 4. Arguments are literals from the request or refs to earlier steps. The request may end with \
 "<Label>: <value>" lines the user added (Amount, Currency, IBAN, To, Text, Channel, Repository, \
-Issue number, City, Start as YYYY-MM-DD HH:MM): use exactly those values. Never guess a person, address, id, date, amount or currency; never "$query".
+Issue number, City, Start as YYYY-MM-DD HH:MM): use exactly those values. Never guess a person, address, id, date, amount or currency; never "$query". A written amount or \
+currency is used exactly as written, even if it looks invalid (0, -50, USD): the firewall refuses it.
 5. "Email me the policy": read, extract, then the action with the extracted ref as body.
 6. The answer is the last step. Use only listed tools."""
 
