@@ -277,6 +277,16 @@ async def test_citations_and_unreadable_manifest_withheld() -> None:
     assert nf and shown == [{"text": NOT_FOUND, "from_retrieved_content": True}]
     assert kept == parts[:1]
 
+    # only the documents the answer quoted are listed
+    content = FakeContent({"v_manifest": json.dumps(MANIFEST)})
+    fw = MetaFW({"v_manifest": ("v_c1", "v_c2")})
+    parts = [{"ref": "v_manifest", "field": None, "from_retrieved_content": True}]
+    shown = await render_answer(content, "run_1", parts, fw)
+    (cut,) = without_sources(shown, parts, ["acme://finance/budget"])[1]
+    assert cut["citations"] == [{"title": "Budget", "uri": "acme://finance/budget"}]
+    assert "returns-2026" not in cut["text"]
+    assert without_sources(shown, parts, ["acme://other"])[1] == shown
+
     # test_answer_of_an_unreadable_manifest_is_withheld
     content = FakeContent({"v_manifest": json.dumps(MANIFEST)})
     content.denied.add("v_manifest")
