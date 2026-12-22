@@ -33,6 +33,7 @@ def test_areas_are_the_skill_names() -> None:
         ({"areas": ["mail"], "topic": "on"}, topic.Topic("on", ("mail",))),
         ({"areas": [], "topic": "off"}, topic.Topic("off", ())),
         ({"areas": [], "topic": "unsure"}, topic.UNSURE),
+        ({"areas": ["mail"], "topic": "off"}, topic.Topic("unsure", ("mail",))),
         ({"areas": ["nasa", "hr", "hr"], "topic": "on"}, topic.Topic("on", ("hr",))),
         ({"areas": [], "topic": "no"}, topic.UNSURE),
         ({"topic": "off"}, topic.UNSURE),

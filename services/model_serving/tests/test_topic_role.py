@@ -1,4 +1,5 @@
 import json
+from itertools import product
 from pathlib import Path
 
 import httpx
@@ -17,6 +18,13 @@ def test_dataset_prompt_schema_match_the_api() -> None:
     assert {i["topic"] for i in items} == {"on", "off"}
     assert (topic.SYSTEM, topic.SCHEMA, topic.AREAS) == (api.SYSTEM, api.SCHEMA, api.AREAS)
     assert topic.messages({"text": "q"}) == api.messages("q")
+    for areas, got in product(([], ["mail"]), ("on", "off", "unsure")):
+        reply = json.dumps({"areas": areas, "topic": got})
+        parsed = api.parse(reply)
+        assert parsed is not None and topic.label(reply) == parsed.topic
+    held = run.load_jsonl(run.TOPIC_DATA.with_name("topic_heldout.jsonl"))
+    texts = [i["text"] for i in items + held]
+    assert len(set(texts)) == len(texts)  # held out: never part of the bar's set
 
 
 @pytest.mark.parametrize(
