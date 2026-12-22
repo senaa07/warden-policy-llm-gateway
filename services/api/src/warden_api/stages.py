@@ -26,6 +26,7 @@ HALVE_EVERY_S = 5.0
 RAISE_AFTER_S = 30.0
 WINDOW_S = 300.0
 RECONCILE_S = 5.0
+SWEEP_S = 60.0  # how often the rows of ended runs that are still there are looked for
 
 
 class Busy(Exception):
@@ -180,6 +181,7 @@ class StageRunner:
         t.add_done_callback(self._tasks.discard)
 
     async def _reconciler(self) -> None:
+        last_sweep = float("-inf")
         while not self._stopping:
             try:
                 await self.reconcile()
@@ -187,6 +189,14 @@ class StageRunner:
                 raise
             except Exception as e:  # noqa: BLE001
                 log.warning("reconcile: %s", type(e).__name__)
+            if self._clock() - last_sweep >= SWEEP_S:
+                last_sweep = self._clock()
+                try:
+                    await self.steps.sweep()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    log.warning("cleanup sweep: %s", type(e).__name__)
             await asyncio.sleep(self._reconcile_s)
 
     async def reconcile(self) -> int:
@@ -210,10 +220,12 @@ class StageRunner:
             await self.end_run(run_id, "RUN_TIMEOUT")
             if await self.steps.run_ended(run_id):  # abort_run swallows a database error: then wait
                 await self.steps.end_all(run_id)
+                await self.steps.forget(run_id)
         for d in await self.steps.dead_unended():
             await self.end_run(d.run_id, "STEP_FAILED")
             if await self.steps.run_ended(d.run_id):
                 await self.steps.mark_ended(d.run_id, d.seq)
+                await self.steps.forget(d.run_id)
         return n
 
     async def _one(self, msg: Msg) -> None:
@@ -232,6 +244,7 @@ class StageRunner:
                         await self.end_run(msg.run_id, "STEP_FAILED")
                         if await self.steps.run_ended(msg.run_id):
                             await self.steps.mark_ended(msg.run_id, msg.seq)
+                            await self.steps.forget(msg.run_id)
                     await self.broker.ack(msg)
                     return
                 await self._work(msg, claim, lost)
@@ -290,6 +303,8 @@ class StageRunner:
             await self.broker.publish(nxt, claim.run_id, done)
         self.limits[stage].ok()
         await self.broker.ack(msg)
+        if nxt is None:  # ended, or paused: then nothing is deleted
+            await self.steps.forget(claim.run_id)
 
     async def _renew(self, claim: Claim, handler: asyncio.Future[Any], lost: asyncio.Event) -> None:
         last_ok = time.monotonic()

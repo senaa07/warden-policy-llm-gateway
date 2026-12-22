@@ -27,6 +27,7 @@ from warden_common.tracing import (
 from warden_api.approval_watch import APPROVAL_SQL, ApprovalWatcher, decision_of
 from warden_api.baseline import Agent, ToolCall
 from warden_api.graph import Decision, RunState, resume_graph, run_graph
+from warden_api.run_cleanup import forget_quietly
 from warden_api.runtime import Runtime
 from warden_api.spans import flag_message, outcome_of, run_tags
 
@@ -200,13 +201,16 @@ class WardenRuns:
 
     async def execute(self, run_id: str, state: RunState, rt: Runtime) -> dict[str, Any]:
         pool = await self._get_pool()
-        return await self._drive(
+        out = await self._drive(
             pool,
             run_id,
             lambda: run_graph(rt.graph, rt.deps, state, timeout=RUN_TIMEOUT_S),
             user=state["user_id"],
             planner=state["planner"],
         )
+        if out["status"] != "waiting_approval":
+            await forget_quietly(pool, run_id)
+        return out
 
     async def serve_cached(
         self, run_id: str, work: Callable[[], Awaitable[dict[str, Any]]], user: str, planner: str
@@ -274,7 +278,7 @@ class WardenRuns:
         assert self._get_runtime is not None
         rt = await self._get_runtime()
         pool = await self._get_pool()
-        return await self._drive(
+        out = await self._drive(
             pool,
             run_id,
             lambda: resume_graph(
@@ -287,6 +291,9 @@ class WardenRuns:
                 launch=self.launch,
             ),
         )
+        if out["status"] not in ("running", "waiting_approval"):  # the broker: still running
+            await forget_quietly(pool, run_id)
+        return out
 
 
 def build_router(
