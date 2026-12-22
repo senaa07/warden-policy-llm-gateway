@@ -4,7 +4,12 @@ from typing import Any
 import httpx
 import pytest
 from warden_api.content import ContentClient
-from warden_api.extractor import ExtractionFailed, Extractor
+from warden_api.extractor import (
+    NOT_FOUND,
+    ExtractionFailed,
+    Extractor,
+    nothing_said,
+)
 from warden_api.figures import answer_payments, fit_query, payments_of, unsupported
 from warden_api.firewall_client import FirewallValues
 
@@ -327,3 +332,68 @@ def test_numbers_and_dates_must_be_in_the_source() -> None:
     for bad in ["4,600.50", "October 5, 2026", "November 5, 2025", "3:30 PM", "7 weeks", "Jan 25"]:
         assert unsupported({"answer": bad}, src), bad
     assert unsupported({"n": 12, "ok": True}, src) and not unsupported({"n": 4390.0}, src)
+
+
+DOC = (
+    "## Leave\nFull-time employees get **28 days** of paid\nvacation per year.\n\n"
+    "Unused days expire on 31 March."
+)
+
+
+class Search(Wire):
+    """A rag.search manifest of one chunk; the model replies in turn."""
+
+    def __call__(self, req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/content"):
+            self.requests.append(req)
+            if req.url.path.split("/")[-2] == "v_chunk":
+                return httpx.Response(200, content=DOC.encode())
+            item = {"value_id": "v_chunk", "title": "Leave policy", "uri": "acme://hr/leave"}
+            return httpx.Response(200, content=json.dumps([item]).encode())
+        if req.url.path.startswith("/v1/values/v"):
+            return httpx.Response(200, json={"run_id": "run-1", "parents": ["v_chunk"]})
+        return super().__call__(req)
+
+
+def said(answer: str, *quotes: str, found: bool = True) -> httpx.Response:
+    return chat(json.dumps({"found": found, "answer": answer, "quotes": list(quotes)}))
+
+
+async def ask(*replies: httpx.Response) -> tuple[str, Search, list[str]]:
+    wire = Search(list(replies))
+    used: list[str] = []
+    await make(wire).extract("run-1", ["v_m"], ANSWER, "x", "How much vacation?", used=used)
+    stored = json.loads(json.loads(wire.requests[-1].content)["content"])
+    assert set(stored) == {"answer"}  # the shape the step asked for
+    return stored["answer"], wire, used
+
+
+async def test_a_document_answer_is_quoted_or_not_found() -> None:
+    good = "You get 28 days of paid vacation per year."
+    # case, line breaks and markdown marks in the quote do not matter
+    answer, wire, used = await ask(said(good, "employees get 28 days of paid vacation"))
+    assert (answer, used) == (good, ["acme://hr/leave"])
+    assert len(wire.to("gateway")) == 1
+
+    # a quote that is not in the text: one retry, then an honest "not found"
+    invented = said("You get 40 days.", "employees get 40 days of vacation")
+    answer, wire, used = await ask(invented, invented)
+    assert (answer, used, len(wire.to("gateway"))) == (NOT_FOUND, [], 2)
+    assert "word for word" in json.loads(wire.to("gateway")[1].content)["messages"][1]["content"]
+    for reply in (
+        said("", found=False),
+        said("40 days", found=False),
+        said("The documents do not mention a sabbatical.", "Unused days expire on 31 March."),
+        said("Not found in the documents you can read."),
+    ):
+        assert (await ask(reply))[0] == NOT_FOUND
+    # no quote at all is no proof; a second, proven reply is taken
+    assert (await ask(said(good), said(good, "28 days of paid vacation")))[0] == good
+    # a real quote does not carry an invented figure
+    wrong = said("You get 40 days.", "Unused days expire on 31 March.")
+    with pytest.raises(ExtractionFailed) as e:
+        await ask(wrong, wrong)
+    assert e.value.cause_code == "NUMBER_NOT_IN_SOURCE"
+    # "no" at the start of a real answer is not "nothing found"
+    for real in ("No, unused days expire on 31 March.", "No information is shared abroad."):
+        assert not nothing_said(real)

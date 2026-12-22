@@ -10,8 +10,8 @@ from mcp.client import Client
 from test_graph import CAP, FakeContent, FakeExtractor, FakeFW, FakePool, Scripted
 from warden_api import rag_defs
 from warden_api.content import ContentClient
-from warden_api.executor import NOT_FOUND, render_answer, without_sources
-from warden_api.extractor import Extractor
+from warden_api.executor import render_answer, without_sources
+from warden_api.extractor import NOT_FOUND, Extractor
 from warden_api.firewall_client import FirewallClient, FirewallValues, ResultPosted, ToolCallResult
 from warden_api.graph import Deps, RunState, build_graph, run_graph
 from warden_api.plan.validate import Catalog, CatalogTool
@@ -276,6 +276,16 @@ async def test_citations_and_unreadable_manifest_withheld() -> None:
     nf, shown, kept = without_sources(shown, parts)
     assert nf and shown == [{"text": NOT_FOUND, "from_retrieved_content": True}]
     assert kept == parts[:1]
+
+    # only the documents the answer quoted are listed
+    content = FakeContent({"v_manifest": json.dumps(MANIFEST)})
+    fw = MetaFW({"v_manifest": ("v_c1", "v_c2")})
+    parts = [{"ref": "v_manifest", "field": None, "from_retrieved_content": True}]
+    shown = await render_answer(content, "run_1", parts, fw)
+    (cut,) = without_sources(shown, parts, ["acme://finance/budget"])[1]
+    assert cut["citations"] == [{"title": "Budget", "uri": "acme://finance/budget"}]
+    assert "returns-2026" not in cut["text"]
+    assert without_sources(shown, parts, ["acme://other"])[1] == shown
 
     # test_answer_of_an_unreadable_manifest_is_withheld
     content = FakeContent({"v_manifest": json.dumps(MANIFEST)})
