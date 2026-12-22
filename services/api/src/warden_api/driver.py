@@ -146,7 +146,8 @@ class StepDriver:
                     waiting = [i for t in snap.tasks for i in t.interrupts]
                     return _summary(deps, {**snap.values, "__interrupt__": waiting})
                 inputs = Command(resume=decision)
-            result = await graph.ainvoke(inputs, cfg, interrupt_after="*")
+            # one save per node, when it is done: a crash inside a node repeats that node either way
+            result = await graph.ainvoke(inputs, cfg, interrupt_after="*", durability="exit")
             if first:  # the checkpoint holds the question now: the sealed copy goes
                 await (await self.svc.pool()).execute(
                     "UPDATE runs SET queued_query = NULL WHERE id = $1", run_id

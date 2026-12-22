@@ -246,6 +246,9 @@ async def test_web_runs_leave_no_rows_and_late_messages_do_nothing(
             run_id, ap = await pause(h, c)
             before = await left(pool, run_id)
             assert before["run_steps"] and before["checkpoints"], before
+            # one save per node, not one per value it wrote (`durability="exit"`): only the paused
+            # node has writes of its own
+            assert before["checkpoint_writes"] <= 2, before
             assert await run_cleanup.forget_run(pool, run_id) is False
             assert await left(pool, run_id) == before  # paused: every row kept
             await seed_approval(pool, run_id, ap, decision)
