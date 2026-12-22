@@ -303,9 +303,7 @@ class StageRunner:
             await self.broker.publish(nxt, claim.run_id, done)
         self.limits[stage].ok()
         await self.broker.ack(msg)
-        if (
-            nxt is None
-        ):  # ended (or paused: then nothing is deleted); the last checkpoint is written
+        if nxt is None:  # ended, or paused: then nothing is deleted
             await self.steps.forget(claim.run_id)
 
     async def _renew(self, claim: Claim, handler: asyncio.Future[Any], lost: asyncio.Event) -> None:
