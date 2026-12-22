@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+
+	"github.com/senaa07/warden/firewall/internal/values"
 )
 
 type ragEnv struct {
@@ -167,8 +169,9 @@ func TestRagResultLabelsFromChunks(t *testing.T) {
 		}
 		la, _ := x.vals.Meta(ctx, items[0].ValueID)
 		lb, _ := x.vals.Meta(ctx, items[1].ValueID)
-		j, _ := x.vals.JoinLabels(ctx, nil, la.Label, lb.Label) // groups own+a and own+b meet in the run user
-		if m.Label.Confidentiality != "restricted" || m.Label.Integrity != "untrusted" || !slices.Equal(m.Label.Readers, j.Readers) || !slices.Equal(m.Label.Readers, []string{x.user}) {
+		j := values.Join(la.Label, lb.Label) // one of own or a, and one of own or b
+		if m.Label.Confidentiality != "restricted" || m.Label.Integrity != "untrusted" || !slices.Equal(m.Label.Readers, j.Readers) ||
+			!slices.Equal(m.Label.Readers, []string{"&group:a|" + x.own, "&group:b|" + x.own}) {
 			t.Fatalf("manifest label %+v want %+v", m.Label, j)
 		}
 	})

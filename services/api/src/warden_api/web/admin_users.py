@@ -142,8 +142,8 @@ async def _one(conn: Db, uid: str) -> dict[str, Any] | None:
 async def _publish_labels(request: Request) -> None:
     """Tell every firewall to drop its label cache. The change is already committed, so a publish
     that still fails after 3 tries is answered 503 (not a bare 500): the caller must know the
-    change is saved but not announced. Each firewall also drops its label cache after at most 30 s
-    (values.labelCacheMaxAge), which bounds the staleness; `make labels-invalidate` forces it."""
+    change is saved but not announced. Labels keep group ids and the firewall checks membership at
+    every read, so no access waits on this message."""
     for attempt in range(LABELS_PUBLISH_TRIES):
         try:
             await request.app.state.redis.publish(LABELS_CHANNEL, LABELS_MESSAGE)
@@ -155,7 +155,7 @@ async def _publish_labels(request: Request) -> None:
             await asyncio.sleep(0.1 * (attempt + 1))
     raise WardenError(
         "LABELS_NOT_REFRESHED",
-        "saved, but the firewalls were not told: they refresh within 30 s, or run make labels-invalidate",
+        "saved and already in force, but the message to the firewalls failed: check Redis",
         503,
     )
 

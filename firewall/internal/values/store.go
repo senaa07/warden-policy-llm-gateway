@@ -28,8 +28,7 @@ const (
 	Retention = 30 * 24 * time.Hour
 
 	maxCache = 50_000
-	// labelCacheMaxAge bounds how long a cached effective label can outlive a membership change whose
-	// warden:labels signal was lost: the whole cache is dropped when its first entry is this old.
+	// labelCacheMaxAge: the whole effective-label cache is dropped when its first entry is this old.
 	labelCacheMaxAge = 30 * time.Second
 )
 
@@ -70,7 +69,7 @@ type Meta struct {
 }
 
 // Store reads and writes values. Value and lineage rows are immutable (nothing updates a row after
-// insert; endorsed_by is deliberately never read), so effective labels are cached per id (see Effective for the membership dependency).
+// insert; endorsed_by is deliberately never read), so effective labels are cached per id.
 //
 // Limit: labels live in plain columns and are not covered by the AEAD, so an attacker with database
 // write access could relabel a value undetected. Out of scope for the threat model (spec 12).
@@ -83,11 +82,10 @@ type Store struct {
 	aead cipher.AEAD
 	key  []byte // the value key, only to derive purpose keys (Fingerprint)
 
-	mu      sync.Mutex
-	cache   map[string]Label
-	since   time.Time // when the cache was last emptied or first filled; see expireCache
-	orgSeen int64     // last cache_outbox id of topic org that the label cache was valid for
-	gen     uint64    // bumped by InvalidateLabels; a read that started before a bump must not fill the cache
+	mu    sync.Mutex
+	cache map[string]Label
+	since time.Time // when the cache was last emptied or first filled; see expireCache
+	gen   uint64    // bumped by InvalidateLabels; a read that started before a bump must not fill the cache
 
 	scanMu sync.Mutex
 	scans  map[string]*runScan
@@ -265,47 +263,26 @@ func (s *Store) Meta(ctx context.Context, id string) (Meta, error) {
 }
 
 // Effective is the join over the value and its full lineage closure, cached per id. Values and
-// lineage rows are immutable, but the join expands reader groups through group_members and
-// principals.disabled_at, so the cached result also depends on membership: InvalidateLabels (fired
-// by a LabelChannel message) drops the cache when either changes.
+// lineage rows are immutable and the join keeps group ids, so it does not depend on membership:
+// who may read is checked against group_members and principals.disabled_at at each read.
 func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 	return s.effective(ctx, id, true)
 }
 
 // EffectiveFresh is Effective without the cache in either direction: the join is read from the
-// database now. A read that must see a membership change at once (a declared restricted read) uses it.
+// database now (a declared restricted read uses it).
 func (s *Store) EffectiveFresh(ctx context.Context, id string) (Label, error) {
 	return s.effective(ctx, id, false)
 }
 
-// syncOrg drops the label cache when the newest cache_outbox row of topic org (written by a trigger on
-// principals and group_members) changed since the last look. It is best effort only: the api's worker
-// deletes those rows, and ids can commit out of order, so a change can be missed. The label message and
-// the 30 s limit still bound the cache, and reads that must be exact (every extract read) use
-// EffectiveFresh. A failed look drops the cache.
-func (s *Store) syncOrg(ctx context.Context) {
-	var seen int64
-	err := s.DB.Pool.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM cache_outbox WHERE topic = 'org'`).Scan(&seen)
-	s.mu.Lock()
-	changed := err != nil || seen != s.orgSeen
-	s.orgSeen = seen
-	s.mu.Unlock()
-	if changed {
-		s.InvalidateLabels()
-	}
-}
-
 func (s *Store) effective(ctx context.Context, id string, useCache bool) (Label, error) {
-	if useCache {
-		s.syncOrg(ctx)
-	}
 	s.mu.Lock()
 	s.expireCache()
 	if l, ok := s.cache[id]; ok && useCache {
 		s.mu.Unlock()
 		return cloneLabel(l), nil
 	}
-	gen := s.gen // captured before reading membership
+	gen := s.gen // captured before reading the rows
 	s.mu.Unlock()
 
 	rows, err := s.DB.Pool.Query(ctx, `
@@ -334,10 +311,7 @@ func (s *Store) effective(ctx context.Context, id string, useCache bool) (Label,
 	if len(ls) == 0 {
 		return Label{}, ErrNotFound
 	}
-	out, err := s.JoinLabels(ctx, nil, ls...)
-	if err != nil {
-		return Label{}, err
-	}
+	out := Join(ls...)
 	if useCache {
 		s.fill(id, out, gen)
 	}
@@ -569,8 +543,7 @@ func (s *Store) Fingerprint(purpose, salt string, data []byte) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-// expireCache empties the cache once it is older than labelCacheMaxAge, so a lost invalidation
-// (a failed publish after a committed membership change) heals itself. Caller holds s.mu.
+// expireCache empties the cache once it is older than labelCacheMaxAge. Caller holds s.mu.
 func (s *Store) expireCache() {
 	now := s.now()
 	if s.since.IsZero() || len(s.cache) == 0 {
@@ -584,8 +557,8 @@ func (s *Store) expireCache() {
 	}
 }
 
-// fill caches l for id unless the cache was invalidated after gen was captured: that read may
-// have seen the old membership, so it is returned to the caller but never stored.
+// fill caches l for id unless the cache was invalidated after gen was captured: that read is
+// returned to the caller but never stored.
 func (s *Store) fill(id string, l Label, gen uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -60,8 +60,8 @@ func (p *Pipeline) CheckContentUse(ctx context.Context, valueID, purpose, runID 
 	if runID == "" || runID != m.RunID {
 		return "", fmt.Errorf("content read for a value outside run %q", runID)
 	}
-	// Every extract read decides on the membership of this moment: the label cache can miss a
-	// change (the change queue is pruned by another worker and ids may commit out of order).
+	// An extract read takes the label from the database, not the cache; who reads it is decided on
+	// the membership of this moment (userReads).
 	eff, err := p.Values.EffectiveFresh(ctx, valueID)
 	if err != nil {
 		return "", err
@@ -249,33 +249,24 @@ func (p *Pipeline) CheckViewerRead(ctx context.Context, valueID, viewer string) 
 	return p.auditReaderDenied(ctx, m.RunID, valueID, PurposeView, viewer)
 }
 
-// coveredBy reports whether the enabled principal id (a user, when userOnly) is named in readers,
-// belongs (recursively) to a group named there, or readers include public.
+// coveredBy reports whether the enabled principal id (a user, when userOnly) is a reader: itself or
+// the enabled groups it belongs to (recursively) cover every clause of readers.
 func (p *Pipeline) coveredBy(ctx context.Context, id string, readers []string, userOnly bool) (bool, error) {
-	var enabled bool
-	if err := p.DB.Pool.QueryRow(ctx, `
-		SELECT EXISTS (SELECT 1 FROM principals WHERE id = $1 AND disabled_at IS NULL AND (kind = 'user' OR NOT $2))`,
-		id, userOnly).Scan(&enabled); err != nil {
-		return false, fmt.Errorf("reader principal: %w", err)
-	}
-	if !enabled {
-		return false, nil
-	}
-	if slices.Contains(readers, values.Public) {
-		return true, nil
-	}
-	var ok bool
-	err := p.DB.Pool.QueryRow(ctx, `
+	rows, err := p.DB.Pool.Query(ctx, `
 		WITH RECURSIVE g(id) AS (
-			SELECT $1::text
+			SELECT id FROM principals WHERE id = $1 AND disabled_at IS NULL AND (kind = 'user' OR NOT $2)
 			UNION
 			SELECT gm.group_id FROM group_members gm JOIN g ON gm.member_id = g.id
 			JOIN principals gp ON gp.id = gm.group_id AND gp.disabled_at IS NULL
-		) SELECT EXISTS (SELECT 1 FROM g WHERE id = ANY($2::text[]))`, id, readers).Scan(&ok)
+		) SELECT id FROM g`, id, userOnly)
 	if err != nil {
 		return false, fmt.Errorf("reader groups: %w", err)
 	}
-	return ok, nil
+	tokens, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return false, fmt.Errorf("reader groups: %w", err)
+	}
+	return values.Covers(readers, tokens), nil
 }
 
 // auditReaderDenied records a READER_DENIED verdict on the run's chain. A view refusal names the

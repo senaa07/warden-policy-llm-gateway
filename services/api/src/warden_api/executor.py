@@ -23,7 +23,7 @@ from warden_common.errors import WardenError
 
 from warden_api.content import ContentClient
 from warden_api.extractor import NOT_FOUND, ExtractionFailed, Extractor, ModelBusy
-from warden_api.firewall_client import FirewallClient, ToolCallResult
+from warden_api.firewall_client import FirewallClient, ToolCallResult, reader_clauses
 from warden_api.plan.validate import Catalog
 from warden_api.rag_manifest import chunk_values_of, parse_manifest
 from warden_api.results import TEXTS
@@ -331,14 +331,15 @@ class Executor:
             if meta is None:
                 item["source"] = "literal" if "literal" in a else "value"
             else:
-                readers = list(meta.readers)
+                clauses = reader_clauses(meta.readers)
+                named = sorted({r for c in clauses for r in c})
                 item.update(
                     source="value",
                     integrity=meta.integrity,
                     confidentiality=meta.confidentiality,
                     tags=list(meta.tags),
-                    readers=len(readers),
-                    groups=[r for r in readers if r.startswith("group:")][:5],
+                    readers=len(named) if clauses else 1,  # no clause: public
+                    groups=[r for r in named if r.startswith("group:")][:5],
                 )
             out.append(item)
         return out

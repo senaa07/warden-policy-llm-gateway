@@ -199,3 +199,14 @@ export function agoText(iso: string | null | undefined, now: number = Date.now()
 export function queueText(): string {
   return "Waiting to start.";
 }
+
+// A label's readers as text. Two or more entries starting with "&" are clauses that must all match,
+// each a "|" list of alternatives (firewall values.Clauses). Anything malformed reads as nobody.
+export function readersText(readers: readonly string[] | undefined): string {
+  const r = readers ?? [];
+  const bad = (id: string) => id === "" || id.startsWith("&") || id.includes("|");
+  if (!r.some((x) => x.startsWith("&"))) return r.some(bad) ? "none" : r.join(", ") || "none";
+  const clauses = r.map((x) => (x.startsWith("&") ? x.slice(1).split("|") : [""]));
+  if (clauses.some((c) => c.includes("public") || c.some(bad))) return "none";
+  return clauses.map((c) => c.join(" or ")).join(", and ");
+}

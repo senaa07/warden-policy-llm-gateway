@@ -67,5 +67,5 @@ questions, compare their best distances, and set the variable between them in th
 
 ## 5. What to know about readers and external mail
 
-- A value derived from several chunks stores, at creation, the list of users who may read all of them (groups expanded). Later group changes do not alter existing derived values, and the effective-label cache has no expiry: a removed member keeps reading cached derived values until the firewall restarts; a new member stays excluded from them.
+- A value derived from several chunks keeps their group ids: a reader must be in every source's readers. Membership is checked at each read, so leaving or joining a group applies at once, also to values derived earlier. Values stored before this kept a fixed user list.
 - External mail is now an approval (`EXTERNAL_RECIPIENT`). That includes confidential or restricted data: one approver decides, there is no four-eyes on `mail.send_email` (only on `banking.schedule_transfer`). Read the provenance before you approve.

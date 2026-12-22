@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/senaa07/warden/firewall/internal/values"
 )
 
 // Withheld markers in shown_provenance (stored) and in served views.
@@ -26,23 +30,25 @@ type provenance struct {
 	Args    map[string]map[string]any `json:"args"`
 }
 
-// covers reports whether viewer may read a value with these readers: "public", the viewer's own
-// id, or a group (recursively) the viewer belongs to.
+// covers reports whether viewer may read a value with these readers: an enabled principal that,
+// with the enabled groups it belongs to (recursively), covers every clause. An unknown or disabled
+// viewer reads nothing.
 func (s *Service) covers(ctx context.Context, viewer string, readers []string) (bool, error) {
-	for _, r := range readers {
-		if r == "public" || r == viewer {
-			return true, nil
-		}
-	}
-	var ok bool
-	err := s.DB.Pool.QueryRow(ctx, `
+	rows, err := s.DB.Pool.Query(ctx, `
 		WITH RECURSIVE g(id) AS (
-			SELECT $1::text
+			SELECT id FROM principals WHERE id = $1 AND disabled_at IS NULL
 			UNION
 			SELECT gm.group_id FROM group_members gm JOIN g ON gm.member_id = g.id
 			JOIN principals gp ON gp.id = gm.group_id AND gp.disabled_at IS NULL
-		) SELECT EXISTS (SELECT 1 FROM g WHERE id = ANY($2::text[]))`, viewer, readers).Scan(&ok)
-	return ok, err
+		) SELECT id FROM g`, viewer)
+	if err != nil {
+		return false, err
+	}
+	tokens, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return false, err
+	}
+	return values.Covers(readers, tokens), nil
 }
 
 // reveal fills the previews that were not stored, for this viewer only: a value above public is

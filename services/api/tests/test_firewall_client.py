@@ -4,6 +4,7 @@ from typing import Any
 import httpx
 import pytest
 from warden_api.firewall_client import FirewallClient
+from warden_api.web.answer_cache import readers_allow
 from warden_common.errors import WardenError
 
 FW = "http://firewall:8080"
@@ -120,3 +121,14 @@ async def test_toolcall_outcomes() -> None:
     with pytest.raises(WardenError) as e:
         await call(FirewallClient(FW, "s", transport=httpx.MockTransport(boom)))
     assert e.value.code == "FIREWALL_UNAVAILABLE"
+
+
+def test_readers_allow_needs_every_clause() -> None:
+    both = ["&group:finance|priya", "&group:hr"]
+    assert readers_allow(both, "priya", ["group:hr"])
+    assert readers_allow(both, "sam", ["group:finance", "group:hr"])
+    assert not readers_allow(both, "sam", ["group:finance"])
+    assert not readers_allow(both, "sam", ["group:hr"])
+    assert readers_allow(["public"], "sam", []) and not readers_allow([], "sam", ["group:hr"])
+    for bad in (["&group:hr", "sam"], ["&group:hr", "&"], ["&public"], ["a|b"], [""]):
+        assert not readers_allow(bad, "sam", ["group:hr", "a", "b"]), bad

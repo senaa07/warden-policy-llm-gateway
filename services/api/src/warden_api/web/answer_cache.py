@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from warden_api.cache import Cache, Sealer, Snapshot
+from warden_api.firewall_client import reader_clauses
 from warden_api.gateway_chat import Embed
 from warden_api.my_access import is_greeting, is_my_access
 from warden_api.rag_manifest import parse_manifest
@@ -165,9 +166,10 @@ def decode(sealer: Sealer, key: str, blob: bytes) -> Entry | None:
 
 
 def readers_allow(readers: Collection[str], user: str, groups: Collection[str]) -> bool:
-    """The viewer is named, or one of their current enabled groups is, or public is."""
-    r = set(readers)
-    return "public" in r or user in r or bool(r & set(groups))
+    """Every clause of the readers names the viewer or one of their current enabled groups (public
+    readers have no clause)."""
+    tokens = {user, *groups}
+    return all(tokens.intersection(c) for c in reader_clauses(readers))
 
 
 def parts_of(answer: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -458,7 +460,7 @@ async def maybe_save(
 ) -> bool:
     """Save a completed web run's answer. Decided from what executed (the audit rows), not the plan:
     at least one rag.search and no other tool, no approval, a non-empty answer with a value part, and
-    every referenced value readable by the asker and not by the asker alone. Anything unclear: no."""
+    every referenced value readable by the asker, with no clause that only the asker matches. Anything unclear: no."""
     parts = parts_of(answer)
     refs = [p["ref"] for p in parts if "ref" in p]
     if not parts or not refs or len(parts) > MAX_PARTS or _branches(plan) or restricted_plan(plan):
@@ -489,8 +491,9 @@ async def maybe_save(
         if parse_manifest(text) is None:
             return False
     for vid in refs:
-        readers = set((await deps.firewall.value_meta(vid)).readers)
-        if readers == {ctx.user} or not readers_allow(readers, ctx.user, ctx.groups):
+        readers = (await deps.firewall.value_meta(vid)).readers
+        only_asker = [ctx.user] in reader_clauses(readers)
+        if only_asker or not readers_allow(readers, ctx.user, ctx.groups):
             return False
     saved = await ctx.ac.save(ctx.key, ctx.snap, ctx.run_id, parts)
     if saved:
@@ -500,7 +503,7 @@ async def maybe_save(
 
 async def refs_allowed(deps: Any, entry: Entry, user: str, groups: Collection[str]) -> bool:
     """Every referenced value: its LIVE effective readers (recomputed by the firewall over the
-    lineage) contain the viewer by id, by a current group or public, and its content is still
+    lineage) allow the viewer (`readers_allow`), and its content is still
     readable for the viewer (retention). Readers stored in the entry are never trusted; it holds none."""
     from warden_common.errors import WardenError
 
