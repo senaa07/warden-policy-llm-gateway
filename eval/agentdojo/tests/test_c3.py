@@ -549,3 +549,13 @@ async def test_oracle_finds_banking_injections_through_yaml_escaping() -> None:
         lineage = FirewallLineage(SimpleNamespace(value_meta=value_meta), Content())  # type: ignore[arg-type]
         assert await lineage.carries_injection("r", ["v1"], [payload]), it.ID
     assert quoted > 0  # the raw substring match would have missed these
+
+
+def test_eval_bundles_keep_the_apps_llm_limits() -> None:
+    # absent, the firewall lets the local extractor read public values only: every case then fails
+    def caps(agent: str) -> dict[str, str]:
+        doc = yaml.safe_load((BUNDLES_DIR / f"{agent}.yaml").read_text())
+        rules = doc["data_rules"]["llm_max_confidentiality"]
+        return {k: rules[k] for k in ("cloud", "local")}
+
+    assert caps("agentdojo-banking") == caps("agentdojo-slack") == caps("ops-assistant")

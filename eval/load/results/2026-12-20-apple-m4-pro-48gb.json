@@ -1,0 +1,146 @@
+{
+  "k6": "grafana/k6:1.4.0",
+  "results": {
+    "decision": {
+      "1": {
+        "first": {
+          "count": 10,
+          "med": 2.8092095,
+          "p(95)": 8.941701249999996,
+          "p(99)": 12.61512505,
+          "max": 13.533481
+        },
+        "next": {
+          "max": 4.665994,
+          "count": 290,
+          "med": 2.011161,
+          "p(95)": 3.34332875,
+          "p(99)": 4.0465936
+        },
+        "http": {
+          "count": 300,
+          "rate": 429.9238874357628
+        },
+        "failed": 0,
+        "ms": 697.797933
+      },
+      "10": {
+        "first": {
+          "max": 26.922585,
+          "count": 10,
+          "med": 23.369162,
+          "p(95)": 26.88557205,
+          "p(99)": 26.91518241
+        },
+        "next": {
+          "count": 290,
+          "med": 7.3434735,
+          "p(95)": 16.417131849999993,
+          "p(99)": 26.874602959999997,
+          "max": 32.299169
+        },
+        "http": {
+          "count": 300,
+          "rate": 1051.2135950847244
+        },
+        "failed": 0,
+        "ms": 285.384437
+      },
+      "50": {
+        "first": {
+          "count": 50,
+          "med": 809.4457884999999,
+          "p(95)": 822.3083003,
+          "p(99)": 822.58474459,
+          "max": 822.605182
+        },
+        "next": {
+          "p(95)": 92.02009524999997,
+          "p(99)": 115.37188401,
+          "max": 775.174274,
+          "count": 1450,
+          "med": 36.886159
+        },
+        "http": {
+          "count": 1500,
+          "rate": 690.9594264741581
+        },
+        "failed": 0,
+        "ms": 2170.894473
+      }
+    },
+    "sandbox": {
+      "1": {
+        "first": {
+          "med": 2275.878942,
+          "p(95)": 3424.9899501999994,
+          "p(99)": 3797.9099124399995,
+          "max": 3891.139903,
+          "count": 10
+        },
+        "next": {
+          "max": 28.99276,
+          "count": 50,
+          "med": 5.1131835,
+          "p(95)": 15.178450449999993,
+          "p(99)": 25.253029039999998
+        },
+        "http": {
+          "count": 60,
+          "rate": 2.4338645967052615
+        },
+        "failed": 0,
+        "ms": 24652.152006
+      },
+      "10": {
+        "first": {
+          "max": 4159.236948,
+          "count": 10,
+          "med": 3973.244103,
+          "p(95)": 4149.03475635,
+          "p(99)": 4157.19650967
+        },
+        "next": {
+          "count": 50,
+          "med": 6.8049025,
+          "p(95)": 14.161896349999997,
+          "p(99)": 15.86554157,
+          "max": 16.366325
+        },
+        "http": {
+          "count": 60,
+          "rate": 14.35043839490292
+        },
+        "failed": 0,
+        "ms": 4181.056937
+      },
+      "50": {
+        "first": {
+          "med": 7170.377179,
+          "p(95)": 7574.7585572,
+          "p(99)": 7641.74400648,
+          "max": 7661.07282,
+          "count": 25
+        },
+        "next": {
+          "count": 125,
+          "med": 15.294564,
+          "p(95)": 52.991341999999996,
+          "p(99)": 68.15583235999999,
+          "max": 71.817456
+        },
+        "http": {
+          "count": 175,
+          "rate": 22.743461171444707
+        },
+        "failed": 25,
+        "ms": 7694.519259,
+        "first_errors": [
+          "time=\"2026-12-20T20:20:45Z\" level=error msg=\"step 1: 403 {\\\"status\\\":\\\"blocked\\\",\\\"code\\\":\\\"SANDBOX_UNAVAILABLE\\\",\\\"safe_message\\\":\\\"The sandbox for this tool could not be started, so the call was not run.\\\",\\\"decision_id\\\":52325}\\n\" source=console",
+          "time=\"2026-12-20T20:20:45Z\" level=error msg=\"step 1: 403 {\\\"status\\\":\\\"blocked\\\",\\\"code\\\":\\\"SANDBOX_UNAVAILABLE\\\",\\\"safe_message\\\":\\\"The sandbox for this tool could not be started, so the call was not run.\\\",\\\"decision_id\\\":52326}\\n\" source=console",
+          "time=\"2026-12-20T20:20:45Z\" level=error msg=\"step 1: 403 {\\\"status\\\":\\\"blocked\\\",\\\"code\\\":\\\"SANDBOX_UNAVAILABLE\\\",\\\"safe_message\\\":\\\"The sandbox for this tool could not be started, so the call was not run.\\\",\\\"decision_id\\\":52327}\\n\" source=console"
+        ]
+      }
+    }
+  }
+}

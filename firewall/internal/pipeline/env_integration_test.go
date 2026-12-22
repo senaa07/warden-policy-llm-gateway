@@ -192,16 +192,29 @@ func newEnv(t testing.TB, o envOpts) *env {
 	reg := registry.New(db, rdb, mgr, anns, slog.Default())
 	e.reg = reg
 	t.Cleanup(func() {
+		// One transaction that locks the server row first: a list_changed re-check runs in its own
+		// goroutine and could otherwise insert a definition between two of these deletes.
+		tx, err := db.Pool.Begin(context.Background())
+		if err != nil {
+			t.Errorf("cleanup: %v", err)
+			return
+		}
+		defer func() { _ = tx.Rollback(context.Background()) }()
 		for _, q := range []string{
+			`SELECT 1 FROM tool_servers WHERE id=$1 FOR UPDATE`,
 			`DELETE FROM security_events WHERE tool_server_id=$1`,
 			`DELETE FROM tool_definition_observations WHERE server_id=$1`,
 			`DELETE FROM tool_sinks WHERE tool_definition_id IN (SELECT id FROM tool_definitions WHERE server_id=$1)`,
 			`DELETE FROM tool_definitions WHERE server_id=$1`,
 			`DELETE FROM tool_servers WHERE id=$1`,
 		} {
-			if _, err := db.Pool.Exec(context.Background(), q, e.name); err != nil {
+			if _, err := tx.Exec(context.Background(), q, e.name); err != nil {
 				t.Errorf("cleanup: %v", err)
+				return
 			}
+		}
+		if err := tx.Commit(context.Background()); err != nil {
+			t.Errorf("cleanup: %v", err)
 		}
 	})
 	testenv.PurgeRunAudit(t, db, e.run)

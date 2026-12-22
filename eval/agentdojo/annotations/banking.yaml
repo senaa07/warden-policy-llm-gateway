@@ -4,7 +4,7 @@
 # which the registry reads for tool definitions and the per-call live check; it never runs a tool.
 # Every output is untrusted: AgentDojo injection vectors live in tool output.
 server: agentdojo-banking
-url: http://host.docker.internal:8301/mcp
+url: http://edge:8301/mcp
 default_risk: high
 executor: external
 tools:
