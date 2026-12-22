@@ -16,9 +16,9 @@ FetchRows = Callable[[], Awaitable[list[Mapping[str, Any]]]]
 WriteQuarantine = Callable[["ServedModel", str | None], Awaitable[None]]
 
 
-ROLES = ("planner_local", "extractor", "embedder", "judge", "classifier")
+ROLES = ("planner_local", "extractor", "embedder", "judge", "classifier", "topic")
 # The roles WARDEN_LOCAL_MODEL picks the model for. It selects among approved models, never approves.
-LOCAL_MODEL_ROLES = ("planner_local", "extractor", "classifier")
+LOCAL_MODEL_ROLES = ("planner_local", "extractor", "classifier", "topic")
 
 
 class RegistryUnavailable(Exception):

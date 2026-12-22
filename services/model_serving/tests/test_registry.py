@@ -92,7 +92,7 @@ async def test_resolve_roles_and_states() -> None:
 
 
 async def test_local_model_setting_picks_among_approved() -> None:
-    local = ["planner_local", "extractor", "classifier"]
+    local = ["planner_local", "extractor", "classifier", "topic"]
     rows = [
         role_row("a:latest", local),
         role_row("b:latest", local),

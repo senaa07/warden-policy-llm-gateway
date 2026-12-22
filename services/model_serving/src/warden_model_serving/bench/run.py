@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from warden_model_serving.bench import classifier, extraction, rag, throughput
+from warden_model_serving.bench import classifier, extraction, rag, throughput, topic
 from warden_model_serving.bench.common import SuiteResult
 
 EMBEDDING_DIM = 768
@@ -16,10 +16,13 @@ SUITES_BY_ROLE = {
     "judge": ("throughput", "throughput_c4"),
     "embedder": ("rag_recall_v1",),
     "classifier": ("classifier_v1",),
+    "topic": ("topic_v1",),
 }
 # Labelled synthetic examples for the classifier suite (>= 60, every tag and level).
 CLASSIFIER_DATA = Path(__file__).resolve().parents[1] / "benchmarks" / "classifier.jsonl"
 DEFAULT_CLASSIFIER_BAR = 0.7
+TOPIC_DATA = Path(__file__).resolve().parents[1] / "benchmarks" / "topic.jsonl"
+DEFAULT_TOPIC_BAR = 0.7
 
 
 def classifier_bar() -> float:
@@ -31,6 +34,22 @@ def classifier_bar() -> float:
     if not 0.0 < bar <= 1.0:
         raise ValueError("MODEL_SERVING_CLASSIFIER_BAR must be in (0, 1]")
     return bar
+
+
+def topic_bar() -> float:
+    """Share of off-topic questions the topic role must call off: MODEL_SERVING_TOPIC_BAR."""
+    raw = os.environ.get("MODEL_SERVING_TOPIC_BAR")
+    if not raw:
+        return DEFAULT_TOPIC_BAR
+    bar = float(raw)  # a malformed bar is an error, never a silent default
+    if not 0.0 < bar <= 1.0:
+        raise ValueError("MODEL_SERVING_TOPIC_BAR must be in (0, 1]")
+    return bar
+
+
+def passes_topic(work_kept: float, schema_valid: float, off_rate: float, bar: float) -> bool:
+    """No work question called off (not configurable), schema-valid >= 0.98, off caught >= bar."""
+    return work_kept == 1.0 and schema_valid >= 0.98 and off_rate >= bar
 
 
 DEFAULT_PUBLIC_GUARD = 0.6
@@ -97,6 +116,14 @@ def run_suite(
             classifier_bar(),
             public_rate,
             public_guard(),
+        )
+        return res
+    if name == "topic_v1":
+        res = topic.run(ollama, tag, load_jsonl(TOPIC_DATA), limit=limit)
+        off = (res.per_kind or {}).get("off", {})
+        off_rate = off["exact"] / off["n"] if off.get("n") else 0.0
+        res.passed = passes_topic(
+            res.task_success or 0.0, res.schema_valid_rate or 0.0, off_rate, topic_bar()
         )
         return res
     if name == "rag_recall_v1":

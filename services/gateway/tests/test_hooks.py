@@ -71,16 +71,18 @@ async def test_local_routes_and_missing_max_conf_fail_closed() -> None:
     import yaml
     from warden_gateway.hooks import is_claude_route
 
-    d = {"model": "classifier", "tools": [{}], "metadata": {"max_conf": "restricted"}}
-    await expect(hooks(), "classifier", d, 403, "TOOLS_NOT_ALLOWED")
-    # confidential text may be sent to it: it is a local model, never a Claude route
-    assert not is_claude_route("classifier")
-    ok = {"model": "classifier", "metadata": {"max_conf": "restricted"}}
-    assert (await run(hooks(), "classifier", ok)) == ok
     cfg = yaml.safe_load((Path(__file__).parents[1] / "config.yaml").read_text())
-    (entry,) = [m for m in cfg["model_list"] if m["model_name"] == "classifier"]
-    assert entry["litellm_params"]["model"] == "openai/classifier"
-    assert entry["litellm_params"]["api_base"] == "http://model-serving:8090/v1"
+    # the topic model (guided actions) follows the same rules as the classifier
+    for name in ("classifier", "topic"):
+        d = {"model": name, "tools": [{}], "metadata": {"max_conf": "restricted"}}
+        await expect(hooks(), name, d, 403, "TOOLS_NOT_ALLOWED")
+        # confidential text may be sent to it: it is a local model, never a Claude route
+        assert not is_claude_route(name)
+        ok = {"model": name, "metadata": {"max_conf": "restricted"}}
+        assert (await run(hooks(), name, ok)) == ok
+        (entry,) = [m for m in cfg["model_list"] if m["model_name"] == name]
+        assert entry["litellm_params"]["model"] == f"openai/{name}"
+        assert entry["litellm_params"]["api_base"] == "http://model-serving:8090/v1"
 
 
 async def test_public_claude_passes_then_cap_exhausted() -> None:
