@@ -28,9 +28,9 @@ const (
 	// RequestedFrom is who a pending approval is addressed to: the approver role (there is no
 	// approvers group; eligibility is the role, checked when someone decides).
 	RequestedFrom = "role:approver"
-	// The kinds of approvals.kind. KindApprover is decided by someone with the approver role;
-	// KindUserConfirm only by the run's own user, about the exact call.
-	KindApprover    = "approver"
+	// KindApprover (approvals.kind) is decided by someone with the approver role.
+	KindApprover = "approver"
+	// KindUserConfirm is decided only by the run's own user, about the exact call.
 	KindUserConfirm = "user_confirm"
 	// requestedFromUser addresses a confirmation. The column's check allows only "role:..."; nobody
 	// holds this as a role, and who may decide follows from kind, never from this text.
