@@ -100,6 +100,10 @@ async def test_skill_files_load_and_examples_validate(catalog: Catalog) -> None:
                     v = step["args"].get(param)
                     if v is None or "literal" in v:
                         continue
+                    # an IBAN the user asks to take from a page: always confirmed and approved
+                    if (step["tool"], param) == ("banking.schedule_transfer", "recipient_iban"):
+                        assert "to the IBAN on" in query
+                        continue
                     assert param in {"body", "text"}, (s.name, step["tool"], param)
                     assert forwarding.search(query), (s.name, query)
 

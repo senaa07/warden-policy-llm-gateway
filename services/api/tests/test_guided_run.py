@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 from test_graph import FakeExtractor, allowed, answer, blocked, inputs, make
 from warden_api.catalog import catalog_from_rows
+from warden_api.executor import EMPTY_LIST_TEXT
 from warden_api.firewall_client import ToolCallResult
 from warden_api.graph import resume_graph, run_graph
 from warden_api.results import Result, fixed_text
@@ -164,3 +165,21 @@ async def test_money_that_moved_is_named_even_when_a_later_step_fails() -> None:
         g, deps, _, pool, _, _ = bank([plan], [allowed("v_b")], {"v_b": text})
         out = await run_graph(g, deps, ask())
         assert out["status"] == "completed" and stored(pool)["code"] == "NOT_FOUND"
+
+    # an empty inbox or list is an answer, in words; an empty search next to "not found" is not
+    g, deps, _, pool, _, _ = bank([plan], [allowed("v_b")], {"v_b": "[]"})
+    out = await run_graph(g, deps, ask())
+    assert out["answer"] == EMPTY_LIST_TEXT and stored(pool)["code"] == "OK"
+    steps = [call(BALANCE, "a"), call(BALANCE, "b", "s2"), answer({"ref": "$a"}, {"ref": "$b"})]
+    found = {"v_a": "Not found in the documents you can read.", "v_b": "[]"}
+    g, deps, _, pool, _, _ = bank([{"steps": steps}], [allowed("v_a"), allowed("v_b")], found)
+    await run_graph(g, deps, ask())
+    assert stored(pool)["code"] == "NOT_FOUND"
+
+
+async def test_a_payment_that_was_never_planned_is_not_done() -> None:
+    skipped = {"kind": "no_payment"}
+    g, deps, fw, pool, planner, _ = bank([skipped, skipped], [], topic=Topic("on", ("rag",)))
+    out = await run_graph(g, deps, ask())
+    assert stored(pool)["code"] == "NOT_AVAILABLE" and fw.calls == [] and out["answer"]
+    assert planner.seen[1]["feedback"] == [{"code": "NO_PAYMENT", "path": "/steps"}]

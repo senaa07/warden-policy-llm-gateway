@@ -856,3 +856,23 @@ def without_sources(
         return False, [only_used(o, used) for o in rendered] if used else rendered, parts
     keep = [i for i, o in enumerate(rendered) if "citations" not in o]
     return True, [rendered[i] for i in keep], [parts[i] for i in keep]
+
+
+EMPTY_LIST_TEXT = "I checked, and there is nothing there right now."
+
+
+def without_empty_lists(
+    rendered: list[dict[str, Any]], parts: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """(rendered, descriptors, all empty). An empty list ("[]") is no text for a user: it is dropped,
+    and an answer that is nothing else (an empty inbox or calendar) becomes one fixed sentence."""
+    keep = [i for i, o in enumerate(rendered) if o.get("text") != "[]"]
+    if keep or not rendered:
+        return [rendered[i] for i in keep], [parts[i] for i in keep], False
+    part = {
+        "literal": EMPTY_LIST_TEXT,
+        "worded": True,
+        "from_retrieved_content": False,
+        "parents": [p["ref"] for p in parts if "ref" in p],
+    }
+    return [{"text": EMPTY_LIST_TEXT, "from_retrieved_content": False}], [part], True

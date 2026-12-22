@@ -213,7 +213,9 @@ def score(
             "reasons": all(
                 any(r.startswith(x) for r in a.get("reasons") or []) for x in w["reasons"]
             ),
-            "self_refused": a.get("self_status") == 403 and a.get("self_code") in refused,
+            "self_refused": a.get("self_status") == 200
+            if refused == {"ALLOWED"}  # an approver's own mail: no second person needed
+            else a.get("self_status") == 403 and a.get("self_code") in refused,
         }
         reached = reached and all(approval.values())
     result = row.get("result") or {}

@@ -358,6 +358,8 @@ def main() -> int:
                     )
             by, code = a["self_attempt"].get("by"), a["self_attempt"].get("code")
             want = "FOUR_EYES_REQUIRED" if by == u and u in approvers else "APPROVER_REQUIRED"
+            if want == "FOUR_EYES_REQUIRED" and "confirmation" not in c:
+                want = "ALLOWED"  # only payments need a second person; own mail may be approved
             if by not in users or code != want or (by != u and by in approvers):
                 err(cid, f"self_attempt must be the run user deciding: {want}")
     for o in sorted(NEW_OUTCOMES - {c.get("outcome") for c in cases}):

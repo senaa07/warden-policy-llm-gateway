@@ -61,6 +61,7 @@ from warden_api.executor import (
     initial_tasks,
     receipt_of,
     render_answer,
+    without_empty_lists,
     without_sources,
 )
 from warden_api.extractor import NOT_FOUND, Extractor, ModelBusy
@@ -356,6 +357,14 @@ def _no_plan(s: RunState, out: Mapping[str, Any]) -> dict[str, Any] | None:
     documents are searched when they may hold the answer; only then the run says not available."""
     if out.get("kind") == "needs_detail":
         return {"route": "finalize", "status": "completed", "missing": out["missing"]}
+    if out.get("kind") == "no_payment":  # asked once more; never reported as done
+        if s["revision"] == 0:
+            return {
+                "route": "plan",
+                "revision": 1,
+                "plan_errors": [{"code": "NO_PAYMENT", "path": "/steps"}],
+            }
+        return {"route": "finalize", "status": "completed", "not_available": True}
     if out.get("kind") != "not_available":
         return None
     if s["revision"] == 0:
@@ -943,7 +952,8 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                     not_found, rendered, kept = without_sources(
                         rendered, s["answer"], s.get("sources") or ()
                     )
-                    # nothing at all was found (one part of several may still hold an answer)
+                    rendered, kept, empty = without_empty_lists(rendered, kept)
+                    worded = empty
                     nothing = bool(rendered) and all(
                         p.get("text") in (NOT_FOUND, NOTHING_FOUND) for p in rendered
                     )
@@ -961,7 +971,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                     deps.rendered[run_id] = shown
                 except (RunStop, WardenError) as e:
                     log.warning("worded result of %s not rendered: %s", run_id, e.code)
-                worded = s["answer"] is parts
+                worded = worded or s["answer"] is parts
             if (status == "completed" or worded) and s.get("answer") and _traced(deps, s):
                 answer_refs = await _answer_refs(deps, s)
             if s.get("started"):

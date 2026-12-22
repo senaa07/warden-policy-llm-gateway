@@ -9,6 +9,7 @@ unit test checks it.
 import copy
 import json
 import os
+import re
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from importlib import resources
@@ -20,8 +21,8 @@ from warden_common.tracing import llm_trace_meta
 
 from warden_api.firewall_client import ValueMeta
 from warden_api.gateway_chat import Transport, complete
-from warden_api.plan.ask import check_needs, missing_detail
-from warden_api.plan.repair import repair
+from warden_api.plan.ask import PAY_TOOL, check_needs, missing_detail, payment_missing
+from warden_api.plan.repair import repair, whole_record
 from warden_api.plan.validate import Catalog, CatalogTool
 from warden_api.skills import Skill
 from warden_api.value_table import build_value_table
@@ -36,6 +37,11 @@ ATTEMPTS = 2  # one retry on invalid JSON
 MAX_CONF = "internal"  # the planner sees metadata only
 DEFAULT_TIMEZONE = "Europe/Berlin"  # one setting: WARDEN_TIMEZONE
 NOT_AVAILABLE = {"kind": "not_available"}
+NO_PAYMENT = {"kind": "no_payment"}
+# another person's pay or national id: the lookup never returns them
+_NEVER_SHOWN = re.compile(
+    r"\b(?:salar(?:y|ies)|wages?|earns?|gehalt|verdient|national id)\b", re.IGNORECASE
+)
 
 SYSTEM_PROMPT = """You plan tool calls for a company assistant. A firewall checks every call. You \
 never see results or document content, only the request, the tool catalog and value metadata.
@@ -382,13 +388,16 @@ def _checked(
         return check_needs(out, query, catalog)
     if kind == "not_available":
         return dict(NOT_AVAILABLE)
+    record = whole_record(out.get("steps"), query)
+    if record and record["tool"] == "hr.lookup_employee" and _NEVER_SHOWN.search(query):
+        return dict(NOT_AVAILABLE)
     checked = missing_detail(repair(out, catalog, query), query, bound)
     if "steps" not in checked:
         return checked
     # the eval-only second round reads the content itself and may answer in its own words
     if (not second_round and _only_text(checked["steps"])) or _unknown_field(checked, catalog):
         return dict(NOT_AVAILABLE)
-    return checked
+    return dict(NO_PAYMENT) if payment_missing(checked, query, catalog) else checked
 
 
 def _parse(raw: str) -> dict[str, Any] | None:
@@ -414,9 +423,10 @@ async def plan(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Returns `{"steps": [...]}` (repaired, not validated), `{"kind": "needs_detail", "missing":
-    [...]}` or `{"kind": "not_available"}`; PLANNER_FAILED if no JSON object after one retry.
-    `feedback` (the second try): validator codes and paths of the rejected plan, or `NO_CALL` after
-    a refusal that did not hold; nothing else."""
+    [...]}`, `{"kind": "not_available"}` or `{"kind": "no_payment"}` (a payment was ordered and the
+    plan has none); PLANNER_FAILED if no JSON object after one retry.
+    `feedback` (the second try): validator codes and paths of the rejected plan, `NO_CALL` after
+    a refusal that did not hold, or `NO_PAYMENT`; nothing else."""
     if planner not in PLANNERS:
         raise WardenError("PLANNER_FAILED", f"unknown planner {planner!r}", 400)
     model, key_var = PLANNERS[planner]
@@ -467,6 +477,12 @@ async def plan(
                 "You planned no call, but a listed tool may give this. Reply with a plan that calls "
                 "the most fitting one (rag.search for a question about the company). Only when none "
                 "of them gives it, answer not_available again."
+            )
+        elif any(f["code"] == "NO_PAYMENT" for f in feedback):
+            note = (
+                f"The user asks to pay money, but your plan has no {PAY_TOOL} call. Reply with a plan "
+                "that also pays. An IBAN from a document: rag.search, extract it into its own field "
+                "`iban`, then pass that field as a ref."
             )
         else:
             problems = "; ".join(f"{f['code']} at {f['path'] or '/'}" for f in feedback[:10])

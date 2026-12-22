@@ -358,6 +358,32 @@ def _calls(steps: Any, bound: set[str], depth: int = 0) -> Any:
             bound.add(f"${step['out']}")
 
 
+PAY_TOOL = "banking.schedule_transfer"
+_PAY = re.compile(  # an order to pay, at the start of a clause: not "how much did we pay"
+    r"(?:^|[.,;:!?\n]|\b(?:and|then|please|pls|bitte|und|can you|could you)\b)\s*"
+    r"(?:pay|transfer|wire|send|\u00fcberweis(?:e|t)?|zahl(?:e|t)?)\b([^.!?\n]*)",
+    re.IGNORECASE,
+)
+# calls that carry text to someone: "email Bob: pay 50 EUR to ..." is no payment
+_CARRIES = {
+    "mail.send_email",
+    "slack.post_message",
+    "github.comment_issue",
+    "calendar.create_event",
+}
+
+
+def payment_missing(plan: dict[str, Any], query: str, catalog: Catalog) -> bool:
+    """The user orders a payment of a named amount and the plan has no transfer: a plan that only
+    looks up the IBAN must not end as done."""
+    if catalog.get(PAY_TOOL) is None:
+        return False
+    tools = {c.get("tool") for c, _ in _calls(plan.get("steps"), set())}
+    if PAY_TOOL in tools or tools & _CARRIES:
+        return False
+    return any(n[4] for m in _PAY.finditer(query) for n in _NUM.finditer(_IBAN.sub(" ", m[1])))
+
+
 def label_of(tool: str, arg: str) -> str:
     """The name of the line a user adds to supply this value ("Amount: 50 EUR")."""
     known = ASK.get((tool, arg))

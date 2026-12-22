@@ -10,6 +10,7 @@ Only two slips of the local model are fixed, and only when the plan itself says 
   number are replaced. Not for rag.search, whose instruction has its own "Not found" sentence.
 - A question whose document search hits go straight to the answer gets the extract step: hits alone
   show a list of sources and never the answer. A request for the document itself keeps the hits.
+- A question about one thing in an HR record gets the extract step too: never the whole record.
 - An object extract schema's `required` is set to its property names (what the decoder form asks).
 Literals are never touched, nothing is guessed, and a plan that is not well formed is left as it is.
 """
@@ -177,6 +178,42 @@ def _read_hits(steps: Any) -> None:
         parts.insert(parts.index({"ref": hits}), {"ref": f"${name}", "field": "answer"})
 
 
+HR_TOOLS = {"hr.my_record", "hr.lookup_employee"}
+_WHOLE = re.compile(  # the user asks for the record itself
+    r"\b(?:records?|everything|details|profile|all|file|info(?:rmation)?|data|stored?|stores)\b",
+    re.IGNORECASE,
+)
+
+
+def whole_record(steps: Any, query: str) -> dict[str, Any] | None:
+    """The HR call whose whole record would be the answer to a question about one thing in it."""
+    if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
+        return None
+    if not query or _WHOLE.search(query):
+        return None
+    calls = [s for s in steps if s.get("op") == "call"]
+    if len(calls) != 1 or calls[0].get("tool") not in HR_TOOLS:
+        return None
+    if not isinstance(calls[0].get("out"), str):
+        return None
+    rest = [s for s in steps if s is not calls[0]]
+    shown = {"ref": f"${calls[0]['out']}"}
+    alone = all(s.get("op") == "answer" and s.get("parts") == [shown] for s in rest)
+    return calls[0] if alone and len(rest) <= 1 else None  # no answer step: code would add this one
+
+
+def _read_record(steps: Any, query: str) -> None:
+    if (call := whole_record(steps, query)) is None:
+        return
+    read = {
+        **read_step("read_record", f"${call['out']}", "read_record"),
+        "restricted": True,
+        "instruction": ANSWER_INSTRUCTION,
+    }
+    answer = {"ref": "$read_record", "field": "answer"}
+    steps[:] = [call, read, {"id": "answer_record", "op": "answer", "parts": [answer]}]
+
+
 def repair(plan: dict[str, Any], catalog: Catalog, query: str = "") -> dict[str, Any]:
     """A repaired copy of the plan (the argument is not changed)."""
     out = copy.deepcopy(plan)
@@ -184,4 +221,5 @@ def repair(plan: dict[str, Any], catalog: Catalog, query: str = "") -> dict[str,
     _answers(out.get("steps"))
     if query and (_ASKS.search(query) or not _WANTS_DOC.search(query)):
         _read_hits(out.get("steps"))
+    _read_record(out.get("steps"), query)
     return out

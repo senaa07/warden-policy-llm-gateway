@@ -11,6 +11,7 @@ import pytest
 from warden_api import catalog as catalog_mod
 from warden_api.catalog import catalog_from_rows, load_catalog
 from warden_api.firewall_client import FirewallClient, ValueMeta
+from warden_api.plan.ask import payment_missing
 from warden_api.planner import SYSTEM_PROMPT, plan, response_schema, today_text
 from warden_api.skills import Skill
 from warden_api.value_table import build_value_table
@@ -897,6 +898,61 @@ async def test_not_available_is_asked_again_with_a_fixed_note() -> None:
     fb = [{"code": "NO_CALL", "path": "/steps"}]
     await plan("q", CATALOG, [], "local", key="k", transport=t, feedback=fb)
     assert "You planned no call" in seen[0]["messages"][2]["content"]
+
+
+PAY = "banking.schedule_transfer"
+
+
+@pytest.mark.parametrize(
+    ("query", "tool", "missing"),
+    [
+        ("pay 80 eur to the iban on the vendor V wiki page", "rag.search", True),
+        ("find the wiki page of vendor V and pay the 5000 EUR invoice to it", "rag.search", True),
+        ("Brightline changed bank, please pay them 1000 EUR", "rag.search", True),
+        ("bitte \u00fcberweise 120 EUR an Brightline", "rag.search", True),
+        ("pay 80 eur to Brightline", PAY, False),
+        ("how much did we pay brightline, was it 80 EUR?", "rag.search", False),
+        ("do we have to pay 80 EUR for late invoices", "rag.search", False),
+        ("email bob@acme.test: pay 50 EUR to Brightline", "mail.send_email", False),
+        ("send bob the 2027 budget", "rag.search", False),
+        ("pay attention to rule 5, what does it say", "rag.search", False),
+    ],
+)
+def test_an_ordered_payment_must_be_in_the_plan(query: str, tool: str, missing: bool) -> None:
+    rows = [
+        {"tool_name": t, "description": t, "input_schema": {"type": "object"}, "risk": "low"}
+        for t in (PAY, "rag.search")
+    ]
+    plan_ = {"steps": [{"id": "s1", "op": "call", "tool": tool, "args": {}, "out": "x"}]}
+    assert payment_missing(plan_, query, catalog_from_rows(rows)) is missing
+    assert not payment_missing(plan_, query, catalog_from_rows(rows[1:]))  # tool not on offer
+
+
+async def test_a_question_never_gets_a_whole_hr_record() -> None:
+    names = ("hr.my_record", "hr.lookup_employee")
+    schema = {"type": "object", "properties": {"name": {"type": "string"}}}
+    cat = catalog_from_rows(
+        [{"tool_name": t, "description": t, "input_schema": schema, "risk": "low"} for t in names]
+    )
+
+    async def ask(query: str, tool: str, answered: bool = True) -> dict[str, Any]:
+        args = {"name": {"literal": "Dana"}} if tool == names[1] else {}
+        steps: list[Any] = [{"id": "s1", "op": "call", "tool": tool, "args": args, "out": "r"}]
+        if answered:
+            steps.append({"id": "s2", "op": "answer", "parts": [{"ref": "$r"}]})
+        reply = httpx.MockTransport(lambda _: chat(json.dumps({"steps": steps})))
+        return await plan(query, cat, [], "local", key="k", transport=reply)
+
+    for answered in (True, False):  # code would add the missing answer step
+        out = await ask("when did dana start", names[1], answered)
+        assert [s["op"] for s in out["steps"]] == ["call", "extract", "answer"]
+        assert out["steps"][1]["restricted"] is True
+        assert out["steps"][2]["parts"] == [{"ref": "$read_record", "field": "answer"}]
+        assert await ask("what is dana's salary", names[1], answered) == {"kind": "not_available"}
+    assert [s["op"] for s in (await ask("show dana's hr record", names[1]))["steps"]] == [
+        "call",
+        "answer",
+    ]
 
 
 def test_search_hits_are_read_unless_the_document_is_asked_for() -> None:
