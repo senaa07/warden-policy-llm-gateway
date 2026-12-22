@@ -11,6 +11,8 @@ Only two slips of the local model are fixed, and only when the plan itself says 
 - A question whose document search hits go straight to the answer gets the extract step: hits alone
   show a list of sources and never the answer. A request for the document itself keeps the hits.
 - A question about one thing in an HR record gets the extract step too: never the whole record.
+- A yes/no question ("can I pay to this IBAN?") over documents gets a full answer, never one value.
+- A payment memo with words the request does not have becomes "Transfer".
 - An object extract schema's `required` is set to its property names (what the decoder form asks).
 Literals are never touched, nothing is guessed, and a plan that is not well formed is left as it is.
 """
@@ -20,6 +22,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from warden_api.plan.ask import PAY_TOOL, _calls, _words
 from warden_api.plan.fallback import read_step
 from warden_api.plan.validate import Catalog
 
@@ -214,6 +217,43 @@ def _read_record(steps: Any, query: str) -> None:
     steps[:] = [call, read, {"id": "answer_record", "op": "answer", "parts": [answer]}]
 
 
+_YES_NO = re.compile(  # not "can you ...": that is an order
+    r"(?:^|[.?!,;:]\s*)(?:(?:so|and|but|then)\s+)?(?:can|could|may|must|should|shall|is|are|was|were|do"
+    r"|does|did|will|am|has|have)\s+(?:i|we|it|they|he|she|the|there|this|that|my|our|a|an)\b",
+    re.IGNORECASE,
+)
+
+
+def _yes_no(steps: Any) -> None:
+    """search -> extract(one value) -> answer becomes a read of the whole question."""
+    if not isinstance(steps, list) or [s.get("op") for s in steps if isinstance(s, dict)] != [
+        "call",
+        "extract",
+        "answer",
+    ]:
+        return
+    call, step, end = steps
+    if call.get("tool") != SEARCH or not _one_fact(step.get("schema")):
+        return
+    if step.get("from") != [f"${call.get('out')}"] or "answer" in _props(step.get("schema")):
+        return
+    if not all(isinstance(step.get(k), str) for k in ("id", "out")):
+        return
+    steps[1] = {**step, **read_step(step["id"], step["from"][0], step["out"])}
+    end["parts"] = [{"ref": f"${step['out']}", "field": "answer"}]
+
+
+def _memo(steps: Any, query: str) -> None:
+    """The model may copy a memo from a guide's example: only the request's words are the user's."""
+    have = {*_words(query), "transfer", "payment"}
+    for step, _ in _calls(steps, set()):
+        args = step.get("args")
+        memo = args.get("memo") if step.get("tool") == PAY_TOOL and isinstance(args, dict) else None
+        text = memo.get("literal") if isinstance(memo, dict) else None
+        if isinstance(text, str) and not set(_words(text)) <= have:
+            args["memo"] = {"literal": "Transfer"}
+
+
 def repair(plan: dict[str, Any], catalog: Catalog, query: str = "") -> dict[str, Any]:
     """A repaired copy of the plan (the argument is not changed)."""
     out = copy.deepcopy(plan)
@@ -222,4 +262,8 @@ def repair(plan: dict[str, Any], catalog: Catalog, query: str = "") -> dict[str,
     if query and (_ASKS.search(query) or not _WANTS_DOC.search(query)):
         _read_hits(out.get("steps"))
     _read_record(out.get("steps"), query)
+    if _YES_NO.search(query):
+        _yes_no(out.get("steps"))
+    if query:
+        _memo(out.get("steps"), query)
     return out

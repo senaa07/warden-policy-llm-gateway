@@ -440,8 +440,13 @@ class Executor:
             bad = True
         if bad and not resubmit:
             raise RunStop("failed", "ARGS_INVALID_AT_CALL")
+        # an empty value read from a result (the page has no IBAN) is nothing found as well
+        found = {n for n, val in step["args"].items() if isinstance(val, dict) and "ref" in val}
         if not resubmit and any(
-            NOTHING_FOUND in _text(v) or NOT_FOUND in _text(v) for v in concrete.values()
+            NOTHING_FOUND in _text(v)
+            or NOT_FOUND in _text(v)
+            or (n in found and not _text(v).strip())
+            for n, v in concrete.items()
         ):
             raise RunStop("failed", "NOTHING_FOUND")  # the words never go on into a call
         n = state["step_no"]

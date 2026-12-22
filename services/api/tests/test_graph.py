@@ -1566,7 +1566,9 @@ async def test_an_extract_over_nothing_fits_its_schema_and_never_feeds_a_call() 
 
     class Content:
         async def read(self, vid: str, *a: Any, **k: Any) -> str:
-            return json.dumps({"answer": NOTHING_FOUND})
+            return json.dumps(found[0] if vid == "v_p" else {"answer": found[0]})
+
+    found = [""]
 
     class Fw(CountingFW):
         async def derive(self, *a: Any, **k: Any) -> str:
@@ -1584,9 +1586,10 @@ async def test_an_extract_over_nothing_fits_its_schema_and_never_feeds_a_call() 
     )
     step = {"tool": "mail.send", "args": {"body": {"ref": "$e", "field": "answer"}}, "out": "m"}
     state = {"run_id": "r1", "step_no": 1, "executed": 0}
-    with pytest.raises(RunStop) as e:  # the words are not an argument of a call
-        await ex._call(step, [], {"e": "v_e"}, state, None)
-    assert e.value.code == "NOTHING_FOUND"
+    for found[0] in ("", NOTHING_FOUND):  # neither is ever an argument of a call
+        with pytest.raises(RunStop) as e:
+            await ex._call(step, [], {"e": "v_e"}, state, None)
+        assert e.value.code == "NOTHING_FOUND"
 
 
 async def test_a_web_run_is_never_resumed_in_process_by_the_service() -> None:

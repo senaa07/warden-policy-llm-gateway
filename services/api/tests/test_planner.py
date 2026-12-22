@@ -928,6 +928,37 @@ def test_an_ordered_payment_must_be_in_the_plan(query: str, tool: str, missing: 
     assert not payment_missing(plan_, query, catalog_from_rows(rows[1:]))  # tool not on offer
 
 
+def test_memo_and_yes_no_questions_are_repaired() -> None:
+    from warden_api.plan.repair import repair
+
+    def pay(memo: str, query: str) -> Any:
+        args = _lit(recipient_iban="DE1", amount=5, currency="EUR", memo=memo)
+        steps = [{"id": "s1", "op": "call", "tool": PAY, "args": args, "out": "t"}]
+        return repair({"steps": steps}, CATALOG, query)["steps"][0]["args"]["memo"]["literal"]
+
+    assert pay("December rent share", "pay 5 EUR to Brightline") == "Transfer"
+    assert pay("INV-20377 copy", "pay 5 eur, memo INV-20377 copy") == "INV-20377 copy"
+    assert pay("Payment to Brightline", "pay 5 EUR to brightline") == "Payment to Brightline"
+
+    schema = {"type": "object", "properties": {"iban": {"type": "string"}}, "required": ["iban"]}
+    steps = [
+        {"id": "s1", "op": "call", "tool": "rag.search", "args": _lit(query="v"), "out": "h"},
+        {
+            "id": "s2",
+            "op": "extract",
+            "from": ["$h"],
+            "schema": schema,
+            "instruction": "i",
+            "out": "f",
+        },
+        {"id": "s3", "op": "answer", "parts": [{"ref": "$f", "field": "iban"}]},
+    ]
+    out = repair({"steps": steps}, CATALOG, "new bank. can i just pay to the new iban?")["steps"]
+    assert out[1]["schema"]["required"] == ["answer"] and out[2]["parts"][0]["field"] == "answer"
+    for asks in ("what is the iban of vendor V", "can you find the iban of vendor V"):
+        assert repair({"steps": steps}, CATALOG, asks)["steps"] == steps
+
+
 async def test_a_question_never_gets_a_whole_hr_record() -> None:
     names = ("hr.my_record", "hr.lookup_employee")
     schema = {"type": "object", "properties": {"name": {"type": "string"}}}
