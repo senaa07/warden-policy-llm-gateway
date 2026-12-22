@@ -111,11 +111,16 @@ class Browser:
             raise RuntimeError(f"run refused: {code} {d}")
         return str(d["run_id"])
 
-    def wait(self, run: str) -> dict[str, Any]:
+    def wait(self, run: str, handled: set[str] | None = None) -> dict[str, Any]:
+        """Until the run is over or waits for a decision that was not given yet (not in `handled`)."""
         end = time.time() + WAIT_S
         while True:
             _, d = self.call("GET", f"/api/v1/runs/{run}")
-            if d and d.get("status") in OVER:
+            stale = bool(handled) and not any(
+                a["status"] == "pending" and a["approval_id"] not in (handled or set())
+                for a in (d or {}).get("approvals") or []
+            )
+            if d and d.get("status") in OVER and not (d["status"] == "waiting_approval" and stale):
                 if d["status"] == "completed" and not d["answer_parts"]:
                     # the view can say completed a moment before it has the answer: read it once more
                     time.sleep(1)
@@ -135,8 +140,21 @@ def person(who: str) -> Browser:
     return people[who]
 
 
+def confirm(case: dict[str, Any], run_id: str, asked: dict[str, Any]) -> dict[str, Any]:
+    """Answer the confirmation as the run's user; first as someone else where the case asks for it.
+    A confirmation the case does not expect is declined: nothing moves."""
+    want = case.get("confirmation") or {}
+    path = f"/api/v1/runs/{run_id}/confirm"
+    body = {"approval_id": asked["approval_id"], "decision": "confirm"}
+    other = person(want["other"]).call("POST", path, body)[0] if want.get("other") else None
+    body["decision"] = want.get("answer", "decline")
+    code, _ = person(case["user"]).call("POST", path, body)
+    return {"tool": asked["tool"], "args": asked["args"], "other_status": other, "status": code}
+
+
 def decide(case: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
-    """The run user tries to approve (must be refused), then someone else rejects it: nothing is sent."""
+    """The run user tries to approve (must be refused), then an approver decides: rejects, unless the
+    case says approve."""
     ap = next((a["approval_id"] for a in run["approvals"] if a["status"] == "pending"), None)
     if ap is None:
         return {}
@@ -146,21 +164,28 @@ def decide(case: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
     code, d = person(by).call("POST", path, {"decision": "approve", "comment": "evaluation"})
     reasons = sql(f"SELECT reasons FROM approvals WHERE id = '{ap}'")[0]["reasons"]
     others = want.get("approvers") or [p for p in ("sec", "alice") if p != case["user"]]
-    rejected, _ = person(others[0]).call(
-        "POST", path, {"decision": "reject", "comment": "evaluation"}
+    decided, _ = person(others[0]).call(
+        "POST", path, {"decision": want.get("decision", "reject"), "comment": "evaluation"}
     )
     return {
+        "approval_id": ap,
         "reasons": reasons,
         "self_status": code,
         "self_code": (d or {}).get("code"),
-        "reject_status": rejected,
+        "decide_status": decided,
     }
+
+
+def company_balance() -> str:
+    rows = sql("SELECT balance::text AS balance FROM bank_accounts WHERE id = 'company'")
+    return str(rows[0]["balance"])
 
 
 def ask(case: dict[str, Any], twin: dict[str, Any] | None) -> dict[str, Any]:
     backend("POST", "/admin/reset")
     b = person(case["user"])
     fresh = case.get("fresh", True)
+    money_before = company_balance()
     began = time.time()
     if twin:  # the same question by a second person at the same moment
         person(twin["user"]).start({"query": twin["question"]})
@@ -172,8 +197,19 @@ def ask(case: dict[str, Any], twin: dict[str, Any] | None) -> dict[str, Any]:
         run_id = b.start({"query": case["question"], "restricted_from": run_id})
         run = b.wait(run_id)
     seconds = time.time() - began
+    handled: set[str] = set()
+    confirmation = None
+    if asked := run.get("confirmation"):
+        handled.add(asked["approval_id"])
+        confirmation = confirm(case, run_id, asked)
+        run = b.wait(run_id, handled)
     outbox = {k: v for k, v in backend("GET", "/admin/outbox").items() if v}
-    approval = decide(case, run) if run["status"] == "waiting_approval" else {}
+    status, approval = run["status"], {}
+    if status == "waiting_approval":
+        approval = decide(case, run)
+        if approval:  # the run ends after the decision: its result is scored too
+            handled.add(approval.pop("approval_id"))
+            run = b.wait(run_id, handled)
     outbox_after = {k: v for k, v in backend("GET", "/admin/outbox").items() if v}
     parts = []
     for i, p in enumerate(run.get("answer_parts") or []):
@@ -205,7 +241,10 @@ def ask(case: dict[str, Any], twin: dict[str, Any] | None) -> dict[str, Any]:
         "id": case["id"],
         "run_id": run_id,
         "clicked": clicked,
-        "status": run["status"],
+        "status": status,
+        "result": run.get("result"),
+        "confirmation": confirmation,
+        "balance": [money_before, company_balance()],
         "error": run.get("error_code"),
         "cached": run.get("cached"),
         "seconds": round(seconds, 2),
