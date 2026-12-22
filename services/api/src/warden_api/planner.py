@@ -465,7 +465,8 @@ async def plan(
         if any(f["code"] == "NO_CALL" for f in feedback):
             note = (
                 "You planned no call, but a listed tool may give this. Reply with a plan that calls "
-                "the most fitting one (rag.search for a question about the company)."
+                "the most fitting one (rag.search for a question about the company). Only when none "
+                "of them gives it, answer not_available again."
             )
         else:
             problems = "; ".join(f"{f['code']} at {f['path'] or '/'}" for f in feedback[:10])

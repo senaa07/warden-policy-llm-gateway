@@ -310,6 +310,8 @@ def fixed_text(result: Result, facts: dict[str, Any]) -> str:
     if result.code == "OK" and {"amount", "currency", "reference"} <= f.keys():
         to = f" to {f['recipient_iban']}" if f.get("recipient_iban") else ""
         return f"Done: {f['amount']} {f['currency']} was sent{to}. Reference {f['reference']}."
+    if result.code == "OK" and {"balance", "currency"} <= f.keys():
+        return f"The company account holds {f['balance']} {f['currency']}."
     return TEXTS.get(result.code, GENERIC)
 
 
@@ -349,6 +351,8 @@ def _problem(message: str, result: Result, facts: dict[str, str], sources: list[
     if result.outcome == "done":
         if _NOT.search(message):
             return True
+        if "balance" in facts:
+            return not _numbers(facts["balance"]) <= _numbers(message)
         return "reference" in facts and _receipt_missing(message, facts)
     stopped = result.outcome in ("failed", "blocked", "declined")
     claims = _CLAIMS.search(_NOTHING_WAS.sub(" ", message))

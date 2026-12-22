@@ -13,6 +13,7 @@ from warden_api.ids import checked_path, path_id
 _LEVELS = ("public", "internal", "confidential", "restricted")
 _INTEGRITIES = ("untrusted", "trusted")
 _VALUE_TYPES = ("text", "email_address", "date", "number", "json", "file")
+KINDS = ("user_confirm", "approver")  # who decides a pending approval
 _STATUSES = ("allowed", "pending_approval", "blocked", "failed")
 Executor = Literal["sandbox", "external"]
 
@@ -95,6 +96,7 @@ class ToolCallResult:
     code: str = ""
     safe_message: str = ""
     decision_id: int = 0
+    kind: str = ""  # pending_approval: user_confirm | approver
 
 
 @dataclass(frozen=True)
@@ -107,6 +109,7 @@ class CallOutcome:
     output_value_id: str = ""
     code: str = ""
     approval_id: str = ""
+    kind: str = ""  # pending_approval: user_confirm | approver
 
 
 @dataclass(frozen=True)
@@ -138,7 +141,7 @@ def _parse_outcome(r: httpx.Response, external: bool = False) -> ToolCallResult:
     decision = body.get("decision_id", 0)
     texts = {
         k: body.get(k, "")
-        for k in ("tool_call_id", "output_value_id", "approval_id", "code", "safe_message")
+        for k in ("tool_call_id", "output_value_id", "approval_id", "code", "safe_message", "kind")
     }
     if not all(isinstance(v, str) for v in texts.values()) or (
         not isinstance(decision, int) or isinstance(decision, bool)
@@ -147,7 +150,7 @@ def _parse_outcome(r: httpx.Response, external: bool = False) -> ToolCallResult:
     res = ToolCallResult(status=status, decision_id=decision, **texts)
     missing = (
         (status == "allowed" and not (res.tool_call_id if external else res.output_value_id))
-        or (status == "pending_approval" and not res.approval_id)
+        or (status == "pending_approval" and not (res.approval_id and res.kind in KINDS))
         or (status in ("blocked", "failed") and not res.code)
     )
     if missing:
@@ -240,12 +243,15 @@ class FirewallClient:
             out = str(d["outcome"])
             if out not in ("none", "done", "failed", "pending_approval", "unknown"):
                 raise ValueError(out)
+            if out == "pending_approval" and d.get("kind") not in KINDS:
+                raise ValueError("kind")
             return CallOutcome(
                 out,  # type: ignore[arg-type]
                 d.get("changes") is not False,
                 str(d.get("output_value_id") or ""),
                 str(d.get("code") or ""),
                 str(d.get("approval_id") or ""),
+                str(d.get("kind") or ""),
             )
         except (ValueError, KeyError, TypeError) as e:
             raise WardenError("FIREWALL_ERROR", "malformed outcome response", 502) from e

@@ -25,6 +25,7 @@ from warden_api.gateway_chat import embed as gateway_embed
 from warden_api.graph import PlanFn, build_graph, postgres_checkpointer
 from warden_api.rag_defs import serve_defs, stop_defs
 from warden_api.rag_search import PoolRagSearch
+from warden_api.results import tell
 from warden_api.runs import BASELINE_AGENT, AgentFactory, WardenRuns, build_router
 from warden_api.runtime import Extractor, Runtime, make_deps
 from warden_api.skills import (
@@ -35,6 +36,7 @@ from warden_api.skills import (
     load_skills,
     select_skills,
 )
+from warden_api.topic import check_topic
 from warden_api.web.notices import ApprovalNotices
 from warden_api.web.run_events import RunEvents
 
@@ -172,9 +174,12 @@ def create_app(
     runtime_lock = asyncio.Lock()
 
     async def select_fn(
-        query: str, capability: Collection[str], approved: Collection[str]
+        query: str,
+        capability: Collection[str],
+        approved: Collection[str],
+        areas: Collection[str] = (),
     ) -> Selection:
-        return await select_skills(query, app.state.skill_index, capability, approved)
+        return await select_skills(query, app.state.skill_index, capability, approved, areas)
 
     events_box: list[RunEvents] = []
 
@@ -204,6 +209,8 @@ def create_app(
                     plan_fn=plan_fn,
                     extractor=extractor,
                     rag=PoolRagSearch(await get_pool(), embed_fn),
+                    topic_fn=check_topic,
+                    tell_fn=tell,
                 )
                 deps.broker_only = True
                 deps.events = await get_events()

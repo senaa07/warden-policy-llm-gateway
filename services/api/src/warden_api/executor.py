@@ -77,7 +77,10 @@ OWN_RECORD = {
     "banking.account_balance": "account",
     "hr.my_record": "employee",
 }
+BALANCE_TOOL = "banking.account_balance"
 RECEIPT_FIELDS = (
+    "account",  # of a balance
+    "balance",
     "status",
     "reference",
     "amount",
@@ -495,12 +498,19 @@ class Executor:
                 "pending_args": None,
             }
             if step["tool"] == TRANSFER_TOOL:
-                done["receipt"] = out_id
+                done["receipts"] = [*state.get("receipts", []), out_id]
+            elif step["tool"] == BALANCE_TOOL:
+                done["balance"] = out_id
             return StepOutcome("continue", done)
         if res.status == "pending_approval":
             return StepOutcome(
                 "pending",
-                {"step_no": n, "pending_args": fw_args, "pending_tool": step["tool"]},
+                {
+                    "step_no": n,
+                    "pending_args": fw_args,
+                    "pending_tool": step["tool"],
+                    "approval_kind": res.kind,
+                },
                 approval_id=res.approval_id,
             )
         if res.code in STOP_CODES:
@@ -591,7 +601,9 @@ class Executor:
             if out.outcome == "pending_approval":
                 if approval_id and out.approval_id == approval_id:
                     return await send(n)  # the approved call, not yet used: this is the resubmit
-                return ToolCallResult("pending_approval", approval_id=out.approval_id)
+                return ToolCallResult(
+                    "pending_approval", approval_id=out.approval_id, kind=out.kind
+                )
             if out.outcome == "done" and not ext:
                 return ToolCallResult("allowed", output_value_id=out.output_value_id)
             if out.changes:  # unknown (or a done call whose result post was lost): may have run

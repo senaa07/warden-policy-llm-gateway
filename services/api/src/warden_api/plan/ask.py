@@ -364,7 +364,7 @@ def label_of(tool: str, arg: str) -> str:
     return known[2] if known else arg.replace("_", " ").capitalize()
 
 
-def _question(tool: str, arg: str) -> str:
+def question_of(tool: str, arg: str) -> str:
     known = ASK.get((tool, arg))
     return known[1] if known else f"What should the {arg.replace('_', ' ')} be?"
 
@@ -373,7 +373,7 @@ def _needs(pairs: Iterable[tuple[str, str]]) -> dict[str, Any]:
     return {
         "kind": "needs_detail",
         "missing": [
-            {"tool": t, "arg": a, "question": _question(t, a)} for t, a in dict.fromkeys(pairs)
+            {"tool": t, "arg": a, "question": question_of(t, a)} for t, a in dict.fromkeys(pairs)
         ],
     }
 

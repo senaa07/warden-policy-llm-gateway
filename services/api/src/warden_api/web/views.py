@@ -9,12 +9,15 @@ not a reader of the value gets `{"state": "withheld"}`, with no content, length 
 import json
 import logging
 from datetime import datetime
+from decimal import Decimal
 from typing import Annotated, Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from warden_common.errors import WardenError
 
+from warden_api.plan.ask import label_of, question_of
+from warden_api.results import result_of
 from warden_api.web.app_state import pool_of, settings_of, viewer_of
 from warden_api.web.deps import current_user, require_role
 from warden_api.web.run_events import REF_KEYS
@@ -104,6 +107,50 @@ def _plan_tools(plan_json: Any) -> list[str]:
     return [s["tool"] for s in steps if isinstance(s, dict) and isinstance(s.get("tool"), str)]
 
 
+def _result(row: Any) -> dict[str, Any] | None:
+    """`runs.result` for the browser: each missing value gets its fixed label and question. A run that
+    was ended outside the graph (a time limit, a cancel) or before guided actions has none stored."""
+    if row is None or row["ended_at"] is None:
+        return None
+    if row["result"] is None:
+        return result_of(row["status"], row["error"]).to_json()
+    result: dict[str, Any] = json.loads(row["result"])
+    missing = [
+        {**m, "label": label_of(m["tool"], m["arg"]), "question": question_of(m["tool"], m["arg"])}
+        for m in result.get("missing") or []
+    ]
+    return {**result, "missing": missing}
+
+
+async def _confirmation(request: Request, user: SessionUser, approvals: Any) -> Any:
+    """The call the run's user has to confirm, with its exact arguments from the firewall. When they
+    cannot be read there is nothing to confirm yet: the page asks again."""
+    waiting = [a for a in approvals if a["kind"] == "user_confirm" and a["status"] == "pending"]
+    if not waiting:
+        return None
+    a = waiting[-1]
+    try:
+        got = await request.app.state.firewall.approvals_call(
+            "GET", f"/v1/approvals/{quote(a['id'], safe='')}", user.principal_id
+        )
+        args = got["args"]
+        shown = {
+            "recipient_iban": str(args["recipient_iban"]),
+            "amount": f"{Decimal(str(args['amount'])):.2f}",
+            "currency": str(args["currency"]),
+            "memo": str(args.get("memo") or ""),
+        }
+    except (WardenError, KeyError, TypeError, ArithmeticError) as e:
+        log.warning("confirmation %s not readable: %s", a["id"], type(e).__name__)
+        return None
+    return {
+        "approval_id": a["id"],
+        "tool": a["tool_name"],
+        "args": shown,
+        "expires_at": _iso(a["expires_at"]),
+    }
+
+
 @router.get("/runs/{run_id}")
 async def get_run(
     run_id: str, request: Request, user: Annotated[SessionUser, Depends(current_user)]
@@ -123,7 +170,7 @@ async def get_run(
         "SELECT code FROM run_events WHERE run_id = $1 AND kind = 'run_ended'", run_id
     )
     approvals = await pool.fetch(
-        "SELECT a.id, a.status::text AS status, a.expires_at, a.decided_at, a.comment, td.tool_name"
+        "SELECT a.id, a.status::text AS status, a.expires_at, a.decided_at, a.comment, a.kind, td.tool_name"
         " FROM approvals a JOIN tool_calls tc ON tc.id = a.tool_call_id"
         " JOIN tool_definitions td ON td.id = tc.tool_definition_id"
         " WHERE tc.run_id = $1 ORDER BY a.expires_at, a.id",
@@ -147,10 +194,21 @@ async def get_run(
             run_id,
         )
     )
+    own = run["user_id"] == user.principal_id
     return {
         "run_id": run["id"],
         "user_id": run["user_id"],
         "status": run["status"],
+        "result": _result(
+            await pool.fetchrow(
+                "SELECT result::text AS result, status::text AS status, error, ended_at"
+                " FROM runs WHERE id = $1",
+                run_id,
+            )
+        ),
+        "confirmation": await _confirmation(request, user, approvals)
+        if own and run["ended_at"] is None
+        else None,
         "planner_model": plan["planner_model"] if plan else None,
         "plan_tools": _plan_tools(plan["plan_json"]) if plan else [],
         "source": run["source"],
@@ -165,6 +223,7 @@ async def get_run(
             {
                 "approval_id": a["id"],
                 "tool": a["tool_name"],
+                "kind": a["kind"],
                 "status": a["status"],
                 "expires_at": _iso(a["expires_at"]),
                 "decided_at": _iso(a["decided_at"]),
