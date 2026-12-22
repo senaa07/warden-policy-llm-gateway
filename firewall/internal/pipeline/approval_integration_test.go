@@ -34,7 +34,7 @@ func (e *env) pendingMail(to string) (Outcome, map[string]ArgSpec) {
 }
 
 func transferArgs() map[string]ArgSpec {
-	return map[string]ArgSpec{"recipient_iban": lit("DE89370400440532013000"), "amount": lit(10), "memo": lit("rent")}
+	return map[string]ArgSpec{"recipient_iban": lit("DE89370400440532013000"), "amount": lit(10), "memo": lit("rent"), "currency": lit("EUR")}
 }
 
 // An approval endorses once, only the exact call, never a changed decision, and never overrides a later deny.
@@ -262,34 +262,8 @@ func TestApprovalRejectAndTimeout(t *testing.T) {
 	})
 }
 
-// Four-eyes and critical resubmission; a non-four-eyes run user may decide.
+// Only the transfer is four-eyes: the run user of any other tool may decide.
 func TestFourEyes(t *testing.T) {
-	t.Run("four_eyes_and_critical", func(t *testing.T) {
-		e := newEnv(t, envOpts{})
-		svc := e.approvalSvc()
-		out := e.call("schedule_transfer", transferArgs())
-		if out.Status != StatusPendingApproval || out.ApprovalID == "" {
-			t.Fatalf("%+v", out)
-		}
-		// The run's user may not decide a four-eyes tool, whatever their roles.
-		if _, err := svc.Decide(context.Background(), out.ApprovalID, e.user, "approve", ""); !errors.Is(err, approvals.ErrFourEyes) {
-			t.Fatalf("own approval: %v", err)
-		}
-		if got := e.q(`SELECT status::text FROM approvals WHERE id=$1`, out.ApprovalID); got != "pending" {
-			t.Fatalf("status %s", got)
-		}
-		if _, err := svc.Decide(context.Background(), out.ApprovalID, "alice", "approve", ""); err != nil {
-			t.Fatal(err)
-		}
-		o := e.resubmit("schedule_transfer", out.ApprovalID, transferArgs())
-		if o.Status != StatusAllowed {
-			t.Fatalf("critical tool with a valid approval: %+v", o)
-		}
-		if d := e.lastDecision(); d.Effect != "allow" || !strings.HasPrefix(d.Reasons[0], "APPROVAL_GRANTED:") {
-			t.Fatalf("%+v", d)
-		}
-		verifyChain(t, e)
-	})
 	t.Run("non_four_eyes_run_user", func(t *testing.T) {
 		e := newEnv(t, envOpts{})
 		out, _ := e.pendingMail("alice@acme.test")

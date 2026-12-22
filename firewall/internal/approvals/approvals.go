@@ -32,8 +32,9 @@ const (
 	// KindUserConfirm only by the run's own user, about the exact call.
 	KindApprover    = "approver"
 	KindUserConfirm = "user_confirm"
-	// requestedFromUser addresses a confirmation: only the run's user.
-	requestedFromUser = "run_user"
+	// requestedFromUser addresses a confirmation. The column's check allows only "role:..."; nobody
+	// holds this as a role, and who may decide follows from kind, never from this text.
+	requestedFromUser = "role:run_user"
 )
 
 // Refusals of a resubmission with an approval_id (response codes).
