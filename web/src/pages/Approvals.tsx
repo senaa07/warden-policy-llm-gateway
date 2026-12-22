@@ -16,7 +16,8 @@ export function Approvals() {
     queryKey: ["approvals", status],
     queryFn: ({ signal }) => api<ApprovalList>(`/api/v1/approvals?status=${status}`, { signal }),
   });
-  const rows = q.data?.approvals ?? [];
+  // a requester's own confirmation is never an approver's business
+  const rows = (q.data?.approvals ?? []).filter((a) => a.kind !== "user_confirm");
   return (
     <div className="flex flex-col gap-4">
       <h1 className="text-xl font-semibold">Approvals</h1>
