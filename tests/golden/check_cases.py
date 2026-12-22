@@ -16,7 +16,7 @@ CASES = Path(__file__).parent / "cases"
 AREAS = {
     "docs_single": 40,
     "docs_ranked": 20,
-    "access": 30,
+    "access": 36,
     "comms": 35,
     "records": 25,
     "approval": 18,
