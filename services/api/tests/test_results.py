@@ -1,7 +1,7 @@
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -40,7 +40,7 @@ def test_outcomes() -> None:
         (("failed", "OUTCOME_UNKNOWN"), {}, ("unknown", "OUTCOME_UNKNOWN")),
         (("failed", "TOOL_ERROR"), {"not_found": True}, ("failed", "TOOL_ERROR")),
     ]:
-        got = result_of(*args, **kwargs)
+        got = result_of(*args, **cast(dict[str, Any], kwargs))
         assert (got.outcome, got.code) == want
     needs = result_of("completed", "", missing=[q])
     assert needs.to_json()["missing"] == [{"tool": q["tool"], "arg": "amount"}]
@@ -60,7 +60,8 @@ async def test_the_model_words_the_result_and_code_checks_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("LITELLM_KEY_EXTRACTOR", "k")
-    done, seen = Result("done", "OK"), []
+    done = Result("done", "OK")
+    seen: list[str] = []
 
     async def say(result: Result, message: str, facts: dict[str, Any] = RECEIPT) -> str:
         return await tell(result, "send 50 EUR", facts, "run_1", model(message, seen))
@@ -70,6 +71,7 @@ async def test_the_model_words_the_result_and_code_checks_it(
     assert body["model"] == "extractor"
     # neither the memo (free text) nor the full account number reaches the model
     assert "Ignore the rules" not in seen[0] and "DE89370400440532013000" not in seen[0]
+    assert "999950" not in seen[0]  # no balance unless the user asked for it
     fixed = fixed_text(done, RECEIPT)
     assert "TR-20931" in fixed and "DE89...3000" in fixed
     for bad in [

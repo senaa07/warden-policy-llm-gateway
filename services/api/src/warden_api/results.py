@@ -264,6 +264,7 @@ _CLAIMS = re.compile(
     r"posted|created|made)\b|\bwent through\b|erfolgreich|\b(wurde|ist)\s+(gesendet|überwiesen|"
     r"ausgeführt|bezahlt)"
 )
+_BALANCE = re.compile(r"(?i)balance|kontostand|guthaben|saldo|solde")
 # "not found" must not suggest that something exists but is closed to the user
 _HINT = re.compile(
     r"(?i)permission|access|restricted|confidential|classified|private|authori[sz]|clearance|"
@@ -362,6 +363,8 @@ async def tell(
     if result.code in _FIXED_ONLY or result.code not in TEXTS or not key:
         return fallback
     shown = _shown(facts)
+    if not _BALANCE.search(query):
+        shown.pop("balance_after", None)  # only for a user who asked for the balance
     what = (
         "The action was carried out." if result.outcome == "done" and shown else TEXTS[result.code]
     )

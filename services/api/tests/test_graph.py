@@ -159,6 +159,7 @@ class FakeExtractor(Extractor):
         instruction: str,
         question: str = "",
         restricted: bool = False,
+        used: list[str] | None = None,
     ) -> str:
         self.questions.append(question)
         if self.error:
