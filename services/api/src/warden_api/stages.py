@@ -63,8 +63,9 @@ class Limit:
 
 
 class Budget:
-    """`total` shared slots (of this copy; `SharedSlots` holds the same total across copies). A free slot goes to the first stage in `order` that has a waiter; after
-    3 grants in a row to one stage, another waiting stage gets the next one."""
+    """`total` slots of this copy (`SharedSlots` holds the same total across copies). A free slot goes
+    to the first stage in `order` that has a waiter; after 3 grants in a row to one stage, another
+    waiting stage gets the next one."""
 
     def __init__(self, total: int, order: tuple[str, ...] = ("extract", "plan")) -> None:
         self.total = total
