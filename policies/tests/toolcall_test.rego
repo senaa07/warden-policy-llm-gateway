@@ -607,6 +607,31 @@ pay_cases := {
 	"unmarked_tool_has_no_payment_rules": cb(transfer_input(0, trusted), bundle, {"effect": "require_approval", "reasons": {"CRITICAL_TOOL"}}),
 }
 
+# A sensitive memo: in the user's own words no approver is needed; from a document it still is.
+memo_pay(tags, over) := object.union(pay(50, "EUR", trusted, true), {
+	"recipients": {"external": true, "domains": [], "uncovered": [], "not_in_request": []},
+	"args": {
+		"recipient_iban": {"label": {"tags": []}},
+		"amount": {"label": {"tags": []}},
+		"memo": object.union({"label": literal_label("restricted", tags), "planner_literal": true, "literal": "rent"}, over),
+	},
+})
+
+memo_bundle := object.union(pay_bundle, {"data_rules": tag_bundle.data_rules})
+
+memo_cases := {
+	"own_words": cb(memo_pay(["financial"], {}), memo_bundle, {"effect": "require_approval", "reasons": set()}),
+	"from_a_document": cb(memo_pay(["financial"], {"planner_literal": false}), memo_bundle, {"has": ["TAG_APPROVAL:financial:memo"]}),
+	"untrusted_text": cb(memo_pay(["financial"], {"label": {"integrity": "untrusted"}}), memo_bundle, {"has": ["TAG_APPROVAL:financial:memo", "LITERAL_SENSITIVE:memo:restricted:financial"]}),
+	"not_a_payment_tool": cb(memo_pay(["financial"], {}), object.union(memo_bundle, {"payments": []}), {"has": ["TAG_APPROVAL:financial:memo"]}),
+	"secret_is_still_denied": cb(memo_pay(["secret"], {}), memo_bundle, {"effect": "deny", "deny": {"TAG_DENIED:secret:memo"}}),
+}
+
+test_payment_memo[name] if {
+	some name, k in memo_cases
+	check(k)
+}
+
 test_payments[name] if {
 	some name, k in pay_cases
 	check(k)
