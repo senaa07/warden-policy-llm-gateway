@@ -1,4 +1,4 @@
-"""LiteLLM policy hooks: no tools for extractor/embedder/classifier, confidential data never to Claude,
+"""LiteLLM policy hooks: no tools for extractor/embedder/classifier/topic, confidential data never to Claude,
 Claude usage cap, and `llm_calls` accounting. Fail closed."""
 
 import contextlib
@@ -17,7 +17,7 @@ from . import llm_calls
 from .errors import GatewayError
 from .usage_cap import UsageCap
 
-_NO_TOOLS_KEYS = {"extractor", "embedder", "classifier"}
+_NO_TOOLS_KEYS = {"extractor", "embedder", "classifier", "topic"}
 _CLOUD_OK = {"public", "internal"}
 
 
@@ -86,6 +86,7 @@ _TRACEPARENT = re.compile(r"00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}")
 SERVED_MODEL_HEADER = "x-warden-served-model"
 _LABELS = {  # what a call is, by the key that made it (the generation's default name)
     "classifier": "firewall · classify",
+    "topic": "topic",
     "extractor": "extract",
     "embedder": "embed",
     "planner": "plan",

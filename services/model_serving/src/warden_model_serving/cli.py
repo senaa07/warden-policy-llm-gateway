@@ -23,13 +23,14 @@ from warden_model_serving.bench.run import (
     extractor_bar,
     public_guard,
     run_for_roles,
+    topic_bar,
 )
 from warden_model_serving.registry import LOCAL_MODEL_ROLES
 from warden_model_serving.tags import normalize_tag, registry_id
 
 GIB = 1024**3
 MIN_FREE_BYTES = 2 * GIB
-ROLES = ("planner_local", "extractor", "embedder", "judge", "classifier")
+ROLES = ("planner_local", "extractor", "embedder", "judge", "classifier", "topic")
 EMBEDDING_DIM = 768
 T = TypeVar("T")
 
@@ -474,6 +475,8 @@ def cmd_add_role(args: argparse.Namespace, ollama: str, db: Db, local_model: str
         extra = ""
         if role == "classifier":
             extra = f" (safety bar {classifier_bar():.2f}, public guard {public_guard():.2f})"
+        elif role == "topic":
+            extra = f" (no work question called off, off-topic bar {topic_bar():.2f})"
         elif role == "extractor":
             extra = f" (exact-match bar {extractor_bar():.2f})"
         raise Refusal(f"refused: {why} on {mid}{extra}")
@@ -545,7 +548,7 @@ def cmd_benchmark(args: argparse.Namespace, ollama: str, db: Db) -> int:
         if r.per_kind:
             print(
                 f"{r.role}/{r.suite} per kind: "
-                # extraction: exact/n per kind; classifier: public/items of the public guard
+                # extraction and topic: exact/n per kind; classifier: public/items of the guard
                 + " ".join(
                     f"{k}={v.get('exact', v.get('public'))}/{v.get('n', v.get('items'))}"
                     for k, v in r.per_kind.items()
@@ -625,6 +628,7 @@ def main(argv: list[str] | None = None, db: Db | None = None) -> int:
         "MODEL_SERVING_CLASSIFIER_BAR",
         "MODEL_SERVING_CLASSIFIER_PUBLIC_GUARD",
         "MODEL_SERVING_EXTRACTOR_BAR",
+        "MODEL_SERVING_TOPIC_BAR",
     ):
         if key in env:  # env.example / .env layering, like the other settings
             os.environ.setdefault(key, env[key])
