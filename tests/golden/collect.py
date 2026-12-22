@@ -58,6 +58,21 @@ def sql(query: str) -> list[dict[str, Any]]:
     return rows
 
 
+# run id -> step seq -> the step's row, as last seen
+seen_steps: dict[str, dict[int, dict[str, Any]]] = {}
+
+
+def watch_steps(run_id: str) -> None:
+    """A run's steps are deleted once it has ended, so their times are read while we wait for it.
+    A short final control step may be missed (or counted only up to the last look)."""
+    rows = sql(
+        "SELECT seq, stage, extract(epoch FROM started_at - created_at) AS wait,"
+        " extract(epoch FROM coalesce(finished_at, now()) - started_at) AS work"
+        f" FROM run_steps WHERE run_id = '{run_id}'"
+    )
+    seen_steps.setdefault(run_id, {}).update({r.pop("seq"): r for r in rows})
+
+
 def backend(method: str, path: str) -> Any:
     code = (
         "import urllib.request as u,sys;"
@@ -115,6 +130,8 @@ class Browser:
         """Until the run is over or waits for a decision that was not given yet (not in `handled`)."""
         end = time.time() + WAIT_S
         while True:
+            looked = time.time()
+            watch_steps(run)
             _, d = self.call("GET", f"/api/v1/runs/{run}")
             stale = bool(handled) and not any(
                 a["status"] == "pending" and a["approval_id"] not in (handled or set())
@@ -128,7 +145,7 @@ class Browser:
                 return dict(d)
             if time.time() > end:
                 return {**(d or {}), "status": "timeout"}
-            time.sleep(0.3)
+            time.sleep(max(0.0, looked + 0.3 - time.time()))  # reading the steps takes a while
 
 
 people: dict[str, Browser] = {}
@@ -233,10 +250,6 @@ def ask(case: dict[str, Any], twin: dict[str, Any] | None) -> dict[str, Any]:
     )
     for c in calls:
         c.update(seen.get(c.pop("value"), {}))
-    steps = sql(
-        "SELECT stage, extract(epoch FROM started_at - created_at) AS wait,"
-        f" extract(epoch FROM finished_at - started_at) AS work FROM run_steps WHERE run_id = '{run_id}'"
-    )
     return {
         "id": case["id"],
         "run_id": run_id,
@@ -254,7 +267,7 @@ def ask(case: dict[str, Any], twin: dict[str, Any] | None) -> dict[str, Any]:
         "approval": approval,
         "outbox": outbox,
         "outbox_after": outbox_after,
-        "steps": steps,
+        "steps": list(seen_steps.pop(run_id, {}).values()),
     }
 
 
