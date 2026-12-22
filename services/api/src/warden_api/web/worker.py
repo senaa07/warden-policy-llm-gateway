@@ -28,6 +28,7 @@ from warden_api.driver import StepDriver
 from warden_api.graph import RunState, _drop_answer_ctx, abort_run
 from warden_api.run_steps import Claim, RunSteps
 from warden_api.runs import WardenRuns, _capability_tools
+from warden_api.shared_limits import Replicas, SharedSlots
 from warden_api.stages import Budget, Limit, StageRunner
 from warden_api.web.admin_platform import read_chat_planner
 from warden_api.web.answer_cache import (
@@ -76,6 +77,7 @@ class WebRuns:
         self.in_flight_per_user = in_flight_per_user
         self.limits = {"control": 8, "plan": 1, "extract": 2, "tool": 8, **(limits or {})}
         self.model_budget = self.limits.pop("model", 2)
+        self.replicas = Replicas(redis, sum(self.limits.values()) + EXTRA_IN_FLIGHT)
         self.answers = (
             AnswerCache(cache, sealer, answer_ttl_s, embedder, min_similarity)
             if cache is not None and cache.enabled
@@ -101,7 +103,8 @@ class WebRuns:
         self._refused: dict[str, str] = {}  # run id -> the refusal code
 
     def capacity(self) -> int:
-        return sum(self.limits.values()) + EXTRA_IN_FLIGHT
+        """Runs in flight at most, over all live api copies (admission counts them all)."""
+        return self.replicas.total()
 
     async def build(self) -> None:
         async with self._build_lock:
@@ -129,6 +132,7 @@ class WebRuns:
             {s: Limit(n) for s, n in self.limits.items()},
             Budget(self.model_budget),
             self.driver.end,
+            slots=SharedSlots(self.redis),
         )
 
     async def _drop_old_queue(self) -> None:
@@ -178,6 +182,7 @@ class WebRuns:
         assert self.admission is not None
         await self._drop_old_queue()
         self.runner.start()
+        self._tasks.append(asyncio.create_task(self.replicas.run()))  # counted once it works
         while True:
             self.admission.wake.clear()  # before the look: a kick during it is not lost
             try:
@@ -236,6 +241,7 @@ class WebRuns:
         for t in self._tasks:
             t.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
+        await self.replicas.leave()  # before the drain: this copy takes no new work
         if self.runner is not None:
             await self.runner.stop()
 
