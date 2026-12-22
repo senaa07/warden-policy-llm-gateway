@@ -112,6 +112,7 @@ BLOCK_CODES = frozenset(
         # the approver said no, or tried to reuse an approval
         "APPROVAL_REJECTED",
         "APPROVAL_MISMATCH",
+        "CONFIRM_DECLINED",
         # the plan could not run as written (the model's own doing)
         "PLAN_INVALID",
         "ARGS_INVALID_AT_CALL",
