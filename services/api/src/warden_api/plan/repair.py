@@ -8,6 +8,8 @@ Only two slips of the local model are fixed, and only when the plan itself says 
 - An extract that only feeds the answer answers the user's own request (the extractor gets it) in a
   full sentence: the model's narrower wording ("title contains 'bug'") and a bare true, false or
   number are replaced. Not for rag.search, whose instruction has its own "Not found" sentence.
+- A question whose document search hits go straight to the answer gets the extract step: hits alone
+  show a list of sources and never the answer. A request for the document itself keeps the hits.
 - An object extract schema's `required` is set to its property names (what the decoder form asks).
 Literals are never touched, nothing is guessed, and a plan that is not well formed is left as it is.
 """
@@ -17,6 +19,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from warden_api.plan.fallback import read_step
 from warden_api.plan.validate import Catalog
 
 _DOTTED = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)[./]([A-Za-z0-9_:\-]{1,64})")
@@ -27,6 +30,17 @@ ANSWER_INSTRUCTION = (
     "yes, no, true or false), with the names, dates and times that matter. Judge by meaning: the "
     "data need not use the words of the request. If the data does not have the answer, say so."
 )
+
+
+SEARCH = "rag.search"
+_DOC = r"(?:docs?|documents?|pages?|files?|runbooks?|handbooks?|guides?|polic(?:y|ies))"
+_WANTS_DOC = re.compile(  # "which document ...", "find the doc", "where is the runbook"
+    rf"\b(?:which|what) (?:\w+ )?{_DOC}\b"
+    rf"|\b(?:where(?:'s| is| are| can i find)|find|show|open|get|send|give|link|list)\b"
+    rf"[^?.!,]*\b{_DOC}\b",
+    re.IGNORECASE,
+)
+_ASKS = re.compile(r"\b(?:summari[sz]e|explain|tell me|what does|what do)\b", re.IGNORECASE)
 
 
 def _props(schema: Any) -> dict[str, Any]:
@@ -96,7 +110,10 @@ def _uses(node: Any, ref: str) -> bool:
         n = todo.pop()
         if isinstance(n, str) and re.search(re.escape(ref) + r"(?![A-Za-z0-9_])", n):
             return True
-        todo.extend(n.values() if isinstance(n, dict) else n if isinstance(n, list) else ())
+        if isinstance(n, dict):  # a step's "reason" is a note: it never decides anything
+            todo.extend(v for k, v in n.items() if k != "reason")
+        elif isinstance(n, list):
+            todo.extend(n)
     return False
 
 
@@ -117,7 +134,7 @@ def _answers(steps: Any) -> None:
             continue
         if not isinstance(src, list) or not all(isinstance(r, str) for r in src):
             continue
-        if not src or any(tools.get(r) in (None, "rag.search") for r in src):
+        if not src or any(tools.get(r) in (None, SEARCH) for r in src):
             continue
         parts = [
             p
@@ -141,9 +158,30 @@ def _answers(steps: Any) -> None:
             p["field"] = "answer"
 
 
-def repair(plan: dict[str, Any], catalog: Catalog) -> dict[str, Any]:
+def _read_hits(steps: Any) -> None:
+    """search -> answer(hits) becomes search -> extract -> answer(text, hits)."""
+    if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
+        return
+    taken = {s.get(k) for s in steps for k in ("id", "out") if isinstance(s.get(k), str)}
+    for call in [s for s in steps if s.get("op") == "call" and s.get("tool") == SEARCH]:
+        hits = f"${call.get('out')}"
+        users = [s for s in steps if s is not call and _uses(s, hits)]
+        if len(users) != 1 or users[0].get("op") != "answer":
+            continue
+        parts = users[0].get("parts")
+        if not isinstance(parts, list) or {"ref": hits} not in parts:
+            continue
+        name = next(n for i in range(len(taken) + 1) if (n := f"read{i}") not in taken)
+        taken.add(name)
+        steps.insert(steps.index(users[0]), read_step(name, hits, name))
+        parts.insert(parts.index({"ref": hits}), {"ref": f"${name}", "field": "answer"})
+
+
+def repair(plan: dict[str, Any], catalog: Catalog, query: str = "") -> dict[str, Any]:
     """A repaired copy of the plan (the argument is not changed)."""
     out = copy.deepcopy(plan)
     _steps(out.get("steps"), {}, catalog)
     _answers(out.get("steps"))
+    if query and (_ASKS.search(query) or not _WANTS_DOC.search(query)):
+        _read_hits(out.get("steps"))
     return out

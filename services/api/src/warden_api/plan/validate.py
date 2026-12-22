@@ -72,6 +72,9 @@ class CatalogTool:
     description: str  # pinned description
     input_schema: Mapping[str, Any]  # pinned input JSON schema
     risk: str  # low | medium | high | critical
+    # output fields from the tool's annotation; empty means the annotation does not list them
+    fields: frozenset[str] = frozenset()
+    forbidden: frozenset[str] = frozenset()  # fields the firewall always strips
 
 
 @dataclass(frozen=True)

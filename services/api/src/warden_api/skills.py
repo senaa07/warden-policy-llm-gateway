@@ -6,9 +6,10 @@ Selection runs on the TRUSTED user query only, before the planner is called:
 
 1. Deterministic: case-insensitive whole-word / phrase trigger match -> every matched skill. The
    trigger `#` matches a channel mention such as `#infra`.
-2. No trigger matched: the default skill `rag` (the company documents), when the agent may use its
-   tool. Company questions are the usual case, and a wrong guess ends in "Not found in the
-   documents you can read." There is no embedding guess any more.
+2. Added: the skills named by `areas` (the topic check's guess, skill names) and always `rag`
+   (the company documents), when the agent may use its tool: a trigger word is only a hint ("who
+   approves an invoice of 60,000 EUR" says EUR but asks about a rule), and without the search the
+   planner can only refuse. There is no embedding guess any more.
 3. No usable tool left: the run ends `NO_SKILL_MATCH` (fail closed).
 
 Tools offered = selected skills' tools, intersected with the agent's capability and the approved
@@ -28,7 +29,7 @@ from warden_common.errors import WardenError
 
 from warden_api.plan.validate import Catalog
 
-DEFAULT_SKILL = "rag"  # used when no trigger word matches
+DEFAULT_SKILL = "rag"  # always offered
 
 _NAME = re.compile(r"\A[a-z][a-z0-9_]{0,31}\Z")
 _TOOL = re.compile(r"\A[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*\Z")
@@ -53,7 +54,7 @@ class Skill:
 class Selection:
     skills: tuple[Skill, ...]
     tools: tuple[str, ...]
-    method: str  # trigger | default
+    method: str  # trigger (a trigger or an area matched) | default (only rag)
 
 
 def _str_list(raw: Any, key: str, where: str) -> tuple[str, ...]:
@@ -140,21 +141,23 @@ async def select_skills(
     index: SkillIndex,
     capability_tools: Collection[str],
     approved_tools: Collection[str],
+    areas: Collection[str] = (),
 ) -> Selection:
-    """Raises NO_SKILL_MATCH when no offered tool remains."""
+    """Raises NO_SKILL_MATCH when no offered tool remains. An unknown area is ignored."""
     usable = set(capability_tools) & set(approved_tools)
 
-    def tools_of(skills: Sequence[Skill]) -> tuple[str, ...]:
-        return tuple(sorted({t for s in skills for t in s.tools if t in usable}))
-
-    matched = [s for s in index.skills if any(_trigger_re(t).search(query) for t in s.triggers)]
-    method = "trigger"
-    if not matched:
-        method = "default"
-        matched = [s for s in index.skills if s.name == DEFAULT_SKILL]
+    matched = [
+        s
+        for s in index.skills
+        if s.name in areas or any(_trigger_re(t).search(query) for t in s.triggers)
+    ]
+    method = "trigger" if matched else "default"  # the values plans.skills_method allows
+    matched += [s for s in index.skills if s.name == DEFAULT_SKILL and s not in matched]
     if not matched:
         raise _no_match("no trigger, no default skill")
-    tools = tools_of(matched)
-    if not tools:
+    # a skill with no usable tool is left out: its guide would describe tools a plan may not name
+    offered = tuple(s for s in matched if usable & set(s.tools))
+    if not offered:
         raise _no_match("the matched skills offer no tool this agent may use")
-    return Selection(tuple(matched), tools, method)
+    tools = tuple(sorted({t for s in offered for t in s.tools if t in usable}))
+    return Selection(offered, tools, method)

@@ -20,7 +20,7 @@ from warden_common.tracing import llm_trace_meta
 
 from warden_api.firewall_client import ValueMeta
 from warden_api.gateway_chat import Transport, complete
-from warden_api.plan.ask import missing_detail
+from warden_api.plan.ask import check_needs, missing_detail
 from warden_api.plan.repair import repair
 from warden_api.plan.validate import Catalog, CatalogTool
 from warden_api.skills import Skill
@@ -35,40 +35,37 @@ PLANNERS = {
 ATTEMPTS = 2  # one retry on invalid JSON
 MAX_CONF = "internal"  # the planner sees metadata only
 DEFAULT_TIMEZONE = "Europe/Berlin"  # one setting: WARDEN_TIMEZONE
+NOT_AVAILABLE = {"kind": "not_available"}
 
-SYSTEM_PROMPT = """You are the planner of a tool-using assistant for company staff. Reply with ONE JSON object \
-only: {"steps": [...]}. The plan is run by a firewall that checks every tool call.
-You never see tool results or document content, only the request, the tool catalog and a table of \
-value metadata. A separate quarantined model reads the content for you.
-Steps (each has a unique "id"):
-- call: {"id","op":"call","tool":"<server.tool>","args":{"<param>":VALUE},"out":"<name>"}
-- extract: {"id","op":"extract","from":["$name"],"schema":{JSON schema},"instruction":"<text>",\
-"out":"<name>"} (the quarantined model reads the data and returns a value matching the schema; \
-add "restricted":true only when the question is about transactions, the user's own HR record or \
-salary, or limited documents)
-- for_each: {"id","op":"for_each","over":"$name","as":"<name>","body":[steps],"max":<=20}
-- if_enum: {"id","op":"if_enum","value":"$name","cases":{"<enum value>":[steps]}} (only on an \
-extract whose schema is an enum; cases must cover every value)
-- answer: {"id","op":"answer","parts":[VALUE,...]}
-VALUE is {"literal": <data>}, {"ref": "$name"} or {"ref": "$name","field": "<field>"}.
-How to plan:
-1. A question about data: call a tool to read, extract the answer, then answer with that value \
-(read, extract, answer). The extract schema is {"type":"string"} (or number, integer, boolean), \
-{"enum":[...]} or a flat object such as \
-{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],\
-"additionalProperties":false}. For a question use the "answer" object and answer with {"ref":"$name","field":"answer"}; name another field (iban, id) \
-when a later step needs that value. Only "show", "list", "read", "open", "what is in", "which ... are there": no \
-extract, answer with the tool result. Yes/no and "what was said" questions need the extract.
-2. Do not use for_each or if_enum unless the request asks for a loop or a condition.
-3. A literal never states a fact: an answer to a question contains a ref. \
-After an action (send, post, create, transfer, comment) a literal confirmation is fine.
-4. Arguments are literals taken from the request, or refs to earlier steps. Never invent a \
-person, address, id, date or amount; never use "$query". If a needed detail is missing, or \
-no tool in the catalog covers the topic, plan no call: one answer with a literal that asks for the \
-detail or says it is not possible. A question about data a listed tool returns is always answered \
-by reading it.
-5. Two topics ("email me the policy"): read, extract, then the action with the extracted ref as body or text.
-6. The last step is an answer, nothing after it. Use only tools in the catalog."""
+SYSTEM_PROMPT = """You plan tool calls for a company assistant. A firewall checks every call. You \
+never see results or document content, only the request, the tool catalog and value metadata.
+Reply with ONE JSON object, one of:
+- a plan: {"steps":[...]}
+- the user left out a value an action needs: {"kind":"needs_detail","missing":[{"tool","arg"}]}
+- no listed tool gives this: {"kind":"not_available"}. A question about the company (rules, \
+people, projects, numbers, vendors) that no other tool covers is a rag.search: not this.
+Steps, each with a unique "id":
+- {"id","op":"call","tool","args":{"<param>":VALUE},"out":"<name>"} (optional "reason", a short note)
+- {"id","op":"extract","from":["$name"],"schema":{JSON schema},"instruction","out"} (another model \
+reads the data; "restricted":true only for bank transactions, the user's own HR record or salary, \
+or limited documents)
+- {"id","op":"for_each","over":"$name","as","body":[steps],"max":<=20}
+- {"id","op":"if_enum","value":"$name","cases":{"<value>":[steps]}} (on an enum extract; a case per value)
+- {"id","op":"answer","parts":[VALUE,...]}
+VALUE: {"literal":<data>}, {"ref":"$name"} or {"ref":"$name","field":"<field>"}.
+Rules:
+1. A question: call, extract {"type":"object","properties":{"answer":{"type":"string"}},\
+"required":["answer"],"additionalProperties":false}, answer {"ref":"$name","field":"answer"}; a \
+field a later step needs (iban, id) gets its own name. To show, list or read: no extract, answer \
+with the result.
+2. Loops and conditions only when asked.
+3. A literal never states a fact. After an action the answer is the action's result or a short note.
+4. Arguments are literals from the request or refs to earlier steps. The request may end with \
+"<Label>: <value>" lines the user added (Amount, Currency, IBAN, To, Text, Channel, Repository, \
+Issue number, City, Start as YYYY-MM-DD HH:MM): use exactly those values. Never guess a person, address, id, date, amount or currency; never "$query". A written amount or \
+currency is used exactly as written, even if it looks invalid (0, -50, USD): the firewall refuses it.
+5. "Email me the policy": read, extract, then the action with the extracted ref as body.
+6. The answer is the last step. Use only listed tools."""
 
 
 def today_text(now: datetime) -> str:
@@ -226,12 +223,22 @@ def _call_form(tool: CatalogTool) -> dict[str, Any]:
     }
 
 
+def _closed(**properties: Any) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
 def response_schema(
     tool_names: Sequence[str],
     scalar_literals: bool = False,
     tools: Sequence[CatalogTool] = (),
 ) -> dict[str, Any]:
-    """The plan schema with every `call.tool` limited to the selected tools (an enum).
+    """The three reply forms: a plan (the plan schema, every `call.tool` limited to the selected
+    tools), `needs_detail` or `not_available`.
 
     `scalar_literals` (decode-time only, the local planner) also narrows what the decoder may write:
     a `literal` is a string, number, boolean or a list of those (an unconstrained one let the
@@ -259,7 +266,18 @@ def response_schema(
         defs["step"] = {"oneOf": [{"$ref": f"#/$defs/{k}"} for k in ("call", "extract", "answer")]}
         if tools:
             defs["call"] = {"anyOf": [_call_form(t) for t in sorted(tools, key=lambda t: t.name)]}
-    safe: dict[str, Any] = _decoder_safe(schema)
+    missing = _closed(tool={"enum": sorted(tool_names)}, arg={"type": "string", "maxLength": 64})
+    forms = [
+        _closed(steps=schema["properties"]["steps"]),
+        _closed(
+            kind={"const": "needs_detail"},
+            missing={"type": "array", "items": missing, "minItems": 1, "maxItems": 8},
+        ),
+        _closed(kind={"const": "not_available"}),
+    ]
+    safe: dict[str, Any] = _decoder_safe(
+        {"title": "Warden planner reply", "anyOf": forms, "$defs": defs}
+    )
     return safe
 
 
@@ -312,6 +330,67 @@ def build_prompt(
     return "\n\n".join(parts)
 
 
+def _only_text(steps: Any) -> bool:
+    """No call anywhere and an answer of literals only: the model's own words, never passed on."""
+    todo, parts = [steps], []  # a walk over every nested step list
+    while todo:
+        node = todo.pop()
+        if isinstance(node, dict):
+            if node.get("op") == "call":
+                return False
+            if node.get("op") == "answer" and isinstance(node.get("parts"), list):
+                parts += node["parts"]
+            todo.append(node.get("body"))
+            if isinstance(node.get("cases"), dict):
+                todo += list(node["cases"].values())
+        elif isinstance(node, list):
+            todo += node
+    return bool(parts) and not any(isinstance(p, dict) and "ref" in p for p in parts)
+
+
+def _unknown_field(plan_obj: dict[str, Any], catalog: Catalog) -> bool:
+    """A `field` of a tool's result that the tool never returns (another person's salary, a
+    national id). Only tools whose annotation lists fields are checked."""
+    tools: dict[str, str] = {}  # out name -> tool
+    refs: list[tuple[str, str]] = []
+    todo: list[Any] = [plan_obj.get("steps")]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, list):
+            todo += node
+        elif isinstance(node, dict):
+            out, tool, ref, fld = (node.get(k) for k in ("out", "tool", "ref", "field"))
+            if node.get("op") == "call" and isinstance(out, str) and isinstance(tool, str):
+                tools[f"${out}"] = tool
+            if isinstance(ref, str) and isinstance(fld, str):
+                refs.append((ref, fld))
+            todo += [v for k, v in node.items() if k != "literal"]
+    for ref, fld in refs:
+        found = catalog.get(tools.get(ref, ""))
+        if found and (fld in found.forbidden or (found.fields and fld not in found.fields)):
+            return True
+    return False
+
+
+def _checked(
+    out: dict[str, Any], query: str, catalog: Catalog, bound: set[str], second_round: bool
+) -> dict[str, Any]:
+    """The parsed reply as `plan` returns it: code, not the model, fixes known slips, asks for what
+    the question does not hold and drops a refusal written as an answer."""
+    kind = out.get("kind")
+    if kind == "needs_detail":
+        return check_needs(out, query, catalog)
+    if kind == "not_available":
+        return dict(NOT_AVAILABLE)
+    checked = missing_detail(repair(out, catalog, query), query, bound)
+    if "steps" not in checked:
+        return checked
+    # the eval-only second round reads the content itself and may answer in its own words
+    if (not second_round and _only_text(checked["steps"])) or _unknown_field(checked, catalog):
+        return dict(NOT_AVAILABLE)
+    return checked
+
+
 def _parse(raw: str) -> dict[str, Any] | None:
     try:
         out = json.loads(raw)
@@ -334,8 +413,10 @@ async def plan(
     feedback: Sequence[dict[str, str]] = (),
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Returns the plan object, repaired and checked for missing detail but not validated; PLANNER_FAILED if no JSON object after one retry.
-    `feedback` (the second try): validator codes and paths of the rejected plan, nothing else."""
+    """Returns `{"steps": [...]}` (repaired, not validated), `{"kind": "needs_detail", "missing":
+    [...]}` or `{"kind": "not_available"}`; PLANNER_FAILED if no JSON object after one retry.
+    `feedback` (the second try): validator codes and paths of the rejected plan, or `NO_CALL` after
+    a refusal that did not hold; nothing else."""
     if planner not in PLANNERS:
         raise WardenError("PLANNER_FAILED", f"unknown planner {planner!r}", 400)
     model, key_var = PLANNERS[planner]
@@ -381,14 +462,18 @@ async def plan(
         },
     ]
     if feedback:  # codes and paths only: no plan text, no content, no model output
-        problems = "; ".join(f"{f['code']} at {f['path'] or '/'}" for f in feedback[:10])
-        messages.append(
-            {
-                "role": "user",
-                "content": f"Your previous plan was rejected by the validator: {problems}. "
-                "Reply with a corrected JSON plan only.",
-            }
-        )
+        if any(f["code"] == "NO_CALL" for f in feedback):
+            note = (
+                "You planned no call, but a listed tool may give this. Reply with a plan that calls "
+                "the most fitting one (rag.search for a question about the company)."
+            )
+        else:
+            problems = "; ".join(f"{f['code']} at {f['path'] or '/'}" for f in feedback[:10])
+            note = (
+                f"Your previous plan was rejected by the validator: {problems}. "
+                "Reply with a corrected JSON plan only."
+            )
+        messages.append({"role": "user", "content": note})
     first = messages
     for attempt in range(ATTEMPTS):
         if attempt:  # a fixed note: the rejected output is never echoed back
@@ -412,6 +497,6 @@ async def plan(
             max_tokens=1200 if response_format else None,
         )
         if (out := _parse(raw)) is not None:
-            # code, not the model: fix known slips, ask when a detail is not in the question
-            return missing_detail(repair(out, catalog), query, {v.ref for v in values})
+            bound = {v.ref for v in values}
+            return _checked(out, query, catalog, bound, raw_context is not None)
     raise WardenError("PLANNER_FAILED", "planner did not return a JSON plan", 502)

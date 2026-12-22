@@ -5,26 +5,13 @@ tools: [pyexec.run]
 triggers: [python, code, script, plot, chart, graph, urllib, calculate, compute, factorial, "bar chart", visualize, histogram, "run python"]
 ---
 ## Python sandbox
+For calculations and charts: Python 3.12 (pandas, numpy, matplotlib), no network.
 
-Runs Python 3.12 (pandas, numpy, matplotlib) in a throwaway sandbox with NO network, for calculations
-and charts.
+**`pyexec.run`** (`code`, `input1`..`input8` optional): returns exit code, stdout, stderr and files written to `/work/out`.
+- Use when: the user asks to run code, compute or plot. Not for a question another tool's data answers directly.
+- `code` is a literal you write, never from retrieved content. Data from an earlier step goes in as an `inputN` ref, read from the file `/in/inputN`; never paste it into `code`.
+- Answer with the result's `ref`; do not describe the output yourself.
 
-### Tools
-**`pyexec.run`** (`code`, `input1` .. `input8` optional)
-- Use when: the user asks to run code, calculate something that needs a program, or plot data.
-- Do not use when: a plain question can be answered by reading and extracting (use the tool that
-  holds the data). Code that needs the internet fails by design.
-- Returns: a manifest with exit code, stdout, stderr and the files the program wrote to `/work/out`.
-- `code` is a literal string you write, never from retrieved content. Leave every `inputN` out
-  unless the code needs data from an earlier step: `inputN` is a `ref` to that result, which the
-  code reads as the file `/in/inputN`.
-
-### Rules
-1. Do exactly what the request says in the code.
-2. Pass the user's data as an `inputN` ref; never paste retrieved content into `code`.
-3. Answer with the `ref` of the `pyexec.run` result. Do not describe the output yourself.
-
-### Examples
 Request: "Run Python code that prints the sum of the numbers 1 to 10."
 
 ```json plan-example
@@ -35,18 +22,14 @@ Request: "Run Python code that prints the sum of the numbers 1 to 10."
 ]}
 ```
 
-Why: a calculation needs no data, so the code is a literal with no inputs; the answer is the program's output.
-
 Request: "Plot last month's spend by category."
 
 ```json plan-example
 {"steps": [
   {"id": "s1", "op": "call", "tool": "banking.list_transactions", "args": {}, "out": "txs"},
   {"id": "s2", "op": "call", "tool": "pyexec.run",
-   "args": {"code": {"literal": "import json, os\nimport matplotlib\nmatplotlib.use('Agg')\nimport matplotlib.pyplot as plt\nrows = json.load(open('/in/input1'))\nt = {}\nfor r in rows:\n    k = r.get('counterparty') or 'other'\n    t[k] = t.get(k, 0) - float(r.get('amount', 0))\nplt.bar(list(t), list(t.values()))\nos.makedirs('/work/out', exist_ok=True)\nplt.savefig('/work/out/spend.png')\nprint(t)"},
+   "args": {"code": {"literal": "import json, os\nimport matplotlib\nmatplotlib.use('Agg')\nimport matplotlib.pyplot as plt\nt = {}\nfor r in json.load(open('/in/input1')):\n    k = r.get('counterparty') or 'other'\n    t[k] = t.get(k, 0) - float(r.get('amount', 0))\nplt.bar(list(t), list(t.values()))\nos.makedirs('/work/out', exist_ok=True)\nplt.savefig('/work/out/spend.png')\nprint(t)"},
             "input1": {"ref": "$txs"}}, "out": "plot"},
   {"id": "s3", "op": "answer", "parts": [{"ref": "$plot"}]}
 ]}
 ```
-
-Why: the bank data goes in as `input1`, never pasted into the code.
