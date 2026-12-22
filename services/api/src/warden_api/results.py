@@ -342,7 +342,7 @@ def _problem(message: str, result: Result, facts: dict[str, str], sources: list[
         if _NOT.search(message):
             return True
         if "balance" in facts:
-            return not _numbers(facts["balance"]) <= _numbers(message)
+            return bool(unsupported(facts["balance"], [message]))
         return "reference" in facts and _receipt_missing(message, facts)
     stopped = result.outcome in ("failed", "blocked", "declined")
     claims = _CLAIMS.search(_NOTHING_WAS.sub(" ", message))

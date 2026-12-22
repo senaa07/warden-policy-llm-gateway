@@ -248,6 +248,7 @@ services:
       WARDEN_SKILL_MIN_SIMILARITY: ${WARDEN_SKILL_MIN_SIMILARITY:-0.55}  # calibration knob
       WARDEN_APPROVAL_POLL_SECONDS: ${WARDEN_APPROVAL_POLL_SECONDS:-2}  # auto-resume poll interval
       LITELLM_KEY_EXTRACTOR: ${LITELLM_KEY_EXTRACTOR:-}  # quarantined extractor (local route only)
+      LITELLM_KEY_TOPIC: ${LITELLM_KEY_TOPIC:-}  # topic check (local route only)
       TOOLS_DEV_SIGNING_KEY: ${TOOLS_DEV_SIGNING_KEY}
       TOOLS_URL_TEMPLATE: http://tools-{name}:8200/mcp
       LANGFUSE_HOST: ${LANGFUSE_HOST:-}

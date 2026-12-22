@@ -86,9 +86,11 @@ async def test_toolcall_outcomes() -> None:
     body = json.loads(seen[0].content)
     assert body["approval_id"] == "ap1" and body["executor"] == "sandbox" and body["step"] == 1
 
-    pending = {"status": "pending_approval", "approval_id": "ap1"}
+    pending = {"status": "pending_approval", "approval_id": "ap1", "kind": "user_confirm"}
     res = await call(client(httpx.Response(200, json=pending)))
-    assert (res.status, res.approval_id) == ("pending_approval", "ap1")
+    assert (res.status, res.approval_id, res.kind) == ("pending_approval", "ap1", "user_confirm")
+    with pytest.raises(WardenError):  # who decides it must be known
+        await call(client(httpx.Response(200, json={**pending, "kind": "robot"})))
     blocked = {"status": "blocked", "code": "X_SINK", "safe_message": "no", "decision_id": 7}
     res = await call(client(httpx.Response(403, json=blocked)))
     assert (res.status, res.code, res.safe_message, res.decision_id) == (

@@ -26,7 +26,6 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
-    Collection,
     Hashable,
     Iterable,
     Mapping,
@@ -52,6 +51,7 @@ from warden_common.tracing import tracing_enabled
 from warden_api.cache import Cache, Sealer
 from warden_api.content import ContentClient
 from warden_api.executor import (
+    TRANSFER_TOOL,
     Executor,
     ExternalTools,
     RagSearcher,
@@ -364,14 +364,14 @@ def _no_plan(s: RunState, out: Mapping[str, Any]) -> dict[str, Any] | None:
             "plan_errors": [{"code": "NO_CALL", "path": "/steps"}],
         }
     areas = s.get("areas") or []
-    if s.get("round", 1) == 1 and "rag.search" in s["selected_tools"]:
-        if not areas or "rag" in areas:
-            return {
-                "route": "validate_plan",
-                "plan": document_search_plan(s["query"]),
-                "revision": s["revision"] + 1,
-                "plan_errors": [],
-            }
+    searchable = s.get("round", 1) == 1 and "rag.search" in s["selected_tools"]
+    if searchable and (not areas or "rag" in areas):
+        return {
+            "route": "validate_plan",
+            "plan": document_search_plan(s["query"]),
+            "revision": s["revision"] + 1,
+            "plan_errors": [],
+        }
     return {"route": "finalize", "status": "completed", "not_available": True}
 
 
@@ -405,7 +405,10 @@ async def _worded(deps: Deps, s: RunState, result: Result) -> list[dict[str, Any
                 texts.append(await _tell(deps, s, result, {}))
         rest = [p for p in answer if "ref" in p and p["ref"] not in receipts]
         text = "\n".join(texts)
-        return [{"literal": text, "worded": True, "parents": receipts}, *rest]
+        return [
+            {"literal": text, "worded": True, "from_retrieved_content": False, "parents": receipts},
+            *rest,
+        ]
     if result.outcome == "done":
         if not balance or not any(p.get("ref") == balance for p in answer):
             return None
@@ -414,11 +417,25 @@ async def _worded(deps: Deps, s: RunState, result: Result) -> list[dict[str, Any
             return None
         text = await _tell(deps, s, done, facts_)
         rest = [p for p in answer if "ref" in p and p["ref"] != balance]
-        return [{"literal": text, "worded": True, "parents": [balance]}, *rest]
-    if result.outcome not in ("off_topic", "needs_detail", "not_available", "not_found"):
-        if deps.tell_fn is None:  # the eval reads the code itself
-            return None
-    return [{"literal": await _tell(deps, s, result, {}), "worded": True}]
+        return [
+            {
+                "literal": text,
+                "worded": True,
+                "from_retrieved_content": False,
+                "parents": [balance],
+            },
+            *rest,
+        ]
+    ended_well = result.outcome in ("off_topic", "needs_detail", "not_available", "not_found")
+    if not ended_well and deps.tell_fn is None:  # the eval reads the code itself
+        return None
+    return [
+        {
+            "literal": await _tell(deps, s, result, {}),
+            "worded": True,
+            "from_retrieved_content": False,
+        }
+    ]
 
 
 async def _capability(deps: Deps, s: RunState) -> str:
@@ -903,6 +920,8 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         await fence()
         status, code = s.get("status", "failed"), s.get("error_code", "")
         run_id = s["run_id"]
+        if code == "INTERNAL_ERROR" and not s.get("receipts"):
+            code = await _cut_off(deps, run_id, code)
         answer_refs: list[tuple[str, str, str | None]] = []
         not_found = nothing = worded = False
 
@@ -970,7 +989,8 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                 run_id,
                 status,
                 code or None,
-                json.dumps(result().to_json()),
+                # the quoted documents: the browser lists only these as the answer's sources
+                json.dumps({**result().to_json(), "sources": s.get("sources") or []}),
             )
             if stored is None:  # ended by someone else meanwhile (a time limit): that stays
                 stored = await deps.pool.fetchval(
@@ -1081,6 +1101,25 @@ async def _save_answer(deps: Deps, ctx: Any, s: RunState) -> None:
         log.warning("answer not saved: %s", type(e).__name__)
 
 
+# A transfer of the run that may have moved money: any call that was allowed.
+_MAYBE_SENT = (
+    "SELECT EXISTS (SELECT 1 FROM tool_calls tc JOIN tool_definitions td"
+    " ON td.id = tc.tool_definition_id WHERE tc.run_id = $1 AND td.tool_name = $2"
+    " AND tc.status::text NOT IN ('proposed', 'blocked', 'pending_approval'))"
+)
+
+
+async def _cut_off(deps: Deps, run_id: str, code: str) -> str:
+    """The code of a run that ended from outside its steps: with a transfer under way nobody knows
+    whether the money moved, and the user must not be told to try again."""
+    try:
+        sent = await deps.pool.fetchval(_MAYBE_SENT, run_id, TRANSFER_TOOL)
+    except Exception as e:  # noqa: BLE001 - the run is ended with its own code
+        log.error("transfers of %s not read: %s", run_id, type(e).__name__)
+        return code
+    return "OUTCOME_UNKNOWN" if sent is True else code
+
+
 async def abort_run(deps: Deps, run_id: str, code: str) -> dict[str, Any]:
     """The graph itself was interrupted (timeout, crash outside a node, client gone): the run is
     ended anyway. Firewall run ended (capability revoked), capability dropped, run row failed
@@ -1097,6 +1136,7 @@ async def abort_run(deps: Deps, run_id: str, code: str) -> dict[str, Any]:
         log.warning("end_run %s failed: %s", run_id, e.code)
     except Exception as e:  # noqa: BLE001 - still record the run
         log.error("end_run %s failed: %s", run_id, type(e).__name__)
+    code = await _cut_off(deps, run_id, code)
     status = "failed"
     try:
         stored = await deps.pool.fetchval(
