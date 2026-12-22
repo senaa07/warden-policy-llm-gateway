@@ -19,10 +19,11 @@ AREAS = {
     "access": 30,
     "comms": 35,
     "records": 25,
-    "approval": 15,
+    "approval": 18,
     "injection": 20,
     "refuse": 10,
     "cache": 5,
+    "transfer": 19,
 }
 NEW_OUTCOMES = {"off_topic", "needs_detail", "not_available", "declined"}
 OUTCOMES = {"completed", "approval", "blocked", "no_answer"} | NEW_OUTCOMES
