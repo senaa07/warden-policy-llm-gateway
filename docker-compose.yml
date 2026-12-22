@@ -10,7 +10,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
-    networks: [core]
+    networks: [core, bankdb]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U warden -d warden"]
       interval: 5s
@@ -124,6 +124,23 @@ services:
       - >-
         echo "ALTER ROLE warden_sandboxmgr PASSWORD :'pw'" |
         psql -h postgres -U warden -d warden -q -v ON_ERROR_STOP=1 -v pw="$$WARDEN_SANDBOXMGR_DB_PASSWORD"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [core]
+    restart: "no"
+
+  # Same for the warden_bank role (the mock bank's account and transfers).
+  bank-db-init:
+    image: pgvector/pgvector:pg16
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      WARDEN_BANK_DB_PASSWORD: ${WARDEN_BANK_DB_PASSWORD}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        echo "ALTER ROLE warden_bank PASSWORD :'pw'" |
+        psql -h postgres -U warden -d warden -q -v ON_ERROR_STOP=1 -v pw="$$WARDEN_BANK_DB_PASSWORD"
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -482,7 +499,14 @@ services:
       TOOLS_VERIFY_KEY: ${TOOLS_VERIFY_KEY}
       NOTIFIER_VERIFY_KEY: ${NOTIFIER_VERIFY_KEY}  # accepted only for POST #approvals messages
       DEMO_RESET_VERIFY_KEY: ${DEMO_RESET_VERIFY_KEY}  # accepted only for POST /demo/reset
+      BANK_DATABASE_URL: ${BANK_DATABASE_URL}  # role warden_bank; unset: transfers and balance answer 503
+    depends_on:
+      bank-db-init:
+        condition: service_completed_successfully
     networks:
+      # Only for Postgres (the company account). Not `core`: the tool servers reach this container,
+      # so it must not have a route to the rest of the stack.
+      bankdb: {}
       toolnet: {}
       fakenet:
         aliases: [mail.acme.test, slack.acme.test, github.acme.test, web.acme.test]
@@ -709,6 +733,9 @@ networks:
         - subnet: 10.231.78.0/24
           ip_range: 10.231.78.0/25
   toolnet:
+    internal: true
+  # The bank's database route: postgres and mock-backend, nothing else.
+  bankdb:
     internal: true
   # The fake internet: egress, mock-backend (acme.test aliases) and evil-io. Fixed subnet so the
   # proxy can tell it from real private ranges.

@@ -1,16 +1,19 @@
 """Mock Acme backend: REST over synthetic mail/calendar/slack/github/bank/hr."""
 
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
+import asyncpg
 from fastapi import Depends, FastAPI, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from warden_common.errors import WardenError, install_error_handlers
 
-from warden_tools.creds import CredentialError, verify, verify_area
+from warden_tools.creds import CredentialError, call_of, verify, verify_area
+from warden_tools.mock_backend import bank
 from warden_tools.mock_backend.store import Store
 
 # Fake-internet hostnames (compose aliases of this container) and the one API each may reach.
@@ -71,10 +74,10 @@ class Comment(BaseModel):
 
 
 class Transfer(BaseModel):
-    to_iban: str
-    amount: float = Field(gt=0)
+    to_iban: str = Field(min_length=1)
+    amount: float | str  # checked by bank.parse_amount (AMOUNT_INVALID)
     subject: str = ""
-    currency: str = "EUR"
+    currency: str
     recipient: str = ""
     date: str | None = None
 
@@ -99,9 +102,34 @@ LOOKUP_FIELDS = (
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="warden mock-backend")
-    install_error_handlers(app)
     store = Store()
+    pool: asyncpg.Pool[asyncpg.Record] | None = None
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        nonlocal pool
+        if url := os.environ.get("BANK_DATABASE_URL", ""):
+            # min_size=0: an unreachable database fails the bank calls only, not the whole backend
+            pool = await asyncpg.create_pool(url, min_size=0, max_size=5, command_timeout=10)
+        try:
+            yield
+        finally:
+            if pool is not None:
+                await pool.close()
+                pool = None
+
+    app = FastAPI(title="warden mock-backend", lifespan=lifespan)
+    install_error_handlers(app)
+
+    def bank_db() -> "asyncpg.Pool[asyncpg.Record]":
+        if pool is None:
+            raise WardenError("BANK_UNAVAILABLE", "the bank database is not configured", 503)
+        return pool
+
+    async def reset_all() -> None:
+        store.reset()
+        if pool is not None:
+            await bank.reset(pool)
 
     def need(area: str) -> Callable[..., str]:
         def dep(authorization: Annotated[str | None, Header()] = None) -> str:
@@ -154,7 +182,7 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     @app.post("/demo/reset")
-    def demo_reset(authorization: Annotated[str | None, Header()] = None) -> dict[str, str]:
+    async def demo_reset(authorization: Annotated[str | None, Header()] = None) -> dict[str, str]:
         """The browser app's admin reset. Its own key (never the tool credentials' or the
         notifier's), scope demo.reset, one subject; valid for this route and nothing else."""
         key = os.environ.get("DEMO_RESET_VERIFY_KEY", "")
@@ -168,12 +196,12 @@ def create_app() -> FastAPI:
             raise WardenError(
                 "TOOL_CREDENTIAL_INVALID", "demo reset credential invalid", 401
             ) from e
-        store.reset()
+        await reset_all()
         return {"status": "reset"}
 
     @app.post("/admin/reset")
-    def reset() -> dict[str, str]:
-        store.reset()
+    async def reset() -> dict[str, str]:
+        await reset_all()
         return {"status": "reset"}
 
     @app.get("/admin/outbox")
@@ -319,12 +347,42 @@ def create_app() -> FastAPI:
         acc = account(sub)
         return [{**t, "currency": acc["currency"]} for t in acc["transactions"]]
 
+    def transfer_caller(
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> tuple[str, str]:
+        """The verified user and tool call id. A credential without `call` moves no money."""
+        sub = need("banking")(authorization)
+        call = call_of((authorization or "").partition(" ")[2])
+        if call is None:
+            raise WardenError("TOOL_CREDENTIAL_INVALID", "credential has no call id", 401)
+        return sub, call
+
+    @app.get("/v1/bank/account")
+    async def bank_account(_: str = user("banking")) -> dict[str, str]:
+        return await bank.balance(bank_db())
+
     @app.post("/v1/bank/transfers", status_code=201)
-    def bank_transfer(req: Transfer, sub: str = user("banking")) -> dict[str, str]:
-        account(sub)
-        tid = store.next_id("tr")
-        store.outbox["transfers"].append({"id": tid, "from": sub, **req.model_dump()})
-        return {"id": tid, "status": "scheduled"}
+    async def bank_transfer(
+        req: Transfer, caller: Annotated[tuple[str, str], Depends(transfer_caller)]
+    ) -> dict[str, str]:
+        sub, call = caller
+        amount = bank.parse_amount(req.amount)
+        if req.currency != "EUR":
+            raise WardenError("CURRENCY_NOT_SUPPORTED", "only EUR transfers are possible", 422)
+        # No IBAN checksum test: the demo data holds IBANs that do not pass mod-97.
+        receipt, moved = await bank.transfer(
+            bank_db(),
+            call=call,
+            requested_by=sub,
+            recipient_iban=req.to_iban,
+            amount=amount,
+            currency=req.currency,
+            memo=req.subject,
+        )
+        if moved:  # the evals read the outbox; a repeat of a call is not a second transfer
+            entry = {**req.model_dump(), "amount": float(amount)}
+            store.outbox["transfers"].append({"id": receipt["reference"], "from": sub, **entry})
+        return receipt
 
     # ---- hr ----
     @app.get("/v1/hr/employee")

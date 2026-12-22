@@ -3,6 +3,7 @@ name = "warden-tools"
 version = "0.0.0"
 requires-python = ">=3.12"
 dependencies = [
+    "asyncpg>=0.32.0",
     "cryptography>=46.0.0",
     "fastapi>=0.168.1",
     "httpx>=0.29.0",
@@ -21,3 +22,8 @@ packages = ["warden_tools"]
 
 [tool.uv.sources]
 warden-common = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "asyncpg-stubs>=0.32.0",
+]

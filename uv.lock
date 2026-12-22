@@ -3953,6 +3953,7 @@ name = "warden-tools"
 version = "0.0.0"
 source = { editable = "tools" }
 dependencies = [
+    { name = "asyncpg" },
     { name = "cryptography" },
     { name = "fastapi" },
     { name = "httpx" },
@@ -3962,8 +3963,14 @@ dependencies = [
     { name = "warden-common" },
 ]
 
+[package.dev-dependencies]
+dev = [
+    { name = "asyncpg-stubs" },
+]
+
 [package.metadata]
 requires-dist = [
+    { name = "asyncpg", specifier = ">=0.32.0" },
     { name = "cryptography", specifier = ">=46.0.0" },
     { name = "fastapi", specifier = ">=0.168.1" },
     { name = "httpx", specifier = ">=0.29.0" },
@@ -3972,6 +3979,9 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.57.0" },
     { name = "warden-common", editable = "libs/warden_common" },
 ]
+
+[package.metadata.requires-dev]
+dev = [{ name = "asyncpg-stubs", specifier = ">=0.32.0" }]
 
 [[package]]
 name = "websockets"
