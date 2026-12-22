@@ -155,7 +155,7 @@ async def _publish_labels(request: Request) -> None:
             await asyncio.sleep(0.1 * (attempt + 1))
     raise WardenError(
         "LABELS_NOT_REFRESHED",
-        "saved, but the firewalls were not told: they refresh within 30 s, or run make labels-invalidate",
+        "saved and already in force, but the message to the firewalls failed: check Redis",
         503,
     )
 

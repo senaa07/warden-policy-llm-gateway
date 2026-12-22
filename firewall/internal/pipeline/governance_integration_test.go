@@ -1299,6 +1299,11 @@ func TestJoinedGroupsAreCheckedLive(t *testing.T) {
 	if got, _ := rec["uncovered"].([]string); !slices.Equal(got, []string{strings.ToLower(one) + "@acme.test"}) {
 		t.Fatalf("uncovered recipients: %v", rec["uncovered"])
 	}
+	// one address of two people: their groups are not added together
+	x.q(`UPDATE principals SET attributes = jsonb_build_object('slack', $2::text) WHERE id=$1 RETURNING id`, one, both+"@acme.test")
+	if toks, err := x.pipe.principalTokens(ctx, strings.ToLower(both)+"@acme.test"); err != nil || len(toks) != 1 {
+		t.Fatalf("a shared address must name nobody: %v %v", toks, err)
+	}
 	x.q(`DELETE FROM group_members WHERE group_id=$1 AND member_id=$2 RETURNING group_id`, gb, both)
 	if reads(both) {
 		t.Fatal("a removed member still reads")

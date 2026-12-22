@@ -268,6 +268,7 @@ func (p *Pipeline) ownAddresses(ctx context.Context, user string) []string {
 
 // principalTokens returns the principal id behind a recipient (email / slack handle) and every
 // group it belongs to, plus the recipient string itself (so channels and repos can appear in readers).
+// An address two principals share names neither: their groups together could cover what no one of them may read.
 func (p *Pipeline) principalTokens(ctx context.Context, r string) ([]string, error) {
 	toks := []string{r}
 	addr := r // callers pass the normalized form
@@ -276,7 +277,7 @@ func (p *Pipeline) principalTokens(ctx context.Context, r string) ([]string, err
 			SELECT id FROM principals WHERE disabled_at IS NULL
 			  AND (lower(attributes->>'email') = $1 OR lower(attributes->>'slack') = $1)
 		), g(id) AS (
-			SELECT id FROM me
+			SELECT id FROM me WHERE (SELECT count(*) FROM me) = 1
 			UNION
 			SELECT gm.group_id FROM group_members gm JOIN g ON gm.member_id = g.id
 			JOIN principals gp ON gp.id = gm.group_id AND gp.disabled_at IS NULL
