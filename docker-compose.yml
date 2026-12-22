@@ -367,6 +367,7 @@ services:
       WARDEN_DATABASE_URL: ${WARDEN_DATABASE_URL}
       GATEWAY_URL: http://gateway:4000
       LITELLM_KEY_EMBEDDER: ${LITELLM_KEY_EMBEDDER:-}  # from .env.local (make bootstrap-gateway)
+      RAG_CHUNK_SIZE: ${RAG_CHUNK_SIZE:-512}  # words per chunk; a change re-chunks every document
     volumes:
       - ./rag/corpus:/corpus:ro
     depends_on:

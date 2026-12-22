@@ -9,6 +9,7 @@ from pathlib import Path
 import asyncpg
 from warden_common.errors import WardenError
 
+from warden_rag.chunk import chunk_size
 from warden_rag.embed import Embedder
 from warden_rag.ingest import IngestReport, ingest, known_principals, scan
 
@@ -32,6 +33,10 @@ def _print(rep: IngestReport) -> None:
 async def _run(directory: Path, check: bool) -> int:
     if not directory.is_dir():
         raise SystemExit(f"not a directory: {directory}")
+    try:
+        size = chunk_size()
+    except ValueError as err:
+        raise SystemExit(str(err)) from None
     conn = await asyncpg.connect(_require("WARDEN_DATABASE_URL"))
     try:
         if check:  # labels only: reads the principals, writes nothing, embeds nothing
@@ -45,7 +50,8 @@ async def _run(directory: Path, check: bool) -> int:
             _require("LITELLM_KEY_EMBEDDER"),
             metadata={"trace_name": "rag ingest · embed", "generation_name": "embed"},
         )
-        rep = await ingest(conn, directory, embedder)
+        rep = await ingest(conn, directory, embedder, size)
+        print(f"chunk size: {size} words")
         _print(rep)
         return 1 if rep.rejected else 0
     except WardenError as e:

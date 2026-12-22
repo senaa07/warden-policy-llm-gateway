@@ -7,6 +7,7 @@ from pathlib import Path
 
 import asyncpg
 import pytest
+from warden_api import rag_search
 from warden_api.rag_search import RagError, principals_of, search
 from warden_rag.ingest import ingest
 
@@ -204,3 +205,23 @@ async def test_close_and_keyword_hits(conn: asyncpg.Connection) -> None:
     )
     assert n >= 3
     assert "Pricing" in await titles(conn, "kofi", "pricing")
+
+
+async def test_vector_index_is_usable_and_never_costs_results(
+    conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = (["group:finance"], "fake-embed:1@sha256:aaa", str([0.5] * 768), 20)
+    for off in ("enable_seqscan", "enable_bitmapscan", "enable_sort"):
+        await conn.execute(f"SET LOCAL {off} = off")
+    plan = "\n".join(
+        r[0] for r in await conn.fetch("EXPLAIN " + rag_search._VECTOR_SQL, *args)
+    )  # a second sort key would make this impossible
+    assert "chunks_embedding_idx" in plan and "Sort" not in plan
+    exact = await conn.fetch("EXPLAIN " + rag_search._EXACT_SQL, *args)
+    assert "chunks_embedding_idx" not in "\n".join(r[0] for r in exact)
+
+    # the index gave up before it found this user's chunks: they are still found, and nobody else's
+    monkeypatch.setattr(
+        rag_search, "_VECTOR_SQL", rag_search._VECTOR_SQL.replace("WHERE", "WHERE false AND")
+    )
+    assert await titles(conn, "kofi", "close zzqx") == {"Contractor guide", "Public FAQ"}

@@ -4,6 +4,10 @@ Three distance rules keep a shared word ("policy") from pulling in an unrelated 
 candidate must be within max_distance(); a text-only candidate must still be within
 max_distance() + TEXT_EXTRA; and every hit must be within RELATIVE_MARGIN of the best candidate.
 
+Vector ranking walks the HNSW index (iterative scan: it goes on until enough readable chunks are found).
+The index stops after hnsw.max_scan_tuples rows, so when it returns too few, the ranking is done again
+exactly over the user's readable chunks: narrow access never means fewer results.
+
 The readers filter and the soft-delete filter are in the SQL of both rankings, so a row the user
 cannot read is never fetched. Chunks whose document was embedded with another model than the
 current approved embedder are excluded in SQL (never ranked lower); if any readable document is in
@@ -96,12 +100,22 @@ async def principals_of(conn: Any, user_id: str) -> list[str]:
     return [user_id, "public", *sorted(r["group_id"] for r in rows)]
 
 
+# The order is the bare distance: with a second sort key Postgres cannot use the HNSW index. The distance
+# limit and the tie-break are applied by the caller, a limit inside would make the index scan on for nothing.
 _VECTOR_SQL = """
 SELECT c.id, c.embedding <=> $3::vector AS dist FROM chunks c
   JOIN documents d ON d.id = c.document_id
 WHERE c.readers && $1::text[] AND d.deleted_at IS NULL AND d.embed_model = $2
-  AND c.embedding <=> $3::vector <= $5
-ORDER BY c.embedding <=> $3::vector, c.id LIMIT $4
+ORDER BY c.embedding <=> $3::vector LIMIT $4
+"""
+# `+ 0` keeps the index out: every readable chunk is compared.
+_EXACT_SQL = _VECTOR_SQL.replace(
+    "ORDER BY c.embedding <=> $3::vector", "ORDER BY (c.embedding <=> $3::vector) + 0"
+)
+# Plans depend on how much this user can read, so never one generic plan for everyone.
+_SETTINGS_SQL = """
+SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true), set_config('hnsw.ef_search', '100', true),
+  set_config('plan_cache_mode', 'force_custom_plan', true), set_config('jit', 'off', true)
 """
 _TEXT_SQL = """
 SELECT c.id, c.embedding <=> $5::vector AS dist FROM chunks c
@@ -112,18 +126,23 @@ ORDER BY ts_rank(c.tsv, q) DESC, c.id LIMIT $4
 """
 _MISMATCH_SQL = """
 SELECT EXISTS (SELECT 1 FROM documents d
-  WHERE d.deleted_at IS NULL AND d.embed_model <> $2
+  WHERE d.deleted_at IS NULL AND (d.embed_model < $2 OR d.embed_model > $2)  -- `<>` cannot use an index
     AND EXISTS (SELECT 1 FROM chunks c WHERE c.document_id = d.id AND c.readers && $1::text[]))
 """
+
+
+def _searchable(query: str) -> bool:
+    """False for an empty or punctuation-only query; too long is refused."""
+    if len(query) > MAX_QUERY_CHARS:
+        raise RagError("RAG_QUERY_TOO_LONG", f"query exceeds {MAX_QUERY_CHARS} characters", 400)
+    return any(ch.isalnum() for ch in query)
 
 
 async def search(
     conn: Any, embedder: EmbedderLike, query: str, user_id: str, k: int = DEFAULT_K
 ) -> list[ChunkHit]:
-    if not any(ch.isalnum() for ch in query):  # empty / whitespace / punctuation-only
+    if not _searchable(query):
         return []
-    if len(query) > MAX_QUERY_CHARS:
-        raise RagError("RAG_QUERY_TOO_LONG", f"query exceeds {MAX_QUERY_CHARS} characters", 400)
     k = max(1, min(k, CANDIDATES))
     threshold = max_distance()
     principals = await principals_of(conn, user_id)
@@ -134,9 +153,17 @@ async def search(
         raise RagError("RAG_EMBED_MODEL_MISMATCH")
     (vec,) = await embedder.embed([query])
     vector = "[" + ",".join(repr(float(x)) for x in vec) + "]"
-    vec_rows = await conn.fetch(_VECTOR_SQL, principals, model, vector, CANDIDATES, threshold)
-    text_rows = await conn.fetch(
-        _TEXT_SQL, principals, model, query, CANDIDATES, vector, threshold + TEXT_EXTRA
+    async with conn.transaction():  # the settings last for this transaction only
+        await conn.execute(_SETTINGS_SQL)
+        args = (principals, model, vector, CANDIDATES)
+        near = await conn.fetch(_VECTOR_SQL, *args)
+        if len(near) < CANDIDATES:
+            near = await conn.fetch(_EXACT_SQL, *args)
+        text_rows = await conn.fetch(
+            _TEXT_SQL, principals, model, query, CANDIDATES, vector, threshold + TEXT_EXTRA
+        )
+    vec_rows = sorted(
+        (r for r in near if r["dist"] <= threshold), key=lambda r: (r["dist"], r["id"])
     )
     dist = {r["id"]: float(r["dist"]) for r in [*text_rows, *vec_rows]}
     if not dist:
@@ -185,6 +212,13 @@ class PoolRagSearch:
         embed = self._embed_fn()
         if embed is None:
             raise RagError("EMBEDDER_UNAVAILABLE", "no embedder key is configured", 503)
+        if not _searchable(query):
+            return []
+        vectors = await embed([query])  # before a connection is taken: the model is the slow part
+
+        async def ready(_texts: list[str]) -> list[list[float]]:
+            return vectors
+
         async with self._pool.acquire() as conn:
-            hits = await search(conn, _Embed(embed), query, user_id)
+            hits = await search(conn, _Embed(ready), query, user_id)
         return [h.chunk_id for h in hits]

@@ -77,7 +77,7 @@ async def test_reingest_lifecycle(conn: asyncpg.Connection, tmp_path: Path) -> N
     assert await n_chunks(conn, "a.md") == 1
 
     # was test_edit_replaces_chunks
-    (tmp_path / "a.md").write_text(md("A", "old " * 1000))
+    (tmp_path / "a.md").write_text(md("A", "old " * 900))
     await ingest(conn, tmp_path, FakeEmbedder())
     assert await n_chunks(conn, "a.md") == 2
     (tmp_path / "a.md").write_text(md("A", "brand new text"))
@@ -87,6 +87,14 @@ async def test_reingest_lifecycle(conn: asyncpg.Connection, tmp_path: Path) -> N
         "SELECT content FROM chunks c JOIN documents d ON d.id = c.document_id WHERE d.path='a.md'"
     )
     assert [r["content"] for r in texts] == ["brand new text"]
+
+    # a new chunk size cuts and embeds the unchanged file again, once
+    (tmp_path / "a.md").write_text(md("A", "word " * 300))
+    await ingest(conn, tmp_path, FakeEmbedder())
+    assert await n_chunks(conn, "a.md") == 1
+    assert (await ingest(conn, tmp_path, FakeEmbedder(), 100)).updated == ["a.md"]
+    assert await n_chunks(conn, "a.md") == 4
+    assert (await ingest(conn, tmp_path, FakeEmbedder(), 100)).unchanged == ["a.md"]
 
     # was test_removed_file_soft_deleted
     (tmp_path / "a.md").write_text(md("A", "alpha"))
