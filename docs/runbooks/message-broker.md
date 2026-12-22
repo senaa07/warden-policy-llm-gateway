@@ -42,6 +42,9 @@ Redis no model step starts. The halving after a busy model server stays per copy
 - A copy executing a run in process (no broker step) holds `warden:runlive:<run>` (30 s, renewed every 10 s).
 - Every copy looks every 15 s: it watches paused runs' approvals, and ends an open run with no live step, no
   lease and no pause that looked so twice, 30 s apart (about 75 s after a crash). Redis unreadable: nothing ends.
+- `docker compose --scale api=2` does not work: the api has a fixed core address, so that :8001 is bound
+  there only and toolnet cannot reach it. A second copy is a second service with its own address in
+  `networks.core.ipv4_address` and `WARDEN_WEB_BIND_HOST`; nginx sends browsers to `api` only.
 
 ## Notices and time limits
 - Slack approval notices are entries of the stream `warden:notices` (group `notifier`). The notifier
