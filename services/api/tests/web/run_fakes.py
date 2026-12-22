@@ -232,7 +232,12 @@ def answer(*parts: Any) -> dict[str, Any]:
 
 
 async def seed_approval(
-    pool: asyncpg.Pool, run_id: str, approval_id: str, status: str, kind: str = "approver"
+    pool: asyncpg.Pool,
+    run_id: str,
+    approval_id: str,
+    status: str,
+    kind: str = "approver",
+    seq: int = 1,
 ) -> None:
     """The firewall's record of an approval of this run (what the watcher polls). The rows it
     hangs on (tool server/definition, a policy decision) are append-only or shared: fixed ids."""
@@ -256,10 +261,11 @@ async def seed_approval(
     did = await pool.fetchval(
         "INSERT INTO policy_decisions (run_id, tool_call_id, stage, effect, reasons,"
         " policy_bundle_sha, input_sha256, input_redacted, latency_us, chain_seq, row_hash)"
-        " VALUES ($1, $2, 'S6', 'require_approval', '{}', '\\x00', '\\x00', '{}', 0, 1, '\\x00')"
+        " VALUES ($1, $2, 'S6', 'require_approval', '{}', '\\x00', '\\x00', '{}', 0, $3, '\\x00')"
         " RETURNING id",
         run_id,
         tc,
+        seq,
     )
     await pool.execute(
         "INSERT INTO approvals (id, tool_call_id, decision_id, requested_from, status,"

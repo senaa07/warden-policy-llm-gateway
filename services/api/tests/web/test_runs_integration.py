@@ -42,10 +42,12 @@ from test_sessions_integration import (
 )
 from warden_api.approval_watch import fail_orphans
 from warden_api.cache import Cache, OutboxWorker, main_redis
+from warden_api.capability_store import CapabilityStore
 from warden_api.content import ContentViewer
 from warden_api.firewall_client import ToolCallResult
 from warden_api.graph import Deps, LostClaim, _set_status, build_graph
 from warden_api.main import create_app
+from warden_api.run_leases import RunLeases
 from warden_api.run_steps import Claim
 from warden_api.runtime import Runtime
 from warden_api.web.app import WebSettings, create_browser_app
@@ -223,7 +225,12 @@ async def h(
     started: list[Any] = []
 
     def build(
-        firewall: FakeFW, poll_s: float = 3600, start_workers: bool = True
+        firewall: FakeFW,
+        poll_s: float = 3600,
+        start_workers: bool = True,
+        leases: RunLeases | None = None,  # shared by the copies of the api in a test
+        sweep_s: float | None = None,
+        capabilities: CapabilityStore | None = None,
     ) -> tuple[Any, Any]:
         d = Deps(
             firewall,
@@ -237,6 +244,10 @@ async def h(
         )
         d.events = events
         d.rag = FakeRag()
+        if leases is not None:
+            d.leases = leases
+        if capabilities is not None:
+            d.capabilities = capabilities
         d.notify = ApprovalNotices(Noclose(redis)).approval_requested
         a = create_app(
             pool=pool,
@@ -245,6 +256,7 @@ async def h(
             baseline_agent_id=agent,
             check_skills_fn=skills_ok,
             approval_poll_seconds=poll_s,
+            sweep_s=sweep_s,
         )
         w = create_browser_app(
             get_pool,

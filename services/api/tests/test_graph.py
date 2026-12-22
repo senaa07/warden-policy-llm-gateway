@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
+from warden_api.capability_store import MemoryCapabilities
 from warden_api.catalog import catalog_from_rows
 from warden_api.content import ContentClient
 from warden_api.extractor import ExtractionFailed, Extractor
@@ -304,7 +305,7 @@ async def test_happy_path_with_events_and_no_content_in_checkpoint() -> None:
     assert out["status"] == "completed" and out["answer"] == "Found: hello"
     assert [p["from_retrieved_content"] for p in out["parts"]] == [False, True]
     assert [c["step"] for c in fw.calls] == [1, 2]
-    assert fw.ended == 1 and CAP not in deps.capabilities.values()
+    assert fw.ended == 1 and await deps.capabilities.get("run_1") is None
     assert pool.plans()[0][5] is True and pool.final()[1] == "completed"
     assert set(content.purposes) == {"answer"}
 
@@ -812,7 +813,11 @@ async def test_answer_rendering() -> None:
     content.read = boom  # type: ignore[method-assign]
     out = await run_graph(g, deps, inputs())
     assert out["status"] == "failed" and out["error_code"] == "INTERNAL_ERROR"
-    assert fw.ended == 1 and pool.status["run_1"] == "failed" and not deps.capabilities
+    assert (
+        fw.ended == 1
+        and pool.status["run_1"] == "failed"
+        and await deps.capabilities.get("run_1") is None
+    )
 
 
 async def test_unexpected_exception_finalizes_run() -> None:
@@ -824,7 +829,7 @@ async def test_unexpected_exception_finalizes_run() -> None:
     fw.toolcall = boom  # type: ignore[method-assign]
     out = await run_graph(g, deps, inputs())
     assert out["status"] == "failed" and out["error_code"] == "INTERNAL_ERROR"
-    assert fw.ended == 1 and not deps.capabilities
+    assert fw.ended == 1 and await deps.capabilities.get("run_1") is None
     assert "SECRET" not in json.dumps(pool.sql, default=str)
 
 
@@ -833,7 +838,7 @@ async def test_resume_after_restart_reissue() -> None:
     pend = ToolCallResult("pending_approval", approval_id="ap_1")
     g, deps, fw, _, _, _ = make([pending_plan()], [pend, allowed("v9")])
     await run_graph(g, deps, inputs())
-    deps.capabilities.clear()  # an api restart
+    deps.capabilities = MemoryCapabilities()  # an api restart
     out = await resume_graph(g, deps, "run_1", "ap_1", "approved")
     assert out["status"] == "completed" and fw.reissued == [("run_1", "a", "u")]
     assert [c["approval_id"] for c in fw.calls] == [None, "ap_1"]
@@ -843,7 +848,7 @@ async def test_resume_after_restart_reissue() -> None:
     g, deps, fw, pool, _, _ = make([pending_plan()], [pend])
     deps.events = ev = FakeEvents()
     await run_graph(g, deps, inputs())
-    deps.capabilities.clear()
+    deps.capabilities = MemoryCapabilities()
     fw.reissue_error = WardenError("AGENT_SUSPENDED", "agent is suspended", 403)
     with pytest.raises(WardenError) as e:
         await resume_graph(g, deps, "run_1", "ap_1", "approved")
@@ -857,7 +862,7 @@ async def test_resume_after_restart_reissue() -> None:
         pend = ToolCallResult("pending_approval", approval_id="ap_1")
         g, deps, fw, _, _, _ = make([pending_plan()], [pend])
         await run_graph(g, deps, inputs())
-        deps.capabilities.clear()
+        deps.capabilities = MemoryCapabilities()
         fw.reissue_error = WardenError("AGENT_SUSPENDED", "agent is suspended", 403)  # not asked
         out = await resume_graph(g, deps, "run_1", "ap_1", decision)  # type: ignore[arg-type]
         assert out["error_code"] == code and fw.reissued == [] and fw.ended == 1
@@ -1600,3 +1605,19 @@ async def test_a_web_run_is_never_resumed_in_process_by_the_service() -> None:
     with pytest.raises(WardenError) as e:
         await resume_graph(g, deps, "run_1", "ap_1", "approved")
     assert e.value.code == "SERVICE_STARTING" and len(fw.calls) == 1  # nothing ran, nothing changed
+
+
+async def test_a_revoked_token_is_renewed_once_and_a_real_stop_still_blocks() -> None:
+    """CAPABILITY_REVOKED with a stored token (another reissue replaced it): one new one. A stop the
+    firewall means (it refuses the reissue) stays the block it was."""
+    revoked = ToolCallResult("blocked", code="CAPABILITY_REVOKED", safe_message="revoked")
+    plan = {"steps": [search("r1"), answer({"ref": "$r1"})]}
+
+    g, deps, fw, *_ = make([plan], [revoked, allowed("v1")], {"v1": "hello"})
+    out = await run_graph(g, deps, inputs())
+    assert out["status"] == "completed" and len(fw.reissued) == 1 and len(fw.calls) == 2
+
+    g, deps, fw, *_ = make([plan], [revoked], {})
+    fw.reissue_error = WardenError("AGENT_SUSPENDED", "suspended", 403)
+    out = await run_graph(g, deps, inputs())
+    assert out["error_code"] == "CAPABILITY_REVOKED" and len(fw.calls) == 1 and fw.ended == 1

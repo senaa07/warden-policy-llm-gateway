@@ -6,11 +6,11 @@ It reads the `approvals` table (the firewall's record) with the api's own databa
 firewall's approval routes need an approver principal and reveal the call's arguments, and the api
 must never forward a principal. The decision therefore always comes from the record, never from a
 caller. It resumes through the same guarded path as POST /v1/runs/{id}/resume (per-run lock + CAS),
-so a manual resume and the watcher cannot both resubmit. Tasks live in this process only: after a
-restart `fail_orphans` leaves the runs whose checkpoint waits at an approval open and re-arms a
-watcher for each; the resume path asks the firewall for a new capability (an approved call needs
-one), and a refusal ends the run with the firewall's code. Runs that were mid-step end
-RUN_INTERRUPTED.
+so a manual resume and the watcher cannot both resubmit. Tasks live in one process: every copy of
+the api looks for runs that wait at an approval, at startup and then periodically, and arms a watcher
+of its own for each (several may watch one approval, the resume path lets one win). The same look
+(`fail_orphans`) ends the runs nobody executes any more: no live broker step, no live lease of an
+in-process execution (`run_leases`), not paused.
 """
 
 import asyncio
@@ -18,6 +18,7 @@ import contextvars
 import functools
 import logging
 import os
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -25,10 +26,17 @@ import asyncpg
 from warden_common.errors import WardenError
 
 from warden_api.graph import Decision
+from warden_api.run_leases import RunLeases
 
 log = logging.getLogger(__name__)
 
 DEFAULT_POLL_S = 2.0
+_OPEN = "mode = 'warden' AND driver = 'api' AND status IN ('running', 'waiting_approval')"
+# a run with a live broker step goes on by itself: its message or its lease decides, not the sweep
+_NO_STEP = (
+    "NOT EXISTS (SELECT 1 FROM run_steps s WHERE s.run_id = runs.id"
+    " AND s.status IN ('ready', 'working'))"
+)
 APPROVAL_SQL = (
     "SELECT a.status::text AS status, (a.expires_at < now()) AS expired, t.run_id,"
     " r.status::text AS run_status FROM approvals a JOIN tool_calls t ON t.id = a.tool_call_id"
@@ -153,44 +161,85 @@ async def fail_orphans(
     end_run: Callable[[str], Awaitable[None]],
     events: Any = None,
     paused: Callable[[str], Awaitable[str | None]] | None = None,
+    leases: RunLeases | None = None,
+    suspects: dict[str, tuple[str, float]] | None = None,
+    gap_s: float = 0.0,
 ) -> int:
-    """At startup: warden runs this api drives (driver 'api'; the eval harness owns its own) that are
-    still open belong to a previous process.
+    """One look at the warden runs this api drives (driver 'api'; the eval harness owns its own) that
+    are still open, and the end of those nobody executes.
 
-    A run paused at an approval survives: `paused(run_id)` returns the approval its checkpoint
-    waits on (None when it is not paused there), and such a run is left open (the caller re-arms
-    its watcher; the resume path asks the firewall for a new capability). Every other open run was
-    mid-step, its work is lost: `running` ends RUN_INTERRUPTED, anything else RUN_NOT_RESUMABLE
-    (firewall run ended too, and a `run_ended` event for web runs)."""
-    # a run with a live broker step goes on by itself: its message or its lease decides, not this sweep
-    keep: list[str] = [
-        r["run_id"]
+    Left open: a run with a live broker step; one whose lease is alive (`leases`: executed in process
+    by some copy); one paused at an approval (`paused(run_id)` returns the approval its checkpoint
+    waits on, and the caller arms a watcher; the resume path asks the firewall for a new
+    capability). Every other run lost its work: `running` ends RUN_INTERRUPTED, anything else
+    RUN_NOT_RESUMABLE (firewall run ended too, and a `run_ended` event for web runs).
+
+    A run may be between two states for a moment, so with `suspects` (kept by the caller from look to
+    look) a run ends only when it also looked orphaned, in the same status, at least `gap_s` (the
+    lease's life) before. Leases unreadable: nothing ends in this look."""
+    open_runs: dict[str, str] = {
+        r["id"]: r["status"]
         for r in await pool.fetch(
-            "SELECT DISTINCT run_id FROM run_steps WHERE status IN ('ready', 'working')"
+            f"SELECT id, status::text AS status FROM runs WHERE {_OPEN} AND {_NO_STEP}"
         )
-    ]
-    if paused is not None:
-        for r in await pool.fetch(
-            "SELECT id FROM runs WHERE mode = 'warden' AND driver = 'api'"
-            " AND status IN ('running', 'waiting_approval')"
-        ):
-            if r["id"] not in keep and await paused(r["id"]) is not None:
-                keep.append(r["id"])
-    rows = await pool.fetch(
-        "UPDATE runs SET status = 'failed', error = CASE WHEN status = 'running'"
-        " THEN 'RUN_INTERRUPTED' ELSE 'RUN_NOT_RESUMABLE' END, ended_at = now(), queued_query = NULL"
-        " WHERE mode = 'warden' AND driver = 'api' AND status IN ('running', 'waiting_approval')"
-        " AND NOT (id = ANY($1::text[])) RETURNING id, error",
-        keep,
-    )
-    for r in rows:
+    }
+    known = True
+    alive: set[str] = set()
+    if leases is not None:
         try:
-            await end_run(r["id"])
+            alive = await leases.alive(list(open_runs))
+        except Exception as e:  # noqa: BLE001 - nobody can tell who runs: end nothing
+            log.warning("run leases unreadable: %s", type(e).__name__)
+            known = False
+    orphans: dict[str, str] = {}
+    for run_id, status in open_runs.items():
+        if run_id in alive:
+            continue
+        if paused is not None:
+            try:
+                if await paused(run_id) is not None:
+                    continue
+            except Exception as e:  # noqa: BLE001 - it cannot be told now: not in this look
+                log.warning("pause of %s unreadable: %s", run_id, type(e).__name__)
+                continue
+        orphans[run_id] = status
+    if not known:
+        if suspects is not None:
+            suspects.clear()
+        return 0
+    if suspects is not None:
+        now = time.monotonic()
+        for run_id, (status, _) in list(suspects.items()):
+            if orphans.get(run_id) != status:
+                del suspects[run_id]
+        for run_id, status in list(orphans.items()):
+            seen = run_id in suspects
+            since = suspects.setdefault(run_id, (status, now))[1]
+            if not seen or now - since < gap_s:
+                del orphans[run_id]
+    ended = 0
+    for run_id, status in orphans.items():
+        # checked again by the statement itself: a step or a new status since the look keeps it
+        code = await pool.fetchval(
+            "UPDATE runs SET status = 'failed', error = CASE WHEN status = 'running'"
+            " THEN 'RUN_INTERRUPTED' ELSE 'RUN_NOT_RESUMABLE' END, ended_at = now(),"
+            f" queued_query = NULL WHERE id = $1 AND status = $2::run_status AND {_OPEN}"
+            f" AND {_NO_STEP} RETURNING error",
+            run_id,
+            status,
+        )
+        if suspects is not None:
+            suspects.pop(run_id, None)
+        if code is None:
+            continue
+        ended += 1
+        try:
+            await end_run(run_id)
         except Exception as e:  # noqa: BLE001 - the run is already marked; go on to the next
-            log.warning("end_run %s failed: %s", r["id"], getattr(e, "code", type(e).__name__))
+            log.warning("end_run %s failed: %s", run_id, getattr(e, "code", type(e).__name__))
         if events is not None:  # only web runs write events (the emitter checks the source)
             try:
-                await events.emit(r["id"], "run_ended", decision="failed", code=r["error"])
-            except Exception as e:  # noqa: BLE001 - the trace never blocks startup
-                log.warning("run_ended %s not recorded: %s", r["id"], type(e).__name__)
-    return len(rows)
+                await events.emit(run_id, "run_ended", decision="failed", code=code)
+            except Exception as e:  # noqa: BLE001 - the trace never blocks the sweep
+                log.warning("run_ended %s not recorded: %s", run_id, type(e).__name__)
+    return ended
