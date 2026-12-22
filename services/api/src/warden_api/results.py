@@ -67,6 +67,9 @@ UNCLEAR = frozenset(
         "SANDBOX_TIMEOUT",
         "EXECUTION_INTERRUPTED",
         "EXTERNAL_RESULT_TIMEOUT",
+        "EXECUTION_FAILED",
+        "RUN_TIMEOUT",
+        "RUN_CANCELLED",
     }
 )
 
@@ -106,7 +109,7 @@ TEXTS: dict[str, str] = {
     "SANDBOX_TIMEOUT": f"The tool did not finish in time. {_CHECK}",
     "EXECUTION_INTERRUPTED": f"The action was interrupted. {_CHECK}",
     "EXTERNAL_RESULT_TIMEOUT": f"No result came back in time. {_CHECK}",
-    "EXECUTION_FAILED": "The action could not be completed. It was not retried.",
+    "EXECUTION_FAILED": f"The action could not be completed and was not retried. {_CHECK}",
     "CALL_NOT_EXECUTABLE": "This step could no longer be run. It was not retried.",
     "STEP_ALREADY_USED": "This step was already used and was not run again.",
     "TOOL_ERROR": "The tool reported an error, so the request was not completed.",
@@ -161,8 +164,8 @@ TEXTS: dict[str, str] = {
     "RUN_NOT_FOUND": _STOPPED,
     "RUN_NOT_RESUMABLE": _STOPPED,
     "RESUME_INVALID": _STOPPED,
-    "RUN_CANCELLED": "The request was cancelled.",
-    "RUN_TIMEOUT": "The request took too long and was stopped. Check before you try again.",
+    "RUN_CANCELLED": f"The request was cancelled. {_CHECK}",
+    "RUN_TIMEOUT": f"The request took too long and was stopped. {_CHECK}",
     "BUNDLE_CHANGED": "The security policy changed during this run. Start a new request.",
     "CAPABILITY_REVOKED": _STOPPED,
     "CAPABILITY_REVOKED_UNKNOWN": _STOPPED,
@@ -265,6 +268,11 @@ _CLAIMS = re.compile(
     r"ausgeführt|bezahlt)"
 )
 _BALANCE = re.compile(r"(?i)balance|kontostand|guthaben|saldo|solde")
+# "nothing was sent" says that it did not happen: not a claim of success
+_NOTHING_WAS = re.compile(
+    r"(?i)\b(nothing|none|nobody|no \w+|nichts|kein\w* \w+)\s+(was|were|has been|have been|got|"
+    r"wurde|ist)\s+\w+"
+)
 # "not found" must not suggest that something exists but is closed to the user
 _HINT = re.compile(
     r"(?i)permission|access|restricted|confidential|classified|private|authori[sz]|clearance|"
@@ -343,7 +351,8 @@ def _problem(message: str, result: Result, facts: dict[str, str], sources: list[
             return True
         return "reference" in facts and _receipt_missing(message, facts)
     stopped = result.outcome in ("failed", "blocked", "declined")
-    if stopped and (_CLAIMS.search(message) or not _NOT.search(message)):
+    claims = _CLAIMS.search(_NOTHING_WAS.sub(" ", message))
+    if stopped and (claims or not _NOT.search(message)):
         return True
     if result.outcome == "not_found" and _CLAIMS.search(message):
         return True

@@ -88,7 +88,8 @@ async def test_the_model_words_the_result_and_code_checks_it(
         r = Result(outcome, code)
         for bad in ("Your money was sent.", "All good!", "Not to worry, it was sent."):
             assert await say(r, bad, {}) == TEXTS[code], bad
-        assert await say(r, "That did not work.", {}) == "That did not work."
+        for good in ("That did not work.", "It was stopped, so nothing was sent."):
+            assert await say(r, good, {}) == good
     nf = Result("not_found", "NOT_FOUND")
     assert await say(nf, "You have no permission to see that file.", {}) == TEXTS["NOT_FOUND"]
 
