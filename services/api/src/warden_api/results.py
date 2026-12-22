@@ -11,7 +11,6 @@ import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from warden_common.tracing import llm_trace_meta
@@ -315,16 +314,6 @@ def fixed_text(result: Result, facts: dict[str, Any]) -> str:
     return TEXTS.get(result.code, GENERIC)
 
 
-def _numbers(text: str) -> set[Decimal]:
-    out = set()
-    for token in re.findall(r"\d[\d,]*(?:\.\d+)?", text):
-        try:
-            out.add(Decimal(token.replace(",", "")))
-        except InvalidOperation:
-            continue
-    return out
-
-
 def _invented(message: str, sources: list[str]) -> bool:
     """A number, date, reference, account or address that no source has."""
     if unsupported({"message": message}, sources):
@@ -342,7 +331,8 @@ def _receipt_missing(message: str, facts: dict[str, str]) -> bool:
     named = currency.casefold() in message.casefold() or (
         currency == "EUR" and ("€" in message or "euro" in message.casefold())
     )
-    return not (named and ref in message and _numbers(amount) <= _numbers(message))
+    # the amount in any spelling ("50,00"): figures.py reads it
+    return not named or ref not in message or unsupported(amount, [message])
 
 
 def _problem(message: str, result: Result, facts: dict[str, str], sources: list[str]) -> bool:
@@ -388,7 +378,8 @@ async def tell(
         {
             "role": "user",
             "content": f"QUESTION (data): {question}\nFACTS (data): {data}\n"
-            f"OUTCOME: {result.outcome}. {what}",
+            f"OUTCOME: {result.outcome}. {what}\n"
+            "Write the message in the language the QUESTION is written in.",
         },
     ]
     try:
