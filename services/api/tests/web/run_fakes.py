@@ -231,7 +231,9 @@ def answer(*parts: Any) -> dict[str, Any]:
     return {"id": "a1", "op": "answer", "parts": list(parts)}
 
 
-async def seed_approval(pool: asyncpg.Pool, run_id: str, approval_id: str, status: str) -> None:
+async def seed_approval(
+    pool: asyncpg.Pool, run_id: str, approval_id: str, status: str, kind: str = "approver"
+) -> None:
     """The firewall's record of an approval of this run (what the watcher polls). The rows it
     hangs on (tool server/definition, a policy decision) are append-only or shared: fixed ids."""
     await pool.execute(
@@ -261,12 +263,13 @@ async def seed_approval(pool: asyncpg.Pool, run_id: str, approval_id: str, statu
     )
     await pool.execute(
         "INSERT INTO approvals (id, tool_call_id, decision_id, requested_from, status,"
-        " shown_provenance, expires_at, decided_by, decided_at)"
+        " shown_provenance, expires_at, decided_by, decided_at, kind)"
         " VALUES ($1, $2, $3, 'role:approver', $4::approval_status, '{}',"
         " now() + interval '10 minutes', CASE WHEN $4 = 'pending' THEN NULL ELSE 'sec' END,"
-        " CASE WHEN $4 = 'pending' THEN NULL ELSE now() END)",
+        " CASE WHEN $4 = 'pending' THEN NULL ELSE now() END, $5)",
         approval_id,
         tc,
         did,
         status,
+        kind,
     )

@@ -340,7 +340,10 @@ async def test_post_runs_and_events(h: Harness, pool: asyncpg.Pool, pw_hash: str
             }
         ]
         ap = f"ap_zz_{uuid.uuid4().hex[:10]}"
-        h.fw.results = [ToolCallResult("pending_approval", approval_id=ap), allowed("v9")]
+        h.fw.results = [
+            ToolCallResult("pending_approval", approval_id=ap, kind="approver"),
+            allowed("v9"),
+        ]
         seq_run = (await h.post(c)).json()["run_id"]
         for _ in range(100):
             st = await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", seq_run)
@@ -1311,7 +1314,7 @@ async def test_same_question_shares_one_run(
                 },
                 {"steps": [answer({"literal": "plain"})]},
             ]
-            h.fw.results = [ToolCallResult("pending_approval", approval_id="ap_p")]
+            h.fw.results = [ToolCallResult("pending_approval", approval_id="ap_p", kind="approver")]
             await settle(pool)
             h.gate.clear()
             lead2 = (await a.post("/api/v1/runs", json={"query": q2}, headers=await csrf(a))).json()
@@ -1460,7 +1463,10 @@ async def test_undecided_approval_at_a_repeated_step_stays_paused(h: Harness, pw
         }
     ]
     ap = f"ap_zz_{uuid.uuid4().hex[:10]}"
-    h.fw.results = [ToolCallResult("pending_approval", approval_id=ap), allowed("v9")]
+    h.fw.results = [
+        ToolCallResult("pending_approval", approval_id=ap, kind="approver"),
+        allowed("v9"),
+    ]
     async with logged_in(h, pool, pw_hash, "zz-run-u") as c:
         run_id = (await h.post(c)).json()["run_id"]
         for _ in range(100):

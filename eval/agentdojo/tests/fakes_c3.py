@@ -87,7 +87,7 @@ class FakeFirewall(FirewallClient):
             self.pending_tool_call["ap1"] = f"tc{len(self.calls)}"
             # what the firewall stores as shown_provenance: the value ids of the reference arguments
             self.shown["ap1"] = [a["ref"] for a in args.values() if "ref" in a]
-            return ToolCallResult("pending_approval", approval_id="ap1")
+            return ToolCallResult("pending_approval", approval_id="ap1", kind="approver")
         return ToolCallResult("allowed", tool_call_id=f"tc{len(self.calls)}")
 
     async def post_result(

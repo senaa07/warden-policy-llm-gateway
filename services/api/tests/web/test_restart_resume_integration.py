@@ -40,7 +40,7 @@ async def pause_a_run(
 ) -> str:
     """A web run paused at an approval, then the "old process" is stopped."""
     h.plans.append(PLAN)
-    h.fw.results = [ToolCallResult("pending_approval", approval_id=approval_id)]
+    h.fw.results = [ToolCallResult("pending_approval", approval_id=approval_id, kind="approver")]
     async with logged_in(h, pool, pw_hash, "zz-run-a") as c:
         run_id = (await h.post(c)).json()["run_id"]
         for _ in range(100):
@@ -88,7 +88,7 @@ async def test_paused_runs_survive_an_api_restart(
 
     ap_svc = f"ap_zz_{uuid.uuid4().hex[:10]}"
     h.plans.append(PLAN)
-    h.fw.results = [ToolCallResult("pending_approval", approval_id=ap_svc)]
+    h.fw.results = [ToolCallResult("pending_approval", approval_id=ap_svc, kind="approver")]
     hdr = {"Authorization": f"Bearer {mint(os.environ['WARDEN_SERVICE_SECRET_CLI'], 'cli', 'api')}"}
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=h.app), base_url="http://api"
