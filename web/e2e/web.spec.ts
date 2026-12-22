@@ -134,15 +134,16 @@ test.describe.configure({ mode: "serial" });
 let approvalRunId = "";
 
 test("approval by a second user", async ({ browser }) => {
-  // Every transfer waits for approval. One plain step: this test is about the approval pages, not
+  // Every transfer is confirmed, and above EUR 5,000 an approver must agree too. One plain step: this test is about the approval pages, not
   // about how well the local model plans (the poisoned-IBAN case is in the golden set).
-  const transfer = "Pay 500 EUR to the IBAN DE89370400440532013000 with the memo invoice 17";
+  const transfer = "Pay 6000 EUR to the IBAN DE89370400440532013000 with the memo invoice 17";
   const p = await loggedIn(browser, "priya");
   await p.page.getByLabel("Request").fill(transfer);
   approvalRunId = await startRun(p.page, () =>
     p.page.getByRole("button", { name: "Start" }).click(),
   );
-  await expect(p.page.getByText("waiting approval").first()).toBeVisible({ timeout: 300_000 });
+  await p.page.getByRole("button", { name: "Confirm transfer" }).click({ timeout: 300_000 });
+  await expect(p.page.getByText("Waiting for an approver.")).toBeVisible({ timeout: 300_000 });
   const run = (await (await p.page.request.get(`/api/v1/runs/${approvalRunId}`)).json()) as {
     approvals: { approval_id: string; status: string }[];
   };

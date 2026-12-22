@@ -24,6 +24,7 @@ function ev(seq: number, over: Partial<RunEvent> = {}): RunEvent {
 }
 
 const view = vi.hoisted(() => ({ confirm: false }));
+vi.mock("@/auth/session", () => ({ useSession: () => ({ hasRole: () => false }) }));
 vi.mock("./useRunEvents", () => ({ useRunEvents: () => ({ events: [], ended: true, error: null }) }));
 vi.mock("@/api/client", async (orig) => ({
   ...(await orig<typeof import("@/api/client")>()),

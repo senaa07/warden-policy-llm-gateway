@@ -5,9 +5,8 @@ import { ErrorState } from "@/app/ErrorState";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { QUERY_MAX } from "@/runs/details";
 import { RunView } from "@/runs/RunView";
-
-const QUERY_MAX = 2000; // runs_routes.py QUERY_MAX
 
 // Fixed texts: the server message is never shown.
 const MESSAGES: Record<string, string> = {
@@ -25,11 +24,16 @@ export function Chat() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
-  async function start(e: FormEvent | null, fresh = false, restrictedFrom?: string) {
+  async function start(
+    e: FormEvent | null,
+    fresh = false,
+    restrictedFrom?: string,
+    followUp?: string,
+  ) {
     e?.preventDefault();
     setBusy(true);
     setError(null);
-    const q = fresh || restrictedFrom ? asked : query;
+    const q = followUp ?? (fresh || restrictedFrom ? asked : query);
     try {
       const r = await api<{ run_id: string }>("/api/v1/runs", {
         method: "POST",
@@ -84,6 +88,10 @@ export function Chat() {
           runId={runId}
           onAskAgain={busy ? undefined : () => void start(null, true)}
           onConfirmRestricted={busy ? undefined : () => void start(null, false, runId)}
+          question={asked}
+          onAsk={(next) => {
+            if (!busy) void start(null, false, undefined, next);
+          }}
         />
       )}
     </div>

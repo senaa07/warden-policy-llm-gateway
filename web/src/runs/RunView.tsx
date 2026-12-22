@@ -1,46 +1,73 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams } from "react-router-dom";
 import { ApiError, api } from "@/api/client";
 import type { RunView as RunViewData } from "@/api/types";
+import { useSession } from "@/auth/session";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Answer } from "@/runs/Answer";
+import { ConfirmCard } from "@/runs/ConfirmCard";
+import { DetailsForm } from "@/runs/DetailsForm";
+import { OutcomeLabel, UnknownWarning } from "@/runs/Outcome";
 import { workingText } from "@/runs/events";
 import { agoText, codeText, queueText } from "@/runs/format";
 import { RunTimeline } from "@/runs/RunTimeline";
 import { useRunEvents } from "@/runs/useRunEvents";
 
 const QUEUE_POLL_MS = 4000; // calm: only while waiting to start
-const REFETCH_ON = new Set(["working", "plan", "approval_decided", "answer", "run_ended"]);
+const REFETCH_ON = new Set(["working", "plan", "approval_requested", "approval_decided", "answer", "run_ended"]);
 
 // `onAskAgain` is given only where the question text is still known (the Chat page); the API does
 // not return the question, so a reloaded run has no "Ask again". The same holds for
-// `onConfirmRestricted` (ask again with the local model reading restricted data).
+// `onConfirmRestricted` (ask again with the local model reading restricted data). `question` and
+// `onAsk` start the follow-up run for missing details.
 export function RunView({
   runId,
   onAskAgain,
   onConfirmRestricted,
+  question,
+  onAsk,
 }: {
   runId: string;
   onAskAgain?: () => void;
   onConfirmRestricted?: () => void;
+  question?: string;
+  onAsk?: (question: string) => void;
 }) {
   const qc = useQueryClient();
+  const admin = useSession().hasRole("admin");
+  const [sent, setSent] = useState<string | null>(null); // approval id of the answer on its way
   const { events, ended, error } = useRunEvents(runId);
   const run = useQuery({
     queryKey: ["run", runId],
     queryFn: ({ signal }) =>
       api<RunViewData>(`/api/v1/runs/${encodeURIComponent(runId)}`, { signal }),
-    // poll only while queued: a started or ended run is driven by the event stream
-    refetchInterval: (q) => (q.state.data?.status === "queued" ? QUEUE_POLL_MS : false),
+    // poll only while queued or waiting for a decision (it can expire without an event):
+    // a started or ended run is driven by the event stream
+    refetchInterval: (q) => {
+      const d = q.state.data;
+      const waits =
+        d?.status === "queued" ||
+        (!d?.ended_at && d?.approvals.some((a) => a.status === "pending"));
+      return waits ? QUEUE_POLL_MS : false;
+    },
   });
   const cancel = useMutation({
     mutationFn: () =>
       api<unknown>(`/api/v1/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
     onSettled: () => void qc.invalidateQueries({ queryKey: ["run", runId], exact: true }),
+  });
+  const decide = useMutation({
+    mutationFn: (body: { approval_id: string; decision: "confirm" | "decline" }) =>
+      api<unknown>(`/api/v1/runs/${encodeURIComponent(runId)}/confirm`, { method: "POST", body }),
+    // the buttons stay off until the state was fetched again
+    onSettled: async (_data, error) => {
+      await qc.invalidateQueries({ queryKey: ["run", runId], exact: true });
+      if (error) setSent(null);
+    },
   });
   const alreadyStarted = cancel.error instanceof ApiError && cancel.error.code === "NOT_QUEUED";
 
@@ -52,7 +79,14 @@ export function RunView({
   const r = run.data;
   const cancelled = r?.error_code === "RUN_CANCELLED";
   const queued = r?.status === "queued";
-  const statusText = cancelled ? "cancelled" : r?.status;
+  const confirmation = r?.confirmation ?? null;
+  const forApprover =
+    !confirmation &&
+    !!r?.approvals.some((a) => a.status === "pending" && a.kind !== "user_confirm");
+  const statusText = cancelled ? "cancelled" : confirmation ? "waiting for you" : r?.status;
+  const outcome = r?.result?.outcome;
+  const missing = outcome === "needs_detail" ? (r?.result?.missing ?? []) : [];
+  const showCode = admin || !r?.result; // normal users get words, not codes
   const errText = codeText(r?.error_code);
   // the timeline may already show the firewall's own message for this code: say it once
   const saidInTimeline = errText !== undefined && events.some((e) => e.message === errText);
@@ -63,6 +97,30 @@ export function RunView({
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
+      <p role="status" className="sr-only">
+        {confirmation ? "A transfer is waiting for your confirmation." : ""}
+      </p>
+      {decide.isError && (
+        <Alert variant="destructive">
+          <AlertDescription>
+            Your answer could not be sent.{" "}
+            {codeText(decide.error instanceof ApiError ? decide.error.code : null)} Check the state
+            below before you try again.
+          </AlertDescription>
+        </Alert>
+      )}
+      {confirmation && (
+        <ConfirmCard
+          key={confirmation.approval_id}
+          confirmation={confirmation}
+          busy={sent === confirmation.approval_id}
+          onDecide={(decision) => {
+            setSent(confirmation.approval_id);
+            decide.mutate({ approval_id: confirmation.approval_id, decision });
+          }}
+          onExpired={() => void run.refetch()}
+        />
+      )}
       <Card>
         <CardHeader>
           <CardTitle className="flex flex-wrap items-center gap-2">
@@ -72,12 +130,17 @@ export function RunView({
                 <Badge variant={queued ? "outline" : "secondary"}>{statusText}</Badge>
               </span>
             )}
+            <OutcomeLabel outcome={outcome} />
             {r?.cached && (
               <Badge variant="outline">Saved answer, {agoText(r.cached_at)}</Badge>
             )}
           </CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3 text-sm">
+          {outcome === "unknown" && <UnknownWarning />}
+          <p role="status" className={forApprover ? "" : "sr-only"}>
+            {forApprover ? "Waiting for an approver." : ""}
+          </p>
           {run.isError && <p className="text-destructive">The run could not be loaded.</p>}
           {r?.status === "running" && !ended && workingText(events) !== null && (
             <p role="status">{workingText(events)}</p>
@@ -149,10 +212,14 @@ export function RunView({
                 )
               )}
               {r.error_code && cancelled && <p>{errText}</p>}
-              {r.error_code && !cancelled && !saidInTimeline && (
+              {r.error_code && !cancelled && !saidInTimeline && (errText || showCode) && (
                 <p className="text-destructive">
                   {errText ? `${errText} ` : "Ended with "}
-                  <span className="font-mono text-xs">{errText ? `(${r.error_code})` : r.error_code}</span>
+                  {showCode && (
+                    <span className="font-mono text-xs">
+                      {errText ? `(${r.error_code})` : r.error_code}
+                    </span>
+                  )}
                 </p>
               )}
               {r.approvals.length > 0 && (
@@ -160,8 +227,9 @@ export function RunView({
                   <p className="font-medium">Approvals</p>
                   <ul className="flex flex-col gap-1">
                     {r.approvals.map((a) => (
-                      <li key={a.approval_id} className="flex items-center gap-2">
+                      <li key={a.approval_id} className="flex flex-wrap items-center gap-2">
                         <span className="font-mono">{a.tool}</span>
+                        {a.kind === "user_confirm" && <span>your confirmation</span>}
                         <Badge variant="outline">{a.status}</Badge>
                         {a.comment && <span className="whitespace-pre-wrap break-words">Approver: {a.comment}</span>}
                       </li>
@@ -183,6 +251,12 @@ export function RunView({
           </CardContent>
         </Card>
       )}
+      {missing.length > 0 &&
+        (question && onAsk ? (
+          <DetailsForm missing={missing} question={question} onAsk={onAsk} />
+        ) : (
+          <p className="text-sm">To add the missing details, ask your question again with them.</p>
+        ))}
       <Card>
         <CardHeader>
           <CardTitle>Timeline</CardTitle>

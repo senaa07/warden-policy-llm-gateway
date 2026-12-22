@@ -39,6 +39,29 @@ export interface RunApproval {
   expires_at: string | null;
   decided_at: string | null;
   comment?: string | null;
+  kind?: ApprovalKind;
+}
+
+export type ApprovalKind = "user_confirm" | "approver";
+
+export interface MissingDetail {
+  tool: string;
+  arg: string;
+  label?: string;
+  question?: string;
+}
+
+export interface RunResult {
+  outcome: string;
+  code: string;
+  missing?: MissingDetail[];
+}
+
+export interface Confirmation {
+  approval_id: string;
+  tool: string;
+  args: { recipient_iban: string; amount: string | number; currency: string; memo?: string | null };
+  expires_at: string;
 }
 
 export interface RunView extends RunSummary {
@@ -50,6 +73,9 @@ export interface RunView extends RunSummary {
   cached: boolean;
   cached_at: string | null;
   can_confirm_restricted: boolean;
+  // guided actions: absent from an older server
+  result?: RunResult | null;
+  confirmation?: Confirmation | null;
 }
 
 export interface CacheStats {
@@ -176,6 +202,7 @@ export interface ApprovalView {
   decided_by?: string;
   decided_at?: string;
   comment?: string;
+  kind?: ApprovalKind;
 }
 export interface ApprovalList {
   approvals: ApprovalView[];
