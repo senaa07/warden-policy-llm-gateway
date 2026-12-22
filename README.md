@@ -161,6 +161,8 @@ make models ARGS="approve qwen3.5:9b --by sec"
 make models ARGS="approve nomic-embed-text --by sec"
 ```
 
+To use another local model later, run the same four commands (`pull`, `register`, `benchmark`, `approve`) with its Ollama tag, set `WARDEN_LOCAL_MODEL=<tag>` in `.env` and run `make up`. Approved models stay approved, so switching back only needs the setting. A model that fails the benchmark cannot be used.
+
 Model serving picks up approvals within 60 seconds. `curl -s localhost:8090/readyz` shows when it is ready.
 
 **4. Approve the tools and load the documents**

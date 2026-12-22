@@ -24,6 +24,7 @@ from warden_model_serving.bench.run import (
     public_guard,
     run_for_roles,
 )
+from warden_model_serving.registry import LOCAL_MODEL_ROLES
 from warden_model_serving.tags import normalize_tag, registry_id
 
 GIB = 1024**3
@@ -390,7 +391,13 @@ def cmd_register(args: argparse.Namespace, ollama: str, db: Db) -> int:
     return 0
 
 
-def cmd_approve(args: argparse.Namespace, ollama: str, db: Db) -> int:
+def _exclusive(roles: list[str], local_model: str) -> list[str]:
+    """Roles only one approved model may hold. With WARDEN_LOCAL_MODEL set, several approved models
+    may hold the local roles, because the setting says which one serves them."""
+    return [r for r in roles if not (local_model and r in LOCAL_MODEL_ROLES)]
+
+
+def cmd_approve(args: argparse.Namespace, ollama: str, db: Db, local_model: str) -> int:
     tag = normalize_tag(args.tag)
     digest = _installed_digest(ollama, tag)
     if digest is None:
@@ -415,7 +422,7 @@ def cmd_approve(args: argparse.Namespace, ollama: str, db: Db) -> int:
                 f"refused: embedder {mid} has embedding_dim {row['embedding_dim']},"
                 f" need {EMBEDDING_DIM}"
             )
-    holders = db.role_holders(tag, roles)
+    holders = db.role_holders(tag, _exclusive(roles, local_model))
     if holders and not args.replace:
         held = "; ".join(
             f"{h['id']} ({','.join(sorted(set(h['roles']) & set(roles)))})" for h in holders
@@ -429,7 +436,7 @@ def cmd_approve(args: argparse.Namespace, ollama: str, db: Db) -> int:
     return 0
 
 
-def cmd_add_role(args: argparse.Namespace, ollama: str, db: Db) -> int:
+def cmd_add_role(args: argparse.Namespace, ollama: str, db: Db, local_model: str) -> int:
     """Add a role to an already approved model after a full benchmark of that role passes."""
     tag = normalize_tag(args.tag)
     role = args.role
@@ -446,7 +453,7 @@ def cmd_add_role(args: argparse.Namespace, ollama: str, db: Db) -> int:
         )
     if role in row["roles"]:
         raise Refusal(f"{mid} already has role {role}")
-    holders = db.role_holders(tag, [role])
+    holders = db.role_holders(tag, _exclusive([role], local_model))
     if holders and not args.replace:
         held = "; ".join(h["id"] for h in holders)
         raise Refusal(
@@ -621,6 +628,7 @@ def main(argv: list[str] | None = None, db: Db | None = None) -> int:
     ):
         if key in env:  # env.example / .env layering, like the other settings
             os.environ.setdefault(key, env[key])
+    local_model = env.get("WARDEN_LOCAL_MODEL", "")
     ollama = env.get("OLLAMA_HOST_URL", "http://127.0.0.1:11434").rstrip("/")
     try:
         if args.cmd == "pull":
@@ -631,9 +639,9 @@ def main(argv: list[str] | None = None, db: Db | None = None) -> int:
         if args.cmd == "register":
             return cmd_register(args, ollama, store)
         if args.cmd == "approve":
-            return cmd_approve(args, ollama, store)
+            return cmd_approve(args, ollama, store, local_model)
         if args.cmd == "add-role":
-            return cmd_add_role(args, ollama, store)
+            return cmd_add_role(args, ollama, store, local_model)
         if args.cmd == "quarantine":
             return cmd_quarantine(args, store)
         return cmd_list(store)

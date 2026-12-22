@@ -214,6 +214,7 @@ def test_add_role_refusals(
     _ollama(respx_mock, _dataset(tmp_path, monkeypatch), exact)
     held = _approved(["planner_local"])
     held.holders = [{"id": "other:latest@bbb", "roles": ["classifier"]}]
+    monkeypatch.setenv("WARDEN_LOCAL_MODEL", "")  # no setting: one approved model per role
     assert cli.main(["add-role", TAG, "classifier"], held) == 2
     assert held.writes == []
     again = _approved(["planner_local", "classifier"])

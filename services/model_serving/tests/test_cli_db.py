@@ -183,8 +183,9 @@ def test_failed_suite_not_masked_by_later_passing_suite(
 
 
 def test_approve_role_conflict_refused_then_replace(
-    url: str, tag: str, capsys: pytest.CaptureFixture[str]
+    url: str, tag: str, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("WARDEN_LOCAL_MODEL", "")  # no setting: one approved model per role
     db = cli.PgDb(url)
     other = f"cli-{uuid.uuid4().hex[:8]}:latest"
     try:

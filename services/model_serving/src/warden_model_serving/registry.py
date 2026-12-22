@@ -8,6 +8,8 @@ from typing import Any
 import asyncpg
 from warden_common.errors import WardenError
 
+from warden_model_serving.tags import normalize_tag
+
 log = logging.getLogger(__name__)
 
 FetchRows = Callable[[], Awaitable[list[Mapping[str, Any]]]]
@@ -15,6 +17,8 @@ WriteQuarantine = Callable[["ServedModel", str | None], Awaitable[None]]
 
 
 ROLES = ("planner_local", "extractor", "embedder", "judge", "classifier")
+# The roles WARDEN_LOCAL_MODEL picks the model for. It selects among approved models, never approves.
+LOCAL_MODEL_ROLES = ("planner_local", "extractor", "classifier")
 
 
 class RegistryUnavailable(Exception):
@@ -47,7 +51,10 @@ def _model(row: Mapping[str, Any]) -> ServedModel:
 
 
 class Registry:
-    def __init__(self, fetch_rows: FetchRows, write_quarantine: WriteQuarantine) -> None:
+    def __init__(
+        self, fetch_rows: FetchRows, write_quarantine: WriteQuarantine, local_model: str = ""
+    ) -> None:
+        self._local_model = normalize_tag(local_model) if local_model else ""
         self._fetch = fetch_rows
         self._write = write_quarantine
         self._models: list[ServedModel] = []
@@ -68,13 +75,22 @@ class Registry:
         ]
         self.ready = True
 
+    def candidates(self, role: str) -> list[ServedModel]:
+        """Models that may serve `role` (approved or quarantined), lowest id first. With
+        WARDEN_LOCAL_MODEL set, only that tag serves the local roles: no fallback to another."""
+        only = self._local_model if role in LOCAL_MODEL_ROLES else ""
+        return sorted(
+            (m for m in self._models if role in m.roles and (not only or m.model_tag == only)),
+            key=lambda m: m.id,
+        )
+
     def resolve_role(self, role: str) -> ServedModel:
         """Role-based routing: the lowest-id approved model whose roles contain `role`."""
         if not self.ready:
             raise WardenError("REGISTRY_UNAVAILABLE", "model registry not loaded", 503)
         if role not in ROLES:
             raise WardenError("MODEL_NOT_APPROVED", "model must be a role name", 403)
-        matches = sorted((m for m in self._models if role in m.roles), key=lambda m: m.id)
+        matches = self.candidates(role)
         approved = [m for m in matches if m.status == "approved"]
         if approved:
             if len(approved) > 1:
@@ -84,7 +100,13 @@ class Registry:
             return approved[0]
         if matches:
             raise WardenError("MODEL_QUARANTINED", f"model for role {role} is quarantined", 403)
-        raise WardenError("MODEL_NOT_APPROVED", f"no approved model for role {role}", 403)
+        raise WardenError("MODEL_NOT_APPROVED", self.none_approved(role), 403)
+
+    def none_approved(self, role: str) -> str:
+        picked = self._local_model if role in LOCAL_MODEL_ROLES else ""
+        return f"no approved model for role {role}" + (
+            f" (WARDEN_LOCAL_MODEL={picked})" if picked else ""
+        )
 
     def approved(self) -> list[ServedModel]:
         return [m for m in self._models if m.status == "approved"]
@@ -125,7 +147,9 @@ _SELECT = """
 """
 
 
-def _from_getter(get_pool: Callable[[], Awaitable[asyncpg.Pool]]) -> Registry:
+def _from_getter(
+    get_pool: Callable[[], Awaitable[asyncpg.Pool]], local_model: str = ""
+) -> Registry:
     async def fetch() -> list[Mapping[str, Any]]:
         pool = await get_pool()
         return [dict(r) for r in await pool.fetch(_SELECT)]
@@ -148,7 +172,7 @@ def _from_getter(get_pool: Callable[[], Awaitable[asyncpg.Pool]]) -> Registry:
                 json.dumps(details),
             )
 
-    return Registry(fetch, write)
+    return Registry(fetch, write, local_model)
 
 
 def from_pool(pool: asyncpg.Pool) -> Registry:
@@ -181,6 +205,6 @@ class LazyPool:
             await self._pool.close()
 
 
-def from_url(url: str) -> tuple[Registry, LazyPool]:
+def from_url(url: str, local_model: str = "") -> tuple[Registry, LazyPool]:
     lazy = LazyPool(url)
-    return _from_getter(lazy.get), lazy
+    return _from_getter(lazy.get, local_model), lazy
