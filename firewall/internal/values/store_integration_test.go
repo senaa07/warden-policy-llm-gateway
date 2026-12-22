@@ -270,6 +270,63 @@ func TestEffectiveLabelLineage(t *testing.T) {
 	})
 }
 
+// Lineage is an array on the row. Rows from before the column (parents NULL, links in value_lineage)
+// still count, under new rows too; a parent that does not exist is an error, never a weaker label.
+func TestParentsStorage(t *testing.T) {
+	s, db, run := newStore(t)
+	ctx := t.Context()
+	secret := base(run)
+	secret.Label = confLabel
+	p := put(t, s, db, secret)
+	old := put(t, s, db, base(run))
+	for _, q := range []string{
+		`UPDATE "values" SET parents = NULL WHERE id = $1`,
+		`INSERT INTO value_lineage (child_id, parent_id) VALUES ($1, '` + p + `')`,
+	} {
+		if _, err := db.Pool.Exec(ctx, q, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v := base(run)
+	v.Parents = []string{old, old}
+	child := put(t, s, db, v)
+
+	var roots, arrays, rows int
+	if err := db.Pool.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM "values" WHERE id = $1 AND parents = '{}'),
+		(SELECT count(*) FROM "values" WHERE id = $2 AND parents = ARRAY[$3::text]),
+		(SELECT count(*) FROM value_lineage WHERE child_id IN ($1, $2))`, p, child, old).Scan(&roots, &arrays, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if roots != 1 || arrays != 1 || rows != 0 {
+		t.Fatalf("roots=%d arrays=%d lineage rows=%d", roots, arrays, rows)
+	}
+	got, err := s.Effective(ctx, child)
+	if err != nil || got.Integrity != values.Untrusted || got.Confidentiality != values.ConfConfidential || !slices.Equal(got.Readers, []string{"alice"}) {
+		t.Fatalf("mixed old and new rows: %+v %v", got, err)
+	}
+	for id, want := range map[string]string{old: p, child: old} {
+		if m, err := s.Meta(ctx, id); err != nil || !slices.Equal(m.Parents, []string{want}) {
+			t.Fatalf("meta parents %v %v", m.Parents, err)
+		}
+	}
+	// a cycle (never written by Put) ends
+	if _, err := db.Pool.Exec(ctx, `UPDATE "values" SET parents = ARRAY[$2::text] WHERE id = $1`, p, child); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EffectiveFresh(ctx, child); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	for _, bad := range []string{`ARRAY['v_nothere']`, `ARRAY[NULL]::text[]`} {
+		if _, err := db.Pool.Exec(ctx, `UPDATE "values" SET parents = `+bad+` WHERE id = $1`, p); err != nil {
+			t.Fatal(err)
+		}
+		if l, err := s.EffectiveFresh(ctx, child); err == nil || errors.Is(err, values.ErrNotFound) {
+			t.Fatalf("parent %s: label %+v err %v", bad, l, err)
+		}
+	}
+}
+
 // Expired and vanished values read as not found; an object store failure leaves no row.
 func TestExpiryAndObjectStoreFailure(t *testing.T) {
 	t.Run("expired and missing object", func(t *testing.T) {
