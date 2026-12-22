@@ -53,6 +53,20 @@ type NewValue struct {
 	Parents      []string
 }
 
+// parentsSQL is the parent ids of the "values" row v. A NULL v.parents means the row was written
+// before the column existed: its links are rows in value_lineage (read only, never written here).
+const parentsSQL = `coalesce(v.parents, ARRAY(SELECT parent_id FROM value_lineage WHERE child_id = v.id ORDER BY parent_id))`
+
+// AncestorsCTE heads a query with anc(id): the value $1 and its full lineage closure. UNION drops
+// ids already seen, so it ends on any input. An id in anc need not exist in "values" (an array has
+// no foreign key): a caller computing a restriction must LEFT JOIN and fail on a missing row.
+const AncestorsCTE = `WITH RECURSIVE anc(id) AS (
+	SELECT $1::text
+	UNION
+	SELECT p.id FROM anc JOIN "values" v ON v.id = anc.id CROSS JOIN LATERAL unnest(` + parentsSQL + `) AS p(id)
+)
+`
+
 // Meta is a value's metadata (never its content).
 type Meta struct {
 	ID           string `json:"id"`
@@ -68,8 +82,8 @@ type Meta struct {
 	ExpiresAt  time.Time `json:"expires_at"`
 }
 
-// Store reads and writes values. Value and lineage rows are immutable (nothing updates a row after
-// insert; endorsed_by is deliberately never read), so effective labels are cached per id.
+// Store reads and writes values. Value rows, and the parents on them, are immutable (nothing updates
+// a label or parents after insert; endorsed_by is deliberately never read), so effective labels are cached per id.
 //
 // Limit: labels live in plain columns and are not covered by the AEAD, so an attacker with database
 // write access could relabel a value undetected. Out of scope for the threat model (spec 12).
@@ -149,6 +163,9 @@ func (s *Store) Put(ctx context.Context, tx pgx.Tx, v NewValue) (string, error) 
 		return "", fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	parents := slices.Compact(slices.Sorted(slices.Values(v.Parents)))
+	if parents == nil {
+		parents = []string{} // stored as '{}': NULL would mean "links are in value_lineage"
+	}
 	if len(parents) > 0 {
 		var n int
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM "values" WHERE id = ANY($1) AND run_id = $2`,
@@ -200,16 +217,11 @@ func (s *Store) Put(ctx context.Context, tx pgx.Tx, v NewValue) (string, error) 
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO "values" (id, run_id, producer_kind, producer_ref, integrity, confidentiality, readers,
-		                      value_type, inline_content, content_uri, content_sha256, created_at, expires_at, tags, content_len)
-		VALUES ($1,$2,$3,$4,$5::integrity_level,$6::conf_level,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+		                      value_type, inline_content, content_uri, content_sha256, created_at, expires_at, tags, content_len, parents)
+		VALUES ($1,$2,$3,$4,$5::integrity_level,$6::conf_level,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 		id, v.RunID, v.ProducerKind, ref, v.Label.Integrity, v.Label.Confidentiality, readers,
-		v.ValueType, inline, uri, sum[:], now, now.Add(Retention), tags, int64(len(v.Content))); err != nil {
+		v.ValueType, inline, uri, sum[:], now, now.Add(Retention), tags, int64(len(v.Content)), parents); err != nil {
 		return "", fmt.Errorf("values: insert: %w", err)
-	}
-	for _, p := range parents {
-		if _, err := tx.Exec(ctx, `INSERT INTO value_lineage (child_id, parent_id) VALUES ($1,$2)`, id, p); err != nil {
-			return "", fmt.Errorf("values: insert lineage: %w", err)
-		}
 	}
 	return id, nil
 }
@@ -226,13 +238,13 @@ func (s *Store) Create(ctx context.Context, v NewValue) (string, error) {
 
 // Meta returns a value's metadata, or ErrNotFound.
 func (s *Store) Meta(ctx context.Context, id string) (Meta, error) {
-	m := Meta{ID: id, Parents: []string{}}
+	m := Meta{ID: id}
 	var ref *string
 	err := s.DB.Pool.QueryRow(ctx, `
 		SELECT run_id, producer_kind, producer_ref, integrity::text, confidentiality::text, readers,
-		       value_type, created_at, expires_at, tags, content_len
-		FROM "values" WHERE id = $1`, id).Scan(&m.RunID, &m.ProducerKind, &ref, &m.Label.Integrity,
-		&m.Label.Confidentiality, &m.Label.Readers, &m.ValueType, &m.CreatedAt, &m.ExpiresAt, &m.Label.Tags, &m.ContentLen)
+		       value_type, created_at, expires_at, tags, content_len, `+parentsSQL+`
+		FROM "values" v WHERE id = $1`, id).Scan(&m.RunID, &m.ProducerKind, &ref, &m.Label.Integrity,
+		&m.Label.Confidentiality, &m.Label.Readers, &m.ValueType, &m.CreatedAt, &m.ExpiresAt, &m.Label.Tags, &m.ContentLen, &m.Parents)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Meta{}, ErrNotFound
 	}
@@ -244,26 +256,11 @@ func (s *Store) Meta(ctx context.Context, id string) (Meta, error) {
 	if ref != nil {
 		m.ProducerRef = *ref
 	}
-	rows, err := s.DB.Pool.Query(ctx, `SELECT parent_id FROM value_lineage WHERE child_id = $1 ORDER BY parent_id`, id)
-	if err != nil {
-		return Meta{}, fmt.Errorf("values: lineage %s: %w", id, err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
-			return Meta{}, fmt.Errorf("values: lineage scan: %w", err)
-		}
-		m.Parents = append(m.Parents, p)
-	}
-	if err := rows.Err(); err != nil {
-		return Meta{}, fmt.Errorf("values: lineage %s: %w", id, err)
-	}
 	return m, nil
 }
 
 // Effective is the join over the value and its full lineage closure, cached per id. Values and
-// lineage rows are immutable and the join keeps group ids, so it does not depend on membership:
+// their parents are immutable and the join keeps group ids, so it does not depend on membership:
 // who may read is checked against group_members and principals.disabled_at at each read.
 func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 	return s.effective(ctx, id, true)
@@ -285,31 +282,38 @@ func (s *Store) effective(ctx context.Context, id string, useCache bool) (Label,
 	gen := s.gen // captured before reading the rows
 	s.mu.Unlock()
 
-	rows, err := s.DB.Pool.Query(ctx, `
-		WITH RECURSIVE anc(id) AS (
-			SELECT $1::text
-			UNION
-			SELECT l.parent_id FROM value_lineage l JOIN anc ON l.child_id = anc.id
-		)
-		SELECT v.integrity::text, v.confidentiality::text, v.readers, false, v.tags
-		FROM "values" v JOIN anc ON v.id = anc.id`, id)
+	rows, err := s.DB.Pool.Query(ctx, AncestorsCTE+`
+		SELECT v.id IS NOT NULL, coalesce(anc.id = $1, false), coalesce(anc.id, ''),
+		       coalesce(v.integrity::text, ''), coalesce(v.confidentiality::text, ''), v.readers, v.tags
+		FROM anc LEFT JOIN "values" v ON v.id = anc.id`, id)
 	if err != nil {
 		return Label{}, fmt.Errorf("values: effective %s: %w", id, err)
 	}
 	defer rows.Close()
 	var ls []Label
+	var missing []string
 	for rows.Next() {
 		var l Label
-		if err := rows.Scan(&l.Integrity, &l.Confidentiality, &l.Readers, &l.Endorsed, &l.Tags); err != nil {
+		var found, root bool
+		var anc string
+		if err := rows.Scan(&found, &root, &anc, &l.Integrity, &l.Confidentiality, &l.Readers, &l.Tags); err != nil {
 			return Label{}, fmt.Errorf("values: effective scan: %w", err)
 		}
-		ls = append(ls, l)
+		switch {
+		case found:
+			ls = append(ls, l)
+		case root:
+			return Label{}, ErrNotFound
+		default:
+			missing = append(missing, anc)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return Label{}, fmt.Errorf("values: effective %s: %w", id, err)
 	}
-	if len(ls) == 0 {
-		return Label{}, ErrNotFound
+	// A label computed without a parent could drop that parent's restrictions.
+	if len(missing) > 0 {
+		return Label{}, fmt.Errorf("values: effective %s: lineage names values that do not exist: %q", id, missing)
 	}
 	out := Join(ls...)
 	if useCache {

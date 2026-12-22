@@ -99,7 +99,20 @@ dbmate up; dbmate up
 psql -c "DELETE FROM chunks WHERE id = 'mig-c1'; DELETE FROM documents WHERE id LIKE 'mig-d%'"
 echo "rule-based groups: refuses an unknown person reader, rewrites the four documents, down restores them: ok"
 
-for m in rag_scale guided_actions runs_restricted_from plans_skills_default_validate plans_skills_default run_steps_worked runs_live_idx run_events_one_per_step_idx runs_wipe_sealed_question run_events_working_validate run_events_working tool_calls_started_backfill tool_calls_started run_events_step run_steps group_rules_hardening group_rules runs_cached_from run_queue cache_outbox settings drop_group_approvers run_events m5_auth rag m5_org annotation_hash egress_event_reason m4_sandboxes; do dbmate down; done
+# value_parents: its down copies the parent arrays back into value_lineage before it drops them
+psql <<'SQL'
+INSERT INTO "values" (id, run_id, producer_kind, integrity, confidentiality, readers, value_type, inline_content, content_sha256, expires_at, content_len, parents)
+SELECT id, 'migw-r', 'tool_output', 'trusted', 'public', '{public}', 'text', '\x00', '\x00', now(), 1, p::text[]
+FROM (VALUES ('migw-v1', '{}'), ('migw-v2', '{}'), ('migw-v3', '{migw-v1,migw-v2}')) t (id, p);
+SQL
+
+for m in value_parents rag_scale guided_actions runs_restricted_from plans_skills_default_validate plans_skills_default run_steps_worked runs_live_idx run_events_one_per_step_idx runs_wipe_sealed_question run_events_working_validate run_events_working tool_calls_started_backfill tool_calls_started run_events_step run_steps group_rules_hardening group_rules runs_cached_from run_queue cache_outbox settings drop_group_approvers run_events m5_auth rag m5_org annotation_hash egress_event_reason m4_sandboxes; do
+	dbmate down
+	if [ "$m" = value_parents ]; then
+		[ "$(psql -c "SELECT string_agg(child_id || '>' || parent_id, ',' ORDER BY parent_id) FROM value_lineage WHERE child_id LIKE 'migw-%'")" = "migw-v3>migw-v1,migw-v3>migw-v2" ] || { echo "value_parents down lost lineage links" >&2; exit 1; }
+		psql -c "DELETE FROM value_lineage WHERE child_id LIKE 'migw-%'" -c "DELETE FROM \"values\" WHERE id LIKE 'migw-%'"
+	fi
+done
 left=$(psql -c "SELECT (SELECT count(*) FROM egress_events) || ',' || (SELECT count(*) FROM sandbox_executions) || ',' || (SELECT count(*) FROM pg_roles WHERE rolname = 'warden_sandboxmgr')")
 [ "$left" = "0,0,0" ] || { echo "after the down migrations: egress_events,sandbox_executions,role = $left, want 0,0,0" >&2; exit 1; }
 echo "rolled back M4 with egress rows present: ok"
@@ -116,8 +129,8 @@ export MIGRATE_DUMP="docker exec -i $pg pg_dump -U postgres -Fc warden"
 export MIGRATE_DBMATE="docker run --rm --network $net -v $PWD/db:/db:ro -e DATABASE_URL=$url ghcr.io/amacneil/dbmate:2.39.0 --no-dump-schema"
 bk=$(mktemp -d)
 export MIGRATE_BACKUP_DIR="$bk"
-pending=23
-for _ in $(seq $pending); do dbmate down; done # rag_scale, guided_actions, runs_restricted_from, plans_skills_default_validate, plans_skills_default, run_steps_worked, runs_live_idx, run_events_one_per_step_idx, runs_wipe_sealed_question, run_events_working_validate, run_events_working, tool_calls_started_backfill, tool_calls_started, run_events_step, run_steps, group_rules_hardening, group_rules, runs_cached_from, run_queue, cache_outbox, settings, drop_group_approvers and run_events (which adds a table)
+pending=24
+for _ in $(seq $pending); do dbmate down; done # value_parents, rag_scale, guided_actions, runs_restricted_from, plans_skills_default_validate, plans_skills_default, run_steps_worked, runs_live_idx, run_events_one_per_step_idx, runs_wipe_sealed_question, run_events_working_validate, run_events_working, tool_calls_started_backfill, tool_calls_started, run_events_step, run_steps, group_rules_hardening, group_rules, runs_cached_from, run_queue, cache_outbox, settings, drop_group_approvers and run_events (which adds a table)
 # a held lock must refuse a second runner (held from a sleeping session: a one-shot psql releases at exit)
 docker exec -d "$pg" psql -U postgres -d warden -Atq -c "SELECT pg_advisory_lock(7264301)" -c "SELECT pg_sleep(60)"
 sleep 1

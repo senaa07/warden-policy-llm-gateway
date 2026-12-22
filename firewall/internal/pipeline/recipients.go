@@ -182,12 +182,8 @@ func (p *Pipeline) provenAddress(ctx context.Context, id string, r recipient) (b
 	if id == "" {
 		return false, nil
 	}
-	rows, err := p.DB.Pool.Query(ctx, `
-		WITH RECURSIVE anc(id) AS (
-			SELECT $1::text
-			UNION
-			SELECT l.parent_id FROM value_lineage l JOIN anc ON l.child_id = anc.id
-		)
+	// The inner join is fail closed here: a missing ancestor can only remove a possible proof.
+	rows, err := p.DB.Pool.Query(ctx, values.AncestorsCTE+`
 		SELECT v.id, td.server_id FROM anc JOIN "values" v ON v.id = anc.id
 		JOIN tool_calls tc ON tc.id = split_part(v.producer_ref, '#', 1)
 		JOIN tool_definitions td ON td.id = tc.tool_definition_id AND td.status = 'approved'
