@@ -373,10 +373,11 @@ async def test_never_forwards_an_end_user_principal_and_orphans_fail() -> None:
     ended: list[str] = []
 
     class P:
-        async def fetch(self, sql: str, *_a: Any) -> list[dict[str, str]]:
-            if "run_steps" in sql:  # no run has a live broker step
-                return []
-            return [{"id": "run_a"}, {"id": "run_b"}]
+        async def fetch(self, *_a: Any) -> list[dict[str, str]]:
+            return [{"id": "run_a", "status": "running"}, {"id": "run_b", "status": "running"}]
+
+        async def fetchval(self, *_a: Any) -> str:
+            return "RUN_INTERRUPTED"
 
     async def end(run_id: str) -> None:
         ended.append(run_id)

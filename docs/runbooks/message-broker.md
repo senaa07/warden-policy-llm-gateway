@@ -31,6 +31,12 @@ reconciler deletes what that missed (runs ended over 5 minutes ago, over 1 hour 
 - Three failed tries: the step is `dead` and its run ends `STEP_FAILED`.
 - A run holds 300 s of working time at most (`RUN_TIMEOUT`); approval waits do not count.
 
+## Several copies of the api
+- A run's capability token is kept sealed in the main Redis (`warden:cap:<run>`, 10 min), shared by all copies.
+- A copy executing a run in process (no broker step) holds `warden:runlive:<run>` (30 s, renewed every 10 s).
+- Every copy looks every 15 s: it watches paused runs' approvals, and ends an open run with no live step, no
+  lease and no pause that looked so twice, 30 s apart (about 75 s after a crash). Redis unreadable: nothing ends.
+
 ## Notices and time limits
 - Slack approval notices are entries of the stream `warden:notices` (group `notifier`). The notifier
   acknowledges after the post worked, takes over stale entries (15 s) and moves an entry to

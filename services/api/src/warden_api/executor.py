@@ -170,7 +170,10 @@ class Executor:
         emit: Callable[..., Awaitable[None]] | None = None,
         attempt: int = 1,
         pending_refs: Callable[[str, int], Awaitable[dict[str, str]]] | None = None,
+        renew: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
+        # asks for a new capability (capability_for then gives it); False: the firewall refused
+        self._renew = renew
         self._pending_refs = pending_refs  # (run, step) -> the value ids of a pending call's args
         self._attempt = attempt  # above 1: this step was tried before (a stop, a lost lease)
         self._metas: dict[str, Any] = {}  # value id -> ValueMeta of the args this step resolved
@@ -582,6 +585,16 @@ class Executor:
         lost = {"FIREWALL_UNAVAILABLE", *(["FIREWALL_ERROR"] if transfer else [])}
 
         async def send(step_no: int) -> ToolCallResult:
+            out = await call(step_no)
+            # The stored token may have been replaced (two reissues, the older one stored last).
+            # Nothing ran: once more with a new one. The firewall refuses the reissue for a real
+            # stop (run ended, agent suspended or killed, user disabled), and the block stands.
+            revoked = out.status == "blocked" and out.code == "CAPABILITY_REVOKED"
+            if revoked and self._renew and await self._renew():
+                out = await call(step_no)
+            return out
+
+        async def call(step_no: int) -> ToolCallResult:
             return await self._fw.toolcall(
                 run_id,
                 step_no,

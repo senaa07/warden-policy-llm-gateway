@@ -22,7 +22,10 @@ from test_runs_integration import (
 )
 from test_sessions_integration import pool, pw_hash, redis
 from warden_api.approval_watch import fail_orphans
-from warden_api.firewall_client import ToolCallResult
+from warden_api.cache import Sealer
+from warden_api.capability_store import RedisCapabilities
+from warden_api.firewall_client import RunStart, ToolCallResult
+from warden_api.run_leases import RedisRunLeases, RunLeases
 from warden_common.errors import WardenError
 
 pytestmark = pytest.mark.integration
@@ -102,11 +105,15 @@ async def test_paused_runs_survive_an_api_restart(
     midstep = await orphan(pool, agent, "running")  # was executing when the api died
     fw2 = FakeFW([allowed("v9"), allowed("v9")])
     fw2.pool = pool
-    app2, _ = h.rebuild(fw2, 0.1)  # new process: empty capabilities, same checkpoints
+    leases = RunLeases()
+    leases.ttl_s = 0.2  # a run ends after two looks this far apart
+    # new process: empty capabilities, same checkpoints
+    app2, _ = h.rebuild(fw2, 0.1, leases=leases, sweep_s=0.1)
     async with app2.router.lifespan_context(app2):  # the startup sweep
         for rid in (run_id, svc_run):
             st = await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", rid)
             assert st in ("waiting_approval", "completed")  # never failed by the sweep
+        assert await wait_status(pool, midstep, "failed") == "failed"
         row = await pool.fetchrow("SELECT status::text s, error FROM runs WHERE id=$1", midstep)
         assert row is not None and (row["s"], row["error"]) == ("failed", "RUN_INTERRUPTED")
         assert app2.state.started.is_set()
@@ -197,3 +204,124 @@ async def test_restart_keeps_queued_runs_and_fails_running_ones(
     web2.state.web_runs.start(app.state.started)
     assert await wait_status(pool, waiting, "completed") == "completed"
     assert (await row_of(pool, waiting))["queued_query"] is None
+
+
+class RevokingFW(FakeFW):
+    """Tokens as the real firewall treats them: a new one revokes all earlier ones of the run."""
+
+    def __init__(self, results: list[ToolCallResult]) -> None:
+        super().__init__(results)
+        self.current: dict[str, str] = {}
+        self.used: list[str] = []  # tokens of the calls that were accepted
+        self.refused = 0
+        self.gate: asyncio.Event | None = None  # holds a call while the test looks around
+
+    def _mint(self, run_id: str) -> str:
+        self.current[run_id] = f"cap-{uuid.uuid4().hex}"
+        return self.current[run_id]
+
+    async def start_run(self, run_id: str, agent_id: str, user_id: str, query: str) -> RunStart:
+        return RunStart(self._mint(run_id), "v_query")
+
+    async def reissue_capability(self, run_id: str, agent_id: str, user_id: str) -> str:
+        await super().reissue_capability(run_id, agent_id, user_id)
+        return self._mint(run_id)
+
+    async def toolcall(self, run_id: str, *args: Any, **kwargs: Any) -> ToolCallResult:
+        capability = args[3]
+        if capability != self.current[run_id]:
+            self.refused += 1
+            return ToolCallResult("blocked", code="CAPABILITY_REVOKED", safe_message="revoked")
+        self.used.append(capability)
+        if self.gate is not None:
+            await self.gate.wait()
+        return await super().toolcall(run_id, *args, **kwargs)
+
+
+def pending(approval_id: str) -> ToolCallResult:
+    return ToolCallResult("pending_approval", approval_id=approval_id, kind="approver")
+
+
+def two_copies(
+    h: Harness, fw: RevokingFW, redis: Any, ttl_s: float = 30
+) -> tuple[Any, Any, RedisCapabilities]:
+    """Two instances of the api on one database and one Redis (no watcher polls, no broker)."""
+    store = RedisCapabilities(redis, Sealer("s"))
+    apps = [
+        h.rebuild(
+            fw,
+            start_workers=False,
+            leases=RedisRunLeases(lambda: redis, ttl_s),
+            capabilities=store,
+            sweep_s=ttl_s / 3,
+        )[0]
+        for _ in range(2)
+    ]
+    return apps[0], apps[1], store
+
+
+async def test_copies_share_one_capability_and_one_winner_per_resume(
+    h: Harness, pool: asyncpg.Pool, redis: Any
+) -> None:
+    ap1, ap2 = (f"ap_zz_{uuid.uuid4().hex[:10]}" for _ in range(2))
+    fw = RevokingFW([pending(ap1), allowed("v1"), pending(ap2), allowed("v2")])
+    fw.pool = pool
+    a, b, store = two_copies(h, fw, redis)
+    h.plans.append(
+        {
+            "steps": [
+                call("mail.send", {"to": {"literal": "a@b.co"}}, "m1"),
+                call("mail.send", {"to": {"literal": "c@d.co"}}, "m2"),
+                answer({"literal": "Sent."}),
+            ]
+        }
+    )
+    run_id = (await a.state.run_service.create("sec", "send it", "local"))["run_id"]
+    key = f"warden:cap:{run_id}"
+    blob = await redis.get(key)
+    assert blob and fw.current[run_id].encode() not in blob  # sealed
+    assert 0 < await redis.ttl(key) <= 600
+
+    await seed_approval(pool, run_id, ap1, "approved")
+    await redis.delete(key)  # it expired while the run waited: B asks for one, A's is dead
+    out = await b.state.run_service.resume_run(run_id, ap1, "approved")
+    assert out["status"] == "waiting_approval" and len(fw.reissued) == 1
+
+    await seed_approval(pool, run_id, ap2, "approved", seq=2)
+    await store.put(run_id, "cap-replaced")  # the older of two reissues was stored last
+    both = await asyncio.gather(
+        a.state.run_service.resume_run(run_id, ap2, "approved"),
+        b.state.run_service.resume_run(run_id, ap2, "approved"),
+        return_exceptions=True,
+    )
+    won = [r for r in both if not isinstance(r, BaseException)]
+    lost = [r for r in both if isinstance(r, WardenError)]
+    assert len(won) == 1 and len(lost) == 1 and lost[0].code == "RUN_BUSY"
+    assert won[0]["status"] == "completed"
+    assert fw.refused == 1 and len(fw.reissued) == 2  # refused once, recovered once
+    assert len(fw.used) == 4 and not fw.results
+    assert await redis.get(key) is None
+
+
+async def test_the_sweep_of_one_copy_leaves_the_runs_of_a_live_copy_alone(
+    h: Harness, pool: asyncpg.Pool, redis: Any, agent: str
+) -> None:
+    fw = RevokingFW([allowed("v1")])
+    fw.pool, fw.gate = pool, asyncio.Event()
+    a, b, _ = two_copies(h, fw, redis, ttl_s=0.6)
+    h.plans.append(PLAN)
+    running = asyncio.create_task(a.state.run_service.create("sec", "send it", "local"))
+    for _ in range(100):
+        if fw.used:
+            break
+        await asyncio.sleep(0.05)
+    (run_id,) = fw.current
+    dead = await orphan(pool, agent, "running")  # its copy just died: the lease still lives
+    await redis.set(f"warden:runlive:{dead}", "gone", px=600)
+    async with b.router.lifespan_context(b):
+        assert (await row_of(pool, dead))["s"] == "running"
+        assert await wait_status(pool, dead, "failed") == "failed"  # expired, then two looks
+        assert (await row_of(pool, dead))["error"] == "RUN_INTERRUPTED"
+        assert (await row_of(pool, run_id))["s"] == "running"
+        fw.gate.set()
+        assert (await running)["status"] == "completed"

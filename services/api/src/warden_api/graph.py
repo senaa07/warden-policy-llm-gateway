@@ -9,9 +9,8 @@ run with its code.
 
 State is plain JSON and is checkpointed (Postgres in production). It holds handles and metadata
 only: never the capability and never rendered value content (the answer is a list of descriptors,
-rendered at response time). The capability lives in `Deps.capabilities`, in this process only, so
-the api must run as ONE worker (services/api/Dockerfile does) and a run cannot be resumed after a
-restart: it fails closed with RUN_NOT_RESUMABLE. The checkpoints of a run are deleted once it has
+rendered at response time). The capability waits in `Deps.capabilities` (`capability_store`: sealed
+in Redis, shared by every copy of the api), never in the state. The checkpoints of a run are deleted once it has
 ended (`run_cleanup`). Failures end the run with a stable code, never
 with exception text.
 """
@@ -32,7 +31,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, TypedDict, cast
 
@@ -50,6 +49,7 @@ from warden_common.errors import WardenError
 from warden_common.tracing import tracing_enabled
 
 from warden_api.cache import Cache, Sealer
+from warden_api.capability_store import CapabilityStore, MemoryCapabilities
 from warden_api.content import ContentClient
 from warden_api.executor import (
     NOTHING_FOUND,
@@ -73,6 +73,7 @@ from warden_api.plan.validate import Catalog, validate
 from warden_api.planner import PLANNERS
 from warden_api.results import Result, fixed_text, result_of
 from warden_api.run_cleanup import forget_quietly
+from warden_api.run_leases import RunLeases
 from warden_api.second_round import SecondRound, is_eval_agent
 from warden_api.skills import Selection, Skill
 from warden_api.spans import code_of_reason, flag_message, span
@@ -97,9 +98,6 @@ FENCE: contextvars.ContextVar[Callable[[], Awaitable[bool]] | None] = contextvar
 
 # The attempt number of the step being executed (the broker's claim); 1 outside the broker.
 ATTEMPT: contextvars.ContextVar[int] = contextvars.ContextVar("warden_attempt", default=1)
-CAP_FRESH_S = (
-    600.0  # a capability older than this is asked for again (the firewall's TTL is 15 min)
-)
 
 
 def _busy(e: WardenError) -> None:
@@ -188,10 +186,12 @@ class Deps:
     plan_fn: PlanFn
     select_fn: SelectFn
     skills: Mapping[str, Skill] = field(default_factory=dict)  # name -> skill (guide bodies)
-    capabilities: dict[str, str] = field(default_factory=dict, repr=False)  # run_id -> token
+    # run id -> token; the service wires the Redis store, shared by all copies
+    capabilities: CapabilityStore = field(default_factory=MemoryCapabilities, repr=False)
+    # who executes a run in process; the service wires the Redis leases, seen by all copies
+    leases: RunLeases = field(default_factory=RunLeases, repr=False)
     # set by the service: a web run is executed by the broker only, never in process (fail closed)
     broker_only: bool = False
-    capability_at: dict[str, float] = field(default_factory=dict, repr=False)  # when it was issued
     locks: dict[str, asyncio.Lock] = field(default_factory=dict, repr=False)  # per-run resume
     rendered: dict[str, list[dict[str, Any]]] = field(default_factory=dict, repr=False)
     # Eval adapter only (AgentDojo): run executor=external tools in this process, and (C5) give the
@@ -451,16 +451,15 @@ async def _worded(deps: Deps, s: RunState, result: Result) -> list[dict[str, Any
 
 
 async def _capability(deps: Deps, s: RunState) -> str:
-    """The run's capability. Missing (the api restarted: it lives in memory only) or old (the run
-    waited between steps): the firewall issues a new one for this running run, user and agent. Its
-    refusal (RUN_ENDED, AGENT_SUSPENDED, a disabled user, ...) is raised as it is."""
+    """The run's capability. None stored (never kept, expired: the run waited between steps, or
+    unreadable): the firewall issues a new one for this running run, user and agent. Its refusal
+    (RUN_ENDED, AGENT_SUSPENDED, a disabled user, ...) is raised as it is."""
     run_id = s["run_id"]
-    have = deps.capabilities.get(run_id)
-    if have is not None and time.monotonic() - deps.capability_at.get(run_id, 0.0) < CAP_FRESH_S:
+    have = await deps.capabilities.get(run_id)
+    if have is not None:
         return have
     new = await deps.firewall.reissue_capability(run_id, s["agent_id"], s["user_id"])
-    deps.capabilities[run_id] = new
-    deps.capability_at[run_id] = time.monotonic()
+    await deps.capabilities.put(run_id, new)
     return new
 
 
@@ -500,7 +499,7 @@ class Node(Protocol):
     def __call__(self, state: RunState) -> Awaitable[dict[str, Any]]: ...
 
 
-_DB_DOWN = (
+DB_DOWN = (
     asyncpg.exceptions.PostgresConnectionError,
     asyncpg.exceptions.CannotConnectNowError,
     asyncpg.InterfaceError,
@@ -527,7 +526,7 @@ def _guard(name: str, fn: Node) -> Node:
             if FENCE.get() is not None:  # in the broker: the step is tried again
                 raise
             return _fail(e.code)  # in process: no next attempt
-        except _DB_DOWN as e:  # Postgres restarts or blips: back off and go on, never end the run
+        except DB_DOWN as e:  # Postgres restarts or blips: back off and go on, never end the run
             log.warning("node %s: database unavailable: %s", name, type(e).__name__)
             if FENCE.get() is not None:
                 raise StepRetry("INTERNAL_ERROR") from None
@@ -595,8 +594,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             rs = deps.prestarted.pop(s["run_id"], None) or await _start_or_continue(deps, s)
         except WardenError as e:
             return _fail(e.code)
-        deps.capabilities[s["run_id"]] = rs.capability
-        deps.capability_at[s["run_id"]] = time.monotonic()
+        await deps.capabilities.put(s["run_id"], rs.capability)
         # "What access do I have": answered from Warden's own records, no skills, planner or tools.
         hello = is_greeting(s["query"])  # a greeting gets a fixed help text: no tools, no model
         mine = hello or is_my_access(s["query"])
@@ -808,6 +806,20 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         except WardenError as e:  # the firewall's own refusal ends the run with its code
             return _fail(e.code)
         catalog = _narrow(await deps.load_catalog(), s["capability_tools"])
+
+        async def renew() -> bool:
+            nonlocal capability
+            try:
+                new = await deps.firewall.reissue_capability(
+                    s["run_id"], s["agent_id"], s["user_id"]
+                )
+            except WardenError as e:
+                log.warning("capability of %s not renewed: %s", s["run_id"], e.code)
+                return False
+            await deps.capabilities.put(s["run_id"], new)
+            capability = new
+            return True
+
         ex = Executor(
             deps.firewall,
             deps.content,
@@ -820,6 +832,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             functools.partial(_emit_named, deps, s) if _traced(deps, s) else None,
             ATTEMPT.get(),
             functools.partial(_pending_refs, deps),
+            renew,
         )
         resubmit = s.get("resubmit", False)
         if resubmit:
@@ -989,8 +1002,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                     if status == "completed":
                         status, code = "failed", "INTERNAL_ERROR"
         finally:  # whatever happened above, the run is recorded and the capability dropped
-            deps.capabilities.pop(run_id, None)
-            deps.capability_at.pop(run_id, None)
+            await deps.capabilities.drop(run_id)
             if status != "completed" and not worded:
                 deps.rendered.pop(run_id, None)
             # `halted` set by the firewall is kept, and the returned status is the stored one. The
@@ -1139,8 +1151,7 @@ async def abort_run(deps: Deps, run_id: str, code: str) -> dict[str, Any]:
     """The graph itself was interrupted (timeout, crash outside a node, client gone): the run is
     ended anyway. Firewall run ended (capability revoked), capability dropped, run row failed
     unless the firewall already halted it. Never raises; returns a summary."""
-    deps.capabilities.pop(run_id, None)
-    deps.capability_at.pop(run_id, None)
+    await deps.capabilities.drop(run_id)
     deps.rendered.pop(run_id, None)
     deps.locks.pop(run_id, None)
     deps.prestarted.pop(run_id, None)
@@ -1237,7 +1248,8 @@ async def run_graph(
 ) -> dict[str, Any]:
     """Start a run; returns a summary (status `waiting_approval` when paused)."""
     run_id = inputs["run_id"]
-    return await _execute(deps, run_id, graph.ainvoke(inputs, _cfg(run_id)), timeout)
+    async with deps.leases.hold(run_id, required=False):  # the orphan sweep leaves it alone
+        return await _execute(deps, run_id, graph.ainvoke(inputs, _cfg(run_id)), timeout)
 
 
 def _not_a_web_run(source: object) -> None:
@@ -1264,70 +1276,84 @@ async def resume_graph(
     cancelled caller can never end a run another caller is executing. Only the caller that wins
     the CAS owns the execution (and its abort on failure).
 
-    Double-resubmit guard: the per-run lock serializes resumes in this process (the second one
-    sees the run ended or paused on another approval), and the firewall consumes an approval once
-    (a second resubmission is APPROVAL_MISMATCH). `_PAUSED` accepting `running` relies on the
-    documented single-api-worker constraint.
+    Double-resubmit guard: `_PAUSED` accepts `running`, so the status alone does not pick one
+    winner. In process the run's lease does (RUN_BUSY for every other caller and copy, before
+    anything is changed); with the broker the one-live-step index does (`RunSteps.append`). The
+    per-run lock serializes resumes of this process, and the firewall consumes an approval once.
     """
     async with deps.locks.setdefault(run_id, asyncio.Lock()):
-        snap = await graph.aget_state(_cfg(run_id))
-        if not snap.next:
-            raise WardenError("RUN_ENDED", "the run is not waiting for an approval", 409)
-        waiting = [i.value for t in snap.tasks for i in t.interrupts]
-        if launch is None and deps.broker_only:  # a decided approval can come before the broker
-            _not_a_web_run(snap.values.get("source"))
-        if tuple(snap.next) != ("approve",) or len(waiting) != 1:
-            raise WardenError("RUN_NOT_AWAITING_APPROVAL", "the run is not awaiting approval", 409)
-        if waiting[0].get("approval_id") != approval_id:
-            raise WardenError("APPROVAL_MISMATCH", "the run waits on another approval", 409)
-        # An api restart lost the capability. Only an approved call needs one (the resubmit): ask
-        # the firewall for a new one. A rejected or expired approval ends the run without it.
-        if decision == "approved" and run_id not in deps.capabilities:
-            values = snap.values
-            try:
-                deps.capabilities[run_id] = await deps.firewall.reissue_capability(
+        owned = deps.leases.hold(run_id, required=True) if launch is None else nullcontext()
+        async with owned:
+            return await _resume(graph, deps, run_id, approval_id, decision, timeout, launch)
+
+
+async def _resume(
+    graph: Any,
+    deps: Deps,
+    run_id: str,
+    approval_id: str,
+    decision: Decision,
+    timeout: float,
+    launch: Callable[[str], Awaitable[None]] | None,
+) -> dict[str, Any]:
+    snap = await graph.aget_state(_cfg(run_id))
+    if not snap.next:
+        raise WardenError("RUN_ENDED", "the run is not waiting for an approval", 409)
+    waiting = [i.value for t in snap.tasks for i in t.interrupts]
+    if launch is None and deps.broker_only:  # a decided approval can come before the broker
+        _not_a_web_run(snap.values.get("source"))
+    if tuple(snap.next) != ("approve",) or len(waiting) != 1:
+        raise WardenError("RUN_NOT_AWAITING_APPROVAL", "the run is not awaiting approval", 409)
+    if waiting[0].get("approval_id") != approval_id:
+        raise WardenError("APPROVAL_MISMATCH", "the run waits on another approval", 409)
+    # None stored (it expired while the run waited, or Redis lost it): only an approved call
+    # needs one (the resubmit). A rejected or expired approval ends the run without it.
+    if decision == "approved" and await deps.capabilities.get(run_id) is None:
+        values = snap.values
+        try:
+            await deps.capabilities.put(
+                run_id,
+                await deps.firewall.reissue_capability(
                     run_id, values["agent_id"], values["user_id"]
-                )
-                deps.capability_at[run_id] = time.monotonic()
-            except (WardenError, KeyError) as e:
-                # fail closed with the firewall's own code (RUN_ENDED, AGENT_SUSPENDED, ...)
-                code = e.code if isinstance(e, WardenError) else "RUN_NOT_RESUMABLE"
-                failed = await deps.pool.fetchval(
-                    "UPDATE runs SET status = 'failed', error = $2, ended_at = now(),"
-                    " queued_query = NULL WHERE id = $1 AND status = ANY($3::run_status[])"
-                    " RETURNING id",
-                    run_id,
-                    code,
-                    list(_PAUSED),
-                )
-                if failed is not None:
-                    try:
-                        await deps.firewall.end_run(run_id)
-                    except WardenError as end_err:
-                        log.warning("end_run %s failed: %s", run_id, end_err.code)
-                    await _emit(deps, run_id, "run_ended", decision="failed", code=code)
-                    await forget_quietly(deps.pool, run_id)
-                if isinstance(e, WardenError):
-                    raise
-                raise WardenError(code, "the run's capability is lost; run failed", 409) from None
-        if not await _cas_status(deps, run_id, _PAUSED, "running"):
-            raise WardenError("RUN_NOT_AWAITING_APPROVAL", "the run is not awaiting approval", 409)
-        if launch is not None:  # the broker: the resume is a step; its handler reads the decision
-            try:
-                await launch(run_id)
-            except WardenError as e:
-                if (
-                    e.code != "RUN_BUSY"
-                ):  # busy: another resume owns the run, leave its status alone
-                    await _cas_status(deps, run_id, ("running",), "waiting_approval")
+                ),
+            )
+        except (WardenError, KeyError) as e:
+            # fail closed with the firewall's own code (RUN_ENDED, AGENT_SUSPENDED, ...)
+            code = e.code if isinstance(e, WardenError) else "RUN_NOT_RESUMABLE"
+            failed = await deps.pool.fetchval(
+                "UPDATE runs SET status = 'failed', error = $2, ended_at = now(),"
+                " queued_query = NULL WHERE id = $1 AND status = ANY($3::run_status[])"
+                " RETURNING id",
+                run_id,
+                code,
+                list(_PAUSED),
+            )
+            if failed is not None:
+                try:
+                    await deps.firewall.end_run(run_id)
+                except WardenError as end_err:
+                    log.warning("end_run %s failed: %s", run_id, end_err.code)
+                await _emit(deps, run_id, "run_ended", decision="failed", code=code)
+                await forget_quietly(deps.pool, run_id)
+            if isinstance(e, WardenError):
                 raise
-            except Exception:
+            raise WardenError(code, "the run's capability is lost; run failed", 409) from None
+    if not await _cas_status(deps, run_id, _PAUSED, "running"):
+        raise WardenError("RUN_NOT_AWAITING_APPROVAL", "the run is not awaiting approval", 409)
+    if launch is not None:  # the broker: the resume is a step; its handler reads the decision
+        try:
+            await launch(run_id)
+        except WardenError as e:
+            if e.code != "RUN_BUSY":  # busy: another resume owns the run, leave its status alone
                 await _cas_status(deps, run_id, ("running",), "waiting_approval")
-                raise
-            return {"run_id": run_id, "status": "running"}
-        return await _execute(
-            deps, run_id, graph.ainvoke(Command(resume=decision), _cfg(run_id)), timeout
-        )
+            raise
+        except Exception:
+            await _cas_status(deps, run_id, ("running",), "waiting_approval")
+            raise
+        return {"run_id": run_id, "status": "running"}
+    return await _execute(
+        deps, run_id, graph.ainvoke(Command(resume=decision), _cfg(run_id)), timeout
+    )
 
 
 # The firewall itself moves a run waiting_approval -> running when the approval is decided, so a
