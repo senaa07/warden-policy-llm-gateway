@@ -9,6 +9,12 @@ A run's steps and LangGraph checkpoints (which hold the question in plain text) 
 it works or waits for an approval. They are deleted when its end is recorded; once a minute the
 reconciler deletes what that missed (runs ended over 5 minutes ago, over 1 hour for eval runs).
 
+Several api copies share two limits through Redis. Each copy registers its run capacity in
+`warden:api:copies` (15 s expiry, renewed every 5 s, removed on a clean stop); admission allows the
+sum of the live copies, or one copy's own share when Redis cannot be read. Plan and extract take a
+slot in `warden:model:slots` (`WARDEN_LIMIT_MODEL` holders over all copies, 30 s lease); without
+Redis no model step starts. The halving after a busy model server stays per copy.
+
 ## First start after this change
 1. Redis now runs with `--appendonly yes --appendfsync everysec`. A start with the flag and no
    append-only file begins with an EMPTY dataset (sessions, throttles). So first, on the running
