@@ -6,7 +6,7 @@ import { badgeFor, mergeEvents, workingText } from "./events";
 import type { RunEvent } from "./events";
 import { RunTimeline } from "./RunTimeline";
 import { labelLines, schemaRows } from "@/pages/admin/toolView";
-import { agoText, classifyRevealed, codeText, parseSources, queueText, sourceLabel } from "./format";
+import { agoText, classifyRevealed, codeText, parseSources, queueText, readersText, sourceLabel } from "./format";
 
 function ev(seq: number, over: Partial<RunEvent> = {}): RunEvent {
   return {
@@ -218,5 +218,15 @@ describe("what the run is doing now", () => {
     render(<RunTimeline events={[plan, call]} />);
     expect(screen.queryByText("working")).toBeNull();
     expect(screen.getByText("No events yet.")).toBeTruthy();
+  });
+});
+
+describe("readersText", () => {
+  it("reads clauses as words and never shows the encoding", () => {
+    expect(readersText(["&group:finance|priya", "&group:hr"])).toBe("group:finance or priya, and group:hr");
+    expect(readersText(["group:hr", "priya"])).toBe("group:hr, priya");
+    for (const r of [undefined, [], ["&group:hr", "priya"], ["&public"], ["&"], ["a|b"]]) {
+      expect(readersText(r)).toBe("none");
+    }
   });
 });

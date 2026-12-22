@@ -330,6 +330,16 @@ func TestApprovalPreviewsRespectLabels(t *testing.T) {
 		if s := string(own.ShownProvenance); !strings.Contains(s, "SECRET-BODY") || !strings.Contains(s, "me@acme.test") {
 			t.Fatalf("a reader sees %s", s)
 		}
+		// A disabled user reads nothing, also where the label names them.
+		e.q(`UPDATE principals SET disabled_at = now() WHERE id=$1 RETURNING id`, e.user)
+		gone, err := svc.Get(context.Background(), out.ApprovalID, e.user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s := string(gone.ShownProvenance); strings.Contains(s, "SECRET-BODY") || strings.Contains(s, "me@acme.test") {
+			t.Fatalf("a disabled user sees %s", s)
+		}
+		e.q(`UPDATE principals SET disabled_at = NULL WHERE id=$1 RETURNING id`, e.user)
 		// A planner literal is shown (Task 8b hook).
 		if s := string(alice.ShownProvenance); !strings.Contains(s, `"preview":"s"`) {
 			t.Fatalf("literal missing: %s", s)

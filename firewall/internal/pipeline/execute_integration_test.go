@@ -32,6 +32,7 @@ import (
 	"github.com/senaa07/warden/firewall/internal/registry"
 	"github.com/senaa07/warden/firewall/internal/sandboxclient"
 	"github.com/senaa07/warden/firewall/internal/telemetry"
+	"github.com/senaa07/warden/firewall/internal/values"
 )
 
 const userEmail = "priya@acme.test"
@@ -244,7 +245,7 @@ func TestExecuteLifecycle(t *testing.T) {
 			t.Fatalf("tool_calls %s", st)
 		}
 		// Lineage join (spec 7.1): the effective output label is at least as restrictive as the parent's.
-		if eff, err := x.vals.Effective(context.Background(), out.OutputValueID); err != nil || eff.Integrity != "untrusted" || len(eff.Readers) != 0 /* [user] ∩ [alice] */ {
+		if eff, err := x.vals.Effective(context.Background(), out.OutputValueID); err != nil || eff.Integrity != "untrusted" || values.Covers(eff.Readers, []string{x.user}) || values.Covers(eff.Readers, []string{"alice"}) /* [user] and [alice]: neither alone */ {
 			t.Fatalf("effective %+v %v", eff, err)
 		}
 		if got := testutil.ToFloat64(x.m.ToolCalls.WithLabelValues(x.tool("send_email"), "succeeded")); got != 1 {

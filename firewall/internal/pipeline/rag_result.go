@@ -115,11 +115,7 @@ func (x *ToolExecutor) ResultChunks(ctx context.Context, toolCallID, token strin
 		if len(mparents) == 0 {
 			mparents = c.parents // an empty result still carries the query's lineage
 		}
-		ml, err := x.Values.JoinLabels(ctx, tx, labels...)
-		if err != nil {
-			return err
-		}
-		manifest, err = put(RagSearchTool+"#"+toolCallID, ml, "json", body, mparents)
+		manifest, err = put(RagSearchTool+"#"+toolCallID, values.Join(labels...), "json", body, mparents)
 		if err != nil {
 			return err
 		}
@@ -172,7 +168,7 @@ func (x *ToolExecutor) readableChunks(ctx context.Context, tx pgx.Tx, user strin
 	out := make([]ragChunk, 0, len(ids))
 	for _, id := range ids {
 		ch, ok := byID[id]
-		if !ok || ch.deleted || !slices.ContainsFunc(ch.label.Readers, func(r string) bool { return slices.Contains(princ, r) }) {
+		if !ok || ch.deleted || !values.Covers(ch.label.Readers, princ) {
 			return nil, deny
 		}
 		if err := ch.label.Valid(); err != nil {

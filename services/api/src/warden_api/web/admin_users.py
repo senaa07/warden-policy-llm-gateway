@@ -142,8 +142,8 @@ async def _one(conn: Db, uid: str) -> dict[str, Any] | None:
 async def _publish_labels(request: Request) -> None:
     """Tell every firewall to drop its label cache. The change is already committed, so a publish
     that still fails after 3 tries is answered 503 (not a bare 500): the caller must know the
-    change is saved but not announced. Each firewall also drops its label cache after at most 30 s
-    (values.labelCacheMaxAge), which bounds the staleness; `make labels-invalidate` forces it."""
+    change is saved but not announced. Labels keep group ids and the firewall checks membership at
+    every read, so no access waits on this message."""
     for attempt in range(LABELS_PUBLISH_TRIES):
         try:
             await request.app.state.redis.publish(LABELS_CHANNEL, LABELS_MESSAGE)

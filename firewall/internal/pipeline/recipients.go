@@ -376,7 +376,7 @@ func (p *Pipeline) analyseRecipients(ctx context.Context, c *Call, org orgData) 
 			return nil, err
 		}
 		for _, readers := range dataReaders {
-			if !slices.ContainsFunc(toks, func(t string) bool { return slices.Contains(readers, t) }) {
+			if !values.Covers(readers, toks) {
 				uncovered = append(uncovered, r.norm)
 				break
 			}

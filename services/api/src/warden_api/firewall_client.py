@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import quote
@@ -24,6 +25,26 @@ class RunStart:
     query_value_id: str
 
 
+def reader_clauses(readers: Collection[str]) -> list[list[str]]:
+    """A label's readers as an AND of OR-lists (firewall values.Clauses): a person must match every
+    clause. No clause means everyone; an empty clause means nobody, also for a malformed list."""
+
+    def bad(i: str) -> bool:
+        return not i or i.startswith("&") or "|" in i
+
+    if not any(r.startswith("&") for r in readers):
+        if any(bad(r) for r in readers):
+            return [[]]
+        return [] if "public" in readers else [sorted(set(readers))]
+    out: list[list[str]] = []
+    for r in readers:
+        ids = r[1:].split("|")
+        if not r.startswith("&") or "public" in ids or any(bad(i) for i in ids):
+            return [[]]
+        out.append(sorted(set(ids)))
+    return out
+
+
 @dataclass(frozen=True)
 class ValueMeta:
     """What the planner may be told about a value: system-generated fields only.
@@ -43,7 +64,7 @@ class ValueMeta:
     ref: str = ""
     source: str | None = None
     length: int | None = None
-    readers: tuple[str, ...] = ()  # the effective label's readers (principal ids, or `public`)
+    readers: tuple[str, ...] = ()  # the effective label's readers, see `reader_clauses`
     tags: tuple[str, ...] = ()  # the effective label's data tags (pii, financial, ...)
 
     @classmethod

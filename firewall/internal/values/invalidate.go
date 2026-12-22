@@ -12,8 +12,8 @@ import (
 // whoever changes membership publishes, every firewall drops its derived-label caches.
 const LabelChannel = "warden:labels"
 
-// InvalidateLabels drops the cached effective labels. A reader expansion is never cached on its own
-// (it is recomputed from group_members on every join), so this is the whole derived-label cache.
+// InvalidateLabels drops the cached effective labels, the whole derived-label cache. Labels keep
+// group ids, so membership itself is never cached: every read checks it live.
 func (s *Store) InvalidateLabels() {
 	s.mu.Lock()
 	s.cache = map[string]Label{}
