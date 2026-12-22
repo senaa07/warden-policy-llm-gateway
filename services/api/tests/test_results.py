@@ -66,7 +66,9 @@ async def test_the_model_words_the_result_and_code_checks_it(
     async def say(result: Result, message: str, facts: dict[str, Any] = RECEIPT) -> str:
         return await tell(result, "send 50 EUR", facts, "run_1", model(message, seen))
 
-    assert await say(done, GOOD) == GOOD
+    german = "50,00 EUR wurden an DE89...3000 gesendet, Referenz TR-20931."
+    assert await say(done, GOOD) == GOOD and await say(done, german) == german
+    seen[:] = seen[:1]
     body = json.loads(seen[0])
     assert body["model"] == "extractor"
     # neither the memo (free text) nor the full account number reaches the model
