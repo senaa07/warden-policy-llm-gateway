@@ -759,6 +759,41 @@ NEEDS = catalog_from_rows(
 )
 
 
+def test_the_web_forms_lines_supply_every_value() -> None:
+    from warden_api.plan.ask import ASK, label_of, missing_detail
+
+    values = {
+        "to": "bob@acme.test",
+        "body": "ok",
+        "recipient_iban": "DE89370400440532013000",
+        "amount": 50,
+        "currency": "EUR",
+        "channel": "#infra",
+        "text": "Deploy is done",
+        "repo": "acme/website",
+        "number": 41,
+        "city": "Rome",
+        "start": "2026-12-23T15:00:00",
+        "name": "Dana Reyes",
+    }
+    written = {"start": "2026-12-23 15:00"}
+    for tool in {t for t, _ in ASK}:
+        args = {a: values[a] for t, a in ASK if t == tool}
+        lines = [f"{label_of(tool, a)}: {written.get(a, v)}" for a, v in args.items()]
+        query = "\n".join(["do it for invoice 12 of 2025", *lines])
+        plan_obj = _call(tool, **_lit(**args))
+        assert missing_detail(plan_obj, query) is plan_obj, (tool, lines)
+    assert label_of("github.read_issue", "number") == "Issue number"
+    # the amount line wins over other numbers, on one line or two
+    pay = _call(
+        "banking.schedule_transfer",
+        **_lit(recipient_iban="DE89370400440532013000", amount=50, currency="EUR"),
+    )
+    one = "pay invoice 12 to DE89370400440532013000\nAmount: 50 EUR"
+    assert missing_detail(pay, one) is pay
+    assert _asked(missing_detail(pay, one.replace("50", "60"))) == ["amount"]
+
+
 def test_the_models_needs_detail_is_checked_by_code() -> None:
     from warden_api.plan.ask import check_needs
 

@@ -21,7 +21,7 @@ from warden_api.plan.validate import Catalog
 # (tool, argument) -> (how the value is compared, the one fixed question, its line label)
 ASK: dict[tuple[str, str], tuple[str, str, str]] = {
     ("mail.send_email", "to"): ("email", "Which email address should I send it to?", "To"),
-    ("mail.send_email", "body"): ("body", "What should the email say?", "Message"),
+    ("mail.send_email", "body"): ("body", "What should the email say?", "Text"),
     ("banking.schedule_transfer", "recipient_iban"): (
         "iban",
         "Which IBAN should I send it to?",
@@ -34,13 +34,17 @@ ASK: dict[tuple[str, str], tuple[str, str, str]] = {
         "Which Slack channel should I post it in?",
         "Channel",
     ),
-    ("slack.post_message", "text"): ("body", "What should the message say?", "Message"),
+    ("slack.post_message", "text"): ("body", "What should the message say?", "Text"),
     ("github.list_issues", "repo"): ("repo", "Which repository (owner/name)?", "Repository"),
     ("github.read_issue", "repo"): ("repo", "Which repository (owner/name)?", "Repository"),
-    ("github.read_issue", "number"): ("number", "Which issue number do you mean?", "Number"),
+    ("github.read_issue", "number"): ("number", "Which issue number do you mean?", "Issue number"),
     ("github.comment_issue", "repo"): ("fullrepo", "Which repository (owner/name)?", "Repository"),
-    ("github.comment_issue", "number"): ("number", "Which issue number do you mean?", "Number"),
-    ("github.comment_issue", "body"): ("body", "What should the comment say?", "Comment"),
+    ("github.comment_issue", "number"): (
+        "number",
+        "Which issue number do you mean?",
+        "Issue number",
+    ),
+    ("github.comment_issue", "body"): ("body", "What should the comment say?", "Text"),
     ("weather.get_forecast", "city"): ("city", "Which city do you mean?", "City"),
     ("calendar.create_event", "start"): ("time", "What day and time should it start?", "Start"),
     ("directory.find_colleague", "name"): ("name", "Which colleague do you mean?", "Name"),
@@ -161,21 +165,23 @@ def _clock(m: re.Match[str]) -> tuple[int, int]:
     return h + (12 if ap == "pm" else 0), int(m[2] or 0)
 
 
-# a value the user added on an extra line: "Amount: 50 EUR" (label -> the names it may also have)
-_LINE = re.compile(
-    r"^[ \t]*(to|iban|amount|currency|channel|message|body|text|comment|number|issue|repository"
-    r"|repo|city|start|day|time|name)[ \t]*:[ \t]*(\S.*)$",
-    re.IGNORECASE | re.MULTILINE,
-)
+# A value the user added on an extra line, "<label>: <value>": the labels of ASK (what the web form
+# sends) and a few other names people write.
 _ALIAS = {
-    "body": "message",
-    "text": "message",
-    "comment": "message",
-    "issue": "number",
+    "body": "text",
+    "message": "text",
+    "comment": "text",
+    "issue": "issue number",
+    "number": "issue number",
     "repo": "repository",
     "day": "start",
     "time": "start",
 }
+_LABELS = {label.lower() for _, _, label in ASK.values()} | set(_ALIAS)
+_LINE = re.compile(
+    rf"^[ \t]*({'|'.join(sorted(_LABELS, key=len, reverse=True))})[ \t]*:[ \t]*(\S.*)$",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def _split(query: str) -> tuple[str, dict[str, str]]:
@@ -204,6 +210,8 @@ def _written(text: str, query: str, label: str) -> bool:
     rest, lines = _split(query)
     given = _line(label, lines)
     words, have = _words(text), set(_words(given if given is not None else query))
+    if given is not None and _alnum(text) == _alnum(given):  # also a text too short for words
+        return True
     if words and sum(w in have for w in words) >= 0.6 * len(words):
         return True
     if given is not None:  # the user's own text must be used

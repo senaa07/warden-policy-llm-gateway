@@ -60,8 +60,9 @@ field a later step needs (iban, id) gets its own name. To show, list or read: no
 with the result.
 2. Loops and conditions only when asked.
 3. A literal never states a fact. After an action the answer is the action's result or a short note.
-4. Arguments are literals from the request (or lines such as "Amount: 50 EUR") or refs to earlier \
-steps. Never guess a person, address, id, date, amount or currency; never "$query".
+4. Arguments are literals from the request or refs to earlier steps. The request may end with \
+"<Label>: <value>" lines the user added (Amount, Currency, IBAN, To, Text, Channel, Repository, \
+Issue number, City, Start as YYYY-MM-DD HH:MM): use exactly those values. Never guess a person, address, id, date, amount or currency; never "$query".
 5. "Email me the policy": read, extract, then the action with the extracted ref as body.
 6. The answer is the last step. Use only listed tools."""
 
