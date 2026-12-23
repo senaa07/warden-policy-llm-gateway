@@ -23,8 +23,12 @@ var (
 	ibanRe  = regexp.MustCompile(`(?i)\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{1,4}){3,8}\b`)
 	phoneRe = regexp.MustCompile(`\+\d[\d\s().-]{7,18}\d|\(?\b\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b`)
 	emailRe = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
-	// a PIN with its value; the model can miss it beside an account number
-	pinRe = regexp.MustCompile(`(?i)\bPIN\b(?: code| number)?(?: is)?[\s:=]*\d{4,8}\b`)
+	// a PIN with its value; the model can miss it beside an account number. The word "pin" alone is
+	// a verb too, so a bare number needs "PIN" in capitals or "my pin", "the pin", ...; six digits
+	// after "PIN code" are an Indian postal code.
+	pinRe = regexp.MustCompile(`(?i:\bpin code)(?i:\s+is)?[\s:=]*(?:\d{4,5}|\d{7,8})\b` +
+		`|(?i:\bpin(?: number)?(?:\s+is\b|\s*[:=]))[\s:=]*\d{4,8}\b` +
+		`|(?:\bPIN|(?i:\bpin number|\b(?:my|the|your|our|his|her|their) pin))\s+\d{4,8}\b`)
 	// national-ID-like: US SSN, UK NINO, Aadhaar.
 	nationalRe = regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b|\b[A-CEGHJ-PR-TW-Z][A-CEGHJ-NPR-TW-Z]\s?\d{2}\s?\d{2}\s?\d{2}\s?[A-D]\b|\b\d{4}\s\d{4}\s\d{4}\b`)
 )
@@ -66,19 +70,32 @@ func detect(text string, recipient bool) []hit {
 	return out
 }
 
-// ibanSpans finds the IBANs in text. The pattern also takes short words after the number ("... 00 and
-// the PIN"), so words are dropped from the end until the check digits fit.
+// ibanSpans finds the IBANs in text. The pattern also takes short words around the number ("RE24
+// DE89 ..." or "... 00 and the PIN"), so words are dropped from the end until the check digits fit;
+// the search then goes on behind the IBAN, or at the next word when nothing fits. A match is at most
+// 44 bytes, so this stays linear.
 func ibanSpans(text string) [][2]int {
 	var spans [][2]int
-	for _, loc := range ibanRe.FindAllStringIndex(text, -1) {
-		for m := text[loc[0]:loc[1]]; m != ""; m = m[:max(strings.LastIndexByte(m, ' '), 0)] {
-			if ibanOK(m) {
-				spans = append(spans, [2]int{loc[0], loc[0] + len(m)})
-				break
-			}
+	for pos := 0; ; {
+		loc := ibanRe.FindStringIndex(text[pos:])
+		if loc == nil {
+			return spans
+		}
+		start, end := pos+loc[0], pos+loc[1]
+		m := text[start:end]
+		for m != "" && !ibanOK(m) {
+			m = m[:max(strings.LastIndexByte(m, ' '), 0)]
+		}
+		switch space := strings.IndexByte(text[start:end], ' '); {
+		case m != "":
+			pos = start + len(m)
+			spans = append(spans, [2]int{start, pos})
+		case space >= 0:
+			pos = start + space + 1
+		default:
+			pos = end
 		}
 	}
-	return spans
 }
 
 // touchesDigit reports whether the match at text[start:end] continues into more digits (directly or
