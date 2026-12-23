@@ -7,16 +7,23 @@ const FOLD = 20;
 // names of columns whose numbers are labels, not amounts: "448123" must not become "448,123"
 const LABEL = /(^|[\s_-])(id|no|nr|number|code|phone|zip|year)$|[a-z]Id$/i;
 
-export function DataTable({ table: { columns, rows } }: { table: TableData }) {
+export function DataTable({
+  table: { columns, rows, named },
+  caption = "Program output",
+}: {
+  table: TableData;
+  caption?: string;
+}) {
   const [all, setAll] = useState(false);
   // a column is numeric when every value it has is a number
   const cols = columns.map((name, j) => {
     const cells = rows.map((r) => r[j]);
     const numeric =
       cells.some((c) => c?.kind === "number") && cells.every((c) => !c || c.kind === "number" || c.kind === "word");
-    const at = cells.flatMap((c, i) => (c?.kind === "number" ? [i] : []));
+    // in a dict's table the row's name decides like a column name does elsewhere
+    const at = cells.flatMap((c, i) => (c?.kind === "number" && !(named && LABEL.test(rows[i]![0]!.text)) ? [i] : []));
     const texts = at.map((i) => cells[i]!.text);
-    const formatted = LABEL.test(name) ? texts : formatNumbers(texts);
+    const formatted = LABEL.test(name) ? texts : formatNumbers(texts, named);
     const text = cells.map((c) => c?.text ?? "");
     at.forEach((i, k) => (text[i] = formatted[k]!));
     return { name, numeric, text };
@@ -26,7 +33,7 @@ export function DataTable({ table: { columns, rows } }: { table: TableData }) {
     <div className="flex min-w-0 flex-col items-start gap-2">
       <Table>
         <TableCaption className="sr-only">
-          Program output, {rows.length} {rows.length === 1 ? "row" : "rows"}
+          {caption}, {rows.length} {rows.length === 1 ? "row" : "rows"}
         </TableCaption>
         <TableHeader>
           <TableRow>
@@ -43,7 +50,12 @@ export function DataTable({ table: { columns, rows } }: { table: TableData }) {
               {cols.map((c, j) => (
                 <TableCell
                   key={j}
-                  className={c.numeric ? "text-right tabular-nums" : "break-words whitespace-pre-wrap"}
+                  className={
+                    c.numeric
+                      ? "text-right tabular-nums"
+                      : // a sentence keeps a readable width when a wide table scrolls
+                        `break-words whitespace-pre-wrap ${c.text[i]!.length > 24 ? "min-w-48" : ""}`
+                  }
                 >
                   {c.text[i]}
                 </TableCell>

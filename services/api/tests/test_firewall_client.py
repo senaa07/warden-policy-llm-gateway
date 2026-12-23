@@ -3,7 +3,7 @@ from typing import Any
 
 import httpx
 import pytest
-from warden_api.firewall_client import FirewallClient
+from warden_api.firewall_client import FirewallClient, close_clients
 from warden_api.web.answer_cache import readers_allow
 from warden_common.errors import WardenError
 
@@ -132,3 +132,23 @@ def test_readers_allow_needs_every_clause() -> None:
     assert readers_allow(["public"], "sam", []) and not readers_allow([], "sam", ["group:hr"])
     for bad in (["&group:hr", "sam"], ["&group:hr", "&"], ["&public"], ["a|b"], [""]):
         assert not readers_allow(bad, "sam", ["group:hr", "a", "b"]), bad
+
+
+async def test_one_client_is_reused_and_keeps_no_cookie(monkeypatch: pytest.MonkeyPatch) -> None:
+    built: list[httpx.AsyncClient] = []
+    real = httpx.AsyncClient.__init__
+
+    def init(self: httpx.AsyncClient, *a: Any, **kw: Any) -> None:
+        built.append(self)
+        real(self, *a, **kw)
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", init)
+    seen: list[httpx.Request] = []
+    c = client(
+        httpx.Response(200, json={"status": "ended"}, headers={"Set-Cookie": "s=1; Path=/"}), seen
+    )
+    await c.end_run("run-1")
+    await c.end_run("run-2")
+    assert len(built) == 1 and "cookie" not in seen[1].headers
+    await close_clients()
+    assert built[0].is_closed

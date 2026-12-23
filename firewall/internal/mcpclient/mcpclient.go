@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,6 +43,14 @@ type TransportFunc func(ctx context.Context, runID, server string) (mcp.Transpor
 // ErrUnknownServer is returned when no transport is configured for a server name.
 var ErrUnknownServer = errors.New("mcpclient: unknown tool server")
 
+// HTTPClient is shared by all tool server connections. It is Go's default client, except that it
+// keeps more than 2 idle connections per server, so parallel calls do not dial again each time.
+var HTTPClient = func() *http.Client {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConnsPerHost = 32
+	return &http.Client{Transport: t}
+}()
+
 // HTTPTransport dials streamable-HTTP endpoints by server name; it ignores the run id.
 func HTTPTransport(urls map[string]string) TransportFunc {
 	return func(_ context.Context, _, server string) (mcp.Transport, error) {
@@ -49,7 +58,7 @@ func HTTPTransport(urls map[string]string) TransportFunc {
 		if !ok {
 			return nil, fmt.Errorf("%w %q", ErrUnknownServer, server)
 		}
-		return &mcp.StreamableClientTransport{Endpoint: u}, nil
+		return &mcp.StreamableClientTransport{Endpoint: u, HTTPClient: HTTPClient}, nil
 	}
 }
 

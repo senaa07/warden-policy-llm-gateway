@@ -163,7 +163,7 @@ func (c *Client) Transport() mcpclient.TransportFunc {
 		if err := waitListening(ctx, ep); err != nil {
 			return nil, err
 		}
-		return &mcp.StreamableClientTransport{Endpoint: ep}, nil
+		return &mcp.StreamableClientTransport{Endpoint: ep, HTTPClient: mcpclient.HTTPClient}, nil
 	}
 }
 

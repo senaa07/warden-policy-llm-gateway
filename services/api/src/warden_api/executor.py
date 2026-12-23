@@ -13,7 +13,7 @@ stable code, never exception text.
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
@@ -538,7 +538,14 @@ class Executor:
         if res.status == "allowed":
             if is_rag:
                 with span("rag search") as rsp:
-                    out_id = await self._run_rag(res.tool_call_id, fw_args, n, state, rsp)
+                    out_id = await self._run_rag(
+                        res.tool_call_id,
+                        fw_args,
+                        n,
+                        state,
+                        rsp,
+                        None if resubmit else concrete,  # a resubmit resolved nothing
+                    )
             elif ext:
                 assert self._external is not None
                 out_id = await self._run_external(step["tool"], res.tool_call_id, fw_args, n, state)
@@ -641,8 +648,11 @@ class Executor:
         never run twice."""
 
         transfer = tool_name == TRANSFER_TOOL
-        # no usable answer from the firewall: for a transfer a broken one counts too
-        lost = {"FIREWALL_UNAVAILABLE", *(["FIREWALL_ERROR"] if transfer else [])}
+        unknown = "OUTCOME_UNKNOWN" if transfer else None
+        if tool_name in ACTIONS:
+            unknown = "TOOL_OUTCOME_UNKNOWN"
+        # no usable answer from the firewall: for a tool that acts a broken one counts too
+        lost = {"FIREWALL_UNAVAILABLE", *(["FIREWALL_ERROR"] if unknown else [])}
 
         async def send(step_no: int) -> ToolCallResult:
             out = await call(step_no)
@@ -669,14 +679,14 @@ class Executor:
             try:
                 out = await self._fw.call_outcome(run_id, n)
             except WardenError as e:
-                raise StepRetry("OUTCOME_UNKNOWN" if transfer else e.code) from None
+                raise StepRetry(unknown or e.code) from None
             if out.outcome == "none":
                 return None  # never started, and closed so that it can never start later
-            if out.outcome == "failed":
+            if out.outcome == "failed":  # it surely never reached the tool: its own code
                 code = out.code or "TOOL_ERROR"
-                raise RunStop(
-                    "failed", await self._failure(tool_name, code, out.output_value_id), n
-                )
+                if code == "TOOL_ERROR":  # only the tool's message can say what happened
+                    code = await self._failure(tool_name, code, out.output_value_id)
+                raise RunStop("halted" if code in STOP_CODES else "failed", code, n)
             if out.outcome == "pending_approval":
                 if approval_id and out.approval_id == approval_id:
                     return await send(n)  # the approved call, not yet used: this is the resubmit
@@ -707,8 +717,8 @@ class Executor:
         try:
             return await send(n)
         except WardenError as e:
-            if transfer and e.code in lost:
-                raise RunStop("failed", "OUTCOME_UNKNOWN", n, TEXTS["OUTCOME_UNKNOWN"]) from None
+            if unknown and e.code in lost:
+                raise RunStop("failed", unknown, n, TEXTS[unknown]) from None
             raise
 
     async def _trace_decided(
@@ -768,6 +778,7 @@ class Executor:
         n: int,
         state: dict[str, Any],
         sp: Span | None = None,
+        concrete: dict[str, Any] | None = None,
     ) -> str:
         """Search as the run's user and post chunk ids only (never text or labels): the firewall
         re-checks the readers, reads each chunk's labels itself and returns the manifest value.
@@ -776,7 +787,9 @@ class Executor:
         assert self._rag is not None
         capability = self._capability_for(state["run_id"])
         try:
-            query = (await self._concrete(fw_args)).get("query")
+            if concrete is None:
+                concrete = await self._concrete(fw_args)
+            query = concrete.get("query")
             if not isinstance(query, str):
                 raise RunStop("failed", "ARGS_INVALID_AT_CALL")
             ids = await self._rag.chunk_ids(state["user_id"], query)
@@ -867,6 +880,7 @@ async def render_answer(
     run_id: str,
     parts: list[dict[str, Any]],
     firewall: Any = None,
+    known: Mapping[tuple[str, str | None], dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Descriptors -> [{"text", "from_retrieved_content"}]. Reads value content (purpose=answer)
     at response time only; the result is returned to the caller and never stored in graph state.
@@ -874,12 +888,16 @@ async def render_answer(
     text. A rag.search manifest is rendered as citations (title + uri) with a `citations` list, only
     when the value's lineage proves it (every listed chunk value is a firewall-set parent; without a
     firewall client nothing is a manifest); manifest-shaped text from any other value is plain text. A field that cannot be read (not JSON, too deeply nested, missing) is withheld as
-    FIELD_UNAVAILABLE. Any other refusal raises WardenError."""
+    FIELD_UNAVAILABLE. Any other refusal raises WardenError. `known` holds parts this call's run
+    already rendered, by (ref, field): values never change, so they are taken as they are."""
     out: list[dict[str, Any]] = []
     for p in parts:
         flag = p["from_retrieved_content"]
         if "literal" in p:
             out.append({"text": p["literal"], "from_retrieved_content": flag})
+            continue
+        if known and (done := known.get((p["ref"], p.get("field")))) is not None:
+            out.append(done)
             continue
         try:
             text = await content.read(p["ref"], "answer", run_id)

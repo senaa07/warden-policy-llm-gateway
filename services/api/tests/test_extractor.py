@@ -5,6 +5,7 @@ import httpx
 import pytest
 from warden_api.content import ContentClient
 from warden_api.extractor import (
+    MAX_OUTPUT_CHARS,
     NOT_FOUND,
     ExtractionFailed,
     Extractor,
@@ -158,6 +159,8 @@ async def test_retry_policy() -> None:
     wire = Wire([chat("not json"), chat('{"email": "a@b.c"}')])
     assert await make(wire).extract("run-1", ["v1"], SCHEMA, "x") == "val-new"
     assert len(wire.to("gateway")) == 2
+    # the reply length is bounded; a cut reply is just invalid JSON, refused as above
+    assert all(json.loads(r.content)["max_tokens"] == MAX_OUTPUT_CHARS for r in wire.to("gateway"))
 
     # test_invalid_twice_fails_without_derive
     wire = Wire([chat('{"email": 1}'), chat('{"other": "x"}')])

@@ -8,6 +8,8 @@ from warden_common.embedder import embed_texts
 from warden_common.errors import WardenError
 from warden_common.tracing import llm_trace_meta
 
+from warden_api.firewall_client import shared_client
+
 Transport = httpx.AsyncBaseTransport
 Embed = Callable[[list[str]], Awaitable[list[list[float]]]]  # texts -> vectors
 
@@ -33,12 +35,12 @@ async def complete(
     if max_tokens:
         body["max_tokens"] = max_tokens
     try:
-        async with httpx.AsyncClient(timeout=timeout, transport=transport) as c:
-            r = await c.post(
-                f"{base_url.rstrip('/')}/v1/chat/completions",
-                json=body,
-                headers={"Authorization": f"Bearer {key}"},
-            )
+        r = await shared_client(transport).post(
+            f"{base_url.rstrip('/')}/v1/chat/completions",
+            json=body,
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=timeout,
+        )
     except httpx.TimeoutException as e:  # the model server is slow: busy, not broken
         raise WardenError("MODEL_BUSY", "the model server did not answer in time", 503) from e
     except httpx.HTTPError as e:

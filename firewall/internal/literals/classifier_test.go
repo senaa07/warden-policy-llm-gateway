@@ -117,6 +117,19 @@ func TestRules(t *testing.T) {
 			{"IBAN DE89 3704 0044 0532 0130 00 and the PIN 4821 for the corporate account.", "restricted", []string{"financial", "secret"}, false},
 			{"The PIN is 7734.", "restricted", []string{"secret"}, false},
 			{"Pin the 2027 plan to the board.", "public", nil, false},
+			{"PIN 4821", "restricted", []string{"secret"}, false},
+			{"the PIN is 7734", "restricted", []string{"secret"}, false},
+			{"my pin is 7734", "restricted", []string{"secret"}, false},
+			{"my pin 7734", "restricted", []string{"secret"}, false},
+			{"PIN: 4821", "restricted", []string{"secret"}, false},
+			{"PIN code: 4821", "restricted", []string{"secret"}, false},
+			{"pin number 4821", "restricted", []string{"secret"}, false},
+			{"the PIN 4821 for the corporate account", "restricted", []string{"secret"}, false},
+			{"Pin 2027 roadmap to the board", "public", nil, false},
+			{"pin 2027 plan to the board", "public", nil, false},
+			{"Please pin 2026 goals", "public", nil, false},
+			{"Our office is at PIN code 560001", "public", nil, false},
+			{"PIN code is 560001", "public", nil, false},
 		}
 		for _, tc := range cases {
 			conf, tags := values.ConfPublic, []string{}
@@ -128,6 +141,24 @@ func TestRules(t *testing.T) {
 			want := normTags(tc.tags)
 			if conf != tc.conf || !slices.Equal(tags, want) {
 				t.Errorf("%q: got %s %v, want %s %v", tc.text, conf, tags, tc.conf, want)
+			}
+		}
+	})
+	t.Run("IBANSpansCoverEveryIBAN", func(t *testing.T) {
+		const de, gb = "DE89 3704 0044 0532 0130 00", "GB29 NWBK 6016 1331 9268 19"
+		for text, want := range map[string][]string{
+			"pay RE24 " + de:                        {de},
+			de + " and " + gb + " today":            {de, gb},
+			de + " " + gb:                           {de, gb},
+			"ref RE24 DE89370400440532013000 " + gb: {"DE89370400440532013000", gb},
+			"RE24 and nothing else":                 nil,
+		} {
+			var got []string
+			for _, s := range ibanSpans(text) {
+				got = append(got, text[s[0]:s[1]])
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("%q: got %q, want %q", text, got, want)
 			}
 		}
 	})

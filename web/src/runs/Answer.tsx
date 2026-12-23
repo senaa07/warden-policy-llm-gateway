@@ -2,7 +2,6 @@ import { useQuery } from "@tanstack/react-query";
 import { EyeOff, FileText, RotateCw, TimerOff } from "lucide-react";
 import { api } from "@/api/client";
 import type { ValueReveal } from "@/api/types";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -94,28 +93,7 @@ function Part({ runId, r, index }: { runId: string; r: Ref; index: number }) {
         </div>
       );
     } else if (c.kind === "table") {
-      body = (
-        <Table>
-          <TableHeader>
-            <TableRow>
-              {c.columns.map((h) => (
-                <TableHead key={h}>{h}</TableHead>
-              ))}
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {c.rows.map((row, i) => (
-              <TableRow key={i}>
-                {row.map((v, j) => (
-                  <TableCell key={j} className="whitespace-pre-wrap break-words">
-                    {v}
-                  </TableCell>
-                ))}
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      );
+      body = <DataTable table={c.table} caption="Result" />;
     } else if (c.kind === "sources") {
       last = true;
       body = (

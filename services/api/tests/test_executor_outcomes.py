@@ -89,7 +89,9 @@ async def test_the_call_step_ends_with_the_right_code_and_keeps_the_receipt_id()
     lost = WardenError("FIREWALL_UNAVAILABLE", "timeout", 503)
     for fw, want in [
         (Fw(lost, CallOutcome("unknown", changes=True)), "OUTCOME_UNKNOWN"),
-        (Fw(lost, CallOutcome("failed", code="SANDBOX_TIMEOUT")), "OUTCOME_UNKNOWN"),
+        # stored "failed": it never reached the tool, so the firewall's own code stands
+        (Fw(lost, CallOutcome("failed", code="GROUP_REQUIRED")), "GROUP_REQUIRED"),
+        (Fw(lost, CallOutcome("failed", code="EXECUTION_FAILED")), "EXECUTION_FAILED"),
         (Fw(lost, CallOutcome("none")), "OUTCOME_UNKNOWN"),  # the second send is lost too
         (Fw(ToolCallResult("failed", code="SANDBOX_TIMEOUT")), "OUTCOME_UNKNOWN"),
         (Fw(ToolCallResult("blocked", code="GROUP_REQUIRED")), "GROUP_REQUIRED"),
@@ -109,6 +111,14 @@ async def test_the_call_step_ends_with_the_right_code_and_keeps_the_receipt_id()
     assert got == {"status": "sent", "amount": "50.00", "memo": 1}
     assert content.reads == [("answer", "run_1")]  # reader-checked for the run's own user
     assert await receipt_of(cast(Any, Content("[1]")), "run_1", "v") == {}
+
+
+async def test_a_lost_answer_of_an_acting_tool_never_says_try_again() -> None:
+    lost = WardenError("FIREWALL_UNAVAILABLE", "timeout", 503)
+    ex = executor(Content(""), Fw(lost, CallOutcome("none")), "mail.send_email")
+    with pytest.raises(RunStop) as e:
+        await ex._call(step("mail.send_email"), [], {}, dict(STATE), None)
+    assert e.value.code == "TOOL_OUTCOME_UNKNOWN"
 
 
 async def test_a_user_without_an_account_gets_an_honest_not_found() -> None:

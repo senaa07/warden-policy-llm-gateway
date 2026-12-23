@@ -21,6 +21,7 @@ from fastapi import FastAPI
 from pydantic import SecretStr
 
 from warden_api.cache import main_redis
+from warden_api.firewall_client import close_clients
 from warden_api.web.app import WebSettings, create_browser_app, parse_origins
 
 log = logging.getLogger(__name__)
@@ -140,7 +141,10 @@ async def serve(main_app: FastAPI, web_app: FastAPI, web_host: str) -> None:
     tasks: list[asyncio.Task[Any]] = [asyncio.create_task(s.serve()) for s in servers]
     await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     stop()  # one server ended (crash or signal): take the other down too
-    await asyncio.gather(*tasks)
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        await close_clients()  # only now: neither app (nor its worker) sends anything more
 
 
 def main() -> None:

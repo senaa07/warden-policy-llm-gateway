@@ -7,7 +7,7 @@ import type { RunEvent } from "./events";
 import { RunTimeline } from "./RunTimeline";
 import { progressSteps, stepName, stepWord } from "./progress";
 import { labelLines, schemaRows } from "@/pages/admin/toolView";
-import { agoText, classifyRevealed, codeText, parseSources, queueText, readersText, sourceLabel } from "./format";
+import { CODE_TEXT, agoText, classifyRevealed, codeText, parseSources, queueText, readersText, sourceLabel } from "./format";
 
 function ev(seq: number, over: Partial<RunEvent> = {}): RunEvent {
   return {
@@ -176,11 +176,12 @@ describe("queue and saved answer texts", () => {
 
   it("a list of records is a table with text cells, one record is a field list", () => {
     const c = classifyRevealed('[{"id":"m-1","subject":"<b>Hi</b>"},{"id":"m-2","from":"a@x.test"}]');
-    expect(c).toEqual({
+    expect(c).toMatchObject({
       kind: "table",
-      columns: ["id", "subject", "from"],
-      rows: [["m-1", "<b>Hi</b>", ""], ["m-2", "", "a@x.test"]],
+      table: { columns: ["id", "subject", "from"] },
     });
+    const rows = c.kind === "table" ? c.table.rows.map((r) => r.map((x) => x?.text ?? "")) : [];
+    expect(rows).toEqual([["m-1", "<b>Hi</b>", ""], ["m-2", "", "a@x.test"]]);
     expect(classifyRevealed('{"a":1,"b":"x"}').kind).toBe("fields");
   });
 
@@ -188,6 +189,23 @@ describe("queue and saved answer texts", () => {
     for (const c of ["RECIPIENT_NOT_IN_REQUEST", "TOOL_OUTCOME_UNKNOWN", "READER_DENIED", "RUN_TIMEOUT", "STEP_FAILED", "STEP_ALREADY_USED", "CAPABILITY_REVOKED"])
       expect(codeText(c)).toBeTruthy();
     expect(codeText("RECIPIENT_NOT_IN_REQUEST")).toBe("The address was not in your question, so someone must approve it first.");
+  });
+
+  // the list is services/api/src/warden_api/results.py UNCLEAR: the action may have run
+  it("tells to check before trying again wherever an action may have run", () => {
+    const unclear = [
+      "OUTCOME_UNKNOWN", "TOOL_OUTCOME_UNKNOWN", "SANDBOX_TIMEOUT", "EXECUTION_INTERRUPTED",
+      "EXTERNAL_RESULT_TIMEOUT", "EXECUTION_FAILED", "RUN_TIMEOUT", "RUN_CANCELLED",
+    ];
+    for (const c of unclear) expect(codeText(c), c).toMatch(/check/i);
+    // only these can never follow an action: every other "again" comes with a check
+    const beforeAnyAction = [
+      "QUEUE_FULL", "RUN_EXPIRED", "RUN_LIMIT", "RESTRICTED_REFUSED", "QUESTION_UNREADABLE",
+      "NO_SKILL_MATCH", "PLAN_INVALID", "PLANNER_FAILED", "SERVICE_STARTING", "STARTING",
+      "STEP_ALREADY_USED", "TOOL_CHANGED", "TOOL_DEFINITION_CHANGED", "UNAUTHENTICATED",
+    ];
+    for (const [c, text] of Object.entries(CODE_TEXT))
+      if (!beforeAnyAction.includes(c) && /again/i.test(text)) expect(text, c).toMatch(/check/i);
   });
 
   it("age of a saved answer, also with a clock that is off", () => {

@@ -965,6 +965,9 @@ async def test_saved_answers(
             assert (r["s"], r["cached_from"]) == ("completed", origin)
             assert await pool.fetchval("SELECT queued_query FROM runs WHERE id=$1", hit) is None
             assert hit in h.fw.started and hit in h.fw.ended
+            wr = h.web.state.web_runs
+            assert hit not in (await h.app.state.run_service.runtime()).deps.answers
+            assert hit not in wr._nopark
             # a stop after the saved answer's event and before the run's end: the repeated first step
             # ends the run and never answers a second time
             await pool.execute(

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"log/slog"
 	"os"
 	"regexp"
@@ -119,8 +120,10 @@ type Manager struct {
 	// (WARDEN_SANDBOX_IDLE); zero means DefaultIdle.
 	IdleAfter time.Duration
 
-	mu      sync.Mutex
-	locks   map[string]*sync.Mutex
+	// locks serialize work on one (run, server). A fixed set: runs never end their keys, and two
+	// keys on one stripe only wait for each other. No method holds two stripes at once.
+	locks   [lockStripes]sync.Mutex
+	mu      sync.Mutex // guards project
 	project string
 }
 
@@ -144,18 +147,12 @@ func (m *Manager) log() *slog.Logger {
 	return slog.Default()
 }
 
+const lockStripes = 256
+
+var lockSeed = maphash.MakeSeed()
+
 func (m *Manager) lockFor(key string) *sync.Mutex {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.locks == nil {
-		m.locks = map[string]*sync.Mutex{}
-	}
-	l, ok := m.locks[key]
-	if !ok {
-		l = &sync.Mutex{}
-		m.locks[key] = l
-	}
-	return l
+	return &m.locks[maphash.String(lockSeed, key)%lockStripes]
 }
 
 func dockerErr(err error) *Error {
