@@ -232,7 +232,7 @@ services:
       WARDEN_QUEUE_MAX_WAIT_S: ${WARDEN_QUEUE_MAX_WAIT_S:-3600}
       WARDEN_ANSWER_TTL_S: ${WARDEN_ANSWER_TTL_S:-18000}
       WARDEN_ANSWER_MIN_SIMILARITY: ${WARDEN_ANSWER_MIN_SIMILARITY:-0.75}
-      WARDEN_APPROVAL_POLL_SECONDS: ${WARDEN_APPROVAL_POLL_SECONDS:-0.5}
+      WARDEN_APPROVAL_POLL_SECONDS: ${WARDEN_APPROVAL_POLL_SECONDS:-0.5}  # auto-resume poll interval
       WARDEN_LANGFUSE_PUBLIC_URL: ${WARDEN_LANGFUSE_PUBLIC_URL:-}
       # shown by the admin usage page (the gateway enforces the same caps from the same settings)
       WARDEN_CLAUDE_MAX_CALLS_PER_5H: ${WARDEN_CLAUDE_MAX_CALLS_PER_5H:-50}
@@ -247,7 +247,6 @@ services:
       LITELLM_KEY_EMBEDDER: ${LITELLM_KEY_EMBEDDER:-}  # skill-selection fallback + rag.search query embedding
       WARDEN_RAG_DEFS_PORT: "8310"  # list-only MCP definitions of rag.search; not published, compose network only
       WARDEN_SKILL_MIN_SIMILARITY: ${WARDEN_SKILL_MIN_SIMILARITY:-0.55}  # calibration knob
-      WARDEN_APPROVAL_POLL_SECONDS: ${WARDEN_APPROVAL_POLL_SECONDS:-2}  # auto-resume poll interval
       LITELLM_KEY_EXTRACTOR: ${LITELLM_KEY_EXTRACTOR:-}  # quarantined extractor (local route only)
       LITELLM_KEY_TOPIC: ${LITELLM_KEY_TOPIC:-}  # topic check (local route only)
       TOOLS_DEV_SIGNING_KEY: ${TOOLS_DEV_SIGNING_KEY}
