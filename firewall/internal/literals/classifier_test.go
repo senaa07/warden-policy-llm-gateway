@@ -113,6 +113,7 @@ func TestRules(t *testing.T) {
 			{"AB 12 34 56 C", "restricted", []string{"pii"}, false},
 			{"1234 5678 9012", "restricted", []string{"pii"}, false},
 			{"We will pay on Friday.", "public", nil, false},
+			{"To pay for the computer that was ordered.", "public", nil, false},
 		}
 		for _, tc := range cases {
 			conf, tags := values.ConfPublic, []string{}
