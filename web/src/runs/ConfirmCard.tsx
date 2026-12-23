@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
+import { Clock } from "lucide-react";
 import type { Confirmation } from "@/api/types";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 
 const groupIban = (iban: string) => iban.replace(/\s+/g, "").replace(/(.{4})(?=.)/g, "$1 ");
 
@@ -36,10 +37,11 @@ export function ConfirmCard({
     if (expired) onExpired();
   }, [expired]); // eslint-disable-line react-hooks/exhaustive-deps -- once, when the time runs out
 
+  const soon = left !== null && left <= 120;
   const rows: [string, string, string?][] = [
     ["Tool", c.tool, "font-mono"],
-    ["Recipient IBAN", groupIban(c.args.recipient_iban), "font-mono"],
-    ["Amount", `${c.args.amount} ${c.args.currency}`, "text-lg font-semibold"],
+    ["Recipient IBAN", groupIban(c.args.recipient_iban), "font-mono text-base"],
+    ["Amount", `${c.args.amount} ${c.args.currency}`, "text-2xl font-semibold tabular-nums"],
     ["Memo", c.args.memo || "none"],
   ];
   return (
@@ -48,33 +50,38 @@ export function ConfirmCard({
       tabIndex={-1}
       role="group"
       aria-labelledby="confirm-title"
-      className="border-primary outline-none focus-visible:ring-[3px] focus-visible:ring-ring"
+      className="animate-enter border-2 border-primary outline-none focus-visible:ring-[3px] focus-visible:ring-ring"
     >
       <CardHeader>
         <CardTitle id="confirm-title">Confirm this transfer</CardTitle>
+        <CardDescription>Nothing is sent until you confirm. Check the recipient and the amount.</CardDescription>
       </CardHeader>
-      <CardContent className="flex flex-col gap-3 text-sm">
-        <dl className="grid gap-x-4 gap-y-1 sm:grid-cols-[auto_1fr]">
+      <CardContent className="flex flex-col gap-4 text-sm">
+        <dl className="grid items-baseline gap-x-6 gap-y-2 sm:grid-cols-[auto_1fr]">
           {rows.map(([name, value, style]) => (
             <div key={name} className="contents">
               <dt className="text-muted-foreground">{name}</dt>
-              <dd className={`mb-1 whitespace-pre-wrap break-words sm:mb-0 ${style ?? ""}`}>
+              <dd className={`mb-1 break-words whitespace-pre-wrap sm:mb-0 ${style ?? ""}`}>
                 {value}
               </dd>
             </div>
           ))}
         </dl>
         {expired ? (
-          <p role="alert">Time is up. This transfer was not sent from this card.</p>
+          <p role="alert" className="font-medium text-destructive">
+            Time is up. This transfer was not sent from this card.
+          </p>
         ) : (
           left !== null && (
-            <p>
+            <p className={`flex items-center gap-2 tabular-nums ${soon ? "font-medium text-warning" : "text-muted-foreground"}`}>
+              <Clock aria-hidden="true" className="size-4" />
               Time left: {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}
+              {soon && " (ending soon)"}
             </p>
           )
         )}
-        <div className="flex flex-wrap gap-2">
-          <Button type="button" disabled={busy || expired} onClick={() => onDecide("confirm")}>
+        <div className="flex flex-wrap gap-3">
+          <Button type="button" loading={busy} disabled={expired} onClick={() => onDecide("confirm")}>
             Confirm transfer
           </Button>
           <Button
