@@ -1430,7 +1430,7 @@ async def test_a_repeated_tool_step_asks_the_firewall_before_it_sends() -> None:
     fw = CountingFW(O("unknown", changes=True))
     with pytest.raises(RunStop) as e:
         await _send(fw, 3)
-    assert (e.value.code, fw.sent) == ("TOOL_OUTCOME_UNKNOWN", [])
+    assert (e.value.code, fw.sent) == ("WORKER_LOST", [])
     # unknown and it only reads: sent again, under a step number of its own
     fw = CountingFW(O("unknown", changes=False))
     await _send(fw, 2)
@@ -1459,11 +1459,11 @@ async def test_a_lost_answer_is_not_a_reason_to_send_again() -> None:
     from warden_api.executor import RunStop
     from warden_api.firewall_client import CallOutcome as O
 
-    lost = WardenError("FIREWALL_UNAVAILABLE", "timeout", 503)
+    lost = WardenError("FIREWALL_REPLY_LOST", "timeout", 503)
     fw = CountingFW(O("unknown", changes=True), send_error=lost)  # the call may have run
     with pytest.raises(RunStop) as e:
         await _send(fw, 1)
-    assert (e.value.code, fw.sent, fw.asked) == ("TOOL_OUTCOME_UNKNOWN", [7], 1)
+    assert (e.value.code, fw.sent, fw.asked) == ("FIREWALL_REPLY_LOST", [7], 1)
     fw = CountingFW(O("none"), send_error=lost)  # it never started: one more send is safe
     assert (await _send(fw, 1)).status == "allowed" and fw.sent == [7, 7]
 

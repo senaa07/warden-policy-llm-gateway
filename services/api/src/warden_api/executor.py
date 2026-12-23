@@ -19,6 +19,7 @@ from typing import Any, Literal, Protocol
 
 from jsonschema import FormatChecker
 from jsonschema.validators import validator_for
+from warden_common.codes import ran
 from warden_common.errors import WardenError
 
 from warden_api.content import ContentClient
@@ -26,24 +27,20 @@ from warden_api.extractor import NOT_FOUND, ExtractionFailed, Extractor, ModelBu
 from warden_api.firewall_client import FirewallClient, ToolCallResult, reader_clauses
 from warden_api.plan.validate import Catalog
 from warden_api.rag_manifest import chunk_values_of, parse_manifest
-from warden_api.results import ACTIONS, TEXTS, action_facts
+from warden_api.results import ACTIONS, Result, action_facts, fixed_text
 from warden_api.spans import Span, flag_message, label, span, tool_outcome
 
 
 class StepRetry(Exception):
     """The firewall's record of an interrupted call could not be read: nothing is sent and the run
     does not end here. The step is left to its next attempt (and ended after the last one).
-    Outside the broker (no next attempt) the run ends with `code`, the firewall's own failure."""
+    Outside the broker (no next attempt) the run ends with `code`: why the record was asked for."""
 
     def __init__(self, code: str = "FIREWALL_UNAVAILABLE") -> None:
         super().__init__(code)
         self.code = code
 
 
-UNKNOWN_TEXT = (
-    "Warden stopped while this action was running, so it may or may not have happened. "
-    "Check before you try again."
-)
 MAX_EXECUTED = 20  # calls + extracts + answers actually run (same bound as the validator)
 # A denial with one of these codes ends the run: the firewall refuses everything after it.
 STOP_CODES = frozenset(
@@ -60,23 +57,7 @@ STOP_CODES = frozenset(
 )
 _CODE = re.compile(r"\A[A-Z][A-Z0-9_]{1,63}\Z")  # a stable code, never free text
 
-# What a failed tool call means. Tool error text is untrusted: it only ever picks one of these
-# closed codes, for the one tool named, and each of them ends the run.
 TRANSFER_TOOL = "banking.schedule_transfer"
-TRANSFER_REFUSALS = frozenset({"INSUFFICIENT_FUNDS", "AMOUNT_INVALID", "CURRENCY_NOT_SUPPORTED"})
-# After the call was allowed, "nothing was sent" is only certain for these: the sandbox never
-# started, or the tool's message STARTS with one of them. Any other failure may have moved money.
-NOT_SENT = TRANSFER_REFUSALS | {
-    "IDEMPOTENCY_CONFLICT",
-    "BANK_UNAVAILABLE",
-    "TOOL_CREDENTIAL_INVALID",
-}
-# tool -> the user's own thing it reports as absent (the backend's fixed words)
-OWN_RECORD = {
-    "banking.list_transactions": "account",
-    "banking.account_balance": "account",
-    "hr.my_record": "employee",
-}
 BALANCE_TOOL = "banking.account_balance"
 RECEIPT_FIELDS = (
     "account",  # of a balance
@@ -591,46 +572,22 @@ class Executor:
             )
         if res.code in STOP_CODES:
             raise RunStop("halted", res.code, n, res.safe_message)
-        if res.status == "failed":
-            code = await self._failure(step["tool"], res.code, res.output_value_id)
-            if code == "NOT_FOUND":  # the user has no such record: an honest answer, no more steps
-                nothing = {"literal": NOT_FOUND, "from_retrieved_content": False}
-                return StepOutcome(
-                    "continue",
-                    {
-                        "todo": [],
-                        "answer": [nothing],
-                        "step_no": n + 1,
-                        "executed": state["executed"] + 1,
-                        "pending_args": None,
-                    },
-                )
-            if code != res.code:
-                raise RunStop("failed", code, n, TEXTS[code])
+        # a tool that only reads has no such record for this user: an honest answer, no more steps
+        if res.status == "failed" and res.code == "NOT_FOUND":
+            nothing = {"literal": NOT_FOUND, "from_retrieved_content": False}
+            return StepOutcome(
+                "continue",
+                {
+                    "todo": [],
+                    "answer": [nothing],
+                    "step_no": n + 1,
+                    "executed": state["executed"] + 1,
+                    "pending_args": None,
+                },
+            )
         # blocked (a firewall denial) or failed (a tool/sandbox failure): one plan, so the run ends
         # with the firewall's code. If the firewall halted the run, finalize keeps `halted`.
         raise RunStop("failed", res.code, n, res.safe_message)
-
-    async def _failure(self, tool: str, code: str, value_id: str) -> str:
-        """The run's code for a failed call: the firewall's, or a more exact one of a closed set."""
-        transfer = tool == TRANSFER_TOOL
-        if transfer and code == "SANDBOX_UNAVAILABLE":
-            return code
-        if code != "TOOL_ERROR" or not (transfer or tool in OWN_RECORD):
-            return "OUTCOME_UNKNOWN" if transfer else code
-        try:
-            text = await self._content.read(value_id, "control", self._run_id)
-        except WardenError:
-            text = ""
-        # the MCP server puts its own fixed words before the tool's message
-        text = text.removeprefix(f"Error executing tool {tool.split('.', 1)[1]}: ")
-        if not transfer:
-            absent = text.startswith(f"NOT_FOUND: {OWN_RECORD[tool]} not found")
-            return "NOT_FOUND" if absent else code
-        head = re.match(r"[A-Z][A-Z0-9_]+", text)
-        if head is None or head[0] not in NOT_SENT:
-            return "OUTCOME_UNKNOWN"
-        return head[0] if head[0] in TRANSFER_REFUSALS else code
 
     async def _send_call(
         self,
@@ -647,12 +604,8 @@ class Executor:
         record says what became of it first (`call_outcome`). A tool that changes something is
         never run twice."""
 
-        transfer = tool_name == TRANSFER_TOOL
-        unknown = "OUTCOME_UNKNOWN" if transfer else None
-        if tool_name in ACTIONS:
-            unknown = "TOOL_OUTCOME_UNKNOWN"
-        # no usable answer from the firewall: for a tool that acts a broken one counts too
-        lost = {"FIREWALL_UNAVAILABLE", *(["FIREWALL_ERROR"] if unknown else [])}
+        def stop(reason: str) -> RunStop:
+            return RunStop("failed", reason, n, fixed_text(Result("failed", reason), {}))
 
         async def send(step_no: int) -> ToolCallResult:
             out = await call(step_no)
@@ -675,17 +628,15 @@ class Executor:
                 approval_id=approval_id or None,
             )
 
-        async def after_a_stop() -> ToolCallResult | None:
+        async def after_a_stop(why: str) -> ToolCallResult | None:
             try:
                 out = await self._fw.call_outcome(run_id, n)
-            except WardenError as e:
-                raise StepRetry(unknown or e.code) from None
+            except WardenError:
+                raise StepRetry(why) from None
             if out.outcome == "none":
                 return None  # never started, and closed so that it can never start later
             if out.outcome == "failed":  # it surely never reached the tool: its own code
                 code = out.code or "TOOL_ERROR"
-                if code == "TOOL_ERROR":  # only the tool's message can say what happened
-                    code = await self._failure(tool_name, code, out.output_value_id)
                 raise RunStop("halted" if code in STOP_CODES else "failed", code, n)
             if out.outcome == "pending_approval":
                 if approval_id and out.approval_id == approval_id:
@@ -695,31 +646,34 @@ class Executor:
                 )
             if out.outcome == "done" and not ext:
                 return ToolCallResult("allowed", output_value_id=out.output_value_id)
-            if out.changes:  # unknown (or a done call whose result post was lost): may have run
-                if transfer:
-                    raise RunStop("failed", "OUTCOME_UNKNOWN", n, TEXTS["OUTCOME_UNKNOWN"])
-                raise RunStop("failed", "TOOL_OUTCOME_UNKNOWN", n, UNKNOWN_TEXT)
+            if out.changes:
+                if out.outcome == "done":  # run by the api itself, which lost the answer
+                    raise stop("RESULT_NOT_SAVED")
+                # unknown: it may have run, so never a reason that says it did not
+                known = (r for r in (out.code, why) if r and ran(r) != "no")
+                raise stop(next(known, "TOOL_OUTCOME_UNKNOWN"))
             # a tool that only reads: again, under a step number of its own (the old one is used)
             return await send(n + 1_000_000 * max(1, self._attempt))
 
         if self._attempt > 1:  # also a resubmit after an approval: it may have been sent already
-            found = await after_a_stop()
+            found = await after_a_stop("WORKER_LOST")
             if found is not None:
                 return found
         try:
             return await send(n)
         except WardenError as e:
-            if e.code not in lost:
+            if e.code != "FIREWALL_UNAVAILABLE" and ran(e.code) == "no":
                 raise
-        found = await after_a_stop()  # no answer: it may have run
+            why = e.code
+        found = await after_a_stop(why)  # no usable answer: it may have run
         if found is not None:
             return found
         try:
             return await send(n)
         except WardenError as e:
-            if unknown and e.code in lost:
-                raise RunStop("failed", unknown, n, TEXTS[unknown]) from None
-            raise
+            if ran(e.code) == "no":
+                raise
+            raise stop(e.code) from None
 
     async def _trace_decided(
         self, tool: str, res: ToolCallResult, fw_args: dict[str, dict[str, Any]], resubmit: bool
@@ -764,9 +718,14 @@ class Executor:
         the output value the firewall labelled (never the text we got)."""
         assert self._external is not None
         content, is_error = await self._external.run(tool, await self._concrete(fw_args))
-        posted = await self._fw.post_result(
-            tool_call_id, content, is_error, self._capability_for(state["run_id"])
-        )
+        try:
+            posted = await self._fw.post_result(
+                tool_call_id, content, is_error, self._capability_for(state["run_id"])
+            )
+        except WardenError as e:  # the tool ran, whatever the firewall says about its result
+            log.warning("result of %s not posted: %s", tool_call_id, e.code)
+            code = "TOOL_ERROR" if is_error else "RESULT_NOT_SAVED"
+            raise RunStop("failed", code, n, fixed_text(Result("failed", code), {})) from None
         if posted.status == "failed":  # a tool error ends the run, as a sandbox failure does
             raise RunStop("failed", "TOOL_ERROR", n, "The tool reported an error.")
         return posted.output_value_id

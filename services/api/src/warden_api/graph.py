@@ -47,6 +47,7 @@ from langgraph.types import Command, interrupt
 from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
+from warden_common.codes import code_of
 from warden_common.errors import WardenError
 from warden_common.tracing import tracing_enabled
 
@@ -871,7 +872,12 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             if e.step is not None and e.safe_message is not None:
                 # code + safe_message come from the firewall's decision, never from exception text
                 out_["blocked"] = [
-                    {"step": e.step, "code": e.code, "safe_message": e.safe_message[:500]}
+                    {
+                        "step": e.step,
+                        "code": e.code,
+                        "result_code": code_of(e.code),
+                        "safe_message": e.safe_message[:500],
+                    }
                 ]
             return out_
         patch: dict[str, Any] = {**out.update, "resubmit": False}
@@ -975,6 +981,9 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         answer_refs: list[tuple[str, str, str | None]] = []
         not_found = nothing = worded = False
         known: dict[tuple[str, str | None], dict[str, Any]] = {}  # parts already read
+        # a step that failed is still the first one to do
+        at = next(iter(s.get("todo") or []), {})
+        at_transfer = at.get("step", {}).get("tool") == TRANSFER_TOOL
 
         def result() -> Result:
             return result_of(
@@ -984,6 +993,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                 missing=s.get("missing") or (),
                 not_available=s.get("not_available", False),
                 not_found=nothing,
+                transfer=at_transfer,
             )
 
         try:

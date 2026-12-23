@@ -15,6 +15,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Header, Query, Request
 from starlette.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
+from warden_common.codes import code_of
 from warden_common.errors import WardenError
 
 from warden_api.web.app_state import pool_of
@@ -84,6 +85,7 @@ def frame(row: Any) -> str:
         "tool": row["tool"],
         "decision": row["decision"],
         "code": row["code"],
+        "result_code": code_of(row["code"]) if row["code"] else None,
         "message": row["message"],
         "refs": json.loads(refs) if isinstance(refs, str) else refs,
         "approval_id": row["approval_id"],

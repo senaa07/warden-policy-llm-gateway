@@ -14,6 +14,7 @@ from typing import Annotated, Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Query, Request, Response
+from warden_common.codes import code_of
 from warden_common.errors import WardenError
 
 from warden_api.plan.ask import label_of, question_of
@@ -46,6 +47,11 @@ def _refs(raw: Any) -> list[dict[str, Any]]:
     return [{k: r[k] for k in REF_KEYS if k in r} for r in items or []]
 
 
+def _number(reason: str | None) -> int | None:
+    """The result code beside a reason (docs/result-codes.md); none without a reason."""
+    return code_of(reason) if reason else None
+
+
 def _event(row: Any) -> dict[str, Any]:
     return {
         "seq": row["seq"],
@@ -54,6 +60,7 @@ def _event(row: Any) -> dict[str, Any]:
         "tool": row["tool"],
         "decision": row["decision"],
         "code": row["code"],
+        "result_code": _number(row["code"]),
         "message": row["message"],
         "refs": _refs(row["refs"]),
         "approval_id": row["approval_id"],
@@ -121,7 +128,8 @@ def _result(row: Any) -> dict[str, Any] | None:
         {**m, "label": label_of(m["tool"], m["arg"]), "question": question_of(m["tool"], m["arg"])}
         for m in result.get("missing") or []
     ]
-    return {**result, "missing": missing}
+    # stored before result codes existed: computed from its reason
+    return {"result_code": code_of(result["code"]), **result, "missing": missing}
 
 
 async def _confirmation(request: Request, user: SessionUser, approvals: Any) -> Any:
@@ -209,6 +217,7 @@ async def get_run(
         "started_at": _iso(run["started_at"]),
         "ended_at": _iso(run["ended_at"]),
         "error_code": ended["code"] if ended else None,
+        "result_code": _number(ended["code"]) if ended else None,
         "can_confirm_restricted": confirm,
         "answer_parts": _refs(answer["refs"]) if answer else [],
         "approvals": [
@@ -544,6 +553,7 @@ async def run_trace(
                 "tool": c["tool_name"],
                 "status": c["status"],
                 "error_code": c["error_code"],
+                "result_code": _number(c["error_code"]),
                 "executor": c["executor"],
                 "approval_id": c["approval_id"],
                 "output_value_id": c["output_value_id"],

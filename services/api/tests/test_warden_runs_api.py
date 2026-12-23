@@ -148,11 +148,12 @@ async def test_answer_parts_block_and_withheld() -> None:
         r = await c.post("/v1/runs", json=BODY, headers=auth())
     out = r.json()
     assert out["status"] == "failed"
-    assert out["error_code"] == "CAPABILITY_CONSTRAINT"
+    assert out["error_code"] == "CAPABILITY_CONSTRAINT" and out["result_code"] == 403
     assert out["blocked"] == [
         {
             "step": 1,
             "code": "CAPABILITY_CONSTRAINT",
+            "result_code": 403,
             "safe_message": "msg for CAPABILITY_CONSTRAINT",
         }
     ]

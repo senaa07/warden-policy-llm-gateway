@@ -213,6 +213,11 @@ async def close_clients() -> None:
         await _clients.pop(key).aclose()
 
 
+# No connection was made, so not one byte left. Any other error (a read or write that broke off, a
+# connection closed without a reply) can come after the firewall has the request.
+NEVER_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
 class FirewallClient:
     def __init__(
         self,
@@ -231,8 +236,14 @@ class FirewallClient:
         return {"Authorization": f"Bearer {mint(self._secret, self._caller, 'firewall')}"}
 
     async def _send(
-        self, method: str, path: str, body: dict[str, Any] | None, headers: dict[str, str]
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None,
+        headers: dict[str, str],
+        lost: str = "FIREWALL_UNAVAILABLE",
     ) -> httpx.Response:
+        """`lost` is the reason when the request may have reached the firewall and no reply came."""
         checked_path(path)  # an id with `/`, dots or `#` never reaches a URL
         try:
             return await shared_client(self._transport).request(
@@ -242,8 +253,10 @@ class FirewallClient:
                 headers={**headers, **traceparent_headers()},  # the firewall's spans join the run
                 timeout=30,
             )
-        except httpx.HTTPError as e:
+        except NEVER_SENT as e:
             raise WardenError("FIREWALL_UNAVAILABLE", "firewall unreachable", 503) from e
+        except httpx.HTTPError as e:
+            raise WardenError(lost, "no reply from the firewall", 503) from e
 
     async def start_run(self, run_id: str, agent_id: str, user_id: str, query: str) -> RunStart:
         """Single use: a second start is 409 RUN_ALREADY_STARTED. Also surfaces BUNDLE_CHANGED,
@@ -336,7 +349,7 @@ class FirewallClient:
             body["approval_id"] = approval_id
         headers = {**self._auth(), "X-Warden-Capability": f"Capability {capability}"}
         res = _parse_outcome(
-            await self._send("POST", "/v1/toolcalls", body, headers),
+            await self._send("POST", "/v1/toolcalls", body, headers, "FIREWALL_REPLY_LOST"),
             external=executor == "external",
         )
         return res

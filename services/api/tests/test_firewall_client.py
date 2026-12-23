@@ -115,12 +115,21 @@ async def test_toolcall_outcomes() -> None:
             await call(client(httpx.Response(status, json={"code": err, "message": "m"})))
         assert e.value.code == err
 
-    def boom(_: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("down")
+    # only a connection that was never made proves that nothing was sent
+    for exc, reason in [
+        (httpx.ConnectError, "FIREWALL_UNAVAILABLE"),
+        (httpx.ConnectTimeout, "FIREWALL_UNAVAILABLE"),
+        (httpx.ReadTimeout, "FIREWALL_REPLY_LOST"),
+        (httpx.WriteError, "FIREWALL_REPLY_LOST"),
+        (httpx.RemoteProtocolError, "FIREWALL_REPLY_LOST"),
+    ]:
 
-    with pytest.raises(WardenError) as e:
-        await call(FirewallClient(FW, "s", transport=httpx.MockTransport(boom)))
-    assert e.value.code == "FIREWALL_UNAVAILABLE"
+        def boom(_: httpx.Request, exc: type[httpx.TransportError] = exc) -> httpx.Response:
+            raise exc("down")
+
+        with pytest.raises(WardenError) as e:
+            await call(FirewallClient(FW, "s", transport=httpx.MockTransport(boom)))
+        assert e.value.code == reason
 
 
 def test_readers_allow_needs_every_clause() -> None:

@@ -14,6 +14,7 @@ import asyncpg
 from fastapi import APIRouter, Depends, Header
 from pydantic import BaseModel
 from warden_common import service_token
+from warden_common.codes import code_of
 from warden_common.errors import Unauthenticated, WardenError
 from warden_common.tracing import (
     add_trace_tags,
@@ -419,6 +420,7 @@ def build_router(
         d = dict(row)
         if who == CLI_CALLER and run_id in finished:  # answer content: operator CLI only
             d["result"] = finished[run_id]
+        d["result_code"] = code_of(d["error"]) if d["error"] else None
         d["policy_bundle_sha"] = d["policy_bundle_sha"].hex()
         d["cost_usd"] = float(d["cost_usd"])
         for k in ("started_at", "ended_at"):
@@ -499,10 +501,12 @@ def _response(summary: dict[str, Any]) -> dict[str, Any]:
     """Only answer parts, the firewall's own codes and safe messages, and approval handles: never
     the content of a value that is not part of the answer, never an exception text. `step` in
     `blocked` / `approvals` is the firewall call index (1-based), not the plan step id."""
+    reason = summary.get("error_code", "")
     return {
         "run_id": summary.get("run_id", ""),
         "status": summary.get("status", "failed"),
-        "error_code": summary.get("error_code", ""),
+        "error_code": reason,
+        "result_code": code_of(reason) if reason else None,
         "answer_parts": summary.get("parts", []),
         "blocked": summary.get("blocked", []),
         "approvals": summary.get("approvals", []),
