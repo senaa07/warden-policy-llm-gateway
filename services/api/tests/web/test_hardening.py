@@ -284,3 +284,15 @@ def test_old_answers_take_their_fields_from_the_plan_only_when_certain() -> None
     branch = {"op": "if_enum", "cases": {"a": [ans(named)], "b": [ans(whole)]}}
     assert _legacy_fields({"steps": [branch]}, 1) == [""]  # which branch ran is unknown
     assert _legacy_fields(None, 1) == [""]
+
+
+def test_a_run_is_finished_by_its_stored_status_not_by_the_end_stamp() -> None:
+    """The firewall stamps `ended_at` (and halts by status) before the api stores the end."""
+    from warden_api.web.views import _result
+
+    def run(status: str, error: str | None = None) -> Any:
+        return {"status": status, "error": error, "result": None, "ended_at": "stamped"}
+
+    assert _result(run("running")) is None and _result(run("halted")) is None
+    assert _result(run("halted", "RUN_HALTED"))["code"] == "RUN_HALTED"  # type: ignore[index]
+    assert _result(run("completed"))["code"] == "OK"  # type: ignore[index]

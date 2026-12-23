@@ -21,7 +21,7 @@ from warden_api.web.app_state import pool_of
 from warden_api.web.deps import current_user
 from warden_api.web.run_events import channel
 from warden_api.web.sessions import SessionUser, session_alive
-from warden_api.web.visibility import run_not_found, visible_run
+from warden_api.web.visibility import is_final, run_not_found, visible_run
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1")
@@ -132,9 +132,10 @@ async def _events(
                 checked = loop.time()
                 if not await session_alive(pool, user.session_hash):
                     return
-                if not await pool.fetchval(
-                    "SELECT ended_at IS NULL AND source = 'web' FROM runs WHERE id = $1", run_id
-                ):
+                run = await pool.fetchrow(
+                    "SELECT status::text AS status, error, source FROM runs WHERE id = $1", run_id
+                )
+                if run is None or run["source"] != "web" or is_final(run):
                     closing = True  # one more read first: a last event may just have landed
                     continue
             if rows:
