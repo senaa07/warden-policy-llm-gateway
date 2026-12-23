@@ -1,7 +1,7 @@
 {
 "codes": [
 {"code": 200, "name": "OK", "ran": "yes", "means": "The action ran and its result is saved."},
-{"code": 202, "name": "WAITING", "ran": "no", "means": "An approver or the user must agree first."},
+{"code": 202, "name": "WAITING", "ran": "no", "means": "Allowed or not decided yet: an approval, a confirmation or an outside result is awaited."},
 {"code": 400, "name": "BAD_INPUT", "ran": "no", "means": "Missing or wrong arguments."},
 {"code": 401, "name": "NO_VALID_PERMISSION", "ran": "no", "means": "The run token or tool credential is missing, invalid or revoked."},
 {"code": 403, "name": "NOT_ALLOWED", "ran": "no", "means": "A rule says no."},

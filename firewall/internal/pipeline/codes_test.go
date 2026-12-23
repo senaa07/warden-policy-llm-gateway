@@ -73,7 +73,8 @@ func TestResultCodeInReplies(t *testing.T) {
 		reply any
 		want  string
 	}{
-		{Outcome{Status: StatusAllowed, ToolCallID: "tc"}, `{"status":"allowed","tool_call_id":"tc","result_code":200}`},
+		{Outcome{Status: StatusAllowed, OutputValueID: "v"}, `{"status":"allowed","output_value_id":"v","result_code":200}`},
+		{Outcome{Status: StatusAllowed, ToolCallID: "tc"}, `{"status":"allowed","tool_call_id":"tc","result_code":202}`},
 		{Outcome{Status: StatusPendingApproval}, `{"status":"pending_approval","result_code":202}`},
 		{Outcome{Status: StatusBlocked, Code: "TAG_DENIED"}, `{"status":"blocked","code":"TAG_DENIED","result_code":403}`},
 		{Outcome{Status: StatusFailed, Code: CodeToolReplyLost}, `{"status":"failed","code":"TOOL_REPLY_LOST","result_code":504}`},

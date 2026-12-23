@@ -192,10 +192,14 @@ func resultCode(status, reason string) int {
 // no path can miss it.
 func (o Outcome) MarshalJSON() ([]byte, error) {
 	type plain Outcome
+	n := resultCode(o.Status, o.Code)
+	if o.Status == StatusAllowed && o.OutputValueID == "" { // the caller runs it and posts the result
+		n = codes.Of("WAITING")
+	}
 	return json.Marshal(struct {
 		plain
 		ResultCode int `json:"result_code,omitempty"`
-	}{plain(o), resultCode(o.Status, o.Code)})
+	}{plain(o), n})
 }
 
 // MarshalJSON adds result_code.
