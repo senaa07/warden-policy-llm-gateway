@@ -111,6 +111,17 @@ On `dev`.
 - **Cleanup.** The steps and saved progress of a run are deleted when it ends. Answers, decisions and the audit log stay.
 - **Several API copies** share run tokens, run ownership, run capacity and model slots through Redis. Tested with two copies, one of them killed while it worked: 7 of 7 questions right, one payment, one mail. The normal setup still runs one copy ([runbook](https://github.com/senaa07/warden-policy-llm-gateway/blob/dev/docs/runbooks/message-broker.md)).
 
+### Not released yet: new web app and clearer results
+
+On `dev`.
+
+- **New design** for every page: one set of colours in light and dark, live steps while a run works, loading and empty states, phone layouts, and a password field that can be shown. Answers appear at once and not word by word, because they are checked first.
+- **Approval page.** One line per real reason, then the fields of the action as they would be sent. Codes and labels are under "Technical details". A value from a tool or document, and content hidden from the approver, are always marked.
+- **Results of actions.** Mails, messages, issue comments, calendar events and transfers end with a sentence that says what happened and whether an approver approved it. Code reads the status from the tool's own result; an unclear result says so.
+- **Financial label.** Text that only mentions a payment, without an amount, account number or company figure, is no longer labelled financial. On ten examples kept out of tuning, no sensitive text was rated too low and all six harmless ones came out public. Fixed rules now also catch a written PIN, and an IBAN followed by other words.
+- **Python results.** Printed data is shown as a table, built by code in the browser. Chart names no longer overlap. The sandbox image changed: run `make images` once.
+- **Under load.** All calls to the local model wait in one queue, and the label check goes first. Five questions at once took 49 s and ten took 113 s (`eval/load/`).
+
 ### M6: evaluation
 
 - Done: golden questions, AgentDojo for the undefended agent (C0) and Warden (C3), firewall load test. Results are [below](#results-so-far).
@@ -179,6 +190,8 @@ Measured on 2026-12-19, same Mac. From this date one local model, Qwen 3.5 9B, h
 | Qwen 3.5 9B | Classifier | Passed: 0.500 exact match, public texts 10/12 | 908 ms p95 |
 
 The classifier prompt was tuned on this benchmark, so its figures may be optimistic. On 36 other texts it never rated a text too low and matched exactly on 0.750.
+
+Classifier with the new instructions, 2026-12-23, on the same 64 texts: 0.484 exact match before and after, public texts 11/12. Two of the 64 lost a tag that they had before (a PIN beside an IBAN, and a card number); fixed firewall rules add both tags.
 
 Planner, plan only, 30 questions not used for tuning: 20/30 right with the old code and Llama 3.1, 28/30 with the new code and Qwen 3.5 9B (the same in three runs). A later change to the banking example was checked on a few questions only.
 
