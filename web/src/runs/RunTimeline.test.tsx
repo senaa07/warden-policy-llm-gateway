@@ -5,6 +5,7 @@ import { RunView } from "./RunView";
 import { badgeFor, mergeEvents, workingText } from "./events";
 import type { RunEvent } from "./events";
 import { RunTimeline } from "./RunTimeline";
+import { progressSteps, stepName, stepWord } from "./progress";
 import { labelLines, schemaRows } from "@/pages/admin/toolView";
 import { agoText, classifyRevealed, codeText, parseSources, queueText, readersText, sourceLabel } from "./format";
 
@@ -218,6 +219,56 @@ describe("what the run is doing now", () => {
     render(<RunTimeline events={[plan, call]} />);
     expect(screen.queryByText("working")).toBeNull();
     expect(screen.getByText("No events yet.")).toBeTruthy();
+  });
+});
+
+describe("live progress", () => {
+  const planTools = ["mail.search", "mail.send"];
+  const rows = (events: RunEvent[], over = {}) =>
+    progressSteps({ events, planTools, status: "running", ended: false, answered: false, ...over }).map(
+      (s) => `${stepName(s)}: ${stepWord(s, false)}`,
+    );
+  const call = (seq: number, tool: string) => ev(seq, { kind: "working", decision: "call", tool });
+  const done = (seq: number, tool: string) => ev(seq, { kind: "step_result", tool, decision: "succeeded" });
+
+  it("follows the events through the planned tools and invents nothing", () => {
+    expect(rows([], { status: "queued" })).toEqual([]);
+    expect(rows([ev(1, { kind: "working", decision: "plan" })], { planTools: [] })).toEqual([
+      "Planning: running",
+    ]);
+    const first = [ev(1, { kind: "plan" }), call(2, "mail.search")];
+    expect(rows(first).slice(1, 3)).toEqual(["mail.search: checking", "mail.send: planned"]);
+    const read = [...first, done(3, "mail.search"), ev(4, { kind: "working", decision: "extract" })];
+    expect(rows(read)[1]).toBe("mail.search: reading the result");
+    // after the last tool, reading belongs to the answer: no row goes back
+    expect(rows(read, { planTools: ["mail.search"] }).slice(1)).toEqual([
+      "mail.search: done",
+      "Writing the answer: reading the result",
+    ]);
+    const waits = [...read, call(5, "mail.send"), ev(6, { tool: "mail.send", decision: "pending_approval" })];
+    expect(rows(waits).slice(1, 3)).toEqual(["mail.search: done", "mail.send: waiting for approval"]);
+    const approved = [...waits, ev(7, { kind: "approval_decided", tool: "mail.send", decision: "approved" })];
+    expect(rows([...approved, call(8, "mail.send"), done(9, "mail.send")]).slice(2)).toEqual([
+      "mail.send: done",
+      "Writing the answer: running",
+    ]);
+  });
+
+  it("says what was denied and what did not run, and lists a repeated call once more", () => {
+    const denied = [call(1, "mail.search"), ev(2, { tool: "mail.search", decision: "blocked", code: "GROUP_REQUIRED" })];
+    expect(rows(denied, { status: "failed", ended: true })).toEqual([
+      "Planning: done",
+      "mail.search: denied GROUP_REQUIRED",
+      "mail.send: not run",
+      "Writing the answer: not run",
+    ]);
+    const twice = [call(1, "mail.search"), done(2, "mail.search"), call(3, "mail.search")];
+    expect(rows(twice, { planTools: ["mail.search"] })).toEqual([
+      "Planning: done",
+      "mail.search: done",
+      "mail.search: checking",
+      "Writing the answer: planned",
+    ]);
   });
 });
 

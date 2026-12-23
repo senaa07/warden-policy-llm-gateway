@@ -1,5 +1,5 @@
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
+import { StatusBadge } from "@/components/ui/status-badge";
 
 // `done` and `needs_detail` need no label: the answer and the form say it.
 const LABELS: Record<string, string> = {
@@ -15,7 +15,7 @@ const LABELS: Record<string, string> = {
 export function OutcomeLabel({ outcome }: { outcome: string | undefined }) {
   const text = outcome ? LABELS[outcome] : undefined;
   if (!text) return null;
-  return <Badge variant={outcome === "unknown" ? "destructive" : "outline"}>{text}</Badge>;
+  return <StatusBadge status={text} />;
 }
 
 export function UnknownWarning() {
