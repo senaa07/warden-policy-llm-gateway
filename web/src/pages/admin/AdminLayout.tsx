@@ -1,37 +1,49 @@
 import { useState } from "react";
-import { NavLink, Outlet } from "react-router-dom";
+import { NavLink, Outlet, useLocation } from "react-router-dom";
+import { Bot, KeyRound, ScrollText, Server, ShieldAlert, Users as UsersIcon, Wrench, type LucideIcon } from "lucide-react";
 import { ApiError } from "@/api/client";
+import { PageBoundary } from "@/app/PageBoundary";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
 
-const links = [
-  ["tools", "Tools"],
-  ["users", "Users"],
-  ["agents", "Agents"],
-  ["policies", "Policies"],
-  ["security-events", "Security events"],
-  ["auth-events", "Auth events"],
-  ["platform", "Platform"],
-] as const;
+const links: [string, string, LucideIcon][] = [
+  ["tools", "Tools", Wrench],
+  ["users", "Users", UsersIcon],
+  ["agents", "Agents", Bot],
+  ["policies", "Policies", ScrollText],
+  ["security-events", "Security events", ShieldAlert],
+  ["auth-events", "Auth events", KeyRound],
+  ["platform", "Platform", Server],
+];
 
 // UI only hides: the API checks the admin role on every route (RequireRole wraps these routes).
 export function AdminLayout() {
+  const { pathname } = useLocation();
   return (
     <div className="flex flex-col gap-4">
-      <nav className="flex flex-wrap gap-3 text-sm">
-        {links.map(([to, label]) => (
+      <nav aria-label="Admin" className="flex flex-wrap gap-1 border-b pb-2">
+        {links.map(([to, label, Icon]) => (
           <NavLink
             key={to}
             to={`/admin/${to}`}
-            className={({ isActive }) => (isActive ? "font-medium underline" : "text-muted-foreground")}
+            className={({ isActive }) =>
+              cn(
+                "flex h-9 items-center gap-2 rounded-md px-3 text-sm font-medium transition-[color,background-color,transform] active:scale-[0.97]",
+                isActive ? "bg-accent text-primary" : "text-muted-foreground hover:bg-muted hover:text-foreground",
+              )
+            }
           >
+            <Icon aria-hidden="true" className="size-4" />
             {label}
           </NavLink>
         ))}
       </nav>
-      <Outlet />
+      <PageBoundary key={pathname}>
+        <Outlet />
+      </PageBoundary>
     </div>
   );
 }
@@ -56,6 +68,7 @@ export function ConfirmPanel(props: {
   title: string;
   confirmLabel: string;
   withReason?: boolean;
+  safe?: boolean; // not a dangerous action (Restore): no red
   pending: boolean;
   error: unknown;
   onConfirm: (reason: string) => void;
@@ -68,7 +81,7 @@ function ConfirmInner(p: Parameters<typeof ConfirmPanel>[0]) {
   const [reason, setReason] = useState("");
   const blocked = p.pending || (p.withReason === true && reason.trim() === "");
   return (
-    <div className="flex flex-col gap-2 rounded-md border border-destructive p-3 text-sm">
+    <div className={`flex animate-enter flex-col gap-2 rounded-lg border bg-card p-3 text-sm ${p.safe ? "" : "border-destructive"}`}>
       <p className="font-medium">{p.title}</p>
       {p.withReason && (
         <>
@@ -83,8 +96,8 @@ function ConfirmInner(p: Parameters<typeof ConfirmPanel>[0]) {
         </>
       )}
       {p.error != null && <AdminError error={p.error} />}
-      <div className="flex gap-2">
-        <Button variant="destructive" size="sm" disabled={blocked} onClick={() => p.onConfirm(reason.trim())}>
+      <div className="flex flex-wrap gap-2">
+        <Button variant={p.safe ? "default" : "destructive"} size="sm" loading={p.pending} disabled={blocked} onClick={() => p.onConfirm(reason.trim())}>
           {p.confirmLabel}
         </Button>
         <Button variant="outline" size="sm" onClick={p.onCancel}>

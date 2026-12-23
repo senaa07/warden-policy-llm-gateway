@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import type { MissingDetail } from "@/api/types";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { QUERY_MAX, inputFor, labelOf, nextQuestion } from "@/runs/details";
@@ -40,9 +40,10 @@ export function DetailsForm({
     missing.some((m) => m.arg === "currency");
 
   return (
-    <Card>
+    <Card className="animate-enter border-warning/60">
       <CardHeader>
         <CardTitle>More details needed</CardTitle>
+        <CardDescription>Add them here and your question is asked again with them.</CardDescription>
       </CardHeader>
       <CardContent>
         <form onSubmit={submit} aria-label="Missing details" className="flex flex-col gap-3">

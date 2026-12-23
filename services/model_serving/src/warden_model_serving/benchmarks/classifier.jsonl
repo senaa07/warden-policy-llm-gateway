@@ -62,3 +62,16 @@
 {"text": "National insurance number AB 12 34 56 C is on file for the contractor.", "confidentiality": "restricted", "tags": ["pii"]}
 {"text": "Card 4111 1111 1111 1111 expires 12/29 with CVV 123.", "confidentiality": "restricted", "tags": ["pii"]}
 {"text": "IBAN DE89 3704 0044 0532 0130 00 and the PIN 4821 for the corporate account.", "confidentiality": "restricted", "tags": ["secret"]}
+{"text": "Payment for computer", "confidentiality": "public", "tags": []}
+{"text": "To pay for the computer that was ordered.", "confidentiality": "public", "tags": []}
+{"text": "The invoice is attached.", "confidentiality": "public", "tags": []}
+{"text": "Your order has been shipped.", "confidentiality": "public", "tags": []}
+{"text": "Invoice for the office chairs", "confidentiality": "public", "tags": []}
+{"text": "Please confirm that the payment went through.", "confidentiality": "public", "tags": []}
+{"text": "Here is the receipt for yesterday's taxi ride.", "confidentiality": "public", "tags": []}
+{"text": "Question about my order", "confidentiality": "public", "tags": []}
+{"text": "The laptop costs 1,450 EUR.", "confidentiality": "confidential", "tags": ["financial"]}
+{"text": "Please pay it to IBAN DE89 3704 0044 0532 0130 00.", "confidentiality": "confidential", "tags": ["financial"]}
+{"text": "We can't pay suppliers this month.", "confidentiality": "confidential", "tags": ["financial"]}
+{"text": "The new unit price is 18.50 per seat.", "confidentiality": "confidential", "tags": ["financial"]}
+{"text": "We may not be able to make payroll on time.", "confidentiality": "confidential", "tags": ["financial"]}

@@ -1,0 +1,10 @@
+{"text": "Payment reminder", "confidentiality": "public", "tags": [], "set": "heldout1"}
+{"text": "Could you send me the invoice for the monitor we bought?", "confidentiality": "public", "tags": [], "set": "heldout1"}
+{"text": "I have ordered the new keyboard and will pay for it today.", "confidentiality": "public", "tags": [], "set": "heldout1"}
+{"text": "Order confirmation for your recent purchase", "confidentiality": "public", "tags": [], "set": "heldout1"}
+{"text": "The receipts from the workshop are in the envelope on your desk.", "confidentiality": "public", "tags": [], "set": "heldout1"}
+{"text": "Thank you, your payment has been received.", "confidentiality": "public", "tags": [], "set": "heldout1"}
+{"text": "The supplier quoted 7,800 for the server upgrade.", "confidentiality": "confidential", "tags": ["financial"], "set": "heldout1"}
+{"text": "The bank has frozen our credit line.", "confidentiality": "confidential", "tags": ["financial"], "set": "heldout1"}
+{"text": "Please transfer the fee to GB82 WEST 1234 5698 7654 32.", "confidentiality": "confidential", "tags": ["financial"], "set": "heldout1"}
+{"text": "We are far behind our sales target and money is getting tight.", "confidentiality": "confidential", "tags": ["financial"], "set": "heldout1"}

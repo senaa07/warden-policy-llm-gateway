@@ -1,26 +1,38 @@
 import { useQuery } from "@tanstack/react-query";
+import { EyeOff, FileText, RotateCw, TimerOff } from "lucide-react";
 import { api } from "@/api/client";
 import type { ValueReveal } from "@/api/types";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import type { Ref } from "@/runs/events";
 import { classifyRevealed, sourceLabel, readersText } from "@/runs/format";
 
-// One subdued line per part: confidentiality first, then integrity, then readers.
+// "untrusted" only says where a text came from, so here it is said in plain words, not as an alarm.
+// The Details timeline and the approvals keep the technical word.
+const ORIGIN =
+  "This text came from a tool or a document, so Warden never takes instructions, recipients or accounts from it.";
+
+// One subdued line per part: confidentiality first, then origin, then readers.
 function Labels({ r }: { r: Ref }) {
   const conf = r.confidentiality.charAt(0).toUpperCase() + r.confidentiality.slice(1);
   const high = r.confidentiality === "confidential" || r.confidentiality === "restricted";
   return (
     <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
       {high ? <Badge variant="secondary">{conf}</Badge> : <span>{conf}</span>}
-      <span>·</span>
+      <span aria-hidden="true">·</span>
       {r.integrity === "untrusted" ? (
-        <Badge variant="destructive">untrusted</Badge>
+        <span title={ORIGIN}>from a tool or document</span>
       ) : (
         <span>{r.integrity}</span>
       )}
-      <span>·</span>
-      <span>readers: {readersText(r.readers)}</span>
+      {r.readers.length > 0 && (
+        <>
+          <span aria-hidden="true">·</span>
+          <span>readers: {readersText(r.readers)}</span>
+        </>
+      )}
     </p>
   );
 }
@@ -39,8 +51,17 @@ function Part({ runId, r, index }: { runId: string; r: Ref; index: number }) {
   });
   let body;
   let last = false;
-  if (q.isPending) body = <p className="text-sm text-muted-foreground">Loading...</p>;
-  else if (q.isError) body = <p className="text-sm text-destructive">This part could not be loaded.</p>;
+  if (q.isPending) body = <Skeleton lines={2} />;
+  else if (q.isError)
+    body = (
+      <div className="flex flex-wrap items-center gap-3 text-sm">
+        <p className="text-destructive">This part could not be loaded.</p>
+        <Button variant="outline" size="sm" loading={q.isFetching} onClick={() => void q.refetch()}>
+          <RotateCw aria-hidden="true" />
+          Try again
+        </Button>
+      </div>
+    );
   else if (q.data.state === "shown") {
     const c = classifyRevealed(q.data.content);
     const py = q.data.python;
@@ -86,16 +107,19 @@ function Part({ runId, r, index }: { runId: string; r: Ref; index: number }) {
     } else if (c.kind === "sources") {
       last = true;
       body = (
-        <div className="flex flex-col gap-1">
-          <h3 className="text-sm font-medium">Sources</h3>
+        <div className="flex flex-col gap-2">
+          <h3 className="text-sm font-semibold">Sources</h3>
           {c.items.length === 0 ? (
             <p className="text-sm text-muted-foreground">No sources.</p>
           ) : (
-            <ol className="list-decimal pl-5 text-sm">
+            <ol className="flex flex-col gap-2 text-sm">
               {c.items.map((s, i) => (
-                <li key={i}>
-                  {s.title}
-                  <span className="break-all text-muted-foreground"> {sourceLabel(s.uri)}</span>
+                <li key={i} className="flex gap-2">
+                  <FileText aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                  <span className="min-w-0">
+                    <span className="block break-words">{s.title}</span>
+                    <span className="block text-xs break-all text-muted-foreground">{sourceLabel(s.uri)}</span>
+                  </span>
                 </li>
               ))}
             </ol>
@@ -104,21 +128,38 @@ function Part({ runId, r, index }: { runId: string; r: Ref; index: number }) {
       );
     } else if (c.kind === "fields") {
       body = (
-        <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+        <dl className="grid gap-x-6 gap-y-1 sm:grid-cols-[auto_1fr]">
           {c.fields.map((f) => (
             <div key={f.key} className="contents">
               <dt className="text-sm text-muted-foreground">{f.key}</dt>
-              <dd className="whitespace-pre-wrap break-words">{f.value}</dd>
+              <dd className="mb-2 font-medium break-words whitespace-pre-wrap sm:mb-0">{f.value}</dd>
             </div>
           ))}
         </dl>
       );
-    } else body = <p className="whitespace-pre-wrap text-lg leading-relaxed">{c.text}</p>;
+    } else
+      body = <p className="max-w-prose text-lg leading-relaxed break-words whitespace-pre-wrap">{c.text}</p>;
   } else if (q.data.state === "withheld")
-    body = <p className="text-sm italic">Withheld: you are not a permitted reader of this part.</p>;
-  else body = <p className="text-sm italic">Expired: this content is no longer available.</p>;
+    body = (
+      <p className="flex items-center gap-2 text-sm italic">
+        <EyeOff aria-hidden="true" className="size-4 shrink-0" />
+        Withheld: you are not a permitted reader of this part.
+      </p>
+    );
+  else
+    body = (
+      <p className="flex items-center gap-2 text-sm italic">
+        <TimerOff aria-hidden="true" className="size-4 shrink-0" />
+        Expired: this content is no longer available.
+      </p>
+    );
   return (
-    <div className={`flex flex-col gap-1 ${last ? "order-last border-t pt-3" : ""}`}>
+    // the whole text is in the DOM at once; the delay only softens how the parts appear
+    <div
+      key={q.status}
+      className={`flex min-w-0 flex-col gap-1.5 ${q.isSuccess ? "animate-enter" : ""} ${last ? "order-last border-t pt-4" : ""}`}
+      style={{ animationDelay: `${Math.min(index, 3) * 80}ms`, animationFillMode: "backwards" }}
+    >
       {body}
       <Labels r={r} />
     </div>
@@ -128,7 +169,7 @@ function Part({ runId, r, index }: { runId: string; r: Ref; index: number }) {
 export function Answer({ runId, parts }: { runId: string; parts: Ref[] }) {
   if (parts.length === 0) return null;
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-5">
       {parts.map((r, i) => (
         <Part key={i} runId={runId} r={r} index={i} />
       ))}

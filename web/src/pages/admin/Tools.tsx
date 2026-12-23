@@ -1,236 +1,222 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ApiError, api } from "@/api/client";
-import type { ToolDef, ToolDiff, ToolList, ToolSyncResult } from "@/api/types";
+import { RefreshCw, Wrench } from "lucide-react";
+import { api } from "@/api/client";
+import type { ToolDef, ToolList, ToolSyncResult } from "@/api/types";
 import { ErrorState } from "@/app/ErrorState";
 import { JsonText } from "@/components/JsonText";
-import { Badge } from "@/components/ui/badge";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
+import { EmptyState } from "@/components/ui/empty-state";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { PageHeader } from "@/components/ui/page-header";
+import { TableSkeleton } from "@/components/ui/skeleton";
+import { StatusBadge } from "@/components/ui/status-badge";
+import { SuccessNote } from "@/components/ui/success-note";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AdminError } from "@/pages/admin/AdminLayout";
-import { compactJson, labelLines, schemaRows } from "@/pages/admin/toolView";
+import { FocusPanel } from "@/pages/admin/FocusPanel";
+import { DiffPanel, toolsUrl } from "@/pages/admin/ToolDiff";
+import { filterTools, needsReview } from "@/pages/admin/toolView";
 
-const base = "/api/v1/admin/tools";
-
-function Definition({ d }: { d: ToolDiff }) {
-  const c = d.current;
-  if (!c) return null;
-  const rows = schemaRows(c.input_schema);
-  const lines = labelLines(c.annotation);
+function SyncSummary({ result }: { result: ToolSyncResult }) {
+  const failures = Object.entries(result.failures ?? {});
   return (
-    <>
-      <section className="flex flex-col gap-1">
-        <h3 className="font-medium">Description</h3>
-        <p className="text-xs text-muted-foreground">Written by the tool server: untrusted text.</p>
-        <p className="whitespace-pre-wrap">{c.description}</p>
-      </section>
-      <section className="flex flex-col gap-1">
-        <h3 className="font-medium">Inputs</h3>
-        {rows && rows.length > 0 ? (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Name</TableHead>
-                <TableHead>Type</TableHead>
-                <TableHead>Required</TableHead>
-                <TableHead>Description</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((r) => (
-                <TableRow key={r.name}>
-                  <TableCell className="font-mono">{r.name}</TableCell>
-                  <TableCell>{r.type}</TableCell>
-                  <TableCell>{r.required ? "yes" : "no"}</TableCell>
-                  <TableCell className="whitespace-pre-wrap">{r.description}</TableCell>
-                </TableRow>
+    <div className="flex flex-col gap-2 text-sm">
+      <SuccessNote>Sync finished.</SuccessNote>
+      <ul className="flex flex-col gap-1">
+        {(result.reports ?? []).map((r) => {
+          const groups = [
+            ["new", r.inserted],
+            ["updated", r.updated],
+            ["quarantined", r.quarantined],
+          ] as const;
+          return (
+            <li key={r.server} className="break-words">
+              <span className="font-semibold">{r.server}</span>:{" "}
+              {groups.map(([word, names]) => (
+                <span key={word}>
+                  {names?.length ?? 0} {word}
+                  {names?.length ? ` (${names.join(", ")})` : ""},{" "}
+                </span>
               ))}
-            </TableBody>
-          </Table>
-        ) : rows ? (
-          <p>No inputs.</p>
-        ) : (
-          <p className="font-mono text-xs break-all">{compactJson(c.input_schema)}</p>
-        )}
-      </section>
-      <section className="flex flex-col gap-1">
-        <h3 className="font-medium">Labels</h3>
-        {lines ? (
-          <ul className="list-disc pl-5">
-            {lines.map((l) => (
-              <li key={l}>{l}</li>
+              {r.unchanged?.length ?? 0} unchanged
+            </li>
+          );
+        })}
+      </ul>
+      {failures.length > 0 && (
+        <Alert variant="destructive">
+          <AlertDescription>
+            {failures.map(([server, message]) => (
+              <p key={server}>
+                {server}: sync failed: {message}
+              </p>
             ))}
-          </ul>
-        ) : (
-          <p className="font-mono text-xs break-all">{compactJson(c.annotation)}</p>
-        )}
-        {!lines && <p className="font-mono text-xs break-all">sinks {compactJson(c.sinks)}</p>}
-      </section>
-    </>
+          </AlertDescription>
+        </Alert>
+      )}
+      <details>
+        <summary className="cursor-pointer py-1 text-muted-foreground">Raw result</summary>
+        <JsonText value={result} />
+      </details>
+    </div>
   );
 }
 
-function DiffCard({ tool, onClose }: { tool: ToolDef; onClose: () => void }) {
-  const qc = useQueryClient();
-  const path = `${base}/${encodeURIComponent(tool.id)}`;
-  // never cached across opens: the pinned hashes must be those of this fresh diff
-  const diff = useQuery({
-    queryKey: ["admin", "tool-diff", tool.id],
-    queryFn: ({ signal }) => api<ToolDiff>(`${path}/diff`, { signal }),
-    gcTime: 0,
-    staleTime: Infinity, // only "Reload diff" refetches: the hashes on screen are the ones approved
-    refetchOnReconnect: false,
-    refetchOnWindowFocus: false,
-  });
-  const approve = useMutation({
-    // exactly the hashes the diff returned
-    mutationFn: (d: ToolDiff) =>
-      api<unknown>(`${path}/approve`, {
-        method: "POST",
-        body: { definition_sha256: d.definition_sha256, annotation_sha256: d.annotation_sha256 ?? "" },
-      }),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["admin", "tools"] }),
-  });
-  const changed = approve.error instanceof ApiError && approve.error.code === "TOOL_CHANGED";
-  const d = diff.data;
+function ToolRow({ t, open, setOpen }: { t: ToolDef; open: boolean; setOpen: (open: boolean) => void }) {
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          Diff <span className="font-mono text-base">{tool.tool_name}</span> v{tool.version}
-          <Button variant="outline" size="sm" className="ml-auto" onClick={onClose}>
-            Close
-          </Button>
-        </CardTitle>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-3 text-sm">
-        {diff.isError && <ErrorState error={diff.error} />}
-        {diff.isPending && <p className="text-muted-foreground">Loading...</p>}
-        {d && (
-          <>
-            <p>
-              Status {d.status}.{" "}
-              {d.previous ? `Compared with v${d.previous.version} (${d.previous.status}).` : "First version."}
-            </p>
-            <Definition d={d} />
-            {d.previous && d.changes.length > 0 && (
-              <section className="flex flex-col gap-2">
-                <h3 className="font-medium">What changed since v{d.previous.version}</h3>
-                {d.changes.map((c) => (
-                  <p key={c.field} className="break-all">
-                    <span className="font-medium">{c.field}</span>: <span className="font-mono text-xs">{compactJson(c.old)}</span>{" "}
-                    {"\u2192"} <span className="font-mono text-xs">{compactJson(c.new)}</span>
-                  </p>
-                ))}
-              </section>
-            )}
-            {d.changes.length === 0 && d.previous && <p>No field changed.</p>}
-            <section className="flex flex-col gap-1">
-              <h3 className="font-medium">Fingerprints</h3>
-              <p className="text-xs">Current definition fingerprint (SHA-256)</p>
-              <p className="font-mono text-xs break-all">{d.definition_sha256}</p>
-              <p className="text-xs">Current labels fingerprint (SHA-256)</p>
-              <p className="font-mono text-xs break-all">{d.annotation_sha256 ?? "(none)"}</p>
-              <p className="text-xs text-muted-foreground">
-                Approving pins exactly these fingerprints; any later change quarantines the tool and asks again.
-              </p>
-            </section>
-            {approve.isSuccess && <p>Approved.</p>}
-            {approve.isError &&
-              (changed ? (
-                <p className="font-medium text-destructive">
-                  TOOL_CHANGED: changed since you looked: reload the diff.
-                </p>
-              ) : (
-                <AdminError error={approve.error} />
-              ))}
-            <div className="flex gap-2">
-              <Button disabled={approve.isPending || approve.isSuccess} onClick={() => approve.mutate(d)}>
-                Approve this exact definition
-              </Button>
-              <Button
-                variant="outline"
-                onClick={() => {
-                  approve.reset();
-                  void diff.refetch();
-                }}
-              >
-                Reload diff
-              </Button>
+    <li className="flex min-w-0 scroll-mt-4 animate-item flex-col gap-3 p-3 sm:px-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1 basis-60">
+          <p className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-sm font-semibold break-all">{t.tool_name}</span>
+            <StatusBadge status={t.status} />
+          </p>
+          {t.description && (
+            <p className="mt-1 line-clamp-2 text-sm [overflow-wrap:anywhere] text-muted-foreground">{t.description}</p>
+          )}
+          <dl className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+            {(
+              [
+                ["Server", t.server],
+                ["Version", String(t.version)],
+                ["Output confidentiality", t.output_confidentiality],
+              ] as const
+            ).map(([term, value]) => (
+              <div key={term} className="flex gap-1">
+                <dt>{term}</dt>
+                <dd className="font-medium break-all text-foreground">{value}</dd>
+              </div>
+            ))}
+            <div className="flex items-center gap-1">
+              <dt>Risk</dt>
+              <dd>
+                <StatusBadge status={t.risk} />
+              </dd>
             </div>
-          </>
-        )}
-      </CardContent>
-    </Card>
+          </dl>
+        </div>
+        <Button
+          variant="outline"
+          aria-expanded={open}
+          onClick={(e) => {
+            e.currentTarget.focus();
+            setOpen(true);
+          }}
+        >
+          Diff
+        </Button>
+      </div>
+      {open && (
+        <FocusPanel label={`Diff of ${t.tool_name}`} block="start" className="scroll-mt-24">
+          <DiffPanel tool={t} onClose={() => setOpen(false)} />
+        </FocusPanel>
+      )}
+    </li>
   );
 }
 
 export function Tools() {
   const qc = useQueryClient();
   const [server, setServer] = useState("");
-  const [open, setOpen] = useState<ToolDef | null>(null);
+  const [text, setText] = useState("");
+  const [status, setStatus] = useState("all");
+  const [open, setOpen] = useState<string | null>(null);
   const q = useQuery({
     queryKey: ["admin", "tools"],
-    queryFn: ({ signal }) => api<ToolList>(base, { signal }),
+    queryFn: ({ signal }) => api<ToolList>(toolsUrl, { signal }),
   });
   const sync = useMutation({
-    mutationFn: () => api<ToolSyncResult>(`${base}/sync`, { method: "POST", body: { server: server.trim() } }),
+    mutationFn: () => api<ToolSyncResult>(`${toolsUrl}/sync`, { method: "POST", body: { server: server.trim() } }),
     onSettled: () => void qc.invalidateQueries({ queryKey: ["admin", "tools"] }),
   });
-  if (q.isError) return <ErrorState error={q.error} />;
+  const tools = q.data?.tools ?? [];
+  const waiting = tools.filter(needsReview).length;
+  const matching = new Set(filterTools(tools, text, status));
+  // the tool with the open diff stays listed, also when approving it takes it out of the filter
+  const shown = tools.filter((t) => matching.has(t) || t.id === open);
+  const others = [...new Set(tools.map((t) => t.status))].filter((s) => s !== "pending_review" && s !== "quarantined");
+  const tabs = [
+    ["all", "All", tools.length],
+    ["review", "Needs review", waiting],
+    ...others.map((s) => [s, s.charAt(0).toUpperCase() + s.slice(1), tools.filter((t) => t.status === s).length] as const),
+  ] as const;
   return (
     <div className="flex flex-col gap-4">
-      <h1 className="text-xl font-semibold">Tools</h1>
-      <div className="flex max-w-xl items-end gap-2">
-        <div className="flex flex-1 flex-col gap-1">
-          <Label htmlFor="server">Server (empty: all)</Label>
-          <Input id="server" value={server} maxLength={100} onChange={(e) => setServer(e.target.value)} />
-        </div>
-        <Button disabled={sync.isPending} onClick={() => sync.mutate()}>
-          Sync
-        </Button>
-      </div>
-      {sync.isError && <AdminError error={sync.error} />}
-      {sync.isSuccess && <JsonText value={sync.data} />}
-      {open && <DiffCard key={open.id} tool={open} onClose={() => setOpen(null)} />}
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead>Tool</TableHead>
-            <TableHead>Server</TableHead>
-            <TableHead>Version</TableHead>
-            <TableHead>Status</TableHead>
-            <TableHead>Risk</TableHead>
-            <TableHead>Output confidentiality</TableHead>
-            <TableHead>Description</TableHead>
-            <TableHead />
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {(q.data?.tools ?? []).map((t) => (
-            <TableRow key={t.id}>
-              <TableCell className="font-mono">{t.tool_name}</TableCell>
-              <TableCell>{t.server}</TableCell>
-              <TableCell>{t.version}</TableCell>
-              <TableCell>
-                <Badge variant={t.status === "approved" ? "secondary" : "outline"}>{t.status}</Badge>
-              </TableCell>
-              <TableCell>{t.risk}</TableCell>
-              <TableCell>{t.output_confidentiality}</TableCell>
-              <TableCell className="max-w-md whitespace-pre-wrap">{t.description}</TableCell>
-              <TableCell>
-                <Button variant="outline" size="sm" onClick={() => setOpen(t)}>
-                  Diff
+      <PageHeader title="Tools" description="Tool definitions from the tool servers. Only approved ones can be called." />
+      <Card>
+        <CardContent className="flex flex-col gap-3">
+          <form
+            className="flex max-w-xl flex-wrap items-end gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!sync.isPending) sync.mutate();
+            }}
+          >
+            <div className="flex min-w-0 flex-1 basis-48 flex-col gap-1">
+              <Label htmlFor="server">Server (empty: all)</Label>
+              <Input id="server" value={server} maxLength={100} onChange={(e) => setServer(e.target.value)} />
+            </div>
+            <Button type="submit" loading={sync.isPending}>
+              <RefreshCw aria-hidden="true" />
+              Sync
+            </Button>
+          </form>
+          {sync.isError && <AdminError error={sync.error} />}
+          {sync.isSuccess && <SyncSummary result={sync.data} />}
+        </CardContent>
+      </Card>
+      {q.isError ? (
+        <ErrorState error={q.error} onRetry={() => void q.refetch()} />
+      ) : q.isPending ? (
+        <TableSkeleton rows={5} cols={4} />
+      ) : tools.length === 0 ? (
+        <EmptyState icon={Wrench} title="No tools">
+          Run Sync to read the definitions from the tool servers.
+        </EmptyState>
+      ) : (
+        <>
+          {waiting > 0 && status !== "review" && (
+            <Alert variant="warning">
+              <AlertDescription>
+                {waiting === 1 ? "1 tool needs a review." : `${waiting} tools need a review.`}
+                <Button variant="outline" size="sm" onClick={() => setStatus("review")}>
+                  Show only these
                 </Button>
-              </TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
-      {q.isPending && <p className="text-sm text-muted-foreground">Loading...</p>}
+              </AlertDescription>
+            </Alert>
+          )}
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div className="flex w-full max-w-sm flex-col gap-1">
+              <Label htmlFor="tool-filter">Filter by name, server or description</Label>
+              <Input id="tool-filter" type="search" value={text} onChange={(e) => setText(e.target.value)} />
+            </div>
+            <Tabs value={status} onValueChange={setStatus} className="min-w-0">
+              <TabsList aria-label="Status">
+                {tabs.map(([value, label, count]) => (
+                  <TabsTrigger key={value} value={value}>
+                    {label} ({count})
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+            </Tabs>
+          </div>
+          {shown.length === 0 ? (
+            <EmptyState icon={Wrench} title="No tool matches">
+              Change or clear the filters.
+            </EmptyState>
+          ) : (
+            <ul className="divide-y rounded-lg border bg-card">
+              {shown.map((t) => (
+                <ToolRow key={t.id} t={t} open={open === t.id} setOpen={(v) => setOpen(v ? t.id : null)} />
+              ))}
+            </ul>
+          )}
+        </>
+      )}
     </div>
   );
 }

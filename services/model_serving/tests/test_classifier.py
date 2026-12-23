@@ -27,6 +27,9 @@ def test_dataset_prompt_schema_registry_match_firewall() -> None:
     assert {i["confidentiality"] for i in items} == set(classifier.LEVELS)
     assert {t for i in items for t in i["tags"]} == set(classifier.TAGS)
     assert len({i["text"] for i in items}) == len(items)
+    held = run.load_jsonl(run.CLASSIFIER_DATA.with_name("classifier_heldout.jsonl"))
+    assert not {i["text"] for i in held} & {i["text"] for i in items}
+    assert all(i["text"] not in classifier.SYSTEM for i in items + held)
 
     # was test_prompt_matches_the_firewall
     go = (REPO / "firewall" / "internal" / "literals" / "llm.go").read_text()

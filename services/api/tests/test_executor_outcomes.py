@@ -101,7 +101,9 @@ async def test_the_call_step_ends_with_the_right_code_and_keeps_the_receipt_id()
 
     ok = Fw(ToolCallResult("allowed", output_value_id="v_receipt"))
     out = await executor(Content(""), ok)._call(step(TRANSFER_TOOL), [], {}, dict(STATE), None)
-    assert out.update["receipts"] == ["v_receipt"]
+    assert out.update["receipts"] == [
+        {"tool": TRANSFER_TOOL, "ref": "v_receipt", "args": {}, "approved": False}
+    ]
     content = Content('{"status": "sent", "amount": "50.00", "extra": "x", "memo": 1}')
     got = await receipt_of(cast(Any, content), "run_1", "v_receipt")
     assert got == {"status": "sent", "amount": "50.00", "memo": 1}

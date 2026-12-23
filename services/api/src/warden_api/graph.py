@@ -60,6 +60,7 @@ from warden_api.executor import (
     RagSearcher,
     RunStop,
     StepRetry,
+    action_of,
     initial_tasks,
     receipt_of,
     render_answer,
@@ -72,7 +73,7 @@ from warden_api.my_access import HELP_TEXT, is_greeting, is_my_access, my_access
 from warden_api.plan.fallback import document_search_plan
 from warden_api.plan.validate import Catalog, validate
 from warden_api.planner import PLANNERS
-from warden_api.results import Result, fixed_text, result_of
+from warden_api.results import Result, fixed_text, later_text, result_of
 from warden_api.run_cleanup import forget_quietly
 from warden_api.run_leases import RunLeases
 from warden_api.second_round import SecondRound, is_eval_agent
@@ -254,7 +255,8 @@ class RunState(TypedDict, total=False):
     off_topic: bool
     missing: list[dict[str, str]]  # [{tool, arg, question}]: what the user has to add
     not_available: bool
-    receipts: list[str]  # value ids of the transfers this run made
+    # what acted in this run: {tool, ref: result value id, args, approved}; a str is a transfer
+    receipts: list[Any]
     balance: str  # value id of the company balance this run read
     sources: list[str]  # uris of the documents the answer quoted
     blocked: list[dict[str, Any]]  # [{step, code, safe_message}]: the firewall's own words only
@@ -403,25 +405,47 @@ async def _tell(deps: Deps, s: RunState, result: Result, facts: dict[str, Any]) 
     return fixed_text(result, facts)
 
 
+def _ran(s: RunState) -> list[dict[str, Any]]:
+    """The run's receipts. A checkpoint from before actions were named holds transfer ids only."""
+    return [
+        {"tool": TRANSFER_TOOL, "ref": r, "args": {}, "approved": False}
+        if isinstance(r, str)
+        else r
+        for r in s.get("receipts") or []
+    ]
+
+
 async def _worded(deps: Deps, s: RunState, result: Result) -> list[dict[str, Any]] | None:
-    """The answer's parts when code words the result; None: the plan's own answer stands. Money that
-    moved is always named first, also when a later step failed: nobody may send it twice."""
-    receipts, balance = s.get("receipts") or [], s.get("balance", "")
+    """The answer's parts when code words the result; None: the plan's own answer stands. What
+    acted is always named first, also when a later step failed: nobody may do it twice."""
+    ran, balance = _ran(s), s.get("balance", "")
     answer = s.get("answer") or []
     done = Result("done", "OK")
-    if receipts:
-        facts = [await receipt_of(deps.content, s["run_id"], v) for v in receipts]
+    if ran:
+        facts: list[dict[str, Any]] = []
+        parents = [e["ref"] for e in ran]
+        for e in ran:
+            if e["tool"] == TRANSFER_TOOL:
+                f = await receipt_of(deps.content, s["run_id"], e["ref"])
+                if f and e["approved"]:
+                    f = {**f, "approved": "yes"}
+            else:
+                f, used = await action_of(deps.content, s["run_id"], e)
+                parents += used  # the sentence names them, so it carries their labels
+            facts.append(f)
         unread = "A transfer was sent. Check the transactions before you send it again."
         if result.outcome == "done" and len(facts) == 1 and facts[0]:
             texts = [await _tell(deps, s, done, facts[0])]
         else:
             texts = [fixed_text(done, f) if f else unread for f in facts]
-            if result.outcome != "done":
-                texts.append(await _tell(deps, s, result, {}))
-        rest = [p for p in answer if "ref" in p and p["ref"] not in receipts]
+        rest = [p for p in answer if "ref" in p and p["ref"] not in parents[: len(ran)]]
+        # what else happened: a later failure, or "nothing found" when there is nothing to show
+        if result.outcome != "done" and (s.get("status") != "completed" or not rest):
+            texts.append(later_text(result))
         text = "\n".join(texts)
+        parents = list(dict.fromkeys(parents))
         return [
-            {"literal": text, "worded": True, "from_retrieved_content": False, "parents": receipts},
+            {"literal": text, "worded": True, "from_retrieved_content": False, "parents": parents},
             *rest,
         ]
     if result.outcome == "done":
@@ -948,7 +972,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         await fence()
         status, code = s.get("status", "failed"), s.get("error_code", "")
         run_id = s["run_id"]
-        if code == "INTERNAL_ERROR" and not s.get("receipts"):
+        if code == "INTERNAL_ERROR" and not any(e["tool"] == TRANSFER_TOOL for e in _ran(s)):
             code = await _cut_off(deps, run_id, code)
         answer_refs: list[tuple[str, str, str | None]] = []
         not_found = nothing = worded = False
@@ -985,6 +1009,8 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             if s.get("started") and (parts := await _worded(deps, s, result())) is not None:
                 try:
                     shown = await render_answer(deps.content, run_id, parts, deps.firewall)
+                    # only the quoted documents stay listed beside the sentence
+                    _, shown, parts = without_sources(shown, parts, s.get("sources") or ())
                     s = {**s, "answer": parts}
                     deps.rendered[run_id] = shown
                 except (RunStop, WardenError) as e:
