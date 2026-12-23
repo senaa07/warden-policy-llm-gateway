@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -504,5 +506,22 @@ func TestTouchRouteIsFirewallOnlyAndNeverStartsASandbox(t *testing.T) {
 	}
 	if code, _ := call(t, srv, "firewall", "POST", "/v1/sandboxes/touch", `{"run_id":"r1","server":"weather","x":1}`); code != http.StatusBadRequest {
 		t.Fatalf("extra field: status = %d, want 400", code)
+	}
+}
+
+// Runs come and go for the life of the process: their locks must not pile up.
+func TestLocksAreBounded(t *testing.T) {
+	m := &Manager{}
+	seen := map[*sync.Mutex]bool{}
+	for i := range 10 * lockStripes {
+		key := "run-" + strconv.Itoa(i) + "\x00mail"
+		first, again := m.lockFor(key), m.lockFor(key)
+		if first != again {
+			t.Fatalf("%q: two locks for one key", key)
+		}
+		seen[first] = true
+	}
+	if len(seen) > lockStripes {
+		t.Fatalf("%d locks for %d keys", len(seen), 10*lockStripes)
 	}
 }

@@ -171,7 +171,7 @@ func TestApprovalsAPIGates(t *testing.T) {
 	if rec := do("GET", "/v1/approvals/"+cid, "adapter", owner, ""); rec.Code != 403 {
 		t.Fatalf("adapter: %d", rec.Code)
 	}
-	if rec := do("POST", "/v1/approvals/"+cid+"/decide", "api", owner, approve); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"approved"`) {
+	if rec := do("POST", "/v1/approvals/"+cid+"/decide", "api", owner, approve); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"approved"`) || strings.Contains(rec.Body.String(), `"args"`) {
 		t.Fatalf("own confirm: %d %s", rec.Code, rec.Body)
 	}
 	if rec := do("GET", "/v1/approvals/ap_missing", "cli", "alice", ""); rec.Code != 404 {

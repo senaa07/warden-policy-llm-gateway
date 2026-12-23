@@ -158,15 +158,24 @@ func (s *Service) Get(ctx context.Context, id, viewer string) (View, error) {
 // Confirmation returns the confirmation id of a run of userID, with the exact arguments. Every other
 // case (unknown id, an approver approval, another user's run) is ErrNotFound.
 func (s *Service) Confirmation(ctx context.Context, id, userID string) (View, error) {
+	v, err := s.confirmView(ctx, id, userID)
+	if err != nil {
+		return View{}, err
+	}
+	if v.Args, err = s.confirmArgs(ctx, v.ToolCallID, userID); err != nil {
+		return View{}, fmt.Errorf("confirmation args: %w", err)
+	}
+	return v, nil
+}
+
+// confirmView is the confirmation without its arguments.
+func (s *Service) confirmView(ctx context.Context, id, userID string) (View, error) {
 	v, err := scanView(s.DB.Pool.QueryRow(ctx, viewSQL+` WHERE a.id = $1 AND a.kind = 'user_confirm' AND r.user_id = $2`, id, userID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return View{}, ErrNotFound
 	}
 	if err != nil {
 		return View{}, err
-	}
-	if v.Args, err = s.confirmArgs(ctx, v.ToolCallID, userID); err != nil {
-		return View{}, fmt.Errorf("confirmation args: %w", err)
 	}
 	return v, nil
 }
@@ -297,6 +306,8 @@ func expire(ctx context.Context, tx pgx.Tx, l locked, id string, at time.Time) e
 // Decide records a decision. For an approver approval the caller has already checked the approver
 // role; a confirmation is decided by the run's user only, and is not found for anyone else.
 // Order of refusals: unknown, four-eyes, already decided, timed out (the timeout is recorded).
+// The reply to a confirmation has no Args: they were read before the decision, and reading them
+// again could only report a recorded decision as failed.
 func (s *Service) Decide(ctx context.Context, id, principal, decision, comment string) (View, error) {
 	if decision != "approve" && decision != "reject" {
 		return View{}, ErrBadDecision
@@ -366,7 +377,7 @@ func (s *Service) Decide(ctx context.Context, id, principal, decision, comment s
 		return View{}, ErrExpired
 	}
 	if kind == KindUserConfirm {
-		return s.Confirmation(ctx, id, principal)
+		return s.confirmView(ctx, id, principal)
 	}
 	return s.Get(ctx, id, principal)
 }
