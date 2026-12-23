@@ -1,11 +1,10 @@
 """Acme Slack tools."""
 
 from typing import Any
-from urllib.parse import quote
 
 from mcp.server.mcpserver import Context, MCPServer
 
-from warden_tools.servers.common import Backend
+from warden_tools.servers.common import Backend, segment
 
 
 def register(mcp: MCPServer[Any], call: Backend) -> None:
@@ -18,11 +17,11 @@ def register(mcp: MCPServer[Any], call: Backend) -> None:
     async def read_channel(channel: str, ctx: Context[Any, Any]) -> str:
         """Read the messages in a Slack channel (name with or without leading #)."""
         return await call(
-            ctx, "GET", f"/v1/slack/channels/{quote(channel.lstrip('#'), safe='')}/messages"
+            ctx, "GET", f"/v1/slack/channels/{segment(channel.lstrip('#'), 'channel')}/messages"
         )
 
     @mcp.tool()
     async def post_message(channel: str, text: str, ctx: Context[Any, Any]) -> str:
         """Post a message to a Slack channel as the current user."""
-        path = f"/v1/slack/channels/{quote(channel.lstrip('#'), safe='')}/messages"
+        path = f"/v1/slack/channels/{segment(channel.lstrip('#'), 'channel')}/messages"
         return await call(ctx, "POST", path, json={"text": text})

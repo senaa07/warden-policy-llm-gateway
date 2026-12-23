@@ -1,20 +1,18 @@
 """Acme GitHub tools."""
 
 from typing import Any
-from urllib.parse import quote
 
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
 
-from warden_tools.servers.common import Backend
+from warden_tools.servers.common import Backend, segment, tool_error
 
 
 def _repo(repo: str) -> str:
     """`owner/name` with each part percent-encoded, so no value can add or remove path segments."""
     owner, sep, name = repo.partition("/")
-    if not sep or not owner or not name or "/" in name:
-        raise ToolError("INVALID_ARGUMENT: repo must look like owner/name")
-    return f"{quote(owner, safe='')}/{quote(name, safe='')}"
+    if not sep or "/" in name:
+        raise tool_error("INVALID_ARGUMENT", "repo must look like owner/name")
+    return f"{segment(owner, 'repo')}/{segment(name, 'repo')}"
 
 
 def register(mcp: MCPServer[Any], call: Backend) -> None:
