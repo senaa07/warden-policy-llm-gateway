@@ -8,7 +8,7 @@ from test_graph import FakeContent, FakeExtractor, allowed, answer, blocked, inp
 from warden_api.catalog import catalog_from_rows
 from warden_api.executor import EMPTY_LIST_TEXT, action_of
 from warden_api.firewall_client import ToolCallResult
-from warden_api.graph import resume_graph, run_graph
+from warden_api.graph import abort_run, resume_graph, run_graph
 from warden_api.results import Result, fixed_text
 from warden_api.skills import Selection, Skill
 from warden_api.topic import OFF_TOPIC_TEXT, Topic
@@ -57,8 +57,8 @@ def bank(plans: Any, results: Any, data: Any = None, topic: Topic | None = None)
     async def check(q: str, run_id: str) -> Topic:
         return topic or Topic("on", ("banking",))
 
-    async def tell(result: Result, q: str, facts: dict[str, Any], run_id: str) -> str:
-        return fixed_text(result, facts)
+    async def tell(result: Result, q: str, run_id: str) -> str:
+        return fixed_text(result, {})
 
     deps.load_catalog, deps.select_fn, deps.topic_fn, deps.tell_fn = load, select, check, tell
     return g, deps, fw, pool, planner, seen
@@ -242,3 +242,49 @@ async def test_an_argument_the_user_may_not_read_is_left_out() -> None:
     facts, used = await action_of(content, "run_1", entry)
     assert "recipient" not in facts and facts["subject"] == "[urgent] hi" and used == ["v_sub"]
     assert set(content.purposes) == {"answer"}
+
+
+async def test_a_run_ended_from_outside_never_forgets_an_action_that_may_have_run() -> None:
+    _, deps, _, pool, _, _ = bank([], [])
+    for acted, want in [
+        ([MAIL], "TOOL_OUTCOME_UNKNOWN"),
+        ([SLACK, PAY], "OUTCOME_UNKNOWN"),  # the transfer first
+        ([], "STEP_FAILED"),
+    ]:
+        pool.acted = acted
+        assert (await abort_run(deps, "run_1", "STEP_FAILED"))["error_code"] == want
+
+    class Down:
+        async def fetchval(self, *_a: Any) -> Any:
+            raise RuntimeError("pool exhausted")
+
+    deps.pool = Down()
+    out = await abort_run(deps, "run_1", "STEP_FAILED")
+    assert out["error_code"] == "TOOL_OUTCOME_UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    ("acted", "want"),
+    [
+        ([PAY], "INTERNAL_ERROR"),  # the receipt accounts for the only transfer
+        ([PAY, PAY], "OUTCOME_UNKNOWN"),  # a second one was under way
+        ([PAY, MAIL], "TOOL_OUTCOME_UNKNOWN"),
+    ],
+)
+async def test_an_internal_error_compares_the_calls_with_the_receipts(
+    acted: list[str], want: str
+) -> None:
+    plan = {"steps": [call(PAY, "t"), call(BALANCE, "x", "s2"), answer({"ref": "$x"})]}
+    g, deps, _, pool, _, _ = bank([plan], [allowed("v_r")], {"v_r": RECEIPT})
+    pool.acted = acted  # the second step has no result left: it fails unexpectedly
+    out = await run_graph(g, deps, ask())
+    assert out["error_code"] == want and out["answer"].startswith(SENT)
+    assert "Please try again" not in out["answer"]
+
+
+async def test_a_run_halted_meanwhile_stores_no_done_result() -> None:
+    plan = {"steps": [call(BALANCE, "b"), answer({"ref": "$b"})]}
+    g, deps, _, pool, _, _ = bank([plan], [allowed("v_b")], {"v_b": "1"})
+    pool.status["run_1"] = "halted"  # the firewall halted it while the steps went on
+    out = await run_graph(g, deps, ask())
+    assert (out["status"], out["error_code"]) == ("halted", "RUN_HALTED")

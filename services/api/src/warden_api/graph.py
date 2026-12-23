@@ -23,6 +23,7 @@ import functools
 import json
 import logging
 import time
+from collections import Counter
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -73,7 +74,7 @@ from warden_api.my_access import HELP_TEXT, is_greeting, is_my_access, my_access
 from warden_api.plan.fallback import document_search_plan
 from warden_api.plan.validate import Catalog, validate
 from warden_api.planner import PLANNERS
-from warden_api.results import Result, fixed_text, later_text, result_of
+from warden_api.results import ACTIONS, Result, fixed_text, later_text, result_of
 from warden_api.run_cleanup import forget_quietly
 from warden_api.run_leases import RunLeases
 from warden_api.second_round import SecondRound, is_eval_agent
@@ -176,7 +177,7 @@ PlanFn = Callable[..., Awaitable[dict[str, Any]]]
 # plus `areas=`: the skills the topic check named
 SelectFn = Callable[..., Awaitable[Selection]]
 TopicFn = Callable[[str, str], Awaitable[Topic]]  # (question, run id)
-TellFn = Callable[[Result, str, dict[str, Any], str], Awaitable[str]]
+TellFn = Callable[[Result, str, str], Awaitable[str]]
 TELL_TIMEOUT_S = 15.0  # inside the control stage's 30 s; then the fixed text
 
 
@@ -392,17 +393,17 @@ def _no_plan(s: RunState, out: Mapping[str, Any]) -> dict[str, Any] | None:
     return {"route": "finalize", "status": "completed", "not_available": True}
 
 
-async def _tell(deps: Deps, s: RunState, result: Result, facts: dict[str, Any]) -> str:
+async def _tell(deps: Deps, s: RunState, result: Result) -> str:
     """The result in the user's words: the local model, checked by code, or the fixed text."""
     if result.outcome == "off_topic":
         return OFF_TOPIC_TEXT
     if deps.tell_fn is not None:
         try:
             async with asyncio.timeout(TELL_TIMEOUT_S):
-                return await deps.tell_fn(result, s["query"], facts, s["run_id"])
+                return await deps.tell_fn(result, s["query"], s["run_id"])
         except Exception as e:  # noqa: BLE001 - the fixed text is always right
             log.warning("result of %s not worded: %s", s["run_id"], type(e).__name__)
-    return fixed_text(result, facts)
+    return fixed_text(result, {})
 
 
 def _ran(s: RunState) -> list[dict[str, Any]]:
@@ -434,10 +435,7 @@ async def _worded(deps: Deps, s: RunState, result: Result) -> list[dict[str, Any
                 parents += used  # the sentence names them, so it carries their labels
             facts.append(f)
         unread = "A transfer was sent. Check the transactions before you send it again."
-        if result.outcome == "done" and len(facts) == 1 and facts[0]:
-            texts = [await _tell(deps, s, done, facts[0])]
-        else:
-            texts = [fixed_text(done, f) if f else unread for f in facts]
+        texts = [fixed_text(done, f) if f else unread for f in facts]
         rest = [p for p in answer if "ref" in p and p["ref"] not in parents[: len(ran)]]
         # what else happened: a later failure, or "nothing found" when there is nothing to show
         if result.outcome != "done" and (s.get("status") != "completed" or not rest):
@@ -454,7 +452,7 @@ async def _worded(deps: Deps, s: RunState, result: Result) -> list[dict[str, Any
         facts_ = await receipt_of(deps.content, s["run_id"], balance)
         if not facts_:
             return None
-        text = await _tell(deps, s, done, facts_)
+        text = fixed_text(done, facts_)
         rest = [p for p in answer if "ref" in p and p["ref"] != balance]
         return [
             {
@@ -470,7 +468,7 @@ async def _worded(deps: Deps, s: RunState, result: Result) -> list[dict[str, Any
         return None
     return [
         {
-            "literal": await _tell(deps, s, result, {}),
+            "literal": await _tell(deps, s, result),
             "worded": True,
             "from_retrieved_content": False,
         }
@@ -972,10 +970,11 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
         await fence()
         status, code = s.get("status", "failed"), s.get("error_code", "")
         run_id = s["run_id"]
-        if code == "INTERNAL_ERROR" and not any(e["tool"] == TRANSFER_TOOL for e in _ran(s)):
-            code = await _cut_off(deps, run_id, code)
+        if code == "INTERNAL_ERROR":
+            code = await _cut_off(deps, run_id, code, [e["tool"] for e in _ran(s)])
         answer_refs: list[tuple[str, str, str | None]] = []
         not_found = nothing = worded = False
+        known: dict[tuple[str, str | None], dict[str, Any]] = {}  # parts already read
 
         def result() -> Result:
             return result_of(
@@ -1001,6 +1000,11 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                     )
                     deps.rendered[run_id] = rendered
                     s = {**s, "answer": kept}  # only the answer's own parts: no sources
+                    known = {
+                        (p["ref"], p.get("field")): o
+                        for p, o in zip(kept, rendered, strict=True)
+                        if "ref" in p
+                    }
                 except (RunStop, WardenError) as e:
                     status, code = "failed", e.code
                 except Exception as e:  # noqa: BLE001 - still end the run below
@@ -1008,7 +1012,7 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                     status, code = "failed", "INTERNAL_ERROR"
             if s.get("started") and (parts := await _worded(deps, s, result())) is not None:
                 try:
-                    shown = await render_answer(deps.content, run_id, parts, deps.firewall)
+                    shown = await render_answer(deps.content, run_id, parts, deps.firewall, known)
                     # only the quoted documents stay listed beside the sentence
                     _, shown, parts = without_sources(shown, parts, s.get("sources") or ())
                     s = {**s, "answer": parts}
@@ -1016,6 +1020,9 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                 except (RunStop, WardenError) as e:
                     log.warning("worded result of %s not rendered: %s", run_id, e.code)
                 worded = worded or s["answer"] is parts
+            # what acted could not be named to the user: the code must not invite a second try
+            if _ran(s) and not worded and status != "completed":
+                code = await _cut_off(deps, run_id, code)
             if (status == "completed" or worded) and s.get("answer") and _traced(deps, s):
                 answer_refs = await _answer_refs(deps, s)
             if s.get("started"):
@@ -1039,8 +1046,12 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
             await fence()
             stored = await deps.pool.fetchval(
                 "UPDATE runs SET status = CASE WHEN status = 'halted' THEN status"
-                " ELSE $2::run_status END, error = $3, ended_at = now(), queued_query = NULL,"
-                " result = $4::jsonb"
+                " ELSE $2::run_status END,"
+                # halted meanwhile: a "done" result would not fit; views compute it from the row
+                " error = CASE WHEN status = 'halted' AND $2::text = 'completed'"
+                " THEN 'RUN_HALTED' ELSE $3 END, ended_at = now(), queued_query = NULL,"
+                " result = CASE WHEN status = 'halted' AND $2::text = 'completed'"
+                " THEN NULL ELSE $4::jsonb END"
                 " WHERE id = $1 AND status NOT IN ('completed', 'failed') RETURNING status::text",
                 run_id,
                 status,
@@ -1053,6 +1064,8 @@ def build_graph(deps: Deps, checkpointer: BaseCheckpointSaver[Any]) -> Any:
                     "SELECT status::text FROM runs WHERE id = $1", run_id
                 )
         if stored is not None and stored != status:
+            if stored == "halted" and status == "completed":
+                code = "RUN_HALTED"
             status = str(stored)
             if not worded:
                 deps.rendered.pop(run_id, None)
@@ -1157,23 +1170,29 @@ async def _save_answer(deps: Deps, ctx: Any, s: RunState) -> None:
         log.warning("answer not saved: %s", type(e).__name__)
 
 
-# A transfer of the run that may have moved money: any call that was allowed.
+# The run's calls of tools that act (ACTIONS and the transfer) that may have run: any allowed one.
 _MAYBE_SENT = (
-    "SELECT EXISTS (SELECT 1 FROM tool_calls tc JOIN tool_definitions td"
-    " ON td.id = tc.tool_definition_id WHERE tc.run_id = $1 AND td.tool_name = $2"
-    " AND tc.status::text NOT IN ('proposed', 'blocked', 'pending_approval'))"
+    "SELECT array_agg(td.tool_name) FROM tool_calls tc JOIN tool_definitions td"
+    " ON td.id = tc.tool_definition_id WHERE tc.run_id = $1 AND td.tool_name = ANY($2)"
+    " AND tc.status::text NOT IN ('proposed', 'blocked', 'pending_approval')"
 )
 
 
-async def _cut_off(deps: Deps, run_id: str, code: str) -> str:
-    """The code of a run that ended from outside its steps: with a transfer under way nobody knows
-    whether the money moved, and the user must not be told to try again."""
-    try:
-        sent = await deps.pool.fetchval(_MAYBE_SENT, run_id, TRANSFER_TOOL)
-    except Exception as e:  # noqa: BLE001 - the run is ended with its own code
-        log.error("transfers of %s not read: %s", run_id, type(e).__name__)
+async def _cut_off(deps: Deps, run_id: str, code: str, done: Sequence[str] = ()) -> str:
+    """The code of a run that ended from outside its steps: with an action under way nobody knows
+    whether it happened, and the user must not be told to try again. `done` holds the tools of the
+    calls that surely succeeded (the run's receipts); they are not in doubt."""
+    if code == "OUTCOME_UNKNOWN":
         return code
-    return "OUTCOME_UNKNOWN" if sent is True else code
+    try:
+        ran = await deps.pool.fetchval(_MAYBE_SENT, run_id, [TRANSFER_TOOL, *ACTIONS])
+    except Exception as e:  # noqa: BLE001 - not knowing is answered with the careful code
+        log.error("actions of %s not read: %s", run_id, type(e).__name__)
+        return "TOOL_OUTCOME_UNKNOWN"
+    left = Counter(ran or ()) - Counter(done)
+    if left[TRANSFER_TOOL]:
+        return "OUTCOME_UNKNOWN"
+    return "TOOL_OUTCOME_UNKNOWN" if left else code
 
 
 async def abort_run(deps: Deps, run_id: str, code: str) -> dict[str, Any]:
