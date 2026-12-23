@@ -12,6 +12,7 @@ from warden_api.results import (
     Result,
     action_facts,
     fixed_text,
+    later_text,
     result_of,
     tell,
 )
@@ -208,3 +209,11 @@ async def test_a_model_sentence_about_an_action_must_say_only_what_happened(
     seen.clear()
     unclear = action_facts("mail.send_email", {}, MAIL_ARGS, False)
     assert await say(good, unclear) == fixed_text(done, unclear) and not seen
+
+
+def test_a_later_stop_never_denies_the_action_that_ran() -> None:
+    for code in TEXTS:
+        said = later_text(result_of("failed", code))
+        assert not re.search(r"(?i)nothing was (done|sent)", said), code
+    rejected = later_text(result_of("failed", "APPROVAL_REJECTED"))
+    assert rejected == "An approver rejected this, so that step was not done."

@@ -411,6 +411,12 @@ def fixed_text(result: Result, facts: dict[str, Any]) -> str:
     return TEXTS.get(result.code, GENERIC)
 
 
+def later_text(result: Result) -> str:
+    """How a run went on after an action that ran: "nothing was done" would deny that action."""
+    text = re.sub(r"\bNothing was (?=done|sent)", "That step was not ", fixed_text(result, {}))
+    return re.sub(r"\bnothing was (?=done|sent)", "that step was not ", text)
+
+
 def _invented(message: str, sources: list[str]) -> bool:
     """A number, date, reference, account or address that no source has."""
     if unsupported({"message": message}, sources):

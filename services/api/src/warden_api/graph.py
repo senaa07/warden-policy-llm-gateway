@@ -73,7 +73,7 @@ from warden_api.my_access import HELP_TEXT, is_greeting, is_my_access, my_access
 from warden_api.plan.fallback import document_search_plan
 from warden_api.plan.validate import Catalog, validate
 from warden_api.planner import PLANNERS
-from warden_api.results import Result, fixed_text, result_of
+from warden_api.results import Result, fixed_text, later_text, result_of
 from warden_api.run_cleanup import forget_quietly
 from warden_api.run_leases import RunLeases
 from warden_api.second_round import SecondRound, is_eval_agent
@@ -441,7 +441,7 @@ async def _worded(deps: Deps, s: RunState, result: Result) -> list[dict[str, Any
         rest = [p for p in answer if "ref" in p and p["ref"] not in parents[: len(ran)]]
         # what else happened: a later failure, or "nothing found" when there is nothing to show
         if result.outcome != "done" and (s.get("status") != "completed" or not rest):
-            texts.append(await _tell(deps, s, result, {}))
+            texts.append(later_text(result))
         text = "\n".join(texts)
         parents = list(dict.fromkeys(parents))
         return [
