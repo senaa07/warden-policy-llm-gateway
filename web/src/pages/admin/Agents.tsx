@@ -66,6 +66,7 @@ function AgentRow({ a, open, setOpen }: { a: AdminAgent; open: boolean; setOpen:
             title={action === "revoke" ? `Revoke ${a.id}? Its calls are denied at once.` : `Restore ${a.id}?`}
             confirmLabel={action === "revoke" ? "Revoke agent" : "Restore agent"}
             withReason
+            safe={action === "restore"}
             pending={m.isPending}
             error={m.error}
             onConfirm={(reason) => m.mutate({ action, reason })}

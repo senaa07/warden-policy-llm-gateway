@@ -103,7 +103,8 @@ export interface CacheStats {
 export interface StageStats {
   waiting: number;
   working: number;
-  limit: number;
+  limit: number; // now: halved while the model server is busy
+  configured?: number;
   utilisation: number;
   oldest_wait_ms: number;
   retries: number;

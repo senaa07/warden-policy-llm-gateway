@@ -68,6 +68,7 @@ export function ConfirmPanel(props: {
   title: string;
   confirmLabel: string;
   withReason?: boolean;
+  safe?: boolean; // not a dangerous action (Restore): no red
   pending: boolean;
   error: unknown;
   onConfirm: (reason: string) => void;
@@ -80,7 +81,7 @@ function ConfirmInner(p: Parameters<typeof ConfirmPanel>[0]) {
   const [reason, setReason] = useState("");
   const blocked = p.pending || (p.withReason === true && reason.trim() === "");
   return (
-    <div className="flex animate-enter flex-col gap-2 rounded-lg border border-destructive bg-card p-3 text-sm">
+    <div className={`flex animate-enter flex-col gap-2 rounded-lg border bg-card p-3 text-sm ${p.safe ? "" : "border-destructive"}`}>
       <p className="font-medium">{p.title}</p>
       {p.withReason && (
         <>
@@ -96,7 +97,7 @@ function ConfirmInner(p: Parameters<typeof ConfirmPanel>[0]) {
       )}
       {p.error != null && <AdminError error={p.error} />}
       <div className="flex flex-wrap gap-2">
-        <Button variant="destructive" size="sm" loading={p.pending} disabled={blocked} onClick={() => p.onConfirm(reason.trim())}>
+        <Button variant={p.safe ? "default" : "destructive"} size="sm" loading={p.pending} disabled={blocked} onClick={() => p.onConfirm(reason.trim())}>
           {p.confirmLabel}
         </Button>
         <Button variant="outline" size="sm" onClick={p.onCancel}>

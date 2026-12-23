@@ -183,10 +183,8 @@ function Figure({ label, value }: { label: string; value: string }) {
   );
 }
 
-// `configured` is sent by newer servers than the shared type knows.
-type Stage = StageStats & { configured?: number };
 
-function Stages({ stages }: { stages: Record<string, Stage> }) {
+function Stages({ stages }: { stages: Record<string, StageStats> }) {
   const rows = Object.entries(stages);
   const configured = rows.some(([, s]) => s.configured !== undefined);
   return (
