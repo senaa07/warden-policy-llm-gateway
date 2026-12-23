@@ -1,10 +1,11 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Answer } from "./Answer";
 import type { Ref } from "./events";
 import { DataTable } from "./DataTable";
-import { formatNumbers, splitOutput, type TableData } from "./structured";
+import { formatNumbers, recordsTable, splitOutput, type TableData } from "./structured";
+import { useRunEvents } from "./useRunEvents";
 
 const reveal = vi.hoisted(() => ({ value: {} as unknown }));
 vi.mock("@/api/client", async (orig) => ({
@@ -102,4 +103,49 @@ it("leaves the numbers of an id column as they are", () => {
   render(<DataTable table={(splitOutput('[{"invoice_id": 448123, "amount": 12500}]')[0] as { table: TableData }).table} />);
   expect(screen.getByText("448123")).toBeTruthy();
   expect(screen.getByText("12,500")).toBeTruthy();
+});
+
+const tableOf = (output: string) => (splitOutput(output)[0] as { table: TableData }).table;
+const cellTexts = () => screen.getAllByRole("cell").map((c) => c.textContent);
+
+it("lets a dict's row name decide how its number is written", () => {
+  render(<DataTable table={tableOf("{'year': 2026, 'employee_id': 448123, 'count': 3, 'total': 12345.5}")} />);
+  expect(cellTexts()).toEqual(["year", "2026", "employee_id", "448123", "count", "3", "total", "12,345.5"]);
+  cleanup();
+  render(<DataTable table={tableOf(SPEND)} />);
+  expect(cellTexts()).toEqual(expect.arrayContaining(["118.40", "−34,100.00", "780.00"]));
+});
+
+it("keeps every column of a tool's records, and nested values as text", () => {
+  const record = Object.fromEntries(Array.from({ length: 13 }, (_, i) => [`c${i}`, i]));
+  expect(recordsTable([record])?.columns).toHaveLength(13);
+  expect(recordsTable([{ a: { b: 1 }, n: null }])?.rows[0]?.map((c) => c?.text)).toEqual(['{"b":1}', ""]);
+  // over the limit: no table, so the caller shows the whole content as text
+  expect(recordsTable([Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`c${i}`, i]))])).toBeNull();
+});
+
+it("goes on listening while a run has ended_at but no final status", async () => {
+  const close = vi.fn();
+  let fail = () => {};
+  vi.stubGlobal(
+    "EventSource",
+    class {
+      static CLOSED = 2;
+      readyState = 0;
+      close = close;
+      addEventListener(type: string, f: () => void) {
+        if (type === "error") fail = f;
+      }
+    },
+  );
+  reveal.value = { status: "running", ended_at: "2026-12-23T10:00:00Z" };
+  const { result } = renderHook(() => useRunEvents("r1"));
+  fail();
+  await new Promise((done) => setTimeout(done));
+  expect(result.current.ended).toBe(false);
+  expect(close).not.toHaveBeenCalled();
+  reveal.value = { status: "failed", ended_at: "2026-12-23T10:00:00Z" };
+  fail();
+  await waitFor(() => expect(result.current.ended).toBe(true));
+  vi.unstubAllGlobals();
 });

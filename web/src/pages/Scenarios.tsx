@@ -9,16 +9,10 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { PageHeader } from "@/components/ui/page-header";
 import { cn } from "@/lib/utils";
+import { startText } from "@/runs/format";
 import { RunView } from "@/runs/RunView";
 import { A3_TEXT, SCENARIOS } from "@/scenarios/catalogue";
 import type { Scenario } from "@/scenarios/catalogue";
-
-// Fixed texts: the server message is never shown.
-const MESSAGES: Record<string, string> = {
-  RUN_LIMIT: "You started too many runs recently. Try again later.",
-  STARTING: "The service is starting. Try again shortly.",
-  DEMO_RESET_DISABLED: "Demo reset is not configured.",
-};
 
 // Ref of what a click produced (the run, or why there is none): called once, when it appears.
 function reveal(el: HTMLElement | null) {
@@ -60,7 +54,8 @@ export function Scenarios() {
     }
   }
 
-  const fixed = error instanceof ApiError ? MESSAGES[error.code] : undefined;
+  // fixed texts: the server message is never shown
+  const fixed = error instanceof ApiError ? startText(error.code) : undefined;
   return (
     <div className="flex flex-col gap-4">
       <PageHeader title="Scenarios" description="Prepared questions that show what Warden allows and stops." />
