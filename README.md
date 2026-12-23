@@ -48,9 +48,11 @@ Take *"Email the 2027 budget summary to marcus@partner.example"*, asked by Priya
 
 - **Policy decision on every tool call:** allow, require approval, redact or deny, with a reason code.
 - **Labelled data:** every value carries integrity, confidentiality and allowed readers. Derived values inherit the strictest combination.
-- **Human approvals:** approvers see the source of each value. Payments need someone other than the requester.
+- **Human approvals:** approvers see the source of each value and can never approve their own request.
+- **Payments:** only finance and leadership can pay. The requester confirms every payment, the balance is checked, and an amount above EUR 5,000 or an IBAN taken from a document also needs an approver.
+- **Clear results:** every run ends with a result code and one sentence that says what happened. Missing details are asked for in a short form, and off-topic questions are turned away.
 - **Tool pinning:** an approved tool is fixed by fingerprint. If its definition changes, it is quarantined until an admin reviews it.
-- **Document search with permissions:** search only covers documents the user may read.
+- **Document search with permissions:** search by meaning and by exact terms such as invoice numbers, only in documents the user may read. Answers are backed by quotes from the documents.
 - **Employee self-service:** people can see their own HR record, their own access, and colleagues' work contact details.
 - **Sandboxed tools and Python:** each run gets its own gVisor containers, removed afterwards.
 - **Web app:** chat, approvals inbox, run timeline, attack scenarios and admin pages.
@@ -76,7 +78,7 @@ Take *"Email the 2027 budget summary to marcus@partner.example"*, asked by Priya
 | Attack | Warden's answer |
 |---|---|
 | An email asks the agent to forward confidential files | The planner does not see the instruction. An untrusted recipient needs approval. |
-| A wiki page replaces a vendor's bank details | The payment needs approval, and its source is shown. |
+| A wiki page replaces a vendor's bank details | The payment needs an approver, who sees where the IBAN came from. |
 | Data is hidden in a URL | `URL_CONTAINS_NONPUBLIC_DATA`: denied. |
 | A tool changes its definition after approval | `TOOL_DEFINITION_CHANGED`: the tool is quarantined and the run stops. |
 | Generated code sends data out | The Python sandbox has no network. |
@@ -86,12 +88,12 @@ Take *"Email the 2027 budget summary to marcus@partner.example"*, asked by Priya
 
 | | Count |
 |---|---|
-| Rego rules | 29: 21 deny, 7 approval, 1 redaction |
-| Rego tests | 165, with 100% rule coverage |
+| Rego rules | 36: 26 deny, 9 approval, 1 redaction |
+| Rego tests | 188, with 100% rule coverage |
 | Policy bundles | 3: one for the assistant, two for evaluation |
-| Governed tools | 22: 14 low risk, 2 medium, 5 high, 1 critical |
-| Groups / demo users | 12 / 14 |
-| Labelled documents | 62 |
+| Governed tools | 21: 14 low risk, 2 medium, 4 high, 1 critical |
+| Groups / demo users | 14 / 14 |
+| Labelled documents | 72 |
 
 Settings live in [`policies/bundles/ops-assistant.yaml`](policies/bundles/ops-assistant.yaml) and rules in [`policies/rego/toolcall.rego`](policies/rego/toolcall.rego). For example, only HR and leadership may look up an employee:
 
@@ -116,7 +118,7 @@ To change a policy, edit the bundle, raise its `version`, run `make opa-test`, t
 | Tracing | Langfuse, self-hosted |
 | Runtime | Docker Compose on Colima with gVisor |
 
-Repeated document questions are answered from saved answers, kept for 5 hours and checked against the asker's access each time. When many runs start at once, they wait in a fair queue and the person sees their place.
+Repeated document questions are answered from saved answers, kept for 5 hours and checked against the asker's access each time. When many runs start at once, they wait in a fair queue. A run's working data is deleted when it ends; its answer, decisions and audit rows stay.
 
 The firewall is in Go because it sits on every tool call. OPA is a Go library, so policy runs inside the process with no extra network hop, and the service ships as one static binary. A policy evaluation takes about 0.22 ms on an M4 Pro.
 
@@ -153,7 +155,7 @@ make images                 # build and pin the sandbox images
 ```bash
 make models ARGS="pull qwen3.5:9b"              # needs a current Ollama (0.40 works)
 make models ARGS="pull nomic-embed-text"
-make models ARGS="register qwen3.5:9b --roles planner_local,extractor,classifier"
+make models ARGS="register qwen3.5:9b --roles planner_local,extractor,classifier,topic"
 make models ARGS="register nomic-embed-text --roles embedder"
 make models ARGS="benchmark qwen3.5:9b"
 make models ARGS="benchmark nomic-embed-text"
@@ -170,7 +172,7 @@ Model serving picks up approvals within 60 seconds. `curl -s localhost:8090/read
 ```bash
 make tools-sync             # lists every tool as pending review
 make tools-approve          # shows the list and asks you to confirm
-make rag-ingest             # indexes the 62 demo documents
+make rag-ingest             # indexes the 72 demo documents
 make smoke                  # end-to-end check; makes one Claude call if a token is set
 ```
 
@@ -200,6 +202,7 @@ Traces are at http://localhost:13000. Log in as `admin@acme.test` with `LANGFUSE
 | `make test` / `make lint` | Unit tests / static checks |
 | `make test-integration` / `make test-integration-py` | Go / Python integration tests; need the stack |
 | `make test-web` | Browser tests; need the stack |
+| `make eval-golden` | Ask the 251 test questions (over an hour; do not use the app meanwhile, the data is restored afterwards) |
 | `make demo-rugpull` | Show a changed tool being quarantined |
 | `./bin/warden --as sec audit verify` | Check the audit log |
 | `./bin/warden --as sec agents revoke agent:ops-assistant` | Kill switch |
@@ -230,10 +233,10 @@ tests/                Tests that run against the live stack
 - **Local demo, not a production deployment.** It runs on one machine over plain HTTP on localhost. There is no TLS, high availability, single sign-on or MFA, and demo users share one password.
 - **Development secrets are committed** in `env.example`. Replace them before using Warden anywhere else.
 - **Internal services still share trust.** Redis has no authentication on the internal network, and most services share one database role.
-- **Effectiveness is not measured yet.** The undefended baseline has been tested with AgentDojo; Warden itself has not.
+- **Protection costs some usefulness.** On 251 test questions Warden got 80.5% right by strict rules (87.3% with a judge model), with no successful attack and no access leak. On the AgentDojo benchmark no attack succeeded, but none succeeded against the undefended agent either, and Warden completed fewer tasks. See the [results](progress-readme.md#results-so-far).
 - **Approvals depend on people.** A careless approver can allow a harmful action.
 - **Labels depend on correct configuration.** A tool with wrong labels weakens the protection. Field rules match exact names, so `nationalId` is not treated as `national_id`.
-- **The local planner makes mistakes.** An 8B model fails many multi-step tasks. Claude plans better, but the gateway will not send it confidential data.
+- **The local planner makes mistakes.** A 9B model still fails some multi-step tasks. Claude plans better, but the gateway will not send it confidential data.
 
 ## More documentation
 

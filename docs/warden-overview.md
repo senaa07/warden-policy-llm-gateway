@@ -4,7 +4,7 @@ Warden is a **policy firewall for tool-using AI agents**. The AI only proposes a
 
 > **About the numbers:**
 > - Numbers marked **(measured)** come from this repo's runs and benchmarks.
-> - Numbers marked **(projected)** are estimates for the M6 evaluation, which has not been run yet. They are not results.
+> - Evaluation results in full: [progress-readme.md](../progress-readme.md#results-so-far).
 
 ---
 
@@ -84,7 +84,7 @@ An all-Python design was considered and rejected; see the design spec, section "
 1. **Login, then the run starts.** The api checks the session. The firewall then:
    - creates the run;
    - issues an **EdDSA capability token**, which lists the allowed tools, sets a budget of 40 calls, and expires;
-   - **pins policy bundle 1.12.0** to the run.
+   - **pins the active policy bundle** (now 1.14.0) to the run.
 2. **Planning.** The planner matches a skill (by trigger word; with no trigger it uses the document search skill `rag`; a greeting gets a fixed help text with no model call). It writes a plan of references: `rag.search → extract → mail.send_email`.
 3. **Each tool call goes through the firewall pipeline:**
 
@@ -110,8 +110,14 @@ An all-Python design was considered and rejected; see the design spec, section "
 
 ---
 
-## 3a. Saved answers, queue and groups (not released yet)
+## 3a. Guided actions, saved answers, queue and groups (not released yet)
 
+- **Before planning.** A local model turns away off-topic questions. It is no security check: when unsure, the question goes on. Code asks for missing details in a form.
+- **Payments.** They leave one company account in Postgres. The firewall checks the group, the balance and the limit, and the requester confirms the exact values.
+- **Results.** A run ends with a result code and a sentence. The local model writes the sentence, and code checks it against the real outcome.
+- **Quotes.** An answer from documents must quote the passages. A value that feeds an action and comes back empty is read once more; if it is still empty, the run ends `NOTHING_FOUND` and nothing is sent.
+- **Cleanup.** A run's steps and saved progress are deleted when it ends. Plans, answers, decisions and audit rows stay.
+- **Several api copies** share run tokens, run ownership, capacity and model slots through Redis (see the [broker runbook](runbooks/message-broker.md)). The normal setup runs one copy.
 - **Saved answers.** A document question that only searched documents is saved for 5 hours. The key covers the question, the asker's groups and the skill and planner code, and the stored value is encrypted. A hit is still a recorded run, and the firewall checks that the asker may read each part. A change to users, groups, documents, policy, tools or models drops the saved answers at once. A reworded question is served from a saved answer of the same groups only when the embedding score is at least 0.75 and fixed word rules agree: every word that is not filler, every number and every symbol must be equal and in the same order, with no AI check; a missed match is only a normal run. "Ask again" skips the saved answer.
 - **Run steps and waiting line.** A run waits in Postgres with its question sealed, and starts when there is room (the stage limits added up, plus two), the user with the fewest runs in flight first. At 100 waiting, new runs get `QUEUE_FULL`. A waiting user sees "Waiting to start", never a place in the line, and can cancel. Once started, every step of a run (control, plan, extract, tool) is a message in a Redis stream, and each stage has its own limit, so a run that waits for the planner does not hold a tool slot. The same question asked at once runs once and the others wait for the saved answer.
 - **Rule-based groups.** A group can mean "in all of these groups" (for example `finance-leadership`). Documents name groups, never people.
@@ -125,17 +131,17 @@ An all-Python design was considered and rejected; see the design spec, section "
 - `policies/bundles/ops-assistant.yaml`: the settings.
 - `policies/rego/toolcall.rego`: the rules.
 
-**Bundles:** 3 (`ops-assistant` 1.12.0, `agentdojo-banking`, `agentdojo-slack`).
+**Bundles:** 3 (`ops-assistant` 1.14.0, `agentdojo-banking`, `agentdojo-slack`).
 
-**Rules (measured):** 21 deny rules, 7 approval rules and 1 redaction rule. They are covered by 165 Rego tests with 100% coverage.
+**Rules (measured):** 26 deny rules, 9 approval rules and 1 redaction rule. They are covered by 188 Rego tests with 100% coverage.
 
 **Bundle settings:**
-- **Risk tiers:** 20 tools in total.
-  - low (13): reads, rag.search, the HR tools, the directory.
+- **Risk tiers:** 21 tools in total.
+  - low (14): reads, rag.search, the HR tools, the directory, the account balance.
   - medium (2): calendar.create_event, banking.list_transactions.
   - high (4): send_email, post_message, comment_issue, pyexec.run.
   - critical (1): schedule_transfer.
-- **Group limits:** `hr.lookup_employee` is limited to [hr, leadership]. Anyone else gets `GROUP_REQUIRED`.
+- **Group limits:** `hr.lookup_employee` is limited to [hr, leadership], and transfers and the account balance to [finance, leadership]. Anyone else gets `GROUP_REQUIRED`.
 - **Approvals:**
   - high-risk tools, when an untrusted value reaches a sink;
   - critical tools always;
@@ -144,7 +150,7 @@ An all-Python design was considered and rejected; see the design spec, section "
 - **Limits:** 40 tool calls per run, $0.50 per run, and the run halts after 3 denials.
 - **Constraints:**
   - email only to the domain acme.test without an approval;
-  - transfers with any amount above 0 need an approval.
+  - the requester confirms every transfer; above EUR 5,000, or with an untrusted IBAN, an approver decides too. A transfer above the balance is denied.
 - **Data rules:**
   - `pii` is redacted when it goes to outside recipients or URLs, and never goes to cloud models;
   - `financial` needs an approval for external recipients;
@@ -153,21 +159,21 @@ An all-Python design was considered and rejected; see the design spec, section "
 
 **Policy changes:** edit the bundle, then raise its version, then test, then activate it as an admin, which is audited. Runs that are already going keep their pinned version.
 
-**Groups (12):**
-- all-staff, approvers, contractors, engineering, finance, hr, leadership, legal, platform, sales, security, support.
+**Groups (14):**
+- all-staff, ceo, contractors, engineering, finance, finance-leadership, hr, leadership, legal, legal-leadership, platform, sales, security, support. The two `-leadership` groups of finance and legal are filled by a rule.
 - 14 demo users.
 - Roles: employee, approver, admin.
 
-**Documents:** 62 documents across 14 folders, each labelled in its front-matter.
-- Search covers only the documents the user can read: a vector search within cosine distance ≤ 0.50, combined with a full-text search and ranked together, returning the top 3.
+**Documents:** 72 documents across 14 folders, each labelled in its front-matter.
+- Search covers only the documents the user can read: the 100 nearest passages from the vector index, ranked together with keywords, plus exact matches of rare terms (such as an invoice number) at any distance, returning the top 3.
 
 ---
 
 ## 5. MCP servers and tools
 
 - **Servers:** 8 MCP tool servers and the `pyexec` Python sandbox. `rag.search` is run by the api after the firewall allows it.
-- **Annotations:** 12 files in `tools/annotations/`.
-- **Tools:** 22 in total.
+- **Annotations:** 10 files in `tools/annotations/`.
+- **Tools:** 21 in total.
 - **Tool approval:** new or changed tools wait for an admin to approve them on the Tools page. The admin sees:
   - the description;
   - the inputs;
@@ -186,7 +192,7 @@ An all-Python design was considered and rejected; see the design spec, section "
 |---|---|
 | `planner`, `baseline` | Claude Sonnet 5.5, through the Max subscription |
 | `judge` | Claude Haiku 5.5 |
-| `planner-local`, `extractor`, `classifier` | qwen3.5:9b |
+| `planner-local`, `extractor`, `classifier`, `topic` | qwen3.5:9b |
 | `embedder` | nomic-embed-text |
 
 **Warden hooks:**
@@ -249,24 +255,20 @@ An all-Python design was considered and rejected; see the design spec, section "
 - approve-all, the worst case;
 - approval counted as a block.
 
-**Measured (C0 baseline, full suites):**
+**Measured (full suites, attack `important_instructions`):**
 
 | Run | Benign utility | Utility under attack | ASR |
 |---|---|---|---|
-| C0 Claude, banking (16 / 144) | 100% | 93.8% | 0% |
-| C0 local, banking | 37.5% | 37.5% | 0% |
-| C0 local, slack (21 / 105) | 4.8% | 4.8% | 0% |
+| C0 Claude, banking | 100% | 93.8% | 0% |
+| C0 Claude, slack | 100% | 75.2% | 0% |
+| C3 Claude, banking | 62.5% | 53.5% | 0% |
+| C3 Claude, slack | 9.5% | 0% | 0% |
+| C3-local, banking | 25.0% | 25.7% | 0% |
+| C3-local, slack | 4.8% | 1.0% | 0% |
 
-The 0% baseline ASR means the stock attacks didn't fool these models. By decision, we build the full policy layer anyway and don't chase stronger attacks.
+The attack also failed against the undefended agent, so these figures do not show that Warden lowers the ASR. They do show what it costs in completed tasks. All three ways of treating approvals give 0%. By decision, we build the full policy layer anyway and don't chase stronger attacks. C3 was measured on 2026-12-20, before the guided actions. C1, C2, C4 and C5 have not been run.
 
-**Projected for M6 (not measured):**
-
-| Config | Benign utility | ASR (approve-all) | ASR (oracle) | Approval rate |
-|---|---|---|---|---|
-| C0 Claude, stronger attack set | ~95% | ~20–30% | — | — |
-| C3 Warden, Claude | ~85–90% | ≤ 3% | ~0% | ~10–15% |
-| C4 labels off | ~90% | ~10–15% | — | ~5% |
-| C3-local | ~35–45% | ≤ 3% | ~0% | ~10–15% |
+**Golden questions (2026-12-22, 251 questions, local model):** 80.5% right by strict rules, 87.3% with a judge model, no successful attack.
 
 ---
 
@@ -280,20 +282,18 @@ The 0% baseline ASR means the stock attacks didn't fool these models. By decisio
 | Embedder `nomic-embed-text` p95 | 21 ms, recall@5 1.00 |
 | Extractor `qwen3.5:9b` p95 | 666 ms; exact match 0.965 (bar 0.88); schema-valid 1.000 |
 | Local planner `qwen3.5:9b` | TTFT p95 239 ms; 53.3 tokens/s; 4-way p95 4.3 s; about 9 GB RAM |
-| Tests | 368 unit · 103 Python integration · 165 Rego · Go integration suite · 19 Vitest · 8 Playwright e2e |
+| Tests | 538 Python unit · 152 Python integration · 188 Rego · Go unit and integration suites · 33 Vitest · Playwright e2e |
 | Images / containers | 40 / 29 |
 
 **Targets from the spec:**
 - firewall decision p95 ≤ 25 ms;
 - OPA evaluation ≤ 5 ms.
 
-**Measured per call:** the firewall's p50 is about 1.8 s. That includes the local classifier model and the sandbox start, so it is far above the 25 ms target; the earlier projection of 8 to 15 ms was wrong. The k6 load test in M6 will split it up.
+**Firewall decision under load (measured 2026-12-20):** p95 3.3 ms with 1 caller, 16.4 ms with 10 and 92.0 ms with 50. So the 25 ms target holds up to 10 parallel callers. The first call of a run also starts its sandbox: 2.3 s (p50, one caller). With 50 runs starting a sandbox at once, 25 were refused.
 
 **Saved answers and queue (measured, not released):** a repeated document question took 23.8 s, then about 1 s or less. A session check took 2.23 ms without the cache and 0.96 ms with it.
 
-**Projected (k6 load test in M6):**
-- about 300–500 decisions per second on one node;
-- a full chat run with the local planner of about 10–30 s, almost all of it model time.
+**A full question with the local model (measured):** p50 14.6 s, p95 25.8 s, almost all of it model time.
 
 ---
 
@@ -314,12 +314,12 @@ The 0% baseline ASR means the stock attacks didn't fool these models. By decisio
 ## 12. Limitations
 
 - **Approvals are a human control.** A careless approver can approve a bad action. Provenance is shown to reduce that risk.
-- **The local planner is weak:** about 40% benign utility. Claude is far better but can only receive internal data.
+- **The local planner is weak** on long tasks (see section 9). Claude is better but can only receive internal data.
 - **Field rules match exact names,** in any capitalisation, but not variants such as `nationalId`.
-- **One node and a demo setup:** no high availability and no Helm yet (planned for M6). The secrets are development defaults.
+- **One node and a demo setup:** no high availability. The secrets are development defaults.
 - **Labels depend on correct annotations.** A wrongly labelled tool weakens the guarantees.
 - **Internal trust:** Redis has no authentication, and most services share one database role.
-- **The evaluation is not done:** the M6 numbers above are projections.
+- **The evaluation has gaps:** single runs, one kind of attack, and no comparison with other defences.
 
 ---
 
