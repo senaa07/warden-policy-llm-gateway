@@ -331,7 +331,7 @@ func TestGovernedOutputStorage(t *testing.T) {
 			verifyChain(t, x.env)
 		})
 		// If the audit row of an OUTPUT_SHAPE_MISMATCH cannot be written, the call is still closed
-		// (failed, AUDIT_UNAVAILABLE), never left executing, and nothing is stored.
+		// (failed, RESULT_NOT_SAVED: the tool ran), never left executing, and nothing is stored.
 		t.Run("audit failure closes the call", func(t *testing.T) {
 			x := newGovEnv(t)
 			x.hrWrap.Store(true)
@@ -349,10 +349,10 @@ func TestGovernedOutputStorage(t *testing.T) {
 				_, _ = pool.Exec(context.Background(), `DROP FUNCTION IF EXISTS test_block_s10()`)
 			})
 			out := x.call("lookup_employee", map[string]ArgSpec{"name": lit("priya")})
-			if out.Status != StatusFailed || out.Code != CodeAuditUnavailable || out.OutputValueID != "" {
+			if out.Status != StatusFailed || out.Code != CodeResultNotSaved || out.OutputValueID != "" {
 				t.Fatalf("%+v", out)
 			}
-			if st := x.q(`SELECT status || ':' || coalesce(error_code,'') FROM tool_calls WHERE run_id=$1`, x.run); st != "failed:"+CodeAuditUnavailable {
+			if st := x.q(`SELECT status || ':' || coalesce(error_code,'') FROM tool_calls WHERE run_id=$1`, x.run); st != "failed:"+CodeResultNotSaved {
 				t.Fatalf("tool call = %s", st)
 			}
 			leak(x, "audit failure")
@@ -1038,15 +1038,19 @@ func TestStepOutcomeAndSingleStep(t *testing.T) {
 	seed(51, "executing", "", true)
 	seed(52, "failed", CodeExecInterrupted, true)
 	seed(53, "failed", CodeToolError, true)
-	seed(56, "failed", CodeExecutionFailed, false)
+	seed(55, "failed", CodeToolReplyLost, true)
+	seed(56, "failed", CodeNotStarted, false)
 	// a failure after the start is unknown, whatever its code; only a call that never started is failed
-	for step, want := range map[int]string{51: "unknown", 52: "unknown", 53: "unknown", 56: "failed"} {
+	for step, want := range map[int]string{51: "unknown", 52: "unknown", 53: "unknown", 55: "unknown", 56: "failed"} {
 		if r := outcome(step); r.Outcome != want || !r.Changes {
 			t.Fatalf("step %d: %+v", step, r)
 		}
 	}
-	if r := outcome(56); r.Code != CodeExecutionFailed {
+	if r := outcome(56); r.Code != CodeNotStarted {
 		t.Fatalf("failed code: %+v", r)
+	}
+	if r := outcome(55); r.Code != CodeToolReplyLost {
+		t.Fatalf("lost reply code: %+v", r)
 	}
 	// a started call that changes something blocks its step for ever; one that never started may go again
 	if b := send(53); b.Status != StatusBlocked || b.Code != CodeStepAlreadyUsed {

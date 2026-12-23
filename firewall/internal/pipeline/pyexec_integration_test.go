@@ -297,7 +297,8 @@ func TestPyexecRefusals(t *testing.T) {
 		}{
 			{"manager down", nil, fmt.Errorf("%w: dial", sandboxclient.ErrUnavailable), CodeSandboxUnavailable},
 			{"wall clock", &sandboxclient.ExecResult{KilledReason: "timeout"}, nil, CodeSandboxTimeout},
-			{"other error", nil, errors.New("boom"), CodeExecutionFailed},
+			{"reply lost", nil, fmt.Errorf("%w: read", sandboxclient.ErrReplyLost), CodeToolReplyLost},
+			{"other error", nil, errors.New("boom"), CodeToolReplyLost},
 		}
 		for i, c := range cases {
 			p.runner.res, p.runner.err = c.res, c.err

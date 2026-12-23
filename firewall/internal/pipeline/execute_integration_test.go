@@ -283,7 +283,7 @@ func TestExecuteLifecycle(t *testing.T) {
 			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "BACKEND_ERROR: boom"}}}, nil, nil
 		}
 		out, body := x.allowedCall()
-		if out.Status != StatusFailed || out.Code != CodeToolError || out.OutputValueID == "" {
+		if out.Status != StatusFailed || out.Code != "BACKEND_ERROR" || out.OutputValueID == "" {
 			t.Fatalf("%+v", out)
 		}
 		m, _ := x.vals.Meta(context.Background(), out.OutputValueID)
@@ -291,17 +291,17 @@ func TestExecuteLifecycle(t *testing.T) {
 		if m.Label.Integrity != "untrusted" || string(txt) != "BACKEND_ERROR: boom" || !slices.Equal(m.Parents, []string{body}) {
 			t.Fatalf("%+v %q", m, txt)
 		}
-		if got := x.q(`SELECT status || '/' || error_code FROM tool_calls WHERE id=$1`, out.ToolCallID); got != "failed/TOOL_ERROR" {
+		if got := x.q(`SELECT status || '/' || error_code FROM tool_calls WHERE id=$1`, out.ToolCallID); got != "failed/BACKEND_ERROR" {
 			t.Fatal(got)
 		}
 	})
 	t.Run("fails_closed_without_mailbox", func(t *testing.T) {
 		x := newExecEnv(t, 5*time.Second, false)
 		out, _ := x.allowedCall()
-		if out.Status != StatusFailed || out.Code != CodeExecutionFailed || x.n.Load() != 0 {
+		if out.Status != StatusFailed || out.Code != CodeNotStarted || x.n.Load() != 0 {
 			t.Fatalf("%+v calls=%d", out, x.n.Load())
 		}
-		if got := x.q(`SELECT status || '/' || error_code FROM tool_calls WHERE id=$1`, out.ToolCallID); got != "failed/EXECUTION_FAILED" {
+		if got := x.q(`SELECT status || '/' || error_code FROM tool_calls WHERE id=$1`, out.ToolCallID); got != "failed/EXECUTION_NOT_STARTED" {
 			t.Fatal(got)
 		}
 		if !strings.Contains(x.log.String(), "empty email") {
@@ -438,7 +438,7 @@ func TestExecuteLifecycle(t *testing.T) {
 			t.Fatalf("bad token: %v", err)
 		}
 		res, err = x.x.Result(ctx, ext.ToolCallID, x.token, "oops", true)
-		if err != nil || res.Status != "failed" {
+		if err != nil || res.Status != "failed" || res.Code != CodeToolError {
 			t.Fatalf("%+v %v", res, err)
 		}
 		// A sandbox-registered tool takes no posted result.

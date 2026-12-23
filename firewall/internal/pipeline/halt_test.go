@@ -16,6 +16,7 @@ func TestCountsTowardHalt(t *testing.T) {
 			"CAPABILITY_REVOKED_UNKNOWN": false,
 
 			CodeSandboxTimeout: false, CodeSandboxUnavailable: false, CodeToolError: false, CodeExecutionFailed: false,
+			CodeNotStarted: false, CodeToolReplyLost: false, CodeResultNotSaved: false,
 			CodeNotExecutable: false, CodeExecInterrupted: false, CodeExternalResultTimeout: false,
 
 			CodeTagRedactionUnsupported: true, CodeTagRedactionFailed: true, CodeLLMConfidentialityExceeded: false, CodeReaderDenied: false,
