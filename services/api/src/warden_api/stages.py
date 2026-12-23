@@ -290,6 +290,7 @@ class StageRunner:
     async def _work(self, msg: Msg, claim: Claim, lost: asyncio.Event) -> None:
         stage = msg.stage
         span = [self._clock(), float("inf")]
+        self._trim_spans(stage, span[0])
         self._spans[stage].append(span)
         self._working[stage] += 1
         handler: asyncio.Future[str | None] = asyncio.ensure_future(self.handlers[stage](claim))
@@ -388,6 +389,13 @@ class StageRunner:
         for t in [*self._loops, *self._delayed, *self._tasks]:
             t.cancel()
 
+    def _trim_spans(self, stage: str, now: float) -> "deque[list[float]]":
+        """Drop the spans that ended before the window `stats` looks at."""
+        spans = self._spans[stage]
+        while spans and spans[0][1] < now - WINDOW_S:
+            spans.popleft()
+        return spans
+
     async def stats(self) -> dict[str, dict[str, Any]]:
         now = self._clock()
         out: dict[str, dict[str, Any]] = {}
@@ -395,9 +403,7 @@ class StageRunner:
         for stage, limit in self.limits.items():
             if stage not in self.handlers:
                 continue
-            spans = self._spans[stage]
-            while spans and spans[0][1] < now - WINDOW_S:
-                spans.popleft()
+            spans = self._trim_spans(stage, now)
             busy = sum(min(e, now) - max(s, now - window) for s, e in spans)
             d = await self.broker.depth(stage)
             out[stage] = {

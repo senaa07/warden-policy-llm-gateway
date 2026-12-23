@@ -23,7 +23,7 @@ from warden_api.web.app_state import pool_of, settings_of, viewer_of
 from warden_api.web.deps import current_user, require_role
 from warden_api.web.run_events import REF_KEYS
 from warden_api.web.sessions import SessionUser
-from warden_api.web.visibility import run_not_found, visible_run
+from warden_api.web.visibility import is_final, run_not_found, visible_run
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1")
@@ -111,7 +111,7 @@ def _plan_tools(plan_json: Any) -> list[str]:
 def _result(row: Any) -> dict[str, Any] | None:
     """`runs.result` for the browser: each missing value gets its fixed label and question. A run that
     was ended outside the graph (a time limit, a cancel) or before guided actions has none stored."""
-    if row is None or row["ended_at"] is None:
+    if not is_final(row):
         return None
     if row["result"] is None:
         return result_of(row["status"], row["error"]).to_json()
@@ -183,39 +183,29 @@ async def get_run(
         " ORDER BY revision DESC LIMIT 1",
         run_id,
     )
-    # when the saved answer was made (the origin run's end); the origin run itself is never returned
-    cached_at = await pool.fetchval(
-        "SELECT o.ended_at FROM runs r JOIN runs o ON o.id = r.cached_from WHERE r.id = $1", run_id
-    )
     # the owner of a run that stopped on LLM_CONFIDENTIALITY_EXCEEDED may ask again with the local model
     # reading restricted data; never for another user's run, nor for a run that was itself confirmed
-    confirm = run["user_id"] == user.principal_id and bool(
-        await pool.fetchval(
-            "SELECT status = 'failed' AND error = 'LLM_CONFIDENTIALITY_EXCEEDED'"
-            " AND source = 'web' AND restricted_from IS NULL FROM runs WHERE id = $1",
-            run_id,
-        )
-    )
     own = run["user_id"] == user.principal_id
+    confirm = (
+        own
+        and run["status"] == "failed"
+        and run["error"] == "LLM_CONFIDENTIALITY_EXCEEDED"
+        and run["source"] == "web"
+        and run["restricted_from"] is None
+    )
     return {
         "run_id": run["id"],
         "user_id": run["user_id"],
         "status": run["status"],
-        "result": _result(
-            await pool.fetchrow(
-                "SELECT result::text AS result, status::text AS status, error, ended_at"
-                " FROM runs WHERE id = $1",
-                run_id,
-            )
-        ),
+        "result": _result(run),
         "confirmation": await _confirmation(request, user, approvals)
         if own and run["ended_at"] is None
         else None,
         "planner_model": plan["planner_model"] if plan else None,
         "plan_tools": _plan_tools(plan["plan_json"]) if plan else [],
         "source": run["source"],
-        "cached": cached_at is not None,
-        "cached_at": _iso(cached_at),
+        "cached": run["cached_at"] is not None,
+        "cached_at": _iso(run["cached_at"]),
         "started_at": _iso(run["started_at"]),
         "ended_at": _iso(run["ended_at"]),
         "error_code": ended["code"] if ended else None,

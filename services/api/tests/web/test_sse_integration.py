@@ -309,6 +309,10 @@ async def test_session_revoked_ends_stream(env: Env, monkeypatch: pytest.MonkeyP
     rid = await env.run(uid)
     await env.pool.execute("UPDATE runs SET ended_at = now() WHERE id = $1", rid)
     s = await env.raw(c, rid).start()
+    # the firewall's `ended_at` stamp alone is not the end: the status is not stored yet
+    await asyncio.sleep(3 * sse.HEARTBEAT_S)
+    assert not s.task.done()
+    await env.pool.execute("UPDATE runs SET status = 'completed' WHERE id = $1", rid)
     await s.finish()
 
 

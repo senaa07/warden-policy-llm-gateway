@@ -142,23 +142,18 @@ def test_empty_token_fails_closed() -> None:
         create_app(ollama_url=OLLAMA, token="")
 
 
-async def test_client_connect_timeout_is_2s(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[httpx.Timeout] = []
-    real = httpx.AsyncClient
-
-    def spy(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        seen.append(kwargs["timeout"])
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(httpx, "AsyncClient", spy)
+async def test_client_connect_timeout_is_2s() -> None:
     oc = OllamaClient(OLLAMA, timeout_s=120.0)
     with respx.mock:
-        respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json={})
-        respx.get(f"{OLLAMA}/api/tags").respond(200, json={"models": []})
+        chat = respx.post(f"{OLLAMA}/v1/chat/completions").respond(200, json={})
+        tags = respx.get(f"{OLLAMA}/api/tags").respond(200, json={"models": []})
         await oc.chat({})
         await oc.tags()
-    assert seen[0].connect == 2.0 and seen[0].read == 120.0
-    assert seen[1].connect == 2.0 and seen[1].read == 2.0
+    posted = chat.calls.last.request.extensions["timeout"]
+    got = tags.calls.last.request.extensions["timeout"]
+    assert posted["connect"] == 2.0 and posted["read"] == 120.0
+    assert got["connect"] == 2.0 and got["read"] == 2.0
+    await oc.aclose()
 
 
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/embeddings"])
