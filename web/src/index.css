@@ -1,28 +1,83 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 
-@custom-variant dark (&:is(.dark *));
+/* dark follows the system: no toggle, because the app stores nothing in the browser */
+@custom-variant dark (@media (prefers-color-scheme: dark));
 
 :root {
+  color-scheme: light dark;
   --radius: 0.625rem;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.145 0 0);
+  --background: oklch(0.975 0.006 258);
+  --foreground: oklch(0.21 0.03 262);
   --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
+  --card-foreground: oklch(0.21 0.03 262);
   --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.97 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: oklch(0.708 0 0);
+  --popover-foreground: oklch(0.21 0.03 262);
+  --primary: oklch(0.48 0.17 258);
+  --primary-foreground: oklch(0.99 0.005 258);
+  --secondary: oklch(0.945 0.012 258);
+  --secondary-foreground: oklch(0.26 0.035 262);
+  --muted: oklch(0.955 0.009 258);
+  --muted-foreground: oklch(0.47 0.03 260);
+  --accent: oklch(0.94 0.022 258);
+  --accent-foreground: oklch(0.3 0.09 258);
+  --destructive: oklch(0.52 0.2 27);
+  --destructive-foreground: oklch(0.99 0 0);
+  --destructive-soft: oklch(0.95 0.025 25);
+  --destructive-soft-foreground: oklch(0.42 0.16 27);
+  --success: oklch(0.5 0.12 150);
+  --success-foreground: oklch(0.99 0 0);
+  --success-soft: oklch(0.95 0.04 155);
+  --success-soft-foreground: oklch(0.38 0.09 152);
+  --warning: oklch(0.52 0.11 68);
+  --warning-foreground: oklch(0.99 0 0);
+  --warning-soft: oklch(0.955 0.05 88);
+  --warning-soft-foreground: oklch(0.42 0.09 65);
+  --info: oklch(0.5 0.1 232);
+  --info-foreground: oklch(0.99 0 0);
+  --info-soft: oklch(0.95 0.028 230);
+  --info-soft-foreground: oklch(0.39 0.085 236);
+  --border: oklch(0.9 0.012 258);
+  --input: oklch(0.64 0.025 258);
+  --ring: oklch(0.55 0.17 258);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: oklch(0.17 0.02 262);
+    --foreground: oklch(0.94 0.01 258);
+    --card: oklch(0.215 0.023 262);
+    --card-foreground: oklch(0.94 0.01 258);
+    --popover: oklch(0.215 0.023 262);
+    --popover-foreground: oklch(0.94 0.01 258);
+    --primary: oklch(0.74 0.12 255);
+    --primary-foreground: oklch(0.18 0.04 262);
+    --secondary: oklch(0.285 0.025 262);
+    --secondary-foreground: oklch(0.94 0.01 258);
+    --muted: oklch(0.265 0.022 262);
+    --muted-foreground: oklch(0.74 0.025 258);
+    --accent: oklch(0.31 0.05 260);
+    --accent-foreground: oklch(0.93 0.03 255);
+    --destructive: oklch(0.72 0.16 25);
+    --destructive-foreground: oklch(0.18 0.04 25);
+    --destructive-soft: oklch(0.29 0.07 25);
+    --destructive-soft-foreground: oklch(0.86 0.08 22);
+    --success: oklch(0.76 0.13 155);
+    --success-foreground: oklch(0.18 0.04 155);
+    --success-soft: oklch(0.29 0.055 155);
+    --success-soft-foreground: oklch(0.87 0.1 155);
+    --warning: oklch(0.8 0.13 80);
+    --warning-foreground: oklch(0.2 0.04 80);
+    --warning-soft: oklch(0.31 0.055 75);
+    --warning-soft-foreground: oklch(0.89 0.09 85);
+    --info: oklch(0.76 0.1 232);
+    --info-foreground: oklch(0.18 0.04 235);
+    --info-soft: oklch(0.3 0.055 235);
+    --info-soft-foreground: oklch(0.87 0.065 228);
+    --border: oklch(0.33 0.025 262);
+    --input: oklch(0.54 0.03 262);
+    --ring: oklch(0.7 0.13 255);
+  }
 }
 
 @theme inline {
@@ -41,20 +96,91 @@
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-destructive-soft: var(--destructive-soft);
+  --color-destructive-soft-foreground: var(--destructive-soft-foreground);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-success-soft: var(--success-soft);
+  --color-success-soft-foreground: var(--success-soft-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-warning-soft: var(--warning-soft);
+  --color-warning-soft-foreground: var(--warning-soft-foreground);
+  --color-info: var(--info);
+  --color-info-foreground: var(--info-foreground);
+  --color-info-soft: var(--info-soft);
+  --color-info-soft-foreground: var(--info-soft-foreground);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
+  --animate-enter: enter-rise 200ms ease-out;
+  --animate-item: enter-item 160ms ease-out;
+  --animate-running: running 1.4s ease-in-out infinite;
+  --animate-shimmer: shimmer 1.4s ease-in-out infinite;
+
+  @keyframes enter-rise {
+    from { opacity: 0; transform: translateY(6px); }
+  }
+  @keyframes enter-item {
+    from { opacity: 0; transform: translateX(-6px); }
+  }
+  @keyframes running {
+    50% { opacity: 0.35; }
+  }
+  @keyframes shimmer {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(300%); }
+  }
+}
+
+/* an indeterminate progress bar: <div className="progress-shimmer" /> */
+@utility progress-shimmer {
+  position: relative;
+  height: --spacing(1);
+  overflow: hidden;
+  border-radius: 9999px;
+  background: var(--info-soft);
+  &::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    width: 33%;
+    border-radius: inherit;
+    background: var(--info);
+    animation: var(--animate-shimmer);
+  }
 }
 
 @layer base {
   * {
-    @apply border-border outline-ring/50;
+    @apply border-border outline-ring;
   }
   body {
-    @apply bg-background text-foreground;
+    @apply bg-background font-sans text-foreground antialiased;
+  }
+  table {
+    font-variant-numeric: tabular-nums;
+  }
+  :focus-visible {
+    outline-width: 2px;
+    outline-style: solid;
+    outline-offset: 2px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
   }
 }

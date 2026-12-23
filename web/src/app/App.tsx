@@ -1,24 +1,27 @@
-import { Navigate, Route, Routes } from "react-router-dom";
+import { lazy } from "react";
+import { Link, Navigate, Route, Routes } from "react-router-dom";
 import { Layout } from "@/app/Layout";
 import { RequireRole } from "@/app/RequireRole";
 import { SessionProvider } from "@/auth/session";
+import { PageHeader } from "@/components/ui/page-header";
 import { Login } from "@/pages/Login";
-import { ApprovalDetail } from "@/pages/ApprovalDetail";
-import { Approvals } from "@/pages/Approvals";
 import { Chat } from "@/pages/Chat";
-import { MyRuns } from "@/pages/MyRuns";
-import { Placeholder } from "@/pages/Placeholder";
-import { AdminLayout } from "@/pages/admin/AdminLayout";
-import { Agents } from "@/pages/admin/Agents";
-import { AuthEvents } from "@/pages/admin/AuthEvents";
-import { Platform } from "@/pages/admin/Platform";
-import { Policies } from "@/pages/admin/Policies";
-import { SecurityEvents } from "@/pages/admin/SecurityEvents";
-import { Tools } from "@/pages/admin/Tools";
-import { Trace } from "@/pages/admin/Trace";
-import { Users } from "@/pages/admin/Users";
-import { Scenarios } from "@/pages/Scenarios";
 import { RunRoute } from "@/runs/RunView";
+
+// Chat, a run and the login are in the first load; every other page is fetched when opened.
+const ApprovalDetail = lazy(() => import("@/pages/ApprovalDetail").then((x) => ({ default: x.ApprovalDetail })));
+const Approvals = lazy(() => import("@/pages/Approvals").then((x) => ({ default: x.Approvals })));
+const MyRuns = lazy(() => import("@/pages/MyRuns").then((x) => ({ default: x.MyRuns })));
+const Scenarios = lazy(() => import("@/pages/Scenarios").then((x) => ({ default: x.Scenarios })));
+const AdminLayout = lazy(() => import("@/pages/admin/AdminLayout").then((x) => ({ default: x.AdminLayout })));
+const Agents = lazy(() => import("@/pages/admin/Agents").then((x) => ({ default: x.Agents })));
+const AuthEvents = lazy(() => import("@/pages/admin/AuthEvents").then((x) => ({ default: x.AuthEvents })));
+const Platform = lazy(() => import("@/pages/admin/Platform").then((x) => ({ default: x.Platform })));
+const Policies = lazy(() => import("@/pages/admin/Policies").then((x) => ({ default: x.Policies })));
+const SecurityEvents = lazy(() => import("@/pages/admin/SecurityEvents").then((x) => ({ default: x.SecurityEvents })));
+const Tools = lazy(() => import("@/pages/admin/Tools").then((x) => ({ default: x.Tools })));
+const Trace = lazy(() => import("@/pages/admin/Trace").then((x) => ({ default: x.Trace })));
+const Users = lazy(() => import("@/pages/admin/Users").then((x) => ({ default: x.Users })));
 
 export function App() {
   return (
@@ -70,7 +73,14 @@ export function App() {
             <Route path="platform" element={<Platform />} />
             <Route path="runs/:runId/trace" element={<Trace />} />
           </Route>
-          <Route path="*" element={<Placeholder title="Not found" />} />
+          <Route path="*" element={
+              <>
+                <PageHeader title="Not found" description="This page does not exist." />
+                <Link className="mt-4 inline-block text-primary underline underline-offset-4" to="/">
+                  Go to Chat
+                </Link>
+              </>
+            } />
         </Route>
       </Routes>
     </SessionProvider>
