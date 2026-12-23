@@ -30,7 +30,7 @@ from warden_api.run_leases import RunLeases
 
 log = logging.getLogger(__name__)
 
-DEFAULT_POLL_S = 2.0
+DEFAULT_POLL_S = 0.5
 _OPEN = "mode = 'warden' AND driver = 'api' AND status IN ('running', 'waiting_approval')"
 # a run with a live broker step goes on by itself: its message or its lease decides, not the sweep
 _NO_STEP = (
@@ -47,7 +47,7 @@ GetPool = Callable[[], Awaitable[asyncpg.Pool]]
 
 
 def poll_seconds(env: dict[str, str] | None = None) -> float:
-    """WARDEN_APPROVAL_POLL_SECONDS (default 2); an unusable value stops the api at startup."""
+    """WARDEN_APPROVAL_POLL_SECONDS (default 0.5); an unusable value stops the api at startup."""
     raw = (os.environ if env is None else env).get("WARDEN_APPROVAL_POLL_SECONDS", "")
     if not raw:
         return DEFAULT_POLL_S
