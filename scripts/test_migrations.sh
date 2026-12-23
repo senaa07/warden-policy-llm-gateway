@@ -106,7 +106,7 @@ SELECT id, 'migw-r', 'tool_output', 'trusted', 'public', '{public}', 'text', '\x
 FROM (VALUES ('migw-v1', '{}'), ('migw-v2', '{}'), ('migw-v3', '{migw-v1,migw-v2}')) t (id, p);
 SQL
 
-for m in value_parents rag_scale guided_actions runs_restricted_from plans_skills_default_validate plans_skills_default run_steps_worked runs_live_idx run_events_one_per_step_idx runs_wipe_sealed_question run_events_working_validate run_events_working tool_calls_started_backfill tool_calls_started run_events_step run_steps group_rules_hardening group_rules runs_cached_from run_queue cache_outbox settings drop_group_approvers run_events m5_auth rag m5_org annotation_hash egress_event_reason m4_sandboxes; do
+for m in capability_tokens_live_run_idx value_parents rag_scale guided_actions runs_restricted_from plans_skills_default_validate plans_skills_default run_steps_worked runs_live_idx run_events_one_per_step_idx runs_wipe_sealed_question run_events_working_validate run_events_working tool_calls_started_backfill tool_calls_started run_events_step run_steps group_rules_hardening group_rules runs_cached_from run_queue cache_outbox settings drop_group_approvers run_events m5_auth rag m5_org annotation_hash egress_event_reason m4_sandboxes; do
 	dbmate down
 	if [ "$m" = value_parents ]; then
 		[ "$(psql -c "SELECT string_agg(child_id || '>' || parent_id, ',' ORDER BY parent_id) FROM value_lineage WHERE child_id LIKE 'migw-%'")" = "migw-v3>migw-v1,migw-v3>migw-v2" ] || { echo "value_parents down lost lineage links" >&2; exit 1; }
@@ -129,8 +129,8 @@ export MIGRATE_DUMP="docker exec -i $pg pg_dump -U postgres -Fc warden"
 export MIGRATE_DBMATE="docker run --rm --network $net -v $PWD/db:/db:ro -e DATABASE_URL=$url ghcr.io/amacneil/dbmate:2.39.0 --no-dump-schema"
 bk=$(mktemp -d)
 export MIGRATE_BACKUP_DIR="$bk"
-pending=24
-for _ in $(seq $pending); do dbmate down; done # value_parents, rag_scale, guided_actions, runs_restricted_from, plans_skills_default_validate, plans_skills_default, run_steps_worked, runs_live_idx, run_events_one_per_step_idx, runs_wipe_sealed_question, run_events_working_validate, run_events_working, tool_calls_started_backfill, tool_calls_started, run_events_step, run_steps, group_rules_hardening, group_rules, runs_cached_from, run_queue, cache_outbox, settings, drop_group_approvers and run_events (which adds a table)
+pending=25
+for _ in $(seq $pending); do dbmate down; done # capability_tokens_live_run_idx, value_parents, rag_scale, guided_actions, runs_restricted_from, plans_skills_default_validate, plans_skills_default, run_steps_worked, runs_live_idx, run_events_one_per_step_idx, runs_wipe_sealed_question, run_events_working_validate, run_events_working, tool_calls_started_backfill, tool_calls_started, run_events_step, run_steps, group_rules_hardening, group_rules, runs_cached_from, run_queue, cache_outbox, settings, drop_group_approvers and run_events (which adds a table)
 # a held lock must refuse a second runner (held from a sleeping session: a one-shot psql releases at exit)
 docker exec -d "$pg" psql -U postgres -d warden -Atq -c "SELECT pg_advisory_lock(7264301)" -c "SELECT pg_sleep(60)"
 sleep 1
