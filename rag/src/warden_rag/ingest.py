@@ -6,7 +6,7 @@ from pathlib import Path
 
 import asyncpg
 
-from warden_rag.chunk import chunk
+from warden_rag.chunk import DEFAULT_SIZE, chunk
 from warden_rag.embed import EmbedderLike, current_embed_model
 from warden_rag.frontmatter import DocMeta, LabelError, parse
 
@@ -64,7 +64,7 @@ def scan(
 
 
 async def ingest(
-    conn: asyncpg.Connection, corpus_dir: Path, embedder: EmbedderLike
+    conn: asyncpg.Connection, corpus_dir: Path, embedder: EmbedderLike, size: int = DEFAULT_SIZE
 ) -> IngestReport:
     report = IngestReport()
     embed_model = await current_embed_model(conn)  # refuses unless exactly one approved embedder
@@ -74,7 +74,8 @@ async def ingest(
     existing = {
         r["path"]: r
         for r in await conn.fetch(
-            "SELECT id, path, sha256, embed_model, deleted_at FROM documents WHERE path IS NOT NULL"
+            "SELECT id, path, sha256, embed_model, chunk_size, deleted_at FROM documents"
+            " WHERE path IS NOT NULL"
         )
     }
     for rel, (meta, body, sha) in files.items():
@@ -84,10 +85,11 @@ async def ingest(
             and row["deleted_at"] is None
             and bytes(row["sha256"]) == sha
             and row["embed_model"] == embed_model  # a changed embedder re-embeds the document
+            and row["chunk_size"] == size  # and a changed chunk size cuts it again
         ):
             report.unchanged.append(rel)
             continue
-        pieces = chunk(body)
+        pieces = chunk(body, size)
         if not pieces:
             report.rejected.append(LabelError(rel, "empty body"))
             rejected_paths.add(rel)
@@ -100,18 +102,18 @@ async def ingest(
             if row is None:
                 await conn.execute(
                     """INSERT INTO documents (id, source, uri, title, confidentiality, readers,
-                           integrity, sha256, path, embed_model)
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)""",
+                           integrity, sha256, path, embed_model, chunk_size)
+                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)""",
                     did, meta.source, f"rag://{rel}", meta.title, meta.confidentiality,
-                    meta.readers, meta.integrity, sha, rel, embed_model,
+                    meta.readers, meta.integrity, sha, rel, embed_model, size,
                 )  # fmt: skip
             else:
                 await conn.execute(
                     """UPDATE documents SET source=$2, uri=$3, title=$4, confidentiality=$5,
-                           readers=$6, integrity=$7, sha256=$8, embed_model=$9,
+                           readers=$6, integrity=$7, sha256=$8, embed_model=$9, chunk_size=$10,
                            ingested_at=now(), deleted_at=NULL WHERE id=$1""",
                     row["id"], meta.source, f"rag://{rel}", meta.title, meta.confidentiality,
-                    meta.readers, meta.integrity, sha, embed_model,
+                    meta.readers, meta.integrity, sha, embed_model, size,
                 )  # fmt: skip
                 did = row["id"]
                 await conn.execute("DELETE FROM chunks WHERE document_id = $1", did)

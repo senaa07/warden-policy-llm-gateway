@@ -121,6 +121,23 @@ async def test_warm_routes_and_ready() -> None:
     assert state.ok and state.loaded == {"ex:latest", "emb:latest"}
 
 
+async def test_only_the_selected_local_model_is_warmed_and_counts() -> None:
+    db = FakeDb([row("a:latest", ["extractor"]), row("b:latest", ["extractor"])])
+    with respx.mock:
+        respx.get(f"{OLLAMA}/api/tags").respond(
+            200, json=tags_body(a__latest="aaa", b__latest="aaa")
+        )
+        respx.get(f"{OLLAMA}/api/ps").respond(200, json=ps("a:latest"))  # b never gets loaded
+        g = respx.post(f"{OLLAMA}/api/generate").respond(200, json={})
+        reg = Registry(db.fetch, db.write, "b")
+        state = await refresh_once(reg, OllamaClient(OLLAMA), {"extractor"})
+        assert json.loads(g.calls.last.request.content)["model"] == "b:latest"
+        assert state.reasons == ["no loaded model for role extractor"]
+        reg = Registry(db.fetch, db.write, "a")
+        assert (await refresh_once(reg, OllamaClient(OLLAMA), {"extractor"})).ok
+    assert g.call_count == 1  # a was loaded already, and b is not selected
+
+
 async def test_not_ready_without_embedder() -> None:
     reg, _, ol = setup([row("ex:latest", ["extractor"])])
     with respx.mock:

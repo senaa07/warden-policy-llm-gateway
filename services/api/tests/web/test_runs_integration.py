@@ -42,10 +42,12 @@ from test_sessions_integration import (
 )
 from warden_api.approval_watch import fail_orphans
 from warden_api.cache import Cache, OutboxWorker, main_redis
+from warden_api.capability_store import CapabilityStore
 from warden_api.content import ContentViewer
 from warden_api.firewall_client import ToolCallResult
 from warden_api.graph import Deps, LostClaim, _set_status, build_graph
 from warden_api.main import create_app
+from warden_api.run_leases import RunLeases
 from warden_api.run_steps import Claim
 from warden_api.runtime import Runtime
 from warden_api.web.app import WebSettings, create_browser_app
@@ -223,7 +225,12 @@ async def h(
     started: list[Any] = []
 
     def build(
-        firewall: FakeFW, poll_s: float = 3600, start_workers: bool = True
+        firewall: FakeFW,
+        poll_s: float = 3600,
+        start_workers: bool = True,
+        leases: RunLeases | None = None,  # shared by the copies of the api in a test
+        sweep_s: float | None = None,
+        capabilities: CapabilityStore | None = None,
     ) -> tuple[Any, Any]:
         d = Deps(
             firewall,
@@ -237,6 +244,10 @@ async def h(
         )
         d.events = events
         d.rag = FakeRag()
+        if leases is not None:
+            d.leases = leases
+        if capabilities is not None:
+            d.capabilities = capabilities
         d.notify = ApprovalNotices(Noclose(redis)).approval_requested
         a = create_app(
             pool=pool,
@@ -245,6 +256,7 @@ async def h(
             baseline_agent_id=agent,
             check_skills_fn=skills_ok,
             approval_poll_seconds=poll_s,
+            sweep_s=sweep_s,
         )
         w = create_browser_app(
             get_pool,
@@ -340,7 +352,10 @@ async def test_post_runs_and_events(h: Harness, pool: asyncpg.Pool, pw_hash: str
             }
         ]
         ap = f"ap_zz_{uuid.uuid4().hex[:10]}"
-        h.fw.results = [ToolCallResult("pending_approval", approval_id=ap), allowed("v9")]
+        h.fw.results = [
+            ToolCallResult("pending_approval", approval_id=ap, kind="approver"),
+            allowed("v9"),
+        ]
         seq_run = (await h.post(c)).json()["run_id"]
         for _ in range(100):
             st = await pool.fetchval("SELECT status::text FROM runs WHERE id=$1", seq_run)
@@ -1311,7 +1326,7 @@ async def test_same_question_shares_one_run(
                 },
                 {"steps": [answer({"literal": "plain"})]},
             ]
-            h.fw.results = [ToolCallResult("pending_approval", approval_id="ap_p")]
+            h.fw.results = [ToolCallResult("pending_approval", approval_id="ap_p", kind="approver")]
             await settle(pool)
             h.gate.clear()
             lead2 = (await a.post("/api/v1/runs", json={"query": q2}, headers=await csrf(a))).json()
@@ -1460,7 +1475,10 @@ async def test_undecided_approval_at_a_repeated_step_stays_paused(h: Harness, pw
         }
     ]
     ap = f"ap_zz_{uuid.uuid4().hex[:10]}"
-    h.fw.results = [ToolCallResult("pending_approval", approval_id=ap), allowed("v9")]
+    h.fw.results = [
+        ToolCallResult("pending_approval", approval_id=ap, kind="approver"),
+        allowed("v9"),
+    ]
     async with logged_in(h, pool, pw_hash, "zz-run-u") as c:
         run_id = (await h.post(c)).json()["run_id"]
         for _ in range(100):

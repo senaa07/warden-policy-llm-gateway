@@ -13,7 +13,7 @@ from warden_api.content import ContentClient
 from warden_api.executor import RagSearcher
 from warden_api.extractor import Extractor
 from warden_api.firewall_client import FirewallClient, FirewallValues
-from warden_api.graph import Deps, PlanFn, Pool, SelectFn
+from warden_api.graph import Deps, PlanFn, Pool, SelectFn, TellFn, TopicFn
 from warden_api.planner import plan as planner_plan
 from warden_api.skills import Skill
 
@@ -38,6 +38,8 @@ def make_deps(
     extractor: Extractor | None = None,
     content: ContentClient | None = None,
     rag: RagSearcher | None = None,
+    topic_fn: TopicFn | None = None,
+    tell_fn: TellFn | None = None,
 ) -> Deps:
     content = content or ContentClient(firewall_url, secret)
     ext = extractor or Extractor(content, FirewallValues(firewall_url, secret))
@@ -57,4 +59,6 @@ def make_deps(
         select_fn,
         dict(skills),
         rag=rag,
+        topic_fn=topic_fn,
+        tell_fn=tell_fn,
     )

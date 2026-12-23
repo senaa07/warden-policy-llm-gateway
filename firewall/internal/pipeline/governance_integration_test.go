@@ -1190,8 +1190,7 @@ func TestDisabledUserStopsAtNextCall(t *testing.T) {
 	}
 }
 
-// Only enabled groups give read access, in the reader check (also a group named directly), in the
-// reader expansion, and the label cache notices a group being disabled or enabled.
+// Only enabled groups give read access: a group named directly or nested, also with the label cached.
 func TestDisabledGroupsGiveNoAccess(t *testing.T) {
 	x := newGovEnv(t)
 	ctx := context.Background()
@@ -1226,9 +1225,6 @@ func TestDisabledGroupsGiveNoAccess(t *testing.T) {
 	if check(nested, false) != CodeReaderDenied {
 		t.Fatal("a disabled inner group still reads, or the label cache missed the change")
 	}
-	if ids, err := x.vals.ExpandReaders(ctx, nil, []string{grp, outer}); err != nil || len(ids) != 0 {
-		t.Fatalf("expansion through a disabled group: %v %v", ids, err)
-	}
 	x.q(`UPDATE principals SET disabled_at = NULL WHERE id=$1 RETURNING id`, grp)
 	if check(restricted, true) != "" || check(nested, false) != "" {
 		t.Fatal("an enabled group does not read again")
@@ -1236,6 +1232,91 @@ func TestDisabledGroupsGiveNoAccess(t *testing.T) {
 	x.q(`UPDATE principals SET disabled_at = now() WHERE id=$1 RETURNING id`, outer)
 	if check(nested, false) != CodeReaderDenied {
 		t.Fatal("a disabled outer group still reads")
+	}
+}
+
+// A join of two groups keeps both group ids, and who reads is decided from membership at each read:
+// in both groups yes, in one only no; leaving, a disabled user and a disabled group deny at once.
+func TestJoinedGroupsAreCheckedLive(t *testing.T) {
+	x := newGovEnv(t)
+	ctx := context.Background()
+	ga, gb := "group:ja-"+x.run, "group:jb-"+x.run
+	both, one := "both-"+x.run, "one-"+x.run
+	for _, g := range []string{ga, gb} {
+		x.q(`INSERT INTO principals (id, kind, name) VALUES ($1,'group','j') RETURNING id`, g)
+	}
+	for _, u := range []string{both, one} {
+		x.q(`INSERT INTO principals (id, kind, name) VALUES ($1,'user','j') RETURNING id`, u)
+		x.q(`INSERT INTO group_members (group_id, member_id) VALUES ($1,$2) RETURNING group_id`, ga, u)
+	}
+	join := func() {
+		x.q(`INSERT INTO group_members (group_id, member_id) VALUES ($1,$2) RETURNING group_id`, gb, both)
+	}
+	join()
+	t.Cleanup(func() {
+		_, _ = x.db.Pool.Exec(ctx, `DELETE FROM group_members WHERE group_id IN ($1,$2)`, ga, gb)
+		_, _ = x.db.Pool.Exec(ctx, `DELETE FROM principals WHERE id IN ($1,$2,$3,$4)`, ga, gb, both, one)
+	})
+	label := func(g string) values.Label {
+		return values.Label{Integrity: values.Trusted, Confidentiality: values.ConfInternal, Readers: []string{g}}
+	}
+	id, err := x.vals.Create(ctx, values.NewValue{RunID: x.run, ProducerKind: "tool_output", ValueType: "text", Content: []byte("both"),
+		Label: values.Join(label(ga), label(gb)), Parents: []string{x.derived("a", label(ga)), x.derived("b", label(gb))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, err := x.vals.Meta(ctx, id); err != nil || !slices.Equal(m.Label.Readers, []string{"&" + ga, "&" + gb}) {
+		t.Fatalf("stored readers %v %v", m.Label.Readers, err)
+	}
+	reads := func(user string) bool {
+		t.Helper()
+		code, err := x.pipe.CheckViewerRead(ctx, id, user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return code == ""
+	}
+	if !reads(both) || reads(one) {
+		t.Fatal("want: the member of both groups reads, the member of one does not")
+	}
+	// the same rule for a recipient of the data: both clauses, or it is uncovered
+	for _, u := range []string{both, one} {
+		x.q(`UPDATE principals SET attributes = jsonb_build_object('email', $2::text) WHERE id=$1 RETURNING id`, u, u+"@acme.test")
+	}
+	eff, err := x.vals.Effective(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := &Call{Sinks: []sinkSpec{{Param: "to", Kind: "recipient"}, {Param: "body", Kind: "data"}}, Args: map[string]*argInfo{
+		"to":   {JSON: []any{both + "@acme.test", one + "@acme.test"}},
+		"body": {Label: eff},
+	}}
+	call.Req.RunID, call.Run.User = x.run, x.user
+	rec, err := x.pipe.analyseRecipients(ctx, call, orgData{domains: []string{"acme.test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := rec["uncovered"].([]string); !slices.Equal(got, []string{strings.ToLower(one) + "@acme.test"}) {
+		t.Fatalf("uncovered recipients: %v", rec["uncovered"])
+	}
+	// one address of two people: their groups are not added together
+	x.q(`UPDATE principals SET attributes = jsonb_build_object('slack', $2::text) WHERE id=$1 RETURNING id`, one, both+"@acme.test")
+	if toks, err := x.pipe.principalTokens(ctx, strings.ToLower(both)+"@acme.test"); err != nil || len(toks) != 1 {
+		t.Fatalf("a shared address must name nobody: %v %v", toks, err)
+	}
+	x.q(`DELETE FROM group_members WHERE group_id=$1 AND member_id=$2 RETURNING group_id`, gb, both)
+	if reads(both) {
+		t.Fatal("a removed member still reads")
+	}
+	join()
+	x.q(`UPDATE principals SET disabled_at = now() WHERE id=$1 RETURNING id`, both)
+	if reads(both) {
+		t.Fatal("a disabled user still reads")
+	}
+	x.q(`UPDATE principals SET disabled_at = NULL WHERE id=$1 RETURNING id`, both)
+	x.q(`UPDATE principals SET disabled_at = now() WHERE id=$1 RETURNING id`, gb)
+	if reads(both) {
+		t.Fatal("a disabled group still grants")
 	}
 }
 

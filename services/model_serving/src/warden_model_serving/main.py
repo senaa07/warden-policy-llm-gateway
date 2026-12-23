@@ -78,7 +78,7 @@ def create_app(
             url = os.environ.get("WARDEN_DATABASE_URL", "")
             if not url:
                 raise RuntimeError("WARDEN_DATABASE_URL must be set (fail closed)")
-            reg_, lazy = from_url(url)
+            reg_, lazy = from_url(url, os.environ.get("WARDEN_LOCAL_MODEL", ""))
         app.state.registry = reg_
 
         def record(s: ReadyState) -> None:

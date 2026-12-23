@@ -5,6 +5,16 @@ group `workers`). A message holds a run id and a step number, nothing else. Post
 the truth: it says who owns a step (lease 30 s, 3 tries). Lost, doubled or late messages are
 harmless; the reconciler (every 5 s) publishes `ready` steps again.
 
+A run's steps and LangGraph checkpoints (which hold the question in plain text) are needed only while
+it works or waits for an approval. They are deleted when its end is recorded; once a minute the
+reconciler deletes what that missed (runs ended over 5 minutes ago, over 1 hour for eval runs).
+
+Several api copies share two limits through Redis. Each copy registers its run capacity in
+`warden:api:copies` (15 s expiry, renewed every 5 s, removed on a clean stop); admission allows the
+sum of the live copies, or one copy's own share when Redis cannot be read. Plan and extract take a
+slot in `warden:model:slots` (`WARDEN_LIMIT_MODEL` holders over all copies, 30 s lease); without
+Redis no model step starts. The halving after a busy model server stays per copy.
+
 ## First start after this change
 1. Redis now runs with `--appendonly yes --appendfsync everysec`. A start with the flag and no
    append-only file begins with an EMPTY dataset (sessions, throttles). So first, on the running
@@ -26,6 +36,15 @@ harmless; the reconciler (every 5 s) publishes `ready` steps again.
 - `make db-restore` ends every open run and its live steps: a restored run could repeat a call that was already sent.
 - Three failed tries: the step is `dead` and its run ends `STEP_FAILED`.
 - A run holds 300 s of working time at most (`RUN_TIMEOUT`); approval waits do not count.
+
+## Several copies of the api
+- A run's capability token is kept sealed in the main Redis (`warden:cap:<run>`, 10 min), shared by all copies.
+- A copy executing a run in process (no broker step) holds `warden:runlive:<run>` (30 s, renewed every 10 s).
+- Every copy looks every 15 s: it watches paused runs' approvals, and ends an open run with no live step, no
+  lease and no pause that looked so twice, 30 s apart (about 75 s after a crash). Redis unreadable: nothing ends.
+- `docker compose --scale api=2` does not work: the api has a fixed core address, so that :8001 is bound
+  there only and toolnet cannot reach it. A second copy is a second service with its own address in
+  `networks.core.ipv4_address` and `WARDEN_WEB_BIND_HOST`; nginx sends browsers to `api` only.
 
 ## Notices and time limits
 - Slack approval notices are entries of the stream `warden:notices` (group `notifier`). The notifier

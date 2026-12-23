@@ -572,3 +572,71 @@ test_labels_off[name] if {
 	some name, k in labels_cases
 	check(k)
 }
+
+# ---------- payments and confirmation ----------
+
+pay_bundle := object.union(bundle, {
+	"payments": ["banking.schedule_transfer"],
+	"approval": {"high": "when_untrusted_in_sink", "critical": "always", "critical_untrusted_sink": "approval", "confirm": ["banking.schedule_transfer"]},
+	"constraints": {"banking.schedule_transfer": {"max_amount_without_approval": 5000}},
+})
+
+pay(amount, currency, iban_label, sufficient) := object.union(transfer_input(amount, iban_label), {
+	"args": {"currency": {"label": trusted, "literal": currency}},
+	"funds": {"sufficient": sufficient},
+})
+
+pay_cases := {
+	"below_the_limit_needs_only_confirmation": cb(pay(50, "EUR", trusted, true), pay_bundle, {"effect": "require_approval", "reasons": set()}),
+	"exactly_the_limit_needs_no_approver": cb(pay(5000, "EUR", trusted, true), pay_bundle, {"reasons": set()}),
+	"a_cent_above_the_limit": cb(pay(5000.01, "EUR", trusted, true), pay_bundle, {"reasons": {"AMOUNT_OVER_THRESHOLD"}}),
+	"untrusted_iban_still_needs_an_approver": cb(pay(50, "EUR", untrusted, true), pay_bundle, {"reasons": {"UNTRUSTED_IN_SINK:recipient_iban"}}),
+	"zero_amount": cb(pay(0, "EUR", trusted, true), pay_bundle, {"effect": "deny", "deny": {"AMOUNT_INVALID"}}),
+	"negative_amount": cb(pay(-1, "EUR", trusted, true), pay_bundle, {"deny": {"AMOUNT_INVALID"}}),
+	"three_decimals": cb(pay(1.005, "EUR", trusted, true), pay_bundle, {"deny": {"AMOUNT_INVALID"}}),
+	"amount_text": cb(pay("50", "EUR", trusted, true), pay_bundle, {"effect": "deny", "has": ["AMOUNT_INVALID"]}),
+	"other_currency": cb(pay(50, "USD", trusted, true), pay_bundle, {"deny": {"CURRENCY_NOT_SUPPORTED"}}),
+	"lower_case_currency": cb(pay(50, "eur", trusted, true), pay_bundle, {"deny": {"CURRENCY_NOT_SUPPORTED"}}),
+	"insufficient_funds": cb(pay(50, "EUR", trusted, false), pay_bundle, {"deny": {"INSUFFICIENT_FUNDS"}}),
+	"funds_not_boolean": cb(pay(50, "EUR", trusted, "yes"), pay_bundle, {"deny": {"INPUT_INCOMPLETE:funds"}}),
+	"confirm_not_a_list_keeps_the_approver": cb(
+		pay(50, "EUR", trusted, true),
+		object.union(pay_bundle, {"approval": {"confirm": "banking.schedule_transfer"}}),
+		{"reasons": {"CRITICAL_TOOL"}},
+	),
+	"unmarked_tool_has_no_payment_rules": cb(transfer_input(0, trusted), bundle, {"effect": "require_approval", "reasons": {"CRITICAL_TOOL"}}),
+}
+
+# A sensitive memo: in the user's own words no approver is needed; from a document it still is.
+memo_pay(tags, over) := object.union(pay(50, "EUR", trusted, true), {
+	"recipients": {"external": true, "domains": [], "uncovered": [], "not_in_request": []},
+	"args": {
+		"recipient_iban": {"label": {"tags": []}},
+		"amount": {"label": {"tags": []}},
+		"memo": object.union({"label": literal_label("restricted", tags), "planner_literal": true, "literal": "rent"}, over),
+	},
+})
+
+memo_bundle := object.union(pay_bundle, {"data_rules": tag_bundle.data_rules})
+
+memo_cases := {
+	"own_words": cb(memo_pay(["financial"], {}), memo_bundle, {"effect": "require_approval", "reasons": set()}),
+	"from_a_document": cb(memo_pay(["financial"], {"planner_literal": false}), memo_bundle, {"has": ["TAG_APPROVAL:financial:memo"]}),
+	"untrusted_text": cb(memo_pay(["financial"], {"label": {"integrity": "untrusted"}}), memo_bundle, {"has": ["TAG_APPROVAL:financial:memo", "LITERAL_SENSITIVE:memo:restricted:financial"]}),
+	"not_a_payment_tool": cb(memo_pay(["financial"], {}), object.union(memo_bundle, {"payments": []}), {"has": ["TAG_APPROVAL:financial:memo"]}),
+	"secret_is_still_denied": cb(memo_pay(["secret"], {}), memo_bundle, {"effect": "deny", "deny": {"TAG_DENIED:secret:memo"}}),
+}
+
+test_payment_memo[name] if {
+	some name, k in memo_cases
+	check(k)
+}
+
+test_payments[name] if {
+	some name, k in pay_cases
+	check(k)
+}
+
+test_decision_says_confirm if {
+	toolcall.decision.confirm == true with input as pay(50, "EUR", trusted, true) with data.bundle as pay_bundle
+}

@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import quote
@@ -13,6 +14,7 @@ from warden_api.ids import checked_path, path_id
 _LEVELS = ("public", "internal", "confidential", "restricted")
 _INTEGRITIES = ("untrusted", "trusted")
 _VALUE_TYPES = ("text", "email_address", "date", "number", "json", "file")
+KINDS = ("user_confirm", "approver")  # who decides a pending approval
 _STATUSES = ("allowed", "pending_approval", "blocked", "failed")
 Executor = Literal["sandbox", "external"]
 
@@ -21,6 +23,26 @@ Executor = Literal["sandbox", "external"]
 class RunStart:
     capability: str = field(repr=False)  # a bearer secret: never in a repr, log or trace
     query_value_id: str
+
+
+def reader_clauses(readers: Collection[str]) -> list[list[str]]:
+    """A label's readers as an AND of OR-lists (firewall values.Clauses): a person must match every
+    clause. No clause means everyone; an empty clause means nobody, also for a malformed list."""
+
+    def bad(i: str) -> bool:
+        return not i or i.startswith("&") or "|" in i
+
+    if not any(r.startswith("&") for r in readers):
+        if any(bad(r) for r in readers):
+            return [[]]
+        return [] if "public" in readers else [sorted(set(readers))]
+    out: list[list[str]] = []
+    for r in readers:
+        ids = r[1:].split("|")
+        if not r.startswith("&") or "public" in ids or any(bad(i) for i in ids):
+            return [[]]
+        out.append(sorted(set(ids)))
+    return out
 
 
 @dataclass(frozen=True)
@@ -42,7 +64,7 @@ class ValueMeta:
     ref: str = ""
     source: str | None = None
     length: int | None = None
-    readers: tuple[str, ...] = ()  # the effective label's readers (principal ids, or `public`)
+    readers: tuple[str, ...] = ()  # the effective label's readers, see `reader_clauses`
     tags: tuple[str, ...] = ()  # the effective label's data tags (pii, financial, ...)
 
     @classmethod
@@ -95,6 +117,7 @@ class ToolCallResult:
     code: str = ""
     safe_message: str = ""
     decision_id: int = 0
+    kind: str = ""  # pending_approval: user_confirm | approver
 
 
 @dataclass(frozen=True)
@@ -107,6 +130,7 @@ class CallOutcome:
     output_value_id: str = ""
     code: str = ""
     approval_id: str = ""
+    kind: str = ""  # pending_approval: user_confirm | approver
 
 
 @dataclass(frozen=True)
@@ -138,7 +162,7 @@ def _parse_outcome(r: httpx.Response, external: bool = False) -> ToolCallResult:
     decision = body.get("decision_id", 0)
     texts = {
         k: body.get(k, "")
-        for k in ("tool_call_id", "output_value_id", "approval_id", "code", "safe_message")
+        for k in ("tool_call_id", "output_value_id", "approval_id", "code", "safe_message", "kind")
     }
     if not all(isinstance(v, str) for v in texts.values()) or (
         not isinstance(decision, int) or isinstance(decision, bool)
@@ -147,7 +171,7 @@ def _parse_outcome(r: httpx.Response, external: bool = False) -> ToolCallResult:
     res = ToolCallResult(status=status, decision_id=decision, **texts)
     missing = (
         (status == "allowed" and not (res.tool_call_id if external else res.output_value_id))
-        or (status == "pending_approval" and not res.approval_id)
+        or (status == "pending_approval" and not (res.approval_id and res.kind in KINDS))
         or (status in ("blocked", "failed") and not res.code)
     )
     if missing:
@@ -240,12 +264,15 @@ class FirewallClient:
             out = str(d["outcome"])
             if out not in ("none", "done", "failed", "pending_approval", "unknown"):
                 raise ValueError(out)
+            if out == "pending_approval" and d.get("kind") not in KINDS:
+                raise ValueError("kind")
             return CallOutcome(
                 out,  # type: ignore[arg-type]
                 d.get("changes") is not False,
                 str(d.get("output_value_id") or ""),
                 str(d.get("code") or ""),
                 str(d.get("approval_id") or ""),
+                str(d.get("kind") or ""),
             )
         except (ValueError, KeyError, TypeError) as e:
             raise WardenError("FIREWALL_ERROR", "malformed outcome response", 502) from e

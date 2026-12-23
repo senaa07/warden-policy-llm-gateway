@@ -231,7 +231,14 @@ def answer(*parts: Any) -> dict[str, Any]:
     return {"id": "a1", "op": "answer", "parts": list(parts)}
 
 
-async def seed_approval(pool: asyncpg.Pool, run_id: str, approval_id: str, status: str) -> None:
+async def seed_approval(
+    pool: asyncpg.Pool,
+    run_id: str,
+    approval_id: str,
+    status: str,
+    kind: str = "approver",
+    seq: int = 1,
+) -> None:
     """The firewall's record of an approval of this run (what the watcher polls). The rows it
     hangs on (tool server/definition, a policy decision) are append-only or shared: fixed ids."""
     await pool.execute(
@@ -254,19 +261,21 @@ async def seed_approval(pool: asyncpg.Pool, run_id: str, approval_id: str, statu
     did = await pool.fetchval(
         "INSERT INTO policy_decisions (run_id, tool_call_id, stage, effect, reasons,"
         " policy_bundle_sha, input_sha256, input_redacted, latency_us, chain_seq, row_hash)"
-        " VALUES ($1, $2, 'S6', 'require_approval', '{}', '\\x00', '\\x00', '{}', 0, 1, '\\x00')"
+        " VALUES ($1, $2, 'S6', 'require_approval', '{}', '\\x00', '\\x00', '{}', 0, $3, '\\x00')"
         " RETURNING id",
         run_id,
         tc,
+        seq,
     )
     await pool.execute(
         "INSERT INTO approvals (id, tool_call_id, decision_id, requested_from, status,"
-        " shown_provenance, expires_at, decided_by, decided_at)"
+        " shown_provenance, expires_at, decided_by, decided_at, kind)"
         " VALUES ($1, $2, $3, 'role:approver', $4::approval_status, '{}',"
         " now() + interval '10 minutes', CASE WHEN $4 = 'pending' THEN NULL ELSE 'sec' END,"
-        " CASE WHEN $4 = 'pending' THEN NULL ELSE now() END)",
+        " CASE WHEN $4 = 'pending' THEN NULL ELSE now() END, $5)",
         approval_id,
         tc,
         did,
         status,
+        kind,
     )

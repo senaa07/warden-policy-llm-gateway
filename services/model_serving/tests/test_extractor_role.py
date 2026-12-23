@@ -70,8 +70,16 @@ def test_add_role_refused_on_role_conflict_and_replace_takes_over(
     _bench(monkeypatch, 0.885)
     db = _approved(["planner_local"])
     db.holders = [{"id": "other:latest@bbb", "roles": ["extractor"]}]
+    monkeypatch.setenv("WARDEN_LOCAL_MODEL", "")  # no setting: one approved model per role
     assert cli.main(["add-role", TAG, "extractor"], db) == 2
     assert db.writes == []
     assert "--replace" in capsys.readouterr().err
     assert cli.main(["add-role", TAG, "extractor", "--replace"], db) == 0
     assert db.writes[-1] == ("add_role", (MID, "extractor", True))
+
+    # with the setting, approved models stand side by side and nothing is taken from the other one
+    monkeypatch.setenv("WARDEN_LOCAL_MODEL", "other:latest")
+    db = _approved(["planner_local"])
+    db.holders = [{"id": "other:latest@bbb", "roles": ["extractor"]}]
+    assert cli.main(["add-role", TAG, "extractor"], db) == 0
+    assert db.writes[-1] == ("add_role", (MID, "extractor"))

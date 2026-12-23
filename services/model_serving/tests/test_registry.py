@@ -91,6 +91,33 @@ async def test_resolve_roles_and_states() -> None:
     assert reg.resolve_role("embedder").model_tag == "b:latest"
 
 
+async def test_local_model_setting_picks_among_approved() -> None:
+    local = ["planner_local", "extractor", "classifier", "topic"]
+    rows = [
+        role_row("a:latest", local),
+        role_row("b:latest", local),
+        role_row("q:latest", local, "quarantined"),
+        role_row("emb:latest", ["embedder"]),
+    ]
+
+    async def fetch() -> list[Mapping[str, Any]]:
+        return list(rows)
+
+    async def write(m: ServedModel, observed: str | None) -> None: ...
+
+    reg = Registry(fetch, write, "b")  # a bare name means :latest
+    await reg.reload()
+    assert {reg.resolve_role(r).model_tag for r in local} == {"b:latest"}
+    assert reg.resolve_role("embedder").model_tag == "emb:latest"  # not a local-model role
+    # an unapproved or quarantined choice is refused, never replaced by another approved model
+    for tag, code in (("new:7b", "MODEL_NOT_APPROVED"), ("q", "MODEL_QUARANTINED")):
+        reg = Registry(fetch, write, tag)
+        await reg.reload()
+        with pytest.raises(WardenError) as e:
+            reg.resolve_role("extractor")
+        assert e.value.code == code
+
+
 async def test_reload_failure_keeps_snapshot() -> None:
     rows = [row("a:latest")]
     failing: list[bool] = []

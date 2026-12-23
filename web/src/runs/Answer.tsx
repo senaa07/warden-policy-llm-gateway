@@ -4,7 +4,7 @@ import type { ValueReveal } from "@/api/types";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 import type { Ref } from "@/runs/events";
-import { classifyRevealed, sourceLabel } from "@/runs/format";
+import { classifyRevealed, sourceLabel, readersText } from "@/runs/format";
 
 // One subdued line per part: confidentiality first, then integrity, then readers.
 function Labels({ r }: { r: Ref }) {
@@ -20,7 +20,7 @@ function Labels({ r }: { r: Ref }) {
         <span>{r.integrity}</span>
       )}
       <span>·</span>
-      <span>readers: {r.readers.join(", ") || "none"}</span>
+      <span>readers: {readersText(r.readers)}</span>
     </p>
   );
 }

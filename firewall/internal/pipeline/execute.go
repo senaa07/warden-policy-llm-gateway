@@ -34,9 +34,9 @@ type ToolCaller interface {
 }
 
 // CredentialMinter mints the per-call tool credential (broker.Broker); scope is the exact tool
-// (<server>.<mcp_tool>).
+// (<server>.<mcp_tool>), call the tool call id.
 type CredentialMinter interface {
-	Mint(user, scope string) (string, error)
+	Mint(user, scope, call string) (string, error)
 }
 
 // ToolProfile is the sandbox profile whose timeout bounds tool execution (unsandboxed compose
@@ -223,7 +223,7 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 		return *out
 	}
 	// The credential is minted last so session setup does not eat into its 60 s.
-	cred, err := x.Broker.Mint(email, c.Req.Tool)
+	cred, err := x.Broker.Mint(email, c.Req.Tool, c.ToolCallID)
 	if err != nil {
 		return x.failed(ctx, c, CodeExecutionFailed, err)
 	}

@@ -28,11 +28,18 @@ func toolOf(c *Call) string {
 
 // labelSummary is a label as JSON: integrity, confidentiality, tags, reader count and group names.
 func labelSummary(l values.Label) string {
+	named := slices.Concat(values.Clauses(l.Readers)...) // nil for public readers
+	slices.Sort(named)
+	named = slices.Compact(named)
 	groups := []string{}
-	for _, r := range l.Readers {
+	for _, r := range named {
 		if strings.HasPrefix(r, "group:") && len(groups) < 5 {
 			groups = append(groups, telemetry.Clean(r, 40))
 		}
+	}
+	readers := len(named)
+	if slices.Contains(l.Readers, values.Public) {
+		readers = 1
 	}
 	tags := []string{}
 	for _, t := range l.Tags {
@@ -40,7 +47,7 @@ func labelSummary(l values.Label) string {
 	}
 	b, _ := json.Marshal(map[string]any{
 		"integrity": telemetry.Clean(l.Integrity, 20), "confidentiality": telemetry.Clean(l.Confidentiality, 20),
-		"tags": tags, "readers": len(l.Readers), "groups": groups,
+		"tags": tags, "readers": readers, "groups": groups,
 	})
 	return string(b)
 }

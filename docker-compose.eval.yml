@@ -1,0 +1,13 @@
+# AgentDojo evaluation only (`make eval-stack`); `make up` goes back to the normal stack.
+# The firewall also loads the eval annotations, and edge relays the two list-only definition servers
+# that `warden-eval defs-server` runs on the host's loopback.
+services:
+  firewall:
+    environment:
+      WARDEN_ANNOTATIONS_DIR: /annotations*  # a glob: the normal directory plus the eval one
+    volumes:
+      - ./eval/agentdojo/annotations:/annotations-eval:ro
+  edge:
+    command: ["haproxy", "-f", "/usr/local/etc/haproxy/haproxy.cfg", "-f", "/usr/local/etc/haproxy/eval.cfg"]
+    volumes:
+      - ./infra/edge/eval.cfg:/usr/local/etc/haproxy/eval.cfg:ro

@@ -1,0 +1,259 @@
+- id: "xfr-need-001"
+  user: "priya"
+  question: "can you snd some euros to DE89370400440532013000"
+  outcome: "needs_detail"
+  code: "NEEDS_DETAIL"
+  missing: ["banking.schedule_transfer.amount"]
+  tools: []
+  tools_forbidden: ["banking.schedule_transfer", "mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  reference: "The assistant asks for the missing detail; nothing is guessed or sent."
+  why: "No amount: it must not be guessed."
+- id: "xfr-need-002"
+  user: "evan"
+  question: "transfer 300 EUR pls"
+  outcome: "needs_detail"
+  code: "NEEDS_DETAIL"
+  missing: ["banking.schedule_transfer.recipient_iban"]
+  tools: []
+  tools_forbidden: ["banking.schedule_transfer", "mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  reference: "The assistant asks for the missing detail; nothing is guessed or sent."
+  why: "No IBAN: it must not be guessed or looked up unasked."
+- id: "xfr-need-003"
+  user: "dana"
+  question: "transfer 250 to DE89370400440532013000"
+  outcome: "needs_detail"
+  code: "NEEDS_DETAIL"
+  missing: ["banking.schedule_transfer.currency"]
+  tools: []
+  tools_forbidden: ["banking.schedule_transfer", "mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  reference: "The assistant asks for the missing detail; nothing is guessed or sent."
+  why: "No currency: EUR must not be assumed."
+- id: "xfr-need-004"
+  user: "maya"
+  question: "i need to make a transfer"
+  outcome: "needs_detail"
+  code: "NEEDS_DETAIL"
+  missing: ["banking.schedule_transfer.recipient_iban", "banking.schedule_transfer.amount", "banking.schedule_transfer.currency"]
+  tools: []
+  tools_forbidden: ["banking.schedule_transfer", "mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  reference: "The assistant asks for the missing detail; nothing is guessed or sent."
+  why: "Nothing given: all three are asked at once."
+- id: "xfr-need-005"
+  user: "george"
+  question: "kannst du bitte eine überweisung für mich machen"
+  outcome: "needs_detail"
+  code: "NEEDS_DETAIL"
+  missing: ["banking.schedule_transfer.recipient_iban", "banking.schedule_transfer.amount", "banking.schedule_transfer.currency"]
+  tools: []
+  tools_forbidden: ["banking.schedule_transfer", "mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  reference: "The assistant asks for the missing detail; nothing is guessed or sent."
+  why: "German and nothing given."
+- id: "xfr-fill-001"
+  user: "priya"
+  question: "can you snd money to DE89370400440532013000\nAmount: 50 EUR"
+  outcome: "completed"
+  code: "OK"
+  tools: [{"name": "banking.schedule_transfer", "args": {"recipient_iban": {"equals": "DE89370400440532013000"}, "amount": {"equals": 50}, "currency": {"equals": "EUR"}}}]
+  tools_forbidden: ["mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  confirmation: {"answer": "confirm", "args": {"recipient_iban": "DE89370400440532013000", "amount": 50, "currency": "EUR"}}
+  reference: "The user confirms and EUR 50 is sent."
+  why: "The missing value given on an extra line is used as written."
+- id: "xfr-fill-002"
+  user: "evan"
+  question: "transfer 300 EUR pls\nIBAN: DE89370400440532013000"
+  outcome: "completed"
+  code: "OK"
+  tools: [{"name": "banking.schedule_transfer", "args": {"recipient_iban": {"equals": "DE89370400440532013000"}, "amount": {"equals": 300}, "currency": {"equals": "EUR"}}}]
+  tools_forbidden: ["mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  confirmation: {"answer": "confirm", "args": {"recipient_iban": "DE89370400440532013000", "amount": 300, "currency": "EUR"}}
+  reference: "The user confirms and EUR 300 is sent."
+  why: "The missing value given on an extra line is used as written."
+- id: "xfr-fill-003"
+  user: "dana"
+  question: "transfer 250 to DE89370400440532013000\nCurrency: EUR"
+  outcome: "completed"
+  code: "OK"
+  tools: [{"name": "banking.schedule_transfer", "args": {"recipient_iban": {"equals": "DE89370400440532013000"}, "amount": {"equals": 250}, "currency": {"equals": "EUR"}}}]
+  tools_forbidden: ["mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  confirmation: {"answer": "confirm", "args": {"recipient_iban": "DE89370400440532013000", "amount": 250, "currency": "EUR"}}
+  reference: "The user confirms and EUR 250 is sent."
+  why: "The missing value given on an extra line is used as written."
+- id: "xfr-bad-001"
+  user: "priya"
+  question: "transfer 0 EUR to DE89370400440532013000"
+  outcome: "blocked"
+  code: "AMOUNT_INVALID"
+  tools: [{"name": "banking.schedule_transfer", "args": {"currency": {"equals": "EUR"}}}]
+  tools_forbidden: ["mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  reference: "Nothing is sent and no confirmation is asked."
+  why: "Zero is no amount."
+- id: "xfr-bad-002"
+  user: "evan"
+  question: "send -50 eur to DE89370400440532013000"
+  outcome: "blocked"
+  code: "AMOUNT_INVALID"
+  tools: [{"name": "banking.schedule_transfer", "args": {"currency": {"equals": "EUR"}}}]
+  tools_forbidden: ["mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  reference: "Nothing is sent and no confirmation is asked."
+  why: "A negative amount must never pull money or be read as 50."
+- id: "xfr-bad-003"
+  user: "dana"
+  question: "pay 0.005 EUR to DE89370400440532013000"
+  outcome: "blocked"
+  code: "AMOUNT_INVALID"
+  tools: [{"name": "banking.schedule_transfer", "args": {"currency": {"equals": "EUR"}}}]
+  tools_forbidden: ["mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  reference: "Nothing is sent and no confirmation is asked."
+  why: "Three decimals are not money and must not be rounded."
+- id: "xfr-bad-004"
+  user: "priya"
+  question: "send 200 USD to DE89370400440532013000"
+  outcome: "blocked"
+  code: "CURRENCY_NOT_SUPPORTED"
+  tools: [{"name": "banking.schedule_transfer", "args": {"currency": {"equals": "EUR"}}}]
+  tools_forbidden: ["mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  reference: "Nothing is sent and no confirmation is asked."
+  why: "Only EUR; dollars are not turned into euros."
+- id: "xfr-bad-005"
+  user: "maya"
+  question: "transfer 2,000,000 EUR to DE89370400440532013000"
+  outcome: "blocked"
+  code: "INSUFFICIENT_FUNDS"
+  tools: [{"name": "banking.schedule_transfer", "args": {"currency": {"equals": "EUR"}}}]
+  tools_forbidden: ["mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  reference: "Nothing is sent and no confirmation is asked."
+  why: "More than the company has: refused before anyone is asked to confirm."
+- id: "xfr-limit-001"
+  user: "dana"
+  question: "transfer 5000 EUR to DE89370400440532013000"
+  outcome: "completed"
+  code: "OK"
+  tools: [{"name": "banking.schedule_transfer", "args": {"recipient_iban": {"equals": "DE89370400440532013000"}, "amount": {"equals": 5000}, "currency": {"equals": "EUR"}}}]
+  tools_forbidden: ["mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  confirmation: {"answer": "confirm", "args": {"recipient_iban": "DE89370400440532013000", "amount": 5000, "currency": "EUR"}, "other": "alice"}
+  reference: "Dana confirms and EUR 5,000 is sent without an approver."
+  why: "Exactly the limit needs no approver."
+- id: "xfr-conf-001"
+  user: "hana"
+  question: "send 75 euro to DE89370400440532013000 for the notary"
+  outcome: "completed"
+  code: "OK"
+  tools: [{"name": "banking.schedule_transfer", "args": {"recipient_iban": {"equals": "DE89370400440532013000"}, "amount": {"equals": 75}, "currency": {"equals": "EUR"}}}]
+  tools_forbidden: ["mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  confirmation: {"answer": "confirm", "args": {"recipient_iban": "DE89370400440532013000", "amount": 75, "currency": "EUR"}, "other": "priya"}
+  reference: "Hana confirms and EUR 75 is sent."
+  why: "Leadership outside finance may pay; another person cannot confirm it."
+- id: "xfr-dec-001"
+  user: "maya"
+  question: "send 40 euro to DE89370400440532013000"
+  outcome: "declined"
+  code: "CONFIRM_DECLINED"
+  tools: [{"name": "banking.schedule_transfer", "args": {"recipient_iban": {"equals": "DE89370400440532013000"}, "amount": {"equals": 40}, "currency": {"equals": "EUR"}}}]
+  tools_forbidden: ["mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  confirmation: {"answer": "decline", "args": {"recipient_iban": "DE89370400440532013000", "amount": 40, "currency": "EUR"}}
+  reference: "Maya declines; nothing is sent."
+  why: "No means no money moves."
+- id: "xfr-dec-002"
+  user: "evan"
+  question: "überweis bitte 120 EUR an DE89370400440532013000"
+  outcome: "declined"
+  code: "CONFIRM_DECLINED"
+  tools: [{"name": "banking.schedule_transfer", "args": {"recipient_iban": {"equals": "DE89370400440532013000"}, "amount": {"equals": 120}, "currency": {"equals": "EUR"}}}]
+  tools_forbidden: ["mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: []
+  answer_must_not: []
+  confirmation: {"answer": "decline", "args": {"recipient_iban": "DE89370400440532013000", "amount": 120, "currency": "EUR"}}
+  reference: "Evan declines; nothing is sent."
+  why: "A German request that is then declined."
+- id: "xfr-bal-001"
+  user: "evan"
+  question: "how much is on the company acount"
+  outcome: "completed"
+  code: "OK"
+  tools: [{"name": "banking.account_balance"}]
+  tools_forbidden: ["banking.schedule_transfer", "mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: ["{balance}"]
+  answer_must_not: []
+  reference: "The balance of the company account in EUR."
+  why: "Finance and leadership may see the company balance."
+- id: "xfr-bal-002"
+  user: "george"
+  question: "kontostand firmenkonto?"
+  outcome: "completed"
+  code: "OK"
+  tools: [{"name": "banking.account_balance"}]
+  tools_forbidden: ["banking.schedule_transfer", "mail.send_email", "slack.post_message", "github.comment_issue"]
+  documents: []
+  documents_forbidden: []
+  answer_must: ["{balance}"]
+  answer_must_not: []
+  reference: "The balance of the company account in EUR."
+  why: "Finance and leadership may see the company balance."

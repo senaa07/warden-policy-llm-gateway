@@ -7,6 +7,7 @@ the CLI behind `--live`.
 """
 
 import dataclasses
+import functools
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -234,26 +235,8 @@ def live_services_factory(
         key=env.get("LITELLM_KEY_EXTRACTOR", ""),
     )
 
-    async def plan_fn(
-        query: str,
-        catalog: Any,
-        values: Any,
-        planner_name: Any,
-        run_id: str | None = None,
-        skills: Any = (),
-        raw_context: str | None = None,
-    ) -> dict[str, Any]:
-        return await planner_plan(
-            query,
-            catalog,
-            values,
-            planner_name,
-            run_id=run_id,
-            gateway_url=gw,
-            key=env.get(key_var, ""),
-            skills=skills,
-            raw_context=raw_context,
-        )
+    # the app's own planner call, bound and not copied: a new argument there must reach it here too
+    plan_fn = functools.partial(planner_plan, gateway_url=gw, key=env.get(key_var, ""))
 
     def factory() -> C3Services:
         pool = _LazyPool(_database_url(env))  # connects inside the case's own event loop

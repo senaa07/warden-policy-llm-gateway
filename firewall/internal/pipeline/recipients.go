@@ -182,12 +182,8 @@ func (p *Pipeline) provenAddress(ctx context.Context, id string, r recipient) (b
 	if id == "" {
 		return false, nil
 	}
-	rows, err := p.DB.Pool.Query(ctx, `
-		WITH RECURSIVE anc(id) AS (
-			SELECT $1::text
-			UNION
-			SELECT l.parent_id FROM value_lineage l JOIN anc ON l.child_id = anc.id
-		)
+	// The inner join is fail closed here: a missing ancestor can only remove a possible proof.
+	rows, err := p.DB.Pool.Query(ctx, values.AncestorsCTE+`
 		SELECT v.id, td.server_id FROM anc JOIN "values" v ON v.id = anc.id
 		JOIN tool_calls tc ON tc.id = split_part(v.producer_ref, '#', 1)
 		JOIN tool_definitions td ON td.id = tc.tool_definition_id AND td.status = 'approved'
@@ -268,6 +264,7 @@ func (p *Pipeline) ownAddresses(ctx context.Context, user string) []string {
 
 // principalTokens returns the principal id behind a recipient (email / slack handle) and every
 // group it belongs to, plus the recipient string itself (so channels and repos can appear in readers).
+// An address two principals share names neither: their groups together could cover what no one of them may read.
 func (p *Pipeline) principalTokens(ctx context.Context, r string) ([]string, error) {
 	toks := []string{r}
 	addr := r // callers pass the normalized form
@@ -276,7 +273,7 @@ func (p *Pipeline) principalTokens(ctx context.Context, r string) ([]string, err
 			SELECT id FROM principals WHERE disabled_at IS NULL
 			  AND (lower(attributes->>'email') = $1 OR lower(attributes->>'slack') = $1)
 		), g(id) AS (
-			SELECT id FROM me
+			SELECT id FROM me WHERE (SELECT count(*) FROM me) = 1
 			UNION
 			SELECT gm.group_id FROM group_members gm JOIN g ON gm.member_id = g.id
 			JOIN principals gp ON gp.id = gm.group_id AND gp.disabled_at IS NULL
@@ -376,7 +373,7 @@ func (p *Pipeline) analyseRecipients(ctx context.Context, c *Call, org orgData) 
 			return nil, err
 		}
 		for _, readers := range dataReaders {
-			if !slices.ContainsFunc(toks, func(t string) bool { return slices.Contains(readers, t) }) {
+			if !values.Covers(readers, toks) {
 				uncovered = append(uncovered, r.norm)
 				break
 			}

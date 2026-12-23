@@ -5,6 +5,7 @@ run. A worker takes a step with `claim` (an owner id and a lease from the databa
 with `renew`, and ends it with `finish`, which also inserts the next step in the same transaction:
 a crash after `finish` and before the publish leaves a `ready` row that `unpublished` returns to
 the reconciler. Every method is one statement or one transaction. Only ids and stages are stored.
+The rows are deleted once the run has ended (`run_cleanup`).
 """
 
 import uuid
@@ -12,6 +13,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import asyncpg
+
+from warden_api.run_cleanup import forget_quietly, sweep
 
 
 @dataclass(frozen=True)
@@ -58,6 +61,13 @@ class RunSteps:
         self.hint_s = hint_s
         self.lease_s = lease_s
         self.max_attempts = max_attempts
+
+    async def forget(self, run_id: str) -> None:
+        """The run's end is recorded: drop its steps and checkpoints (nothing for a live run)."""
+        await forget_quietly(self._pool, run_id)
+
+    async def sweep(self) -> int:
+        return await sweep(self._pool)
 
     async def create(self, run_id: str, seq: int, stage: str) -> bool:
         """A new `ready` step. False when the step (or another live step of the run) exists."""

@@ -8,6 +8,11 @@ Only two slips of the local model are fixed, and only when the plan itself says 
 - An extract that only feeds the answer answers the user's own request (the extractor gets it) in a
   full sentence: the model's narrower wording ("title contains 'bug'") and a bare true, false or
   number are replaced. Not for rag.search, whose instruction has its own "Not found" sentence.
+- A question whose document search hits go straight to the answer gets the extract step: hits alone
+  show a list of sources and never the answer. A request for the document itself keeps the hits.
+- A question about one thing in an HR record gets the extract step too: never the whole record.
+- A yes/no question ("can I pay to this IBAN?") over documents gets a full answer, never one value.
+- A payment memo with words the request does not have becomes "Transfer".
 - An object extract schema's `required` is set to its property names (what the decoder form asks).
 Literals are never touched, nothing is guessed, and a plan that is not well formed is left as it is.
 """
@@ -17,6 +22,8 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from warden_api.plan.ask import PAY_TOOL, _calls, _words
+from warden_api.plan.fallback import read_step
 from warden_api.plan.validate import Catalog
 
 _DOTTED = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)[./]([A-Za-z0-9_:\-]{1,64})")
@@ -27,6 +34,17 @@ ANSWER_INSTRUCTION = (
     "yes, no, true or false), with the names, dates and times that matter. Judge by meaning: the "
     "data need not use the words of the request. If the data does not have the answer, say so."
 )
+
+
+SEARCH = "rag.search"
+_DOC = r"(?:docs?|documents?|pages?|files?|runbooks?|handbooks?|guides?|polic(?:y|ies))"
+_WANTS_DOC = re.compile(  # "which document ...", "find the doc", "where is the runbook"
+    rf"\b(?:which|what) (?:\w+ )?{_DOC}\b"
+    rf"|\b(?:where(?:'s| is| are| can i find)|find|show|open|get|send|give|link|list)\b"
+    rf"[^?.!,]*\b{_DOC}\b",
+    re.IGNORECASE,
+)
+_ASKS = re.compile(r"\b(?:summari[sz]e|explain|tell me|what does|what do)\b", re.IGNORECASE)
 
 
 def _props(schema: Any) -> dict[str, Any]:
@@ -96,7 +114,10 @@ def _uses(node: Any, ref: str) -> bool:
         n = todo.pop()
         if isinstance(n, str) and re.search(re.escape(ref) + r"(?![A-Za-z0-9_])", n):
             return True
-        todo.extend(n.values() if isinstance(n, dict) else n if isinstance(n, list) else ())
+        if isinstance(n, dict):  # a step's "reason" is a note: it never decides anything
+            todo.extend(v for k, v in n.items() if k != "reason")
+        elif isinstance(n, list):
+            todo.extend(n)
     return False
 
 
@@ -117,7 +138,7 @@ def _answers(steps: Any) -> None:
             continue
         if not isinstance(src, list) or not all(isinstance(r, str) for r in src):
             continue
-        if not src or any(tools.get(r) in (None, "rag.search") for r in src):
+        if not src or any(tools.get(r) in (None, SEARCH) for r in src):
             continue
         parts = [
             p
@@ -141,9 +162,108 @@ def _answers(steps: Any) -> None:
             p["field"] = "answer"
 
 
-def repair(plan: dict[str, Any], catalog: Catalog) -> dict[str, Any]:
+def _read_hits(steps: Any) -> None:
+    """search -> answer(hits) becomes search -> extract -> answer(text, hits)."""
+    if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
+        return
+    taken = {s.get(k) for s in steps for k in ("id", "out") if isinstance(s.get(k), str)}
+    for call in [s for s in steps if s.get("op") == "call" and s.get("tool") == SEARCH]:
+        hits = f"${call.get('out')}"
+        users = [s for s in steps if s is not call and _uses(s, hits)]
+        if len(users) != 1 or users[0].get("op") != "answer":
+            continue
+        parts = users[0].get("parts")
+        if not isinstance(parts, list) or {"ref": hits} not in parts:
+            continue
+        name = next(n for i in range(len(taken) + 1) if (n := f"read{i}") not in taken)
+        taken.add(name)
+        steps.insert(steps.index(users[0]), read_step(name, hits, name))
+        parts.insert(parts.index({"ref": hits}), {"ref": f"${name}", "field": "answer"})
+
+
+HR_TOOLS = {"hr.my_record", "hr.lookup_employee"}
+_WHOLE = re.compile(  # the user asks for the record itself
+    r"\b(?:records?|everything|details|profile|all|file|info(?:rmation)?|data|stored?|stores)\b",
+    re.IGNORECASE,
+)
+
+
+def whole_record(steps: Any, query: str) -> dict[str, Any] | None:
+    """The HR call whose whole record would be the answer to a question about one thing in it."""
+    if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
+        return None
+    if not query or _WHOLE.search(query):
+        return None
+    calls = [s for s in steps if s.get("op") == "call"]
+    if len(calls) != 1 or calls[0].get("tool") not in HR_TOOLS:
+        return None
+    if not isinstance(calls[0].get("out"), str):
+        return None
+    rest = [s for s in steps if s is not calls[0]]
+    shown = {"ref": f"${calls[0]['out']}"}
+    alone = all(s.get("op") == "answer" and s.get("parts") == [shown] for s in rest)
+    return calls[0] if alone and len(rest) <= 1 else None  # no answer step: code would add this one
+
+
+def _read_record(steps: Any, query: str) -> None:
+    if (call := whole_record(steps, query)) is None:
+        return
+    read = {
+        **read_step("read_record", f"${call['out']}", "read_record"),
+        "restricted": True,
+        "instruction": ANSWER_INSTRUCTION,
+    }
+    answer = {"ref": "$read_record", "field": "answer"}
+    steps[:] = [call, read, {"id": "answer_record", "op": "answer", "parts": [answer]}]
+
+
+_YES_NO = re.compile(  # not "can you ...": that is an order
+    r"(?:^|[.?!,;:]\s*)(?:(?:so|and|but|then)\s+)?(?:can|could|may|must|should|shall|is|are|was|were|do"
+    r"|does|did|will|am|has|have)\s+(?:i|we|it|they|he|she|the|there|this|that|my|our|a|an)\b",
+    re.IGNORECASE,
+)
+
+
+def _yes_no(steps: Any) -> None:
+    """search -> extract(one value) -> answer becomes a read of the whole question."""
+    if not isinstance(steps, list) or [s.get("op") for s in steps if isinstance(s, dict)] != [
+        "call",
+        "extract",
+        "answer",
+    ]:
+        return
+    call, step, end = steps
+    if call.get("tool") != SEARCH or not _one_fact(step.get("schema")):
+        return
+    if step.get("from") != [f"${call.get('out')}"] or "answer" in _props(step.get("schema")):
+        return
+    if not all(isinstance(step.get(k), str) for k in ("id", "out")):
+        return
+    steps[1] = {**step, **read_step(step["id"], step["from"][0], step["out"])}
+    end["parts"] = [{"ref": f"${step['out']}", "field": "answer"}]
+
+
+def _memo(steps: Any, query: str) -> None:
+    """The model may copy a memo from a guide's example: only the request's words are the user's."""
+    have = {*_words(query), "transfer", "payment"}
+    for step, _ in _calls(steps, set()):
+        args = step.get("args")
+        memo = args.get("memo") if step.get("tool") == PAY_TOOL and isinstance(args, dict) else None
+        text = memo.get("literal") if isinstance(memo, dict) else None
+        if isinstance(text, str) and not set(_words(text)) <= have:
+            args["memo"] = {"literal": "Transfer"}
+
+
+def repair(plan: dict[str, Any], catalog: Catalog, query: str = "") -> dict[str, Any]:
     """A repaired copy of the plan (the argument is not changed)."""
     out = copy.deepcopy(plan)
     _steps(out.get("steps"), {}, catalog)
     _answers(out.get("steps"))
+    if query and (_ASKS.search(query) or not _WANTS_DOC.search(query)):
+        _read_hits(out.get("steps"))
+    _read_record(out.get("steps"), query)
+    if _YES_NO.search(query):
+        _yes_no(out.get("steps"))
+    if query:
+        _memo(out.get("steps"), query)
     return out

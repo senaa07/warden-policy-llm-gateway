@@ -8,6 +8,7 @@ no hook for per-call `_meta`, so the MCP session call is wrapped here directly.
 """
 
 import os
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
@@ -104,7 +105,8 @@ async def _tools(
         ) -> StructuredTool:
             async def invoke(**args: Any) -> str:
                 # Fresh credential per call (60 s ttl), scoped to this exact tool.
-                meta: Any = {"warden_credential": creds.mint(user, f"{server}.{name}")}
+                call = f"c0-{uuid.uuid4().hex}"  # the bank's idempotency key
+                meta: Any = {"warden_credential": creds.mint(user, f"{server}.{name}", call=call)}
                 try:
                     res = await client.call_tool(name, args, meta=meta)
                 except Exception as e:

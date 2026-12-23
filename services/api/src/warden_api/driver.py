@@ -120,8 +120,10 @@ class StepDriver:
         cfg = _cfg(run_id)
         snap = await graph.aget_state(cfg)
         inputs: Any = None  # a RunState (the first step) or a Command (a resume)
-        if not snap.next and not snap.values:  # the first message of a run: no checkpoint yet
-            inputs = self.inputs.pop(run_id, None) or await self.begin(claim)
+        if not snap.next and not snap.values:  # no checkpoint: the first message of a run,
+            # or a late one of an ended run, whose checkpoints are deleted: never start it again
+            if not await self.steps.run_ended(run_id):
+                inputs = self.inputs.pop(run_id, None) or await self.begin(claim)
             if inputs is None:
                 nxt.append(None)
                 return await self._ended(deps, run_id)
@@ -144,7 +146,8 @@ class StepDriver:
                     waiting = [i for t in snap.tasks for i in t.interrupts]
                     return _summary(deps, {**snap.values, "__interrupt__": waiting})
                 inputs = Command(resume=decision)
-            result = await graph.ainvoke(inputs, cfg, interrupt_after="*")
+            # one save per node, when it is done: a crash inside a node repeats that node either way
+            result = await graph.ainvoke(inputs, cfg, interrupt_after="*", durability="exit")
             if first:  # the checkpoint holds the question now: the sealed copy goes
                 await (await self.svc.pool()).execute(
                     "UPDATE runs SET queued_query = NULL WHERE id = $1", run_id

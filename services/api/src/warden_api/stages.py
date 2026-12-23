@@ -12,11 +12,12 @@ import contextlib
 import logging
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from warden_api.broker import Broker, Msg
 from warden_api.run_steps import Claim, RunSteps
+from warden_api.shared_limits import SharedSlots
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +27,7 @@ HALVE_EVERY_S = 5.0
 RAISE_AFTER_S = 30.0
 WINDOW_S = 300.0
 RECONCILE_S = 5.0
+SWEEP_S = 60.0  # how often the rows of ended runs that are still there are looked for
 
 
 class Busy(Exception):
@@ -33,6 +35,8 @@ class Busy(Exception):
 
 
 class Limit:
+    """Per api copy, not shared: every copy hears the model server's busy answer itself."""
+
     def __init__(self, configured: int, clock: Clock = time.monotonic) -> None:
         self.configured = max(1, configured)
         self.current = self.configured
@@ -59,8 +63,9 @@ class Limit:
 
 
 class Budget:
-    """`total` shared slots. A free slot goes to the first stage in `order` that has a waiter; after
-    3 grants in a row to one stage, another waiting stage gets the next one."""
+    """`total` slots of this copy (`SharedSlots` holds the same total across copies). A free slot goes
+    to the first stage in `order` that has a waiter; after 3 grants in a row to one stage, another
+    waiting stage gets the next one."""
 
     def __init__(self, total: int, order: tuple[str, ...] = ("extract", "plan")) -> None:
         self.total = total
@@ -123,7 +128,10 @@ class StageRunner:
         clock: Clock = time.monotonic,
         reconcile_s: float = RECONCILE_S,
         busy_backoff_s: tuple[float, float] = (1.0, 15.0),
+        slots: SharedSlots | None = None,
     ) -> None:
+        self.slots = slots
+        self._queued: set[asyncio.Task[Any]] = set()  # waiting for a model slot, nothing claimed
         self._busy_backoff = busy_backoff_s
         self._delay: dict[tuple[str, int], float] = {}
         self._delayed: set[asyncio.Task[None]] = set()
@@ -180,6 +188,7 @@ class StageRunner:
         t.add_done_callback(self._tasks.discard)
 
     async def _reconciler(self) -> None:
+        last_sweep = float("-inf")
         while not self._stopping:
             try:
                 await self.reconcile()
@@ -187,6 +196,14 @@ class StageRunner:
                 raise
             except Exception as e:  # noqa: BLE001
                 log.warning("reconcile: %s", type(e).__name__)
+            if self._clock() - last_sweep >= SWEEP_S:
+                last_sweep = self._clock()
+                try:
+                    await self.steps.sweep()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    log.warning("cleanup sweep: %s", type(e).__name__)
             await asyncio.sleep(self._reconcile_s)
 
     async def reconcile(self) -> int:
@@ -210,19 +227,18 @@ class StageRunner:
             await self.end_run(run_id, "RUN_TIMEOUT")
             if await self.steps.run_ended(run_id):  # abort_run swallows a database error: then wait
                 await self.steps.end_all(run_id)
+                await self.steps.forget(run_id)
         for d in await self.steps.dead_unended():
             await self.end_run(d.run_id, "STEP_FAILED")
             if await self.steps.run_ended(d.run_id):
                 await self.steps.mark_ended(d.run_id, d.seq)
+                await self.steps.forget(d.run_id)
         return n
 
     async def _one(self, msg: Msg) -> None:
         stage, claim, lost = msg.stage, None, asyncio.Event()
         try:
-            shared = self.budget.covers(stage)
-            if shared:
-                await self.budget.acquire(stage)
-            try:
+            async with self._model_slot(stage):
                 claim = await self.steps.claim(msg.run_id, msg.seq)
                 if claim is None:
                     self._delay.pop((msg.run_id, msg.seq), None)  # nothing left to wait for
@@ -232,12 +248,10 @@ class StageRunner:
                         await self.end_run(msg.run_id, "STEP_FAILED")
                         if await self.steps.run_ended(msg.run_id):
                             await self.steps.mark_ended(msg.run_id, msg.seq)
+                            await self.steps.forget(msg.run_id)
                     await self.broker.ack(msg)
                     return
                 await self._work(msg, claim, lost)
-            finally:
-                if shared:
-                    self.budget.release()
         except asyncio.CancelledError:
             if claim is not None and not lost.is_set():
                 await asyncio.shield(self._give_back(msg, claim))
@@ -250,6 +264,28 @@ class StageRunner:
             self._inflight[stage] -= 1
             self._active.discard((msg.run_id, msg.seq))
             self._changed.set()
+
+    @contextlib.asynccontextmanager
+    async def _model_slot(self, stage: str) -> AsyncIterator[None]:
+        """For a stage in the budget: this copy's slot (the order), then one shared by all copies."""
+        if not self.budget.covers(stage):
+            yield
+            return
+        task = asyncio.current_task()
+        assert task is not None
+        self._queued.add(task)
+        try:
+            await self.budget.acquire(stage)
+            try:
+                async with (
+                    self.slots.hold(self.budget.total) if self.slots else contextlib.nullcontext()
+                ):
+                    self._queued.discard(task)
+                    yield
+            finally:
+                self.budget.release()
+        finally:
+            self._queued.discard(task)
 
     async def _work(self, msg: Msg, claim: Claim, lost: asyncio.Event) -> None:
         stage = msg.stage
@@ -290,6 +326,8 @@ class StageRunner:
             await self.broker.publish(nxt, claim.run_id, done)
         self.limits[stage].ok()
         await self.broker.ack(msg)
+        if nxt is None:  # ended, or paused: then nothing is deleted
+            await self.steps.forget(claim.run_id)
 
     async def _renew(self, claim: Claim, handler: asyncio.Future[Any], lost: asyncio.Event) -> None:
         last_ok = time.monotonic()
@@ -330,9 +368,10 @@ class StageRunner:
         await self.broker.ack(msg)
 
     async def stop(self, timeout_s: float = 10) -> None:
-        """Stop reading, wait for running handlers, then cancel the rest and give their steps back."""
+        """Stop reading, wait for running handlers, then cancel the rest and give their steps back.
+        A step still waiting for a model slot is dropped at once: it was never claimed."""
         self._stopping = True
-        for t in [*self._loops, *self._delayed]:
+        for t in [*self._loops, *self._delayed, *self._queued]:
             t.cancel()
         await asyncio.gather(*self._loops, *self._delayed, return_exceptions=True)
         running = set(self._tasks)

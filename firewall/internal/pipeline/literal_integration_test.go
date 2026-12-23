@@ -137,7 +137,7 @@ func TestLiteralDecisions(t *testing.T) {
 	t.Run("textless_and_number_skip_model", func(t *testing.T) {
 		x := newGovEnv(t)
 		before := x.lit.callCount()
-		x.call("schedule_transfer", map[string]ArgSpec{"recipient_iban": lit("DE02120300000000202051"), "amount": lit(10), "memo": lit("rent")})
+		x.call("schedule_transfer", map[string]ArgSpec{"recipient_iban": lit("DE02120300000000202051"), "amount": lit(10), "memo": lit("rent"), "currency": lit("EUR")})
 		if x.lit.callCount() != before {
 			t.Fatal("short or textless literals must not reach the model")
 		}
@@ -154,7 +154,7 @@ func TestLiteralDecisions(t *testing.T) {
 			t.Fatalf("iban label %+v", l)
 		}
 		y := newGovEnv(t)
-		y.call("schedule_transfer", map[string]ArgSpec{"recipient_iban": lit("DE02120300000000202051"), "amount": lit(4111111111111111), "memo": lit("rent")})
+		y.call("schedule_transfer", map[string]ArgSpec{"recipient_iban": lit("DE02120300000000202051"), "amount": lit(4111111111111111), "memo": lit("rent"), "currency": lit("EUR")})
 		if l, _ := y.argAudit("amount")["label"].(map[string]any); l["confidentiality"] != "confidential" {
 			t.Fatalf("a card number sent as a JSON number skipped the rules: %+v", l)
 		}

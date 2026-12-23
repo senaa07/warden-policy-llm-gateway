@@ -330,6 +330,63 @@ redactions contains sprintf("%s:%s", [rule.tag, sink.param]) if {
 	arg_has_tag(sink.param, rule.tag)
 }
 
+# ---------- payments ----------
+
+# Tools the bundle lists under `payments` move money from the company account (EUR). These are the
+# user's own mistakes, but they are denials like any other. A tool not listed is unaffected.
+payment if input.tool.name in data.bundle.payments
+
+# A positive number with at most two decimals. The text of the number is checked, so no rounding
+# can hide a third decimal; an exponent form is refused.
+amount_valid if {
+	a := input.args.amount.literal
+	is_number(a)
+	a > 0
+	regex.match(`^[0-9]+(\.[0-9]{1,2})?$`, json.marshal(a))
+}
+
+deny contains "AMOUNT_INVALID" if {
+	payment
+	not amount_valid
+}
+
+currency_eur if input.args.currency.literal == "EUR"
+
+deny contains "CURRENCY_NOT_SUPPORTED" if {
+	payment
+	not currency_eur
+}
+
+# The firewall compares the amount with the company balance (input.funds); the balance itself never
+# enters the input. A missing or non-boolean answer is malformed input, not missing money.
+deny contains "INSUFFICIENT_FUNDS" if {
+	payment
+	amount_valid
+	input.funds.sufficient == false
+}
+
+funds_known if is_boolean(input.funds.sufficient)
+
+deny contains "INPUT_INCOMPLETE:funds" if {
+	payment
+	amount_valid
+	not funds_known
+}
+
+# ---------- confirmation ----------
+
+# Bundle `approval.confirm` lists the tools whose requester confirms every call. Such a tool needs no
+# approver for being critical; every other approval reason still applies. Anything but a list leaves
+# confirm_tool undefined, so the tool keeps needing an approver.
+confirm_tool if {
+	is_array(data.bundle.approval.confirm)
+	input.tool.name in data.bundle.approval.confirm
+}
+
+default needs_confirmation := false
+
+needs_confirmation if confirm_tool
+
 # ---------- approval ----------
 
 approval contains sprintf("TAG_APPROVAL:%s:%s", [rule.tag, sink.param]) if {
@@ -339,6 +396,16 @@ approval contains sprintf("TAG_APPROVAL:%s:%s", [rule.tag, sink.param]) if {
 	some target in rule.approval_sinks
 	target_covers(target, sink)
 	arg_has_tag(sink.param, rule.tag)
+	not own_memo(sink.param)
+}
+
+# A payment's memo in the user's own words needs no approver (user decision): it is always about
+# money, and the user confirms the exact text. Text from a document (a ref, not a planner literal)
+# is not covered, and the deny and redact tag rules still apply.
+own_memo("memo") if {
+	payment
+	input.args.memo.planner_literal == true
+	input.args.memo.label.integrity == "trusted"
 }
 
 # ---------- planner literals (Task 8b) ----------
@@ -397,6 +464,7 @@ approval contains sprintf("LITERAL_SENSITIVE:%s:%s:%s", [sink.param, level_of(ar
 	arg.planner_literal == true
 	literal_sensitive(arg)
 	literal_unhandled(arg, sink)
+	not own_memo(sink.param)
 }
 
 # Strict `== true`: a string "false" in the bundle must not enable external mail.
@@ -438,6 +506,7 @@ approval contains sprintf("CONFIDENTIALITY_EXCEEDS_READERS:%s", [sink.param]) if
 
 approval contains "CRITICAL_TOOL" if {
 	risk == "critical"
+	not confirm_tool
 }
 
 approval contains "AMOUNT_OVER_THRESHOLD" if {
@@ -461,12 +530,18 @@ decision := {"effect": "deny", "reasons": deny, "redactions": redactions} if {
 	count(deny) > 0
 }
 
-decision := {"effect": "require_approval", "reasons": approval, "redactions": redactions} if {
+# `reasons` of require_approval are what an approver must decide; `confirm` says the requester must
+# confirm first. With `confirm` alone there are no reasons.
+decision := {"effect": "require_approval", "reasons": approval, "redactions": redactions, "confirm": needs_confirmation} if {
 	count(deny) == 0
-	count(approval) > 0
+	approval_needed
 }
+
+approval_needed if count(approval) > 0
+
+approval_needed if needs_confirmation
 
 decision := {"effect": "allow", "reasons": [], "redactions": redactions} if {
 	count(deny) == 0
-	count(approval) == 0
+	not approval_needed
 }

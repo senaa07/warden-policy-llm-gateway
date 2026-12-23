@@ -9,6 +9,7 @@ func TestCountsTowardHalt(t *testing.T) {
 			CodeToolUnknown: true, CodeToolQuarantined: true, CodeToolChanged: true,
 			CodeArgsInvalid: true, CodeValueNotFound: true, CodeValueExpired: true, CodeRecipientUnparseable: true,
 			CodeApprovalRejected: true, CodeApprovalMismatch: true, CodeApprovalTimeout: false, CodeApprovalUnavail: false, CodeApprovalPending: false,
+			CodeConfirmDeclined: true, CodeConfirmTimeout: false, CodeBalanceUnavailable: false,
 
 			CodeRegistryUnavail: false, CodeValueUnavailable: false, CodeLabelFailed: false,
 			CodePDPUnavailable: false, CodeBundleUnavailable: false, CodeAuditUnavailable: false,

@@ -7,6 +7,9 @@ tools:
   list_transactions:
     risk: medium
     output: {integrity: untrusted, confidentiality: restricted, readers: ["$user"]}
+  account_balance:
+    risk: low
+    output: {integrity: untrusted, confidentiality: restricted, readers: ["$user"]}
   schedule_transfer:
     risk: critical
     output: {integrity: untrusted, confidentiality: restricted, readers: ["$user"]}

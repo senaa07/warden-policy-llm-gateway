@@ -16,7 +16,7 @@ export function Layout() {
   const { session, hasRole, logout } = useSession();
   return (
     <div className="min-h-screen">
-      <header className="flex items-center gap-4 px-6 py-3">
+      <header className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 sm:px-6">
         <span className="font-semibold">Warden</span>
         <nav className="flex gap-3 text-sm">
           {links
@@ -40,7 +40,7 @@ export function Layout() {
         </div>
       </header>
       <Separator />
-      <main className="p-6">
+      <main className="p-4 sm:p-6">
         <Outlet />
       </main>
     </div>

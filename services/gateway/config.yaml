@@ -21,6 +21,11 @@ model_list:
     litellm_params:
       <<: *local
       model: openai/classifier
+  # Is a question on topic? (guided actions): local only, never a Claude route.
+  - model_name: topic
+    litellm_params:
+      <<: *local
+      model: openai/topic
   - model_name: embedder
     litellm_params:
       model: openai/embedder

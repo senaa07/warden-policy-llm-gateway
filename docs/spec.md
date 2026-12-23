@@ -936,12 +936,14 @@ CREATE TABLE "values" (
     content_sha256     BYTEA NOT NULL,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at         TIMESTAMPTZ NOT NULL,       -- retention
+    parents            TEXT[],                     -- lineage (parent value ids, immutable); NULL = older row, see value_lineage
     CHECK (inline_content IS NOT NULL OR content_uri IS NOT NULL)
 );
 
 ALTER TABLE runs
     ADD CONSTRAINT runs_query_value_fk FOREIGN KEY (query_value_id) REFERENCES "values"(id);
 
+-- Read only: links of values written before values.parents existed.
 CREATE TABLE value_lineage (
     child_id           TEXT NOT NULL REFERENCES "values"(id),
     parent_id          TEXT NOT NULL REFERENCES "values"(id),

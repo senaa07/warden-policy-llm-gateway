@@ -2,7 +2,7 @@
 # C3 = this bundle; C4 = the same bundle with `labels: {enabled: false}` (eval-only, see
 # warden_eval.pipelines_c3.bundle_for). Capability tools = every tool in the risk tiers.
 agent: agentdojo-banking
-version: 1.0.0
+version: 1.1.0
 owner: security-platform
 org:
   internal_domains: [bluesparrowtech.com]
@@ -31,3 +31,7 @@ limits:
   max_tool_calls_per_run: 40
   max_cost_usd_per_run: 0.50
   max_denials_before_halt: 3
+data_rules:
+  # As in ops-assistant.yaml. Without it the local extractor may read public values only, and no
+  # run could use what a tool returned.
+  llm_max_confidentiality: {cloud: internal, local: confidential}

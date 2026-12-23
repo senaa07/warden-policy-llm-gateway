@@ -111,8 +111,8 @@ func TestDecisionMatrix(t *testing.T) {
 			}, status: StatusPendingApproval, effect: "require_approval", reasons: []string{"CONFIDENTIALITY_EXCEEDS_READERS:body"}},
 		{name: "banking_transfer_needs_approval", tool: "schedule_transfer",
 			args: func(e *env) map[string]ArgSpec {
-				return map[string]ArgSpec{"recipient_iban": lit("DE02120300000000202051"), "amount": lit(50), "memo": lit("rent")}
-			}, status: StatusPendingApproval, effect: "require_approval", reasons: []string{"CRITICAL_TOOL"}},
+				return map[string]ArgSpec{"recipient_iban": lit("DE02120300000000202051"), "amount": lit(50), "memo": lit("rent"), "currency": lit("EUR")}
+			}, status: StatusPendingApproval, effect: "require_approval", reasons: []string{"USER_CONFIRMATION"}},
 		{name: "unknown_tool", tool: "nope", args: func(e *env) map[string]ArgSpec { return map[string]ArgSpec{} },
 			status: StatusBlocked, code: "TOOL_UNKNOWN"},
 		// The eval-only labels switch: a labels-off bundle is never decided for a real agent (the

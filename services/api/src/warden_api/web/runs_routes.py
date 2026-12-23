@@ -1,7 +1,8 @@
 """POST /api/v1/runs: start a background run for the logged-in user."""
 
 import uuid
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -37,6 +38,12 @@ class RunBody(BaseModel):
     fresh: bool = False  # skip the saved answer and replace it
     # the user's confirmation after a stop for LLM_CONFIDENTIALITY_EXCEEDED; checked in the database
     restricted_from: Annotated[str | None, Field(pattern=r"^run_[0-9a-f]{16}$")] = None
+
+
+class ConfirmBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    approval_id: str = Field(min_length=1, max_length=100)
+    decision: Literal["confirm", "decline"]
 
 
 def runs_key(user: str) -> str:
@@ -84,3 +91,34 @@ async def cancel_run(
     if not await request.app.state.web_runs.cancel(user, run_id):
         raise WardenError("NOT_QUEUED", "the run is no longer waiting", 409)
     return {"run_id": run_id, "status": "failed", "error_code": "RUN_CANCELLED"}
+
+
+@router.post("/runs/{run_id}/confirm")
+async def confirm_run(
+    run_id: str,
+    body: ConfirmBody,
+    request: Request,
+    user: Annotated[SessionUser, Depends(csrf_checked)],
+) -> dict[str, str]:
+    """The run's own user confirms or declines a waiting call. The firewall owns the decision (the
+    exact arguments, the deadline, single use) and records it; the approval watcher resumes the run."""
+    pool = await pool_of(request)
+    run = await visible_run(pool, user, run_id)
+    if run is None:
+        raise run_not_found()
+    if run["user_id"] != user.principal_id:
+        raise WardenError("FORBIDDEN", "only the run's user may confirm", 403)
+    if not await pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM approvals a JOIN tool_calls tc ON tc.id = a.tool_call_id"
+        " WHERE a.id = $1 AND tc.run_id = $2 AND a.kind = 'user_confirm')",
+        body.approval_id,
+        run_id,
+    ):
+        raise WardenError("NOT_FOUND", "nothing to confirm", 404)
+    await request.app.state.firewall.approvals_call(
+        "POST",
+        f"/v1/approvals/{quote(body.approval_id, safe='')}/decide",
+        user.principal_id,
+        {"decision": "approve" if body.decision == "confirm" else "reject", "comment": ""},
+    )
+    return {"status": "confirmed" if body.decision == "confirm" else "declined"}

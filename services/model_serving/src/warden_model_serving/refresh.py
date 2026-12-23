@@ -81,8 +81,10 @@ async def refresh_once(
     ps = await ollama.ps()
     loaded = _loaded(ps)
     warmed = False
+    # only models that serve a role now: an approved but unselected one must not take up memory
+    to_warm = {m.id for role in WARM_ROLES for m in registry.candidates(role)}
     for m in registry.approved():
-        if m.model_tag not in loaded and WARM_ROLES & set(m.roles):
+        if m.model_tag not in loaded and m.id in to_warm:
             try:
                 async with asyncio.timeout(WARM_TIMEOUT_S):
                     await ollama.warm(m)
@@ -97,9 +99,9 @@ async def refresh_once(
         _update_gauges(registry, ps, metrics)
     reasons: list[str] = []
     for role in sorted(required_roles):
-        candidates = [m for m in registry.approved() if role in m.roles]
+        candidates = [m for m in registry.candidates(role) if m.status == "approved"]
         if not candidates:
-            reasons.append(f"no approved model for role {role}")
+            reasons.append(registry.none_approved(role))
         elif not any(m.model_tag in loaded for m in candidates):
             reasons.append(f"no loaded model for role {role}")
     approved_loaded = {m.model_tag for m in registry.approved()} & loaded

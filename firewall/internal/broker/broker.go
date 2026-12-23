@@ -38,11 +38,12 @@ type Broker struct {
 	Now func() time.Time
 }
 
-// Mint returns an EdDSA credential: sub = the user's mailbox, scope = the exact tool (<server>.<mcp_tool>), exp = now
-// + 60 s, and a random jti. Nothing else is in the token.
-func (b *Broker) Mint(user, scope string) (string, error) {
-	if user == "" || scope == "" {
-		return "", errors.New("broker: user and scope are required")
+// Mint returns an EdDSA credential: sub = the user's mailbox, scope = the exact tool (<server>.<mcp_tool>), call = the
+// tool call id (a tool with a side effect uses it as its idempotency key), exp = now + 60 s, and a random jti. Nothing
+// else is in the token.
+func (b *Broker) Mint(user, scope, call string) (string, error) {
+	if user == "" || scope == "" || call == "" {
+		return "", errors.New("broker: user, scope and call are required")
 	}
 	if len(b.Key) != ed25519.PrivateKeySize {
 		return "", errors.New("broker: no signing key")
@@ -58,6 +59,7 @@ func (b *Broker) Mint(user, scope string) (string, error) {
 	tok := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
 		"sub":   user,
 		"scope": scope,
+		"call":  call,
 		"exp":   now.Add(TTL).Unix(),
 		"jti":   hex.EncodeToString(raw[:]),
 	})

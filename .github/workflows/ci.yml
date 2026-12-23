@@ -134,7 +134,8 @@ jobs:
         run: |
           docker run --rm --network host pgvector/pgvector:pg16 \
             psql "$WARDEN_DATABASE_URL" -v ON_ERROR_STOP=1 \
-            -c "ALTER ROLE warden_sandboxmgr PASSWORD 'sandboxmgr-dev-only'"
+            -c "ALTER ROLE warden_sandboxmgr PASSWORD 'sandboxmgr-dev-only'" \
+            -c "ALTER ROLE warden_bank PASSWORD 'bank-dev-only'"
       - run: uv run pytest -m integration
       - name: Migration round trip with egress rows (throwaway Postgres container)
         run: DOCKER_CONTEXT=default ./scripts/test_migrations.sh

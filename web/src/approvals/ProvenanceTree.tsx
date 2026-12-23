@@ -1,5 +1,6 @@
 import type { ProvenanceArg, ShownProvenance } from "@/api/types";
 import { Badge } from "@/components/ui/badge";
+import { readersText } from "@/runs/format";
 
 // Fixed texts for a preview that is not shown; the api's word is only used to pick one.
 const WITHHELD: Record<string, string> = {
@@ -23,7 +24,7 @@ function Arg({ name, a }: { name: string; a: ProvenanceArg }) {
       <div className="flex flex-wrap items-center gap-1">
         <Badge variant="outline">integrity {l?.integrity ?? "unknown"}</Badge>
         <Badge variant="outline">confidentiality {l?.confidentiality ?? "unknown"}</Badge>
-        <Badge variant="outline">readers {l?.readers?.join(", ") || "none"}</Badge>
+        <Badge variant="outline">readers {readersText(l?.readers)}</Badge>
       </div>
       {a.preview !== undefined ? (
         <p className="whitespace-pre-wrap rounded bg-muted p-2">{a.preview}</p>

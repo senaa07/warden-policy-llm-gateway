@@ -17,14 +17,17 @@ from warden_common.tracing import get_langfuse
 from warden_api.approval_watch import ApprovalWatcher, fail_orphans, poll_seconds
 from warden_api.baseline import build_agent
 from warden_api.cache import Cache, OutboxWorker, Sealer, main_redis
+from warden_api.capability_store import RedisCapabilities
 from warden_api.catalog import load_catalog
 from warden_api.content import ContentClient, ContentViewer
 from warden_api.firewall_client import FirewallClient
 from warden_api.gateway_chat import Embed
 from warden_api.gateway_chat import embed as gateway_embed
-from warden_api.graph import PlanFn, build_graph, postgres_checkpointer
+from warden_api.graph import DB_DOWN, PlanFn, build_graph, postgres_checkpointer
 from warden_api.rag_defs import serve_defs, stop_defs
 from warden_api.rag_search import PoolRagSearch
+from warden_api.results import tell
+from warden_api.run_leases import LEASE_TTL_S, RedisRunLeases, RunLeases
 from warden_api.runs import BASELINE_AGENT, AgentFactory, WardenRuns, build_router
 from warden_api.runtime import Extractor, Runtime, make_deps
 from warden_api.skills import (
@@ -35,6 +38,7 @@ from warden_api.skills import (
     load_skills,
     select_skills,
 )
+from warden_api.topic import check_topic
 from warden_api.web.notices import ApprovalNotices
 from warden_api.web.run_events import RunEvents
 
@@ -71,6 +75,8 @@ def create_app(
     extractor: Extractor | None = None,
     approval_poll_seconds: float | None = None,
     cache: Cache | None = None,
+    lease_ttl_s: float = LEASE_TTL_S,
+    sweep_s: float | None = None,  # default: half the lease's life
 ) -> FastAPI:
     settings = CommonSettings.from_env()
     fw_url = firewall_url or os.environ.get("FIREWALL_URL", "http://firewall:8080")
@@ -172,10 +178,17 @@ def create_app(
     runtime_lock = asyncio.Lock()
 
     async def select_fn(
-        query: str, capability: Collection[str], approved: Collection[str]
+        query: str,
+        capability: Collection[str],
+        approved: Collection[str],
+        areas: Collection[str] = (),
     ) -> Selection:
-        return await select_skills(query, app.state.skill_index, capability, approved)
+        return await select_skills(query, app.state.skill_index, capability, approved, areas)
 
+    # MAIN Redis (append only, never evicting), not cache-redis: a lost lease would end a live run
+    # The sweep must read the leases the executions hold: an injected runtime brings its own.
+    redis_leases = RedisRunLeases(functools.partial(main_redis, settings.redis_url), lease_ttl_s)
+    leases: RunLeases = runtime.deps.leases if runtime else redis_leases
     events_box: list[RunEvents] = []
 
     async def get_events() -> RunEvents:
@@ -204,55 +217,75 @@ def create_app(
                     plan_fn=plan_fn,
                     extractor=extractor,
                     rag=PoolRagSearch(await get_pool(), embed_fn),
+                    topic_fn=check_topic,
+                    tell_fn=tell,
                 )
                 deps.broker_only = True
                 deps.events = await get_events()
                 deps.cache = cache
                 deps.sealer = sealer
+                deps.capabilities = RedisCapabilities(deps.events.redis, sealer)
+                deps.leases = leases
                 deps.notify = ApprovalNotices(deps.events.redis).approval_requested
                 runtime_box.append(Runtime(build_graph(deps, saver), deps))
             return runtime_box[0]
 
-    started = asyncio.Event()  # set once the startup orphan sweep is done
+    started = asyncio.Event()  # set once the first orphan look is done
+    suspects: dict[str, tuple[str, float]] = {}  # what looked orphaned, between two looks
+
+    async def look() -> None:
+        """One look at the open runs (every copy, at startup and then periodically): arm a watcher
+        for each run paused at an approval, end the runs nobody executes."""
+        kept: dict[str, str] = {}
+
+        async def paused(run_id: str) -> str | None:
+            """The approval the run's checkpoint waits on. Raises while the database is down (the
+            run is left for a later look); any other doubt means not paused."""
+            try:
+                rt = await get_runtime()
+                snap = await rt.graph.aget_state({"configurable": {"thread_id": run_id}})
+                waiting = [i.value for t in snap.tasks for i in t.interrupts]
+                if tuple(snap.next) != ("approve",) or len(waiting) != 1:
+                    return None
+                approval = str(waiting[0].get("approval_id") or "")
+            except DB_DOWN:  # a restart or a blip must not end a run that waits at an approval
+                raise
+            except Exception as e:  # noqa: BLE001 - fail closed: the run is ended
+                log.warning("checkpoint of %s unreadable: %s", run_id, type(e).__name__)
+                return None
+            if approval:
+                kept[run_id] = approval
+            return approval or None
+
+        try:
+            trace: RunEvents | None = await get_events()
+        except Exception as e:  # noqa: BLE001 - no trace writer: the look still runs
+            log.error("run trace unavailable: %s", type(e).__name__)
+            trace = None
+        try:
+            n = await fail_orphans(
+                await get_pool(), firewall.end_run, trace, paused, leases, suspects, leases.ttl_s
+            )
+            if n:
+                log.warning("ended %d warden runs nobody was executing", n)
+            for run_id, approval_id in kept.items():  # the watcher resumes them once decided
+                watcher.start(run_id, approval_id, run_service.resume_run)
+        except Exception as e:  # noqa: BLE001 - never block startup; they stay as they are
+            log.error("orphan sweep failed: %s", type(e).__name__)
+
+    async def sweep_loop() -> None:
+        while True:
+            await asyncio.sleep(sweep_s if sweep_s is not None else leases.ttl_s / 2)
+            await look()
 
     @asynccontextmanager
     async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
         app_.state.skill_index = SkillIndex(skills)
-        try:  # runs of a previous process: paused ones survive, mid-step ones are failed
-            kept: dict[str, str] = {}
-
-            async def paused(run_id: str) -> str | None:
-                """The approval the run's checkpoint waits on; any doubt means not paused."""
-                try:
-                    rt = await get_runtime()
-                    snap = await rt.graph.aget_state({"configurable": {"thread_id": run_id}})
-                    waiting = [i.value for t in snap.tasks for i in t.interrupts]
-                    if tuple(snap.next) != ("approve",) or len(waiting) != 1:
-                        return None
-                    approval = str(waiting[0].get("approval_id") or "")
-                except Exception as e:  # noqa: BLE001 - fail closed: the run is ended
-                    log.warning("checkpoint of %s unreadable: %s", run_id, type(e).__name__)
-                    return None
-                if approval:
-                    kept[run_id] = approval
-                return approval or None
-
-            try:
-                trace: RunEvents | None = await get_events()
-            except Exception as e:  # noqa: BLE001 - no trace writer: the sweep still runs
-                log.error("run trace unavailable at startup: %s", type(e).__name__)
-                trace = None
-            n = await fail_orphans(await get_pool(), firewall.end_run, trace, paused)
-            if n:
-                log.warning("ended %d warden runs left open by a previous process", n)
-            for run_id, approval_id in kept.items():  # the watcher resumes them once decided
-                watcher.start(run_id, approval_id, run_service.resume_run)
-            if kept:
-                log.info("re-armed the approval watcher for %d paused runs", len(kept))
-        except Exception as e:  # noqa: BLE001 - never block startup; they stay as they are
-            log.error("orphan sweep failed: %s", type(e).__name__)
+        try:
+            await look()
         finally:
-            started.set()  # the browser app may start runs now: the sweep can no longer hit them
+            started.set()  # the browser app may start runs now: the first look is done
+        sweeper = asyncio.create_task(sweep_loop())
         if pool is None:  # a caller-supplied pool means a test double: no worker connection
             outbox.start()  # also with caching off: it then only empties cache_outbox
         defs = None
@@ -260,12 +293,15 @@ def create_app(
         if port:  # list-only MCP definitions of rag.search for the firewall registry (core only)
             defs = await serve_defs(int(port))
         yield
+        sweeper.cancel()
+        await asyncio.gather(sweeper, return_exceptions=True)
         if defs is not None:
             await stop_defs(*defs)
         await watcher.close()
         await outbox.close()
         await cache.close()
         await stack.aclose()
+        await redis_leases.aclose()
         if events_box:
             await events_box[0].close()
         if pools and pools[0] is not pool:  # only close a pool we created

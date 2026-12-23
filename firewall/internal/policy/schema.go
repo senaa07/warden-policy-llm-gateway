@@ -75,6 +75,9 @@ func validateData(d map[string]any) error {
 			}
 		}
 	}
+	if v, ok := d["payments"]; ok {
+		checkToolList("payments", v, tierOf, add)
+	}
 	if v, ok := d["resource_groups"]; ok {
 		checkResourceGroups(v, tierOf, add)
 	}
@@ -93,6 +96,8 @@ func validateData(d map[string]any) error {
 				if val != "when_untrusted_in_sink" {
 					add("approval.%s must be \"when_untrusted_in_sink\" (other modes are not enforced)", k)
 				}
+			case "confirm":
+				checkToolList("approval.confirm", val, tierOf, add)
 			case "four_eyes":
 				if _, ok := stringList(val); !ok {
 					add("approval.four_eyes must be a list of tool names")
@@ -175,6 +180,20 @@ func validateData(d map[string]any) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// checkToolList validates a list of tool names that turns a rule on: a value the Rego would not
+// match (not a list, empty, a tool outside risk_tiers) is rejected, never ignored.
+func checkToolList(key string, v any, tierOf map[string]string, add func(string, ...any)) {
+	l, ok := stringList(v)
+	if !ok || len(l) == 0 {
+		add("%s must be a non-empty list of tool names", key)
+	}
+	for _, n := range l {
+		if _, known := tierOf[n]; !known {
+			add("%s: tool %q is not in risk_tiers", key, n)
+		}
+	}
 }
 
 var (

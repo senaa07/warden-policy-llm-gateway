@@ -13,7 +13,8 @@ import redis.asyncio as aioredis
 from warden_api.admission import Admission
 from warden_api.broker import Broker
 from warden_api.run_steps import Claim, RunSteps
-from warden_api.stages import Budget, Busy, Limit, StageRunner
+from warden_api.shared_limits import Replicas, SharedSlots
+from warden_api.stages import Budget, Busy, Handler, Limit, StageRunner
 from warden_common.errors import WardenError
 
 pytestmark = pytest.mark.integration
@@ -36,7 +37,8 @@ CREATE TYPE run_status AS ENUM ('queued','running','waiting_approval','completed
 CREATE TABLE runs (
   id text PRIMARY KEY, agent_id text, user_id text, policy_bundle_sha bytea, mode text, source text,
   status run_status NOT NULL DEFAULT 'running', queued_query bytea, queued_at timestamptz,
-  started_at timestamptz, ended_at timestamptz, error text, restricted_from text);
+  started_at timestamptz, ended_at timestamptz, error text, restricted_from text,
+  driver text NOT NULL DEFAULT 'api');
 """
 
 
@@ -685,3 +687,132 @@ async def test_working_time_stops_at_the_lease_and_a_stop_saves_it(
     await asyncio.sleep(0.5)
     _, later = await steps.times("wk")
     assert 1.5 < saved < 3 and abs(later - saved) < 0.05
+
+
+def _slots(r: Any, prefix: str, lease_s: float = 0.3) -> SharedSlots:
+    return SharedSlots(r, lease_s=lease_s, poll_s=0.02, max_backoff_s=0.05, key=f"{prefix}slots")
+
+
+async def test_two_runners_share_the_model_slots(rig: Rig) -> None:
+    at_work, most = 0, 0
+
+    async def model(c: Claim) -> str | None:
+        nonlocal at_work, most
+        at_work += 1
+        most = max(most, at_work)
+        await asyncio.sleep(0.5 if c.run_id == "m0" else 0.05)  # m0 outlives the slot lease
+        at_work -= 1
+        return None
+
+    async def end_run(run_id: str, code: str) -> None:
+        rig.ended.append((run_id, code))
+
+    runs = [(f"m{i}", ("plan", "extract")[i % 2]) for i in range(8)]
+    for run_id, stage in runs:
+        await rig.steps.create(run_id, 1, stage)
+        await Broker(rig.r, "pub", rig.prefix).publish(stage, run_id, 1)
+    handlers: dict[str, Handler] = {"plan": model, "extract": model}
+    copies = [
+        StageRunner(
+            Broker(rig.r, name, rig.prefix),
+            rig.steps,
+            handlers,
+            {s: Limit(4) for s in handlers},
+            Budget(2),
+            end_run,
+            reconcile_s=0.1,
+            slots=_slots(rig.r, rig.prefix),
+        )
+        for name in ("a", "b")
+    ]
+    for c in copies:
+        c.start()
+
+    async def all_done() -> bool:
+        return all([await _done(rig, run_id, 1) for run_id, _ in runs])
+
+    try:
+        await until(all_done, timeout=10)
+    finally:
+        for c in copies:
+            await c.stop(1)
+    assert most == 2 and not rig.ended
+    assert await rig.r.zcard(f"{rig.prefix}slots") == 0
+
+
+async def test_model_slot_of_a_dead_holder_and_of_cancelled_work(rig: Rig) -> None:
+    key = f"{rig.prefix}slots"
+    slots = _slots(rig.r, rig.prefix)
+    # a copy that died: its holder is never renewed and goes after the lease
+    await rig.r.zadd(key, {"dead": int((await rig.r.time())[0]) * 1000 + 1200})
+    async with asyncio.timeout(3):
+        async with slots.hold(1):
+            assert await rig.r.zscore(key, "dead") is None
+
+    async def wait_for_one() -> None:
+        async with slots.hold(1):
+            raise AssertionError("there is no free slot")
+
+    async with slots.hold(1):
+        waiter = asyncio.create_task(wait_for_one())
+        await asyncio.sleep(0.1)
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+        assert await rig.r.zcard(key) == 1
+        # a runner that stops while its step waits: at once, nothing claimed, no holder
+        ran = asyncio.Event()
+
+        async def plan(c: Claim) -> str | None:
+            ran.set()
+            await asyncio.sleep(30)
+            return None
+
+        await rig.steps.create("w1", 1, "plan")
+        await Broker(rig.r, "pub", rig.prefix).publish("plan", "w1", 1)
+        runner = rig.runner_for({"plan": plan}, budget=Budget(1))
+        runner.slots = slots
+        await asyncio.sleep(0.4)
+        async with asyncio.timeout(2):
+            await runner.stop(30)
+        assert not ran.is_set() and await rig.status("w1", 1) == "ready"
+        assert await rig.r.zcard(key) == 1
+    # a runner stopped while it works: the slot is given back
+    runner = rig.runner_for({"plan": plan}, name="w2", budget=Budget(1))
+    runner.slots = slots
+    async with asyncio.timeout(3):
+        await ran.wait()
+    await runner.stop(0.05)
+    assert await rig.r.zcard(key) == 0
+
+
+async def test_capacity_is_the_sum_of_the_live_copies(
+    pool: asyncpg.Pool, rds: tuple[Any, str]
+) -> None:
+    r, prefix = rds
+    a, b = (Replicas(r, 2, every_s=1, ttl_s=0.4, key=f"{prefix}copies") for _ in range(2))
+    assert a.total() == 2  # nothing read yet: this copy's own
+    await a.refresh()
+    await b.refresh()
+    await a.refresh()
+    assert a.total() == b.total() == 4
+    adm = Admission(pool, a.total, in_flight_per_user=0)
+    for i in range(5):
+        await _enqueue(adm, f"c{i}", "u1")
+    got = [await adm.claim(f"c{i}") for i in range(5)]
+    assert [g is not None for g in got] == [True] * 4 + [False]
+    await b.leave()  # a clean stop
+    await a.refresh()
+    assert a.total() == 2
+    await b.refresh()
+    await asyncio.sleep(0.5)  # b dies without leaving, a's value is too old meanwhile
+    assert a.total() == 2
+    await a.refresh()
+    assert a.total() == 2
+    await b.refresh()
+    await a.refresh()
+    down = aioredis.from_url("redis://localhost:1/0")
+    a._r = down  # Redis cannot be read any more
+    assert a.total() == 4
+    await a.refresh()
+    assert a.total() == 2
+    await down.aclose()

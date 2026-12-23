@@ -84,6 +84,13 @@ const REPHRASE = "Warden could not turn this question into a safe plan. Ask it i
 const TOOL_CHANGED = "This tool changed and must be approved again by an admin before it can run.";
 
 export const CODE_TEXT: Record<string, string> = {
+    CONFIRM_DECLINED: "You cancelled, so nothing was sent.",
+    CONFIRM_TIMEOUT: "The confirmation time ran out, so nothing was sent.",
+    INSUFFICIENT_FUNDS: "The company account does not have enough money for this.",
+    BALANCE_UNAVAILABLE: "The company balance could not be checked, so nothing was sent.",
+    AMOUNT_INVALID: "The amount is not valid.",
+    CURRENCY_NOT_SUPPORTED: "Only EUR transfers are possible.",
+    OUTCOME_UNKNOWN: "Do not repeat the transfer. Check the transactions first.",
     QUEUE_FULL: "Too many runs are waiting right now. Try again in a minute.",
     QUEUE_USER_LIMIT: "You already have several questions waiting. Let one finish or cancel one.",
     RUN_CANCELLED: "This run was cancelled before it started.",
@@ -191,4 +198,15 @@ export function agoText(iso: string | null | undefined, now: number = Date.now()
 // A queued run shows no place in line: the number would be a promise the stages cannot keep.
 export function queueText(): string {
   return "Waiting to start.";
+}
+
+// A label's readers as text. Two or more entries starting with "&" are clauses that must all match,
+// each a "|" list of alternatives (firewall values.Clauses). Anything malformed reads as nobody.
+export function readersText(readers: readonly string[] | undefined): string {
+  const r = readers ?? [];
+  const bad = (id: string) => id === "" || id.startsWith("&") || id.includes("|");
+  if (!r.some((x) => x.startsWith("&"))) return r.some(bad) ? "none" : r.join(", ") || "none";
+  const clauses = r.map((x) => (x.startsWith("&") ? x.slice(1).split("|") : [""]));
+  if (clauses.some((c) => c.includes("public") || c.some(bad))) return "none";
+  return clauses.map((c) => c.join(" or ")).join(", and ");
 }

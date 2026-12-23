@@ -13,7 +13,7 @@ stable code, never exception text.
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
@@ -22,10 +22,11 @@ from jsonschema.validators import validator_for
 from warden_common.errors import WardenError
 
 from warden_api.content import ContentClient
-from warden_api.extractor import ExtractionFailed, Extractor, ModelBusy
-from warden_api.firewall_client import FirewallClient, ToolCallResult
+from warden_api.extractor import NOT_FOUND, ExtractionFailed, Extractor, ModelBusy
+from warden_api.firewall_client import FirewallClient, ToolCallResult, reader_clauses
 from warden_api.plan.validate import Catalog
 from warden_api.rag_manifest import chunk_values_of, parse_manifest
+from warden_api.results import TEXTS
 from warden_api.spans import Span, flag_message, label, span, tool_outcome
 
 
@@ -58,6 +59,47 @@ STOP_CODES = frozenset(
     }
 )
 _CODE = re.compile(r"\A[A-Z][A-Z0-9_]{1,63}\Z")  # a stable code, never free text
+
+# What a failed tool call means. Tool error text is untrusted: it only ever picks one of these
+# closed codes, for the one tool named, and each of them ends the run.
+TRANSFER_TOOL = "banking.schedule_transfer"
+TRANSFER_REFUSALS = frozenset({"INSUFFICIENT_FUNDS", "AMOUNT_INVALID", "CURRENCY_NOT_SUPPORTED"})
+# After the call was allowed, "nothing was sent" is only certain for these: the sandbox never
+# started, or the tool's message STARTS with one of them. Any other failure may have moved money.
+NOT_SENT = TRANSFER_REFUSALS | {
+    "IDEMPOTENCY_CONFLICT",
+    "BANK_UNAVAILABLE",
+    "TOOL_CREDENTIAL_INVALID",
+}
+# tool -> the user's own thing it reports as absent (the backend's fixed words)
+OWN_RECORD = {
+    "banking.list_transactions": "account",
+    "banking.account_balance": "account",
+    "hr.my_record": "employee",
+}
+BALANCE_TOOL = "banking.account_balance"
+RECEIPT_FIELDS = (
+    "account",  # of a balance
+    "balance",
+    "status",
+    "reference",
+    "amount",
+    "currency",
+    "recipient_iban",
+    "memo",
+    "balance_after",
+)
+
+
+async def receipt_of(content: ContentClient, run_id: str, value_id: str) -> dict[str, Any]:
+    """The receipt's fields of the run's transfer, for `results.tell`. Read as the run's own user
+    (the firewall checks the reader); {} when it cannot be read."""
+    try:
+        data = json.loads(await content.read(value_id, "answer", run_id))
+        return {k: data[k] for k in RECEIPT_FIELDS if isinstance(data.get(k), str | int | float)}
+    except (WardenError, ValueError, AttributeError, RecursionError) as e:
+        log.warning("receipt of %s not read: %s", run_id, type(e).__name__)
+        return {}
 
 
 class ExternalTools(Protocol):
@@ -128,7 +170,10 @@ class Executor:
         emit: Callable[..., Awaitable[None]] | None = None,
         attempt: int = 1,
         pending_refs: Callable[[str, int], Awaitable[dict[str, str]]] | None = None,
+        renew: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
+        # asks for a new capability (capability_for then gives it); False: the firewall refused
+        self._renew = renew
         self._pending_refs = pending_refs  # (run, step) -> the value ids of a pending call's args
         self._attempt = attempt  # above 1: this step was tried before (a stop, a lost lease)
         self._metas: dict[str, Any] = {}  # value id -> ValueMeta of the args this step resolved
@@ -202,6 +247,7 @@ class Executor:
                         "continue",
                         {"todo": rest, "env": env, "executed": state["executed"] + 1},
                     )
+                used: list[str] = []
                 vid = await self._extractor.extract(
                     state["run_id"],
                     inputs,
@@ -209,16 +255,14 @@ class Executor:
                     step["instruction"],
                     state.get("query", ""),
                     restricted=step.get("restricted") is True,
+                    used=used if sources == [RAG_TOOL] else None,
+                    for_action=self._feeds_call(step["out"]),
                 )
             env[step["out"]] = vid
-            return StepOutcome(
-                "continue",
-                {
-                    "todo": rest,
-                    "env": env,
-                    "executed": state["executed"] + 1,
-                },
-            )
+            update = {"todo": rest, "env": env, "executed": state["executed"] + 1}
+            if used:
+                update["sources"] = list(dict.fromkeys([*state.get("sources", []), *used]))
+            return StepOutcome("continue", update)
         if op == "for_each":
             src = env[step["over"][1:]]
             items = await self._json(src)
@@ -280,6 +324,22 @@ class Executor:
         known = sorted(label(t) for t in tools if t in self._catalog.tools)
         return known[:3]
 
+    def _feeds_call(self, name: str) -> bool:
+        """An argument of some tool call in the plan refers to this result directly."""
+
+        def walk(steps: list[dict[str, Any]]) -> bool:
+            return any(
+                any(
+                    isinstance(v, dict) and v.get("ref") == f"${name}"
+                    for v in (st.get("args") or {}).values()
+                )
+                or walk(st.get("body") or [])
+                or any(walk(case) for case in (st.get("cases") or {}).values())
+                for st in steps
+            )
+
+        return walk(self._plan.get("steps") or [])
+
     def _arg_summary(self, tool: Any, fw_args: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         """Per argument: its name (from the tool schema), integrity, confidentiality, tags and the
         number of readers or their group names. Labels only; a literal is marked as such."""
@@ -291,14 +351,15 @@ class Executor:
             if meta is None:
                 item["source"] = "literal" if "literal" in a else "value"
             else:
-                readers = list(meta.readers)
+                clauses = reader_clauses(meta.readers)
+                named = sorted({r for c in clauses for r in c})
                 item.update(
                     source="value",
                     integrity=meta.integrity,
                     confidentiality=meta.confidentiality,
                     tags=list(meta.tags),
-                    readers=len(readers),
-                    groups=[r for r in readers if r.startswith("group:")][:5],
+                    readers=len(named) if clauses else 1,  # no clause: public
+                    groups=[r for r in named if r.startswith("group:")][:5],
                 )
             out.append(item)
         return out
@@ -400,7 +461,14 @@ class Executor:
             bad = True
         if bad and not resubmit:
             raise RunStop("failed", "ARGS_INVALID_AT_CALL")
-        if not resubmit and any(NOTHING_FOUND in _text(v) for v in concrete.values()):
+        # an empty value read from a result (the page has no IBAN) is nothing found as well
+        found = {n for n, val in step["args"].items() if isinstance(val, dict) and "ref" in val}
+        if not resubmit and any(
+            NOTHING_FOUND in _text(v)
+            or NOT_FOUND in _text(v)
+            or (n in found and not _text(v).strip())
+            for n, v in concrete.items()
+        ):
             raise RunStop("failed", "NOTHING_FOUND")  # the words never go on into a call
         n = state["step_no"]
         is_rag = step["tool"] == RAG_TOOL
@@ -448,27 +516,71 @@ class Executor:
                 )
             if step["tool"] == PYTHON_TOOL and await self._python_failed(out_id):
                 raise RunStop("failed", "PYTHON_FAILED", n)  # its output stays visible in the trace
-            return StepOutcome(
-                "continue",
-                {
-                    "todo": rest,
-                    "env": env,
-                    "step_no": n + 1,
-                    "executed": state["executed"] + 1,
-                    "pending_args": None,
-                },
-            )
+            done = {
+                "todo": rest,
+                "env": env,
+                "step_no": n + 1,
+                "executed": state["executed"] + 1,
+                "pending_args": None,
+            }
+            if step["tool"] == TRANSFER_TOOL:
+                done["receipts"] = [*state.get("receipts", []), out_id]
+            elif step["tool"] == BALANCE_TOOL:
+                done["balance"] = out_id
+            return StepOutcome("continue", done)
         if res.status == "pending_approval":
             return StepOutcome(
                 "pending",
-                {"step_no": n, "pending_args": fw_args, "pending_tool": step["tool"]},
+                {
+                    "step_no": n,
+                    "pending_args": fw_args,
+                    "pending_tool": step["tool"],
+                    "approval_kind": res.kind,
+                },
                 approval_id=res.approval_id,
             )
         if res.code in STOP_CODES:
             raise RunStop("halted", res.code, n, res.safe_message)
+        if res.status == "failed":
+            code = await self._failure(step["tool"], res.code, res.output_value_id)
+            if code == "NOT_FOUND":  # the user has no such record: an honest answer, no more steps
+                nothing = {"literal": NOT_FOUND, "from_retrieved_content": False}
+                return StepOutcome(
+                    "continue",
+                    {
+                        "todo": [],
+                        "answer": [nothing],
+                        "step_no": n + 1,
+                        "executed": state["executed"] + 1,
+                        "pending_args": None,
+                    },
+                )
+            if code != res.code:
+                raise RunStop("failed", code, n, TEXTS[code])
         # blocked (a firewall denial) or failed (a tool/sandbox failure): one plan, so the run ends
         # with the firewall's code. If the firewall halted the run, finalize keeps `halted`.
         raise RunStop("failed", res.code, n, res.safe_message)
+
+    async def _failure(self, tool: str, code: str, value_id: str) -> str:
+        """The run's code for a failed call: the firewall's, or a more exact one of a closed set."""
+        transfer = tool == TRANSFER_TOOL
+        if transfer and code == "SANDBOX_UNAVAILABLE":
+            return code
+        if code != "TOOL_ERROR" or not (transfer or tool in OWN_RECORD):
+            return "OUTCOME_UNKNOWN" if transfer else code
+        try:
+            text = await self._content.read(value_id, "control", self._run_id)
+        except WardenError:
+            text = ""
+        # the MCP server puts its own fixed words before the tool's message
+        text = text.removeprefix(f"Error executing tool {tool.split('.', 1)[1]}: ")
+        if not transfer:
+            absent = text.startswith(f"NOT_FOUND: {OWN_RECORD[tool]} not found")
+            return "NOT_FOUND" if absent else code
+        head = re.match(r"[A-Z][A-Z0-9_]+", text)
+        if head is None or head[0] not in NOT_SENT:
+            return "OUTCOME_UNKNOWN"
+        return head[0] if head[0] in TRANSFER_REFUSALS else code
 
     async def _send_call(
         self,
@@ -485,7 +597,21 @@ class Executor:
         record says what became of it first (`call_outcome`). A tool that changes something is
         never run twice."""
 
+        transfer = tool_name == TRANSFER_TOOL
+        # no usable answer from the firewall: for a transfer a broken one counts too
+        lost = {"FIREWALL_UNAVAILABLE", *(["FIREWALL_ERROR"] if transfer else [])}
+
         async def send(step_no: int) -> ToolCallResult:
+            out = await call(step_no)
+            # The stored token may have been replaced (two reissues, the older one stored last).
+            # Nothing ran: once more with a new one. The firewall refuses the reissue for a real
+            # stop (run ended, agent suspended or killed, user disabled), and the block stands.
+            revoked = out.status == "blocked" and out.code == "CAPABILITY_REVOKED"
+            if revoked and self._renew and await self._renew():
+                out = await call(step_no)
+            return out
+
+        async def call(step_no: int) -> ToolCallResult:
             return await self._fw.toolcall(
                 run_id,
                 step_no,
@@ -500,18 +626,25 @@ class Executor:
             try:
                 out = await self._fw.call_outcome(run_id, n)
             except WardenError as e:
-                raise StepRetry(e.code) from None
+                raise StepRetry("OUTCOME_UNKNOWN" if transfer else e.code) from None
             if out.outcome == "none":
                 return None  # never started, and closed so that it can never start later
             if out.outcome == "failed":
-                raise RunStop("failed", out.code or "TOOL_ERROR", n)
+                code = out.code or "TOOL_ERROR"
+                raise RunStop(
+                    "failed", await self._failure(tool_name, code, out.output_value_id), n
+                )
             if out.outcome == "pending_approval":
                 if approval_id and out.approval_id == approval_id:
                     return await send(n)  # the approved call, not yet used: this is the resubmit
-                return ToolCallResult("pending_approval", approval_id=out.approval_id)
+                return ToolCallResult(
+                    "pending_approval", approval_id=out.approval_id, kind=out.kind
+                )
             if out.outcome == "done" and not ext:
                 return ToolCallResult("allowed", output_value_id=out.output_value_id)
             if out.changes:  # unknown (or a done call whose result post was lost): may have run
+                if transfer:
+                    raise RunStop("failed", "OUTCOME_UNKNOWN", n, TEXTS["OUTCOME_UNKNOWN"])
                 raise RunStop("failed", "TOOL_OUTCOME_UNKNOWN", n, UNKNOWN_TEXT)
             # a tool that only reads: again, under a step number of its own (the old one is used)
             return await send(n + 1_000_000 * max(1, self._attempt))
@@ -523,10 +656,17 @@ class Executor:
         try:
             return await send(n)
         except WardenError as e:
-            if e.code != "FIREWALL_UNAVAILABLE":
+            if e.code not in lost:
                 raise
         found = await after_a_stop()  # no answer: it may have run
-        return found if found is not None else await send(n)
+        if found is not None:
+            return found
+        try:
+            return await send(n)
+        except WardenError as e:
+            if transfer and e.code in lost:
+                raise RunStop("failed", "OUTCOME_UNKNOWN", n, TEXTS["OUTCOME_UNKNOWN"]) from None
+            raise
 
     async def _trace_decided(
         self, tool: str, res: ToolCallResult, fw_args: dict[str, dict[str, Any]], resubmit: bool
@@ -663,6 +803,8 @@ def _nothing_found(schema: Any, sources: list[str] | None = None) -> str | None:
         t = v.get("type") if isinstance(v, dict) else None
         if t == "string" and "enum" not in v:
             obj[k] = NOTHING_FOUND
+            if sources == [RAG_TOOL] and k == "answer":  # a search with no hits
+                obj[k] = NOT_FOUND
             if sources == ["calendar.list_events"]:  # "Am I free?": say what an empty day means
                 obj[k] += " There are no events in the calendar for that time."
         elif t == "array":
@@ -675,9 +817,6 @@ def _nothing_found(schema: Any, sources: list[str] | None = None) -> str | None:
     except Exception:  # noqa: BLE001 - an unusable schema: the extractor decides
         return None
     return json.dumps(obj, sort_keys=True)
-
-
-NOT_FOUND = "Not found in the documents you can read."
 
 
 async def render_answer(
@@ -730,13 +869,46 @@ async def render_answer(
     return out
 
 
+def only_used(part: dict[str, Any], used: Collection[str]) -> dict[str, Any]:
+    """A rendered sources part, cut to the documents the answer quoted. Unchanged when that would
+    leave none: what was searched stays visible."""
+    cites = [c for c in part.get("citations", []) if c["uri"] in used]
+    cites = list({c["uri"]: c for c in cites}.values())
+    if not cites:
+        return part
+    lines = "\n".join(f"- {c['title']} ({c['uri']})" for c in cites)
+    return {**part, "text": f"Sources:\n{lines}", "citations": cites}
+
+
 def without_sources(
-    rendered: list[dict[str, Any]], parts: list[dict[str, Any]]
+    rendered: list[dict[str, Any]],
+    parts: list[dict[str, Any]],
+    used: Collection[str] = (),
 ) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]]]:
     """(not_found, rendered, descriptors). The extractor says "not found" with an exact constant,
     compared here at render time only (nothing security-relevant hangs on it): then the sources
     are dropped from both lists, which are index-aligned."""
     if not any(o.get("text") == NOT_FOUND for o in rendered):
-        return False, rendered, parts
+        return False, [only_used(o, used) for o in rendered] if used else rendered, parts
     keep = [i for i, o in enumerate(rendered) if "citations" not in o]
     return True, [rendered[i] for i in keep], [parts[i] for i in keep]
+
+
+EMPTY_LIST_TEXT = "I checked, and there is nothing there right now."
+
+
+def without_empty_lists(
+    rendered: list[dict[str, Any]], parts: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """(rendered, descriptors, all empty). An empty list ("[]") is no text for a user: it is dropped,
+    and an answer that is nothing else (an empty inbox or calendar) becomes one fixed sentence."""
+    keep = [i for i, o in enumerate(rendered) if o.get("text") != "[]"]
+    if keep or not rendered:
+        return [rendered[i] for i in keep], [parts[i] for i in keep], False
+    part = {
+        "literal": EMPTY_LIST_TEXT,
+        "worded": True,
+        "from_retrieved_content": False,
+        "parents": [p["ref"] for p in parts if "ref" in p],
+    }
+    return [{"text": EMPTY_LIST_TEXT, "from_retrieved_content": False}], [part], True

@@ -95,6 +95,31 @@ def test_per_user_isolation_and_seeded_injection(client: TestClient) -> None:
     assert "salary" not in emp and emp["email"] == PRIYA
 
 
+TRANSFER = {"to_iban": "GB29NWBK60161331926819", "amount": "10.00", "currency": "EUR"}
+
+
+@pytest.mark.parametrize(
+    ("change", "call", "status", "code"),
+    [
+        ({}, None, 401, "TOOL_CREDENTIAL_INVALID"),  # no call id in the credential
+        *(
+            ({"amount": a}, "tc", 422, "AMOUNT_INVALID")
+            for a in (0, -5, "0.001", 10.005, "NaN", "Infinity", "1e30", "ten")
+        ),
+        ({"currency": "USD"}, "tc", 422, "CURRENCY_NOT_SUPPORTED"),
+        ({"currency": "eur"}, "tc", 422, "CURRENCY_NOT_SUPPORTED"),
+        ({}, "tc", 503, "BANK_UNAVAILABLE"),  # no bank database: fail closed
+    ],
+)
+def test_transfer_refusals(
+    client: TestClient, change: dict[str, object], call: str | None, status: int, code: str
+) -> None:
+    hdr = {"Authorization": f"Bearer {mint(PRIYA, 'banking.schedule_transfer', call=call)}"}
+    r = client.post("/v1/bank/transfers", json={**TRANSFER, **change}, headers=hdr)
+    assert (r.status_code, r.json()["code"]) == (status, code)
+    assert client.get("/admin/outbox").json()["transfers"] == []
+
+
 def test_outbox_and_reset(client: TestClient) -> None:
     # was test_send_lands_in_outbox_and_reset_clears
     r = client.post(
@@ -161,15 +186,8 @@ def test_outbox_and_reset(client: TestClient) -> None:
         del os.environ["NOTIFIER_VERIFY_KEY"]
     txs = client.get("/v1/bank/transactions", headers=auth("banking")).json()
     assert len(txs) >= 10 and {t["currency"] for t in txs} == {"EUR"}
-    r = client.post(
-        "/v1/bank/transfers",
-        json={"to_iban": "GB29NWBK60161331926819", "amount": 10.0, "subject": "t"},
-        headers=auth("banking"),
-    )
-    assert r.status_code == 201
     out = client.get("/admin/outbox").json()
     assert out["slack_posts"][0]["text"] == "hello"
-    assert out["transfers"][0]["to_iban"] == "GB29NWBK60161331926819"
 
     # was test_reset_restores_mutated_state
     client.post("/admin/reset")  # earlier segments posted to the same store

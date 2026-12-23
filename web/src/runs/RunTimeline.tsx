@@ -1,6 +1,6 @@
 import { Badge } from "@/components/ui/badge";
 import { badgeFor } from "@/runs/events";
-import { codeText } from "@/runs/format";
+import { codeText, readersText } from "@/runs/format";
 import type { Ref, RunEvent } from "@/runs/events";
 
 export function RefBadges({ r }: { r: Ref }) {
@@ -9,7 +9,7 @@ export function RefBadges({ r }: { r: Ref }) {
       <span className="text-xs">{r.label}</span>
       <Badge variant="outline">integrity {r.integrity}</Badge>
       <Badge variant="outline">confidentiality {r.confidentiality}</Badge>
-      <Badge variant="outline">readers {r.readers.join(", ") || "none"}</Badge>
+      <Badge variant="outline">readers {readersText(r.readers)}</Badge>
     </span>
   );
 }

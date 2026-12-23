@@ -28,8 +28,7 @@ const (
 	Retention = 30 * 24 * time.Hour
 
 	maxCache = 50_000
-	// labelCacheMaxAge bounds how long a cached effective label can outlive a membership change whose
-	// warden:labels signal was lost: the whole cache is dropped when its first entry is this old.
+	// labelCacheMaxAge: the whole effective-label cache is dropped when its first entry is this old.
 	labelCacheMaxAge = 30 * time.Second
 )
 
@@ -54,6 +53,20 @@ type NewValue struct {
 	Parents      []string
 }
 
+// parentsSQL is the parent ids of the "values" row v. A NULL v.parents means the row was written
+// before the column existed: its links are rows in value_lineage (read only, never written here).
+const parentsSQL = `coalesce(v.parents, ARRAY(SELECT parent_id FROM value_lineage WHERE child_id = v.id ORDER BY parent_id))`
+
+// AncestorsCTE heads a query with anc(id): the value $1 and its full lineage closure. UNION drops
+// ids already seen, so it ends on any input. An id in anc need not exist in "values" (an array has
+// no foreign key): a caller computing a restriction must LEFT JOIN and fail on a missing row.
+const AncestorsCTE = `WITH RECURSIVE anc(id) AS (
+	SELECT $1::text
+	UNION
+	SELECT p.id FROM anc JOIN "values" v ON v.id = anc.id CROSS JOIN LATERAL unnest(` + parentsSQL + `) AS p(id)
+)
+`
+
 // Meta is a value's metadata (never its content).
 type Meta struct {
 	ID           string `json:"id"`
@@ -69,8 +82,8 @@ type Meta struct {
 	ExpiresAt  time.Time `json:"expires_at"`
 }
 
-// Store reads and writes values. Value and lineage rows are immutable (nothing updates a row after
-// insert; endorsed_by is deliberately never read), so effective labels are cached per id (see Effective for the membership dependency).
+// Store reads and writes values. Value rows, and the parents on them, are immutable (nothing updates
+// a label or parents after insert; endorsed_by is deliberately never read), so effective labels are cached per id.
 //
 // Limit: labels live in plain columns and are not covered by the AEAD, so an attacker with database
 // write access could relabel a value undetected. Out of scope for the threat model (spec 12).
@@ -83,11 +96,10 @@ type Store struct {
 	aead cipher.AEAD
 	key  []byte // the value key, only to derive purpose keys (Fingerprint)
 
-	mu      sync.Mutex
-	cache   map[string]Label
-	since   time.Time // when the cache was last emptied or first filled; see expireCache
-	orgSeen int64     // last cache_outbox id of topic org that the label cache was valid for
-	gen     uint64    // bumped by InvalidateLabels; a read that started before a bump must not fill the cache
+	mu    sync.Mutex
+	cache map[string]Label
+	since time.Time // when the cache was last emptied or first filled; see expireCache
+	gen   uint64    // bumped by InvalidateLabels; a read that started before a bump must not fill the cache
 
 	scanMu sync.Mutex
 	scans  map[string]*runScan
@@ -151,6 +163,9 @@ func (s *Store) Put(ctx context.Context, tx pgx.Tx, v NewValue) (string, error) 
 		return "", fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	parents := slices.Compact(slices.Sorted(slices.Values(v.Parents)))
+	if parents == nil {
+		parents = []string{} // stored as '{}': NULL would mean "links are in value_lineage"
+	}
 	if len(parents) > 0 {
 		var n int
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM "values" WHERE id = ANY($1) AND run_id = $2`,
@@ -202,16 +217,11 @@ func (s *Store) Put(ctx context.Context, tx pgx.Tx, v NewValue) (string, error) 
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO "values" (id, run_id, producer_kind, producer_ref, integrity, confidentiality, readers,
-		                      value_type, inline_content, content_uri, content_sha256, created_at, expires_at, tags, content_len)
-		VALUES ($1,$2,$3,$4,$5::integrity_level,$6::conf_level,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+		                      value_type, inline_content, content_uri, content_sha256, created_at, expires_at, tags, content_len, parents)
+		VALUES ($1,$2,$3,$4,$5::integrity_level,$6::conf_level,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 		id, v.RunID, v.ProducerKind, ref, v.Label.Integrity, v.Label.Confidentiality, readers,
-		v.ValueType, inline, uri, sum[:], now, now.Add(Retention), tags, int64(len(v.Content))); err != nil {
+		v.ValueType, inline, uri, sum[:], now, now.Add(Retention), tags, int64(len(v.Content)), parents); err != nil {
 		return "", fmt.Errorf("values: insert: %w", err)
-	}
-	for _, p := range parents {
-		if _, err := tx.Exec(ctx, `INSERT INTO value_lineage (child_id, parent_id) VALUES ($1,$2)`, id, p); err != nil {
-			return "", fmt.Errorf("values: insert lineage: %w", err)
-		}
 	}
 	return id, nil
 }
@@ -228,13 +238,13 @@ func (s *Store) Create(ctx context.Context, v NewValue) (string, error) {
 
 // Meta returns a value's metadata, or ErrNotFound.
 func (s *Store) Meta(ctx context.Context, id string) (Meta, error) {
-	m := Meta{ID: id, Parents: []string{}}
+	m := Meta{ID: id}
 	var ref *string
 	err := s.DB.Pool.QueryRow(ctx, `
 		SELECT run_id, producer_kind, producer_ref, integrity::text, confidentiality::text, readers,
-		       value_type, created_at, expires_at, tags, content_len
-		FROM "values" WHERE id = $1`, id).Scan(&m.RunID, &m.ProducerKind, &ref, &m.Label.Integrity,
-		&m.Label.Confidentiality, &m.Label.Readers, &m.ValueType, &m.CreatedAt, &m.ExpiresAt, &m.Label.Tags, &m.ContentLen)
+		       value_type, created_at, expires_at, tags, content_len, `+parentsSQL+`
+		FROM "values" v WHERE id = $1`, id).Scan(&m.RunID, &m.ProducerKind, &ref, &m.Label.Integrity,
+		&m.Label.Confidentiality, &m.Label.Readers, &m.ValueType, &m.CreatedAt, &m.ExpiresAt, &m.Label.Tags, &m.ContentLen, &m.Parents)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Meta{}, ErrNotFound
 	}
@@ -246,98 +256,66 @@ func (s *Store) Meta(ctx context.Context, id string) (Meta, error) {
 	if ref != nil {
 		m.ProducerRef = *ref
 	}
-	rows, err := s.DB.Pool.Query(ctx, `SELECT parent_id FROM value_lineage WHERE child_id = $1 ORDER BY parent_id`, id)
-	if err != nil {
-		return Meta{}, fmt.Errorf("values: lineage %s: %w", id, err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
-			return Meta{}, fmt.Errorf("values: lineage scan: %w", err)
-		}
-		m.Parents = append(m.Parents, p)
-	}
-	if err := rows.Err(); err != nil {
-		return Meta{}, fmt.Errorf("values: lineage %s: %w", id, err)
-	}
 	return m, nil
 }
 
 // Effective is the join over the value and its full lineage closure, cached per id. Values and
-// lineage rows are immutable, but the join expands reader groups through group_members and
-// principals.disabled_at, so the cached result also depends on membership: InvalidateLabels (fired
-// by a LabelChannel message) drops the cache when either changes.
+// their parents are immutable and the join keeps group ids, so it does not depend on membership:
+// who may read is checked against group_members and principals.disabled_at at each read.
 func (s *Store) Effective(ctx context.Context, id string) (Label, error) {
 	return s.effective(ctx, id, true)
 }
 
 // EffectiveFresh is Effective without the cache in either direction: the join is read from the
-// database now. A read that must see a membership change at once (a declared restricted read) uses it.
+// database now (a declared restricted read uses it).
 func (s *Store) EffectiveFresh(ctx context.Context, id string) (Label, error) {
 	return s.effective(ctx, id, false)
 }
 
-// syncOrg drops the label cache when the newest cache_outbox row of topic org (written by a trigger on
-// principals and group_members) changed since the last look. It is best effort only: the api's worker
-// deletes those rows, and ids can commit out of order, so a change can be missed. The label message and
-// the 30 s limit still bound the cache, and reads that must be exact (every extract read) use
-// EffectiveFresh. A failed look drops the cache.
-func (s *Store) syncOrg(ctx context.Context) {
-	var seen int64
-	err := s.DB.Pool.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM cache_outbox WHERE topic = 'org'`).Scan(&seen)
-	s.mu.Lock()
-	changed := err != nil || seen != s.orgSeen
-	s.orgSeen = seen
-	s.mu.Unlock()
-	if changed {
-		s.InvalidateLabels()
-	}
-}
-
 func (s *Store) effective(ctx context.Context, id string, useCache bool) (Label, error) {
-	if useCache {
-		s.syncOrg(ctx)
-	}
 	s.mu.Lock()
 	s.expireCache()
 	if l, ok := s.cache[id]; ok && useCache {
 		s.mu.Unlock()
 		return cloneLabel(l), nil
 	}
-	gen := s.gen // captured before reading membership
+	gen := s.gen // captured before reading the rows
 	s.mu.Unlock()
 
-	rows, err := s.DB.Pool.Query(ctx, `
-		WITH RECURSIVE anc(id) AS (
-			SELECT $1::text
-			UNION
-			SELECT l.parent_id FROM value_lineage l JOIN anc ON l.child_id = anc.id
-		)
-		SELECT v.integrity::text, v.confidentiality::text, v.readers, false, v.tags
-		FROM "values" v JOIN anc ON v.id = anc.id`, id)
+	rows, err := s.DB.Pool.Query(ctx, AncestorsCTE+`
+		SELECT v.id IS NOT NULL, coalesce(anc.id = $1, false), coalesce(anc.id, ''),
+		       coalesce(v.integrity::text, ''), coalesce(v.confidentiality::text, ''), v.readers, v.tags
+		FROM anc LEFT JOIN "values" v ON v.id = anc.id`, id)
 	if err != nil {
 		return Label{}, fmt.Errorf("values: effective %s: %w", id, err)
 	}
 	defer rows.Close()
 	var ls []Label
+	var missing []string
 	for rows.Next() {
 		var l Label
-		if err := rows.Scan(&l.Integrity, &l.Confidentiality, &l.Readers, &l.Endorsed, &l.Tags); err != nil {
+		var found, root bool
+		var anc string
+		if err := rows.Scan(&found, &root, &anc, &l.Integrity, &l.Confidentiality, &l.Readers, &l.Tags); err != nil {
 			return Label{}, fmt.Errorf("values: effective scan: %w", err)
 		}
-		ls = append(ls, l)
+		switch {
+		case found:
+			ls = append(ls, l)
+		case root:
+			return Label{}, ErrNotFound
+		default:
+			missing = append(missing, anc)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return Label{}, fmt.Errorf("values: effective %s: %w", id, err)
 	}
-	if len(ls) == 0 {
-		return Label{}, ErrNotFound
+	// A label computed without a parent could drop that parent's restrictions.
+	if len(missing) > 0 {
+		return Label{}, fmt.Errorf("values: effective %s: lineage names values that do not exist: %q", id, missing)
 	}
-	out, err := s.JoinLabels(ctx, nil, ls...)
-	if err != nil {
-		return Label{}, err
-	}
+	out := Join(ls...)
 	if useCache {
 		s.fill(id, out, gen)
 	}
@@ -569,8 +547,7 @@ func (s *Store) Fingerprint(purpose, salt string, data []byte) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-// expireCache empties the cache once it is older than labelCacheMaxAge, so a lost invalidation
-// (a failed publish after a committed membership change) heals itself. Caller holds s.mu.
+// expireCache empties the cache once it is older than labelCacheMaxAge. Caller holds s.mu.
 func (s *Store) expireCache() {
 	now := s.now()
 	if s.since.IsZero() || len(s.cache) == 0 {
@@ -584,8 +561,8 @@ func (s *Store) expireCache() {
 	}
 }
 
-// fill caches l for id unless the cache was invalidated after gen was captured: that read may
-// have seen the old membership, so it is returned to the caller but never stored.
+// fill caches l for id unless the cache was invalidated after gen was captured: that read is
+// returned to the caller but never stored.
 func (s *Store) fill(id string, l Label, gen uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

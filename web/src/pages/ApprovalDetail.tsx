@@ -45,6 +45,9 @@ export function ApprovalDetail() {
   if (q.isError) return <ErrorState error={q.error} />;
   if (q.isPending) return <p className="text-sm text-muted-foreground">Loading...</p>;
   const a = q.data;
+  if (a.kind === "user_confirm") {
+    return <p className="text-sm">This is not an approval request.</p>;
+  }
   const own = session !== null && a.run_user === session.principal_id;
   const canSeeRun = own || hasRole("admin"); // the api decides; this only avoids a dead link
   const fixed = decide.error instanceof ApiError ? FIXED[decide.error.code] : undefined;

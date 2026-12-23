@@ -23,6 +23,7 @@ NOTICE = {
 KEY = Ed25519PrivateKey.generate()
 
 
+pytestmark = pytest.mark.integration  # every test here needs a real Redis
 REDIS_URL = os.environ.get("WARDEN_TEST_REDIS_URL", "redis://localhost:6379/15")
 MINE = ("warden:notices", "warden:notices:dead", "warden:notify")  # only these keys, by name
 

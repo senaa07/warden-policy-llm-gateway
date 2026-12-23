@@ -73,9 +73,9 @@ async def test_approvals_flow(h: Harness, pool: asyncpg.Pool, redis: Any, pw_has
     h.fw.approvals_call = firewall_stand_in(pool)  # type: ignore[method-assign]
     ap1, ap2 = (f"ap_zz_{uuid.uuid4().hex[:10]}" for _ in range(2))
     h.fw.results = [
-        ToolCallResult("pending_approval", approval_id=ap1),
+        ToolCallResult("pending_approval", approval_id=ap1, kind="approver"),
         allowed("v9"),
-        ToolCallResult("pending_approval", approval_id=ap2),
+        ToolCallResult("pending_approval", approval_id=ap2, kind="approver"),
     ]
     h.plans.append(PLAN)
     app, web = h.rebuild(h.fw, 0.1)  # a watcher that polls fast
@@ -154,3 +154,76 @@ async def test_approvals_flow(h: Harness, pool: asyncpg.Pool, redis: Any, pw_has
         "inbox_path": f"/approvals/{ap1}",
     }
     await redis.delete(STREAM)
+
+
+async def test_only_the_run_user_confirms(h: Harness, pool: asyncpg.Pool, pw_hash: str) -> None:
+    """The browser side of a confirmation: exact arguments shown, nobody else may answer, the answer
+    goes to the firewall as the session's user, and the run then ends with its result."""
+    seen: list[tuple[str, str, Any]] = []
+    args = {
+        "recipient_iban": "DE89370400440532013000",
+        "amount": 50,
+        "currency": "EUR",
+        "memo": "x",
+    }
+
+    async def firewall(method: str, path: str, principal: str, body: Any = None) -> Any:
+        seen.append((method, principal, body))
+        if method == "GET":
+            return {"id": ap, "args": args}
+        await pool.execute(
+            "UPDATE approvals SET status='rejected', decided_by=$2, decided_at=now() WHERE id=$1",
+            ap,
+            principal,
+        )
+        return {"id": ap}
+
+    ap = f"ap_zz_{uuid.uuid4().hex[:10]}"
+    h.fw.approvals_call = firewall  # type: ignore[method-assign]
+    h.fw.results = [ToolCallResult("pending_approval", approval_id=ap, kind="user_confirm")]
+    h.plans.append(PLAN)
+    app, web = h.rebuild(h.fw, 0.1)
+    app.state.started.set()
+    for uid in ("zz-run-a", "zz-dana"):
+        await make_user(pool, pw_hash, uid)
+    await pool.execute(
+        'UPDATE principals SET attributes = \'{"roles": ["admin", "approver"]}\' WHERE id=\'zz-dana\''
+    )
+
+    def client() -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=web, client=("10.0.0.7", 1234)),
+            base_url=ORIGIN,
+            headers={"Origin": ORIGIN},
+        )
+
+    async with client() as emp, client() as dana:
+        assert (await login(emp, "zz-run-a")).status_code == 200
+        assert (await login(dana, "zz-dana")).status_code == 200
+        h.gate.clear()
+        r = await emp.post("/api/v1/runs", json={"query": "q"}, headers=await csrf(emp))
+        run = r.json()["run_id"]
+        await seed_approval(pool, run, ap, "pending", "user_confirm")
+        h.gate.set()
+        assert await wait_status(pool, run, "waiting_approval") == "waiting_approval"
+
+        mine = (await emp.get(f"/api/v1/runs/{run}")).json()
+        assert mine["confirmation"]["args"] == {**args, "amount": "50.00"}
+        assert mine["result"] is None and mine["approvals"][0]["kind"] == "user_confirm"
+        assert (await dana.get(f"/api/v1/runs/{run}")).json()["confirmation"] is None
+
+        url, yes = f"/api/v1/runs/{run}/confirm", {"approval_id": ap, "decision": "confirm"}
+        r = await dana.post(url, json=yes, headers=await csrf(dana))
+        assert (r.status_code, r.json()["code"]) == (403, "FORBIDDEN")
+        assert (await emp.post(url, json=yes)).status_code == 403  # no CSRF token
+        other = {**yes, "approval_id": "ap_other"}
+        assert (await emp.post(url, json=other, headers=await csrf(emp))).status_code == 404
+        assert not [s for s in seen if s[0] == "POST"]
+
+        r = await emp.post(url, json={**yes, "decision": "decline"}, headers=await csrf(emp))
+        assert r.status_code == 200
+        assert seen[-1] == ("POST", "zz-run-a", {"decision": "reject", "comment": ""})
+        assert await wait_status(pool, run, "failed") == "failed"
+        done = (await emp.get(f"/api/v1/runs/{run}")).json()
+        assert done["result"] == {"outcome": "declined", "code": "CONFIRM_DECLINED", "missing": []}
+        assert done["confirmation"] is None

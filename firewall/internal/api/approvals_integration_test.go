@@ -19,7 +19,7 @@ import (
 )
 
 // seedApproval creates a pending approval for a hand-made tool call of a fresh run.
-func seedApproval(t *testing.T, db *store.DB, run, tool string) {
+func seedApproval(t *testing.T, db *store.DB, run, tool string, kind ...string) {
 	t.Helper()
 	ctx := context.Background()
 	err := db.Tx(ctx, func(tx pgx.Tx) error {
@@ -39,7 +39,7 @@ func seedApproval(t *testing.T, db *store.DB, run, tool string) {
 			return err
 		}
 		_, err = approvals.Insert(ctx, tx, approvals.New{ToolCallID: "tc_" + run, RunID: run, DecisionID: did, Reasons: []string{"CRITICAL_TOOL"},
-			Provenance: []byte(`{"args":{"iban":{"preview":"DE89 0000"}}}`), ArgsDigest: []byte{3}})
+			Provenance: []byte(`{"args":{"iban":{"preview":"DE89 0000"}}}`), ArgsDigest: []byte{3}, Kind: strings.Join(kind, "")})
 		return err
 	})
 	if err != nil {
@@ -131,6 +131,48 @@ func TestApprovalsAPIGates(t *testing.T) {
 	}
 	if rec := do("POST", "/v1/approvals/"+id+"/decide", "cli", "alice", `{"decision":"reject"}`); rec.Code != 409 || !strings.Contains(rec.Body.String(), "ALREADY_DECIDED") {
 		t.Fatalf("again: %d %s", rec.Code, rec.Body)
+	}
+
+	// A confirmation: its own user reads and decides it without a role; everyone else, an approver
+	// included, gets exactly the answer of an unknown id.
+	own := testenv.Run(t, db)
+	t.Cleanup(func() {
+		for _, q := range []string{
+			`DELETE FROM tool_definitions WHERE id = 'def_` + own + `'`,
+			`DELETE FROM tool_servers WHERE id = 'srv_` + own + `'`,
+		} {
+			_, _ = db.Pool.Exec(ctx, q)
+		}
+	})
+	testenv.PurgeRunAudit(t, db, own)
+	seedApproval(t, db, own, "bank.transfer", approvals.KindUserConfirm)
+	var cid, owner string
+	if err := db.Pool.QueryRow(ctx, `SELECT a.id, r.user_id FROM approvals a, runs r WHERE a.tool_call_id = $1 AND r.id = $2`, "tc_"+own, own).Scan(&cid, &owner); err != nil {
+		t.Fatal(err)
+	}
+	svc.CallArgs = func(context.Context, string) (map[string]approvals.CallArg, error) {
+		return map[string]approvals.CallArg{"amount": {Value: 50}}, nil
+	}
+	approve := `{"decision":"approve"}`
+	for _, who := range []string{"alice", user, "priya"} {
+		for _, c := range []struct{ method, suffix, body string }{{"GET", "", ""}, {"POST", "/decide", approve}} {
+			got, unknown := do(c.method, "/v1/approvals/"+cid+c.suffix, "api", who, c.body), do(c.method, "/v1/approvals/ap_missing"+c.suffix, "api", who, c.body)
+			if got.Code == 200 || got.Code != unknown.Code || got.Body.String() != unknown.Body.String() {
+				t.Fatalf("%s %s by %s: %d %s, unknown id %d %s", c.method, c.suffix, who, got.Code, got.Body, unknown.Code, unknown.Body)
+			}
+		}
+	}
+	if rec := do("GET", "/v1/approvals?status=all", "cli", "alice", ""); strings.Contains(rec.Body.String(), cid) {
+		t.Fatalf("confirmation listed: %s", rec.Body)
+	}
+	if rec := do("GET", "/v1/approvals/"+cid, "api", owner, ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"args":{"amount":50}`) {
+		t.Fatalf("own get: %d %s", rec.Code, rec.Body)
+	}
+	if rec := do("GET", "/v1/approvals/"+cid, "adapter", owner, ""); rec.Code != 403 {
+		t.Fatalf("adapter: %d", rec.Code)
+	}
+	if rec := do("POST", "/v1/approvals/"+cid+"/decide", "api", owner, approve); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"approved"`) {
+		t.Fatalf("own confirm: %d %s", rec.Code, rec.Body)
 	}
 	if rec := do("GET", "/v1/approvals/ap_missing", "cli", "alice", ""); rec.Code != 404 {
 		t.Fatalf("missing: %d", rec.Code)
