@@ -515,10 +515,11 @@ func TestLocksAreBounded(t *testing.T) {
 	seen := map[*sync.Mutex]bool{}
 	for i := range 10 * lockStripes {
 		key := "run-" + strconv.Itoa(i) + "\x00mail"
-		if m.lockFor(key) != m.lockFor(key) {
+		first, again := m.lockFor(key), m.lockFor(key)
+		if first != again {
 			t.Fatalf("%q: two locks for one key", key)
 		}
-		seen[m.lockFor(key)] = true
+		seen[first] = true
 	}
 	if len(seen) > lockStripes {
 		t.Fatalf("%d locks for %d keys", len(seen), 10*lockStripes)
