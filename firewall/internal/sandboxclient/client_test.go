@@ -182,12 +182,28 @@ func TestManagerFailuresAreUnavailable(t *testing.T) {
 		}))
 		defer srv.Close()
 		c := &sandboxclient.Client{BaseURL: srv.URL, Mint: func() (string, error) { return "tok", nil }}
-		if _, err := c.Exec(t.Context(), "r", "c", "1", nil); !errors.Is(err, sandboxclient.ErrUnavailable) {
+		if _, err := c.Exec(t.Context(), "r", "c", "1", nil); !errors.Is(err, sandboxclient.ErrUnavailable) || errors.Is(err, sandboxclient.ErrReplyLost) {
 			t.Fatalf("want ErrUnavailable, got %v", err)
 		}
 		dead := &sandboxclient.Client{BaseURL: "http://127.0.0.1:1", Mint: func() (string, error) { return "tok", nil }}
-		if _, err := dead.Exec(t.Context(), "r", "c", "1", nil); !errors.Is(err, sandboxclient.ErrUnavailable) {
+		if _, err := dead.Exec(t.Context(), "r", "c", "1", nil); !errors.Is(err, sandboxclient.ErrUnavailable) || errors.Is(err, sandboxclient.ErrReplyLost) {
 			t.Fatalf("manager down: want ErrUnavailable, got %v", err)
+		}
+		// The request arrived and no usable answer came back: the code may have run.
+		for name, h := range map[string]http.HandlerFunc{
+			"cut off":   func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) },
+			"malformed": func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("{")) },
+			"after a start": func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(504)
+				_, _ = w.Write([]byte(`{"code":"TOOL_REPLY_LOST"}`))
+			},
+		} {
+			lost := httptest.NewServer(h)
+			c := &sandboxclient.Client{BaseURL: lost.URL, Mint: func() (string, error) { return "tok", nil }}
+			if _, err := c.Exec(t.Context(), "r", "c", "1", nil); !errors.Is(err, sandboxclient.ErrReplyLost) {
+				t.Errorf("%s: want ErrReplyLost, got %v", name, err)
+			}
+			lost.Close()
 		}
 	})
 }

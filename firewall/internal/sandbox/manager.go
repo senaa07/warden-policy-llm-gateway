@@ -44,7 +44,7 @@ const (
 	CodeRuntimeRefused    = "RUNTIME_REFUSED"
 	CodeDockerUnavailable = "DOCKER_UNAVAILABLE"
 	CodeBadRequest        = "BAD_REQUEST"
-	CodeNotImplemented    = "NOT_IMPLEMENTED"
+	CodeReplyLost         = "TOOL_REPLY_LOST" // the code was started and its result is not known
 )
 
 // Error is a manager error carrying its API code and HTTP status.
@@ -153,6 +153,11 @@ var lockSeed = maphash.MakeSeed()
 
 func (m *Manager) lockFor(key string) *sync.Mutex {
 	return &m.locks[maphash.String(lockSeed, key)%lockStripes]
+}
+
+// startedErr is a Docker error at or after the start of the code: it may have run.
+func startedErr(err error) *Error {
+	return newErr(504, CodeReplyLost, "docker: %v", err)
 }
 
 func dockerErr(err error) *Error {

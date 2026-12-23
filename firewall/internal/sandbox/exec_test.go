@@ -202,8 +202,8 @@ func TestExecCleanupAndKills(t *testing.T) {
 			d.hang = true
 			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 			defer cancel()
-			if _, e := m.Exec(ctx, req()); e == nil {
-				t.Fatal("want an error")
+			if _, e := m.Exec(ctx, req()); e == nil || e.Code != CodeReplyLost {
+				t.Fatalf("the code was started: want %s, got %v", CodeReplyLost, e)
 			}
 			check(t, d, s, "")
 		})

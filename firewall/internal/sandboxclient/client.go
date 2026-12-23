@@ -16,12 +16,17 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/senaa07/warden/firewall/internal/codes"
 	"github.com/senaa07/warden/firewall/internal/mcpclient"
 )
 
 // ErrUnavailable wraps every manager error and connection failure: the sandbox could not be
 // provided, which is an infrastructure outcome (never a verdict on the tool).
 var ErrUnavailable = errors.New("sandboxclient: sandbox unavailable")
+
+// ErrReplyLost is an ErrUnavailable where the manager may have acted: the request may have reached
+// it, but no usable answer came back.
+var ErrReplyLost = fmt.Errorf("%w: reply lost", ErrUnavailable)
 
 const (
 	maxBody        = 1 << 20
@@ -69,15 +74,19 @@ func (c *Client) doWith(ctx context.Context, method, path string, body any, limi
 	}
 	resp, err := hc.Do(req) //nolint:gosec // G704: BaseURL is operator configuration (WARDEN_SANDBOXMGR_URL)
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		var op *net.OpError
+		if errors.As(err, &op) && op.Op == "dial" { // no connection: nothing was sent
+			return 0, nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
+		return 0, nil, fmt.Errorf("%w: %w", ErrReplyLost, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: read response: %w", ErrUnavailable, err)
+		return 0, nil, fmt.Errorf("%w: read response: %w", ErrReplyLost, err)
 	}
 	if int64(len(b)) > limit {
-		return 0, nil, fmt.Errorf("%w: response larger than %d bytes", ErrUnavailable, limit)
+		return 0, nil, fmt.Errorf("%w: response larger than %d bytes", ErrReplyLost, limit)
 	}
 	return resp.StatusCode, b, nil
 }
@@ -88,6 +97,9 @@ func apiErr(status int, body []byte) error {
 		Code string `json:"code"`
 	}
 	_ = json.Unmarshal(body, &e)
+	if codes.Ran(e.Code) != "no" { // also an answer without a listed code
+		return fmt.Errorf("%w: manager answered %d %s", ErrReplyLost, status, e.Code)
+	}
 	return fmt.Errorf("%w: manager answered %d %s", ErrUnavailable, status, e.Code)
 }
 
@@ -235,7 +247,7 @@ func (c *Client) Exec(ctx context.Context, runID, callID, code string, inputs []
 	}
 	var out ExecResult
 	if err := json.Unmarshal(b, &out); err != nil {
-		return nil, fmt.Errorf("%w: malformed exec response", ErrUnavailable)
+		return nil, fmt.Errorf("%w: malformed exec response", ErrReplyLost)
 	}
 	return &out, nil
 }

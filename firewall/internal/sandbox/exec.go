@@ -247,7 +247,7 @@ func (m *Manager) Exec(ctx context.Context, req ExecRequest) (*ExecResult, *Erro
 		return nil, dockerErr(err)
 	}
 	if err := m.Docker.StartContainer(ctx, cid); err != nil {
-		return nil, dockerErr(err)
+		return nil, startedErr(err)
 	}
 	wctx, cancel := context.WithTimeout(ctx, time.Duration(p.TimeoutMS)*time.Millisecond)
 	defer cancel()
@@ -258,7 +258,7 @@ func (m *Manager) Exec(ctx context.Context, req ExecRequest) (*ExecResult, *Erro
 		killed = KilledTimeout
 		return &ExecResult{ExitCode: -1, Files: []ExecFile{}, KilledReason: killed}, nil
 	case werr != nil:
-		return nil, dockerErr(werr)
+		return nil, startedErr(werr)
 	}
 	exit = st.ExitCode
 	if st.OOMKilled {
@@ -268,7 +268,7 @@ func (m *Manager) Exec(ctx context.Context, req ExecRequest) (*ExecResult, *Erro
 	defer lcancel()
 	so, se, lerr := m.Docker.Logs(lctx, cid, logCap, errLogCap)
 	if lerr != nil {
-		return nil, dockerErr(lerr)
+		return nil, startedErr(lerr)
 	}
 	res, pids, hadResult := parseRun(so, se)
 	if !hadResult {
