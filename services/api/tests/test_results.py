@@ -164,3 +164,47 @@ def test_every_tool_with_a_recipient_has_a_sentence() -> None:
         if any(s["kind"] == "recipient" for s in tool.get("sinks") or [])
     }
     assert acting == {*ACTIONS, "banking.schedule_transfer"}
+
+
+async def test_a_model_sentence_about_an_action_must_say_only_what_happened(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_KEY_EXTRACTOR", "k")
+    done = Result("done", "OK")
+    facts = action_facts(*MAIL, MAIL_ARGS, True)
+    seen: list[str] = []
+
+    async def say(message: str, f: dict[str, Any] = facts) -> str:
+        return await tell(
+            done, "mail sena@gmail.com and ivan@x.test", f, None, model(message, seen)
+        )
+
+    good = (
+        'I sent your email "Payment for computer" to sena@gmail.com after an approver approved '
+        "it. Reference sent-1003."
+    )
+    german = (
+        'Deine E-Mail "Payment for computer" an sena@gmail.com wurde nach der Genehmigung '
+        "gesendet, Referenz sent-1003."
+    )
+    assert await say(good) == good and await say(german) == german
+    assert "SECRET BODY" not in seen[0]
+    fixed = fixed_text(done, facts)
+    for bad in [
+        good.replace("sena@gmail.com", "ivan@x.test"),  # only the question has it
+        good.replace("sena@gmail.com", "sena@gmail.com and ivan@x.test"),
+        good.replace("sent-1003", "sent-9999"),
+        good.replace("after an approver approved it", "just now"),  # the approval is left out
+        good.replace("Payment for computer", "Payment"),
+        good + " It was delivered.",
+        good + " You wrote 'thanks a lot'.",
+        good.replace("I sent", "I will send"),
+        'Your email "Payment for computer" to sena@gmail.com, approved: sent-1003.',  # no outcome
+    ]:
+        assert await say(bad) == fixed, bad
+    # an approval nobody gave is not claimed, and an unclear result never reaches the model
+    plain = action_facts(*MAIL, MAIL_ARGS, False)
+    assert await say(good, plain) == fixed_text(done, plain)
+    seen.clear()
+    unclear = action_facts("mail.send_email", {}, MAIL_ARGS, False)
+    assert await say(good, unclear) == fixed_text(done, unclear) and not seen
