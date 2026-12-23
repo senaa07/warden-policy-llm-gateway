@@ -173,6 +173,7 @@ class FakePool:
     def __init__(self) -> None:
         self.sql: list[tuple[str, tuple[Any, ...]]] = []
         self.status: dict[str, str] = {}
+        self.acted: list[str] = []  # tools of the run's calls that may have run
 
     async def execute(self, query: str, *args: Any) -> None:
         self.sql.append((query, args))
@@ -182,7 +183,9 @@ class FakePool:
         ):
             self.status[args[0]] = args[1]
 
-    async def fetchval(self, query: str, *args: Any) -> str | None:
+    async def fetchval(self, query: str, *args: Any) -> Any:
+        if "array_agg(td.tool_name)" in query:
+            return self.acted or None
         if "SET status = 'failed', error = $2" in query:  # a refused reissue ends the run
             run_id, code, expect = args
             self.sql.append((query, (run_id, code, expect)))

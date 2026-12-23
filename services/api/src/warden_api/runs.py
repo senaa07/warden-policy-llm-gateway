@@ -232,11 +232,14 @@ class WardenRuns:
         """Run the graph (or a resume); the graph layer owns the timeout and ends the run on any
         failure, but only for the caller that actually executes it."""
         # a resume continues the run's stored trace: one run, one trace
-        prior = await pool.fetchval("SELECT langfuse_trace_id FROM runs WHERE id = $1", run_id)
+        row = await pool.fetchrow(
+            "SELECT langfuse_trace_id, user_id FROM runs WHERE id = $1", run_id
+        )
+        prior = row["langfuse_trace_id"] if row else None
         if prior is not None and not _TRACE_ID.fullmatch(str(prior)):
             prior = None  # not a trace id: start a fresh trace rather than reuse it
-        if user is None:  # a resume: the run's user is on its row
-            user = await pool.fetchval("SELECT user_id FROM runs WHERE id = $1", run_id)
+        if user is None and row:  # a resume: the run's user is on its row
+            user = row["user_id"]
         agent = self._agent_id.removeprefix("agent:")
         tags = [agent, *([f"planner:{planner}"] if planner else [])]
         meta = {"agent": agent, **({"planner": planner} if planner else {})}
