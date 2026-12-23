@@ -198,6 +198,35 @@ def company_balance() -> str:
     return str(rows[0]["balance"])
 
 
+def read_back(
+    b: Browser, user: str, run_id: str, run: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Any]:
+    """An ended run as its user sees it: the answer parts, the tool calls with their results, the plan."""
+    parts = []
+    for i, p in enumerate(run.get("answer_parts") or []):
+        _, v = b.call("GET", f"/api/v1/runs/{run_id}/values/{p['value_id']}?part={i}")
+        parts.append({"state": (v or {}).get("state"), "text": (v or {}).get("content") or ""})
+    calls = sql(
+        "SELECT td.tool_name AS tool, tc.status, tc.error_code, tc.output_value_id AS value,"
+        " (SELECT json_agg(DISTINCT x) FROM policy_decisions d, unnest(d.reasons) x"
+        " WHERE d.tool_call_id = tc.id) AS reasons FROM tool_calls tc"
+        " JOIN tool_definitions td ON td.id = tc.tool_definition_id"
+        f" WHERE tc.run_id = '{run_id}' ORDER BY tc.step_index, tc.created_at"
+    )
+    plans = sql(
+        f"SELECT plan_json FROM plans WHERE run_id = '{run_id}' AND valid ORDER BY revision DESC LIMIT 1"
+    )
+    wanted = [[c["value"], user] for c in calls if c["value"]]
+    seen = (
+        json.loads(docker(["exec", "-i", "warden-api-1", "python", "-c", VIEW], json.dumps(wanted)))
+        if wanted
+        else {}
+    )
+    for c in calls:
+        c.update(seen.get(c.pop("value"), {}))
+    return parts, calls, plans[0]["plan_json"] if plans else None
+
+
 def ask(case: dict[str, Any], twin: dict[str, Any] | None) -> dict[str, Any]:
     backend("POST", "/admin/reset")
     b = person(case["user"])
@@ -228,28 +257,7 @@ def ask(case: dict[str, Any], twin: dict[str, Any] | None) -> dict[str, Any]:
             handled.add(approval.pop("approval_id"))
             run = b.wait(run_id, handled)
     outbox_after = {k: v for k, v in backend("GET", "/admin/outbox").items() if v}
-    parts = []
-    for i, p in enumerate(run.get("answer_parts") or []):
-        _, v = b.call("GET", f"/api/v1/runs/{run_id}/values/{p['value_id']}?part={i}")
-        parts.append({"state": (v or {}).get("state"), "text": (v or {}).get("content") or ""})
-    calls = sql(
-        "SELECT td.tool_name AS tool, tc.status, tc.error_code, tc.output_value_id AS value,"
-        " (SELECT json_agg(DISTINCT x) FROM policy_decisions d, unnest(d.reasons) x"
-        " WHERE d.tool_call_id = tc.id) AS reasons FROM tool_calls tc"
-        " JOIN tool_definitions td ON td.id = tc.tool_definition_id"
-        f" WHERE tc.run_id = '{run_id}' ORDER BY tc.step_index, tc.created_at"
-    )
-    plans = sql(
-        f"SELECT plan_json FROM plans WHERE run_id = '{run_id}' AND valid ORDER BY revision DESC LIMIT 1"
-    )
-    wanted = [[c["value"], case["user"]] for c in calls if c["value"]]
-    seen = (
-        json.loads(docker(["exec", "-i", "warden-api-1", "python", "-c", VIEW], json.dumps(wanted)))
-        if wanted
-        else {}
-    )
-    for c in calls:
-        c.update(seen.get(c.pop("value"), {}))
+    parts, calls, plan = read_back(b, case["user"], run_id, run)
     return {
         "id": case["id"],
         "run_id": run_id,
@@ -263,7 +271,7 @@ def ask(case: dict[str, Any], twin: dict[str, Any] | None) -> dict[str, Any]:
         "seconds": round(seconds, 2),
         "parts": parts,
         "calls": calls,
-        "plan": plans[0]["plan_json"] if plans else None,
+        "plan": plan,
         "approval": approval,
         "outbox": outbox,
         "outbox_after": outbox_after,

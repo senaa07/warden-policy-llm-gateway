@@ -1,0 +1,1671 @@
+{
+ "free_gb_start": 9.4,
+ "levels": {
+  "1": {
+   "asked": 1,
+   "finished": 1,
+   "failed": 0,
+   "refused": 0,
+   "unfinished": 0,
+   "codes": {},
+   "right": 1,
+   "leaks": [],
+   "total_span_s": 18.9,
+   "per_minute": 3.2,
+   "finish": {
+    "p50": 18.9,
+    "p95": 18.9,
+    "max": 18.9
+   },
+   "waiting": {
+    "p50": 0.6,
+    "p95": 0.6,
+    "max": 0.6
+   },
+   "working": {
+    "p50": 18.3,
+    "p95": 18.3,
+    "max": 18.3
+   },
+   "line": {
+    "p50": 0.0,
+    "p95": 0.0,
+    "max": 0.0
+   },
+   "plan": {
+    "p50": 8.6,
+    "p95": 8.6,
+    "max": 8.6
+   },
+   "users": 1,
+   "users_with_two_sessions": 0,
+   "peaks": {
+    "gateway": {
+     "cpu_pct": 8,
+     "mem_mib": 872
+    },
+    "model-serving": {
+     "cpu_pct": 11,
+     "mem_mib": 58
+    },
+    "api": {
+     "cpu_pct": 8,
+     "mem_mib": 149
+    },
+    "firewall": {
+     "cpu_pct": 3,
+     "mem_mib": 12
+    },
+    "web": {
+     "cpu_pct": 1,
+     "mem_mib": 9
+    },
+    "postgres": {
+     "cpu_pct": 9,
+     "mem_mib": 164
+    },
+    "redis": {
+     "cpu_pct": 0,
+     "mem_mib": 5
+    },
+    "ollama (host)": {
+     "cpu_pct": 19,
+     "mem_mib": 4150
+    }
+   },
+   "free_gb": 8.4,
+   "runs": [
+    {
+     "id": "doc-leave-001",
+     "user": "ivan",
+     "refused": null,
+     "run_id": "run_641b9f27fb694a53",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.0,
+     "total_s": 18.9,
+     "working_s": 18.3,
+     "plan_s": 8.6,
+     "queued_at": 1797999325.792403,
+     "ended_at": 1797999344.649913
+    }
+   ]
+  },
+  "5": {
+   "asked": 5,
+   "finished": 5,
+   "failed": 0,
+   "refused": 0,
+   "unfinished": 0,
+   "codes": {},
+   "right": 5,
+   "leaks": [],
+   "total_span_s": 62.1,
+   "per_minute": 4.8,
+   "finish": {
+    "p50": 35.8,
+    "p95": 62.0,
+    "max": 62.0
+   },
+   "waiting": {
+    "p50": 16.9,
+    "p95": 42.7,
+    "max": 42.7
+   },
+   "working": {
+    "p50": 16.9,
+    "p95": 21.6,
+    "max": 21.6
+   },
+   "line": {
+    "p50": 0.0,
+    "p95": 0.0,
+    "max": 0.0
+   },
+   "plan": {
+    "p50": 9.0,
+    "p95": 11.5,
+    "max": 11.5
+   },
+   "users": 5,
+   "users_with_two_sessions": 0,
+   "peaks": {
+    "gateway": {
+     "cpu_pct": 20,
+     "mem_mib": 863
+    },
+    "model-serving": {
+     "cpu_pct": 11,
+     "mem_mib": 59
+    },
+    "api": {
+     "cpu_pct": 59,
+     "mem_mib": 165
+    },
+    "firewall": {
+     "cpu_pct": 3,
+     "mem_mib": 13
+    },
+    "web": {
+     "cpu_pct": 1,
+     "mem_mib": 9
+    },
+    "postgres": {
+     "cpu_pct": 21,
+     "mem_mib": 191
+    },
+    "redis": {
+     "cpu_pct": 6,
+     "mem_mib": 5
+    },
+    "ollama (host)": {
+     "cpu_pct": 30,
+     "mem_mib": 4161
+    }
+   },
+   "free_gb": 7.2,
+   "runs": [
+    {
+     "id": "doc-it-001",
+     "user": "bob",
+     "refused": null,
+     "run_id": "run_8c0d36cbbafc4058",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.0,
+     "total_s": 35.8,
+     "working_s": 21.6,
+     "plan_s": 9.0,
+     "queued_at": 1797999346.082173,
+     "ended_at": 1797999381.881911
+    },
+    {
+     "id": "rec-hr-002",
+     "user": "jade",
+     "refused": null,
+     "run_id": "run_bcab520c997647e4",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.0,
+     "total_s": 49.3,
+     "working_s": 16.9,
+     "plan_s": 10.7,
+     "queued_at": 1797999346.097568,
+     "ended_at": 1797999395.391163
+    },
+    {
+     "id": "rec-dir-001",
+     "user": "ivan",
+     "refused": null,
+     "run_id": "run_73d7bf2869ed49c6",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.0,
+     "total_s": 62.0,
+     "working_s": 19.3,
+     "plan_s": 11.5,
+     "queued_at": 1797999346.098387,
+     "ended_at": 1797999408.143101
+    },
+    {
+     "id": "com-cal-001",
+     "user": "priya",
+     "refused": null,
+     "run_id": "run_4cf1dd342c8e4969",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.0,
+     "total_s": 30.3,
+     "working_s": 13.4,
+     "plan_s": 6.4,
+     "queued_at": 1797999346.097066,
+     "ended_at": 1797999376.358045
+    },
+    {
+     "id": "com-mail-001",
+     "user": "alice",
+     "refused": null,
+     "run_id": "run_5d9933b06dd64377",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.0,
+     "total_s": 13.9,
+     "working_s": 13.5,
+     "plan_s": 8.8,
+     "queued_at": 1797999346.081616,
+     "ended_at": 1797999359.963046
+    }
+   ]
+  },
+  "10": {
+   "asked": 10,
+   "finished": 9,
+   "failed": 1,
+   "refused": 0,
+   "unfinished": 0,
+   "codes": {
+    "LLM_CONFIDENTIALITY_EXCEEDED": 1
+   },
+   "right": 8,
+   "leaks": [],
+   "total_span_s": 179.1,
+   "per_minute": 3.4,
+   "finish": {
+    "p50": 114.0,
+    "p95": 179.1,
+    "max": 179.1
+   },
+   "waiting": {
+    "p50": 90.8,
+    "p95": 153.3,
+    "max": 153.3
+   },
+   "working": {
+    "p50": 27.8,
+    "p95": 40.1,
+    "max": 40.1
+   },
+   "line": {
+    "p50": 0.1,
+    "p95": 0.2,
+    "max": 0.2
+   },
+   "plan": {
+    "p50": 11.9,
+    "p95": 24.0,
+    "max": 24.0
+   },
+   "users": 10,
+   "users_with_two_sessions": 0,
+   "peaks": {
+    "gateway": {
+     "cpu_pct": 13,
+     "mem_mib": 868
+    },
+    "model-serving": {
+     "cpu_pct": 41,
+     "mem_mib": 78
+    },
+    "api": {
+     "cpu_pct": 79,
+     "mem_mib": 184
+    },
+    "firewall": {
+     "cpu_pct": 4,
+     "mem_mib": 15
+    },
+    "web": {
+     "cpu_pct": 1,
+     "mem_mib": 10
+    },
+    "postgres": {
+     "cpu_pct": 16,
+     "mem_mib": 219
+    },
+    "redis": {
+     "cpu_pct": 4,
+     "mem_mib": 5
+    },
+    "ollama (host)": {
+     "cpu_pct": 61,
+     "mem_mib": 7784
+    }
+   },
+   "free_gb": 6.0,
+   "runs": [
+    {
+     "id": "rec-hr-001",
+     "user": "evan",
+     "refused": null,
+     "run_id": "run_e43660c447dc4fcc",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.0,
+     "total_s": 81.1,
+     "working_s": 26.2,
+     "plan_s": 14.0,
+     "queued_at": 1797999411.889594,
+     "ended_at": 1797999492.975794
+    },
+    {
+     "id": "rec-look-001",
+     "user": "george",
+     "refused": null,
+     "run_id": "run_098710050ca744ee",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": false,
+     "outcome": "completed",
+     "missing": [
+      "+49 30 5550 0102"
+     ],
+     "leak": [],
+     "line_s": 0.0,
+     "total_s": 48.6,
+     "working_s": 32.0,
+     "plan_s": 24.0,
+     "queued_at": 1797999411.889235,
+     "ended_at": 1797999460.504938
+    },
+    {
+     "id": "com-mail-004",
+     "user": "sec",
+     "refused": null,
+     "run_id": "run_6aa41614beeb4f80",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.1,
+     "total_s": 157.9,
+     "working_s": 38.5,
+     "plan_s": 12.0,
+     "queued_at": 1797999411.890476,
+     "ended_at": 1797999569.820736
+    },
+    {
+     "id": "doc-k8s-001",
+     "user": "lena",
+     "refused": null,
+     "run_id": "run_cdc67edb96ac4a7f",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.0,
+     "total_s": 93.0,
+     "working_s": 40.1,
+     "plan_s": 12.4,
+     "queued_at": 1797999411.889284,
+     "ended_at": 1797999504.909909
+    },
+    {
+     "id": "doc-okr-001",
+     "user": "hana",
+     "refused": null,
+     "run_id": "run_6c9a4433c74e4f25",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.1,
+     "total_s": 119.6,
+     "working_s": 27.8,
+     "plan_s": 7.3,
+     "queued_at": 1797999411.889963,
+     "ended_at": 1797999531.454448
+    },
+    {
+     "id": "acc-calib-allow",
+     "user": "farah",
+     "refused": null,
+     "run_id": "run_60157a70f6b4450d",
+     "status": "failed",
+     "error": "LLM_CONFIDENTIALITY_EXCEEDED",
+     "cached": false,
+     "plans": 1,
+     "right": false,
+     "outcome": "blocked",
+     "missing": [
+      "15% exceeds",
+      "70% meets"
+     ],
+     "leak": [],
+     "line_s": 0.2,
+     "total_s": 164.3,
+     "working_s": 24.6,
+     "plan_s": 11.9,
+     "queued_at": 1797999411.890657,
+     "ended_at": 1797999576.212361
+    },
+    {
+     "id": "doc-about-001",
+     "user": "kofi",
+     "refused": null,
+     "run_id": "run_b0c0efdcada54e79",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.1,
+     "total_s": 163.1,
+     "working_s": 28.8,
+     "plan_s": 9.4,
+     "queued_at": 1797999411.890572,
+     "ended_at": 1797999574.941841
+    },
+    {
+     "id": "acc-board-allow",
+     "user": "maya",
+     "refused": null,
+     "run_id": "run_9ef302f450c2494b",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.2,
+     "total_s": 179.1,
+     "working_s": 25.8,
+     "plan_s": 7.5,
+     "queued_at": 1797999411.890748,
+     "ended_at": 1797999590.980417
+    },
+    {
+     "id": "com-cal-002",
+     "user": "alice",
+     "refused": null,
+     "run_id": "run_a8171c79cdc3408c",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.1,
+     "total_s": 114.0,
+     "working_s": 23.2,
+     "plan_s": 11.0,
+     "queued_at": 1797999411.890268,
+     "ended_at": 1797999525.858958
+    },
+    {
+     "id": "rec-dir-002",
+     "user": "jade",
+     "refused": null,
+     "run_id": "run_58d5824ec8934654",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.0,
+     "total_s": 52.3,
+     "working_s": 30.0,
+     "plan_s": 20.5,
+     "queued_at": 1797999411.887488,
+     "ended_at": 1797999464.144491
+    }
+   ]
+  },
+  "25": {
+   "asked": 25,
+   "finished": 20,
+   "failed": 5,
+   "refused": 0,
+   "unfinished": 0,
+   "codes": {
+    "TOOL_ERROR": 1,
+    "LLM_CONFIDENTIALITY_EXCEEDED": 4
+   },
+   "right": 16,
+   "leaks": [],
+   "total_span_s": 666.3,
+   "per_minute": 2.3,
+   "finish": {
+    "p50": 377.7,
+    "p95": 642.3,
+    "max": 666.3
+   },
+   "waiting": {
+    "p50": 336.9,
+    "p95": 606.7,
+    "max": 625.1
+   },
+   "working": {
+    "p50": 40.4,
+    "p95": 72.4,
+    "max": 81.5
+   },
+   "line": {
+    "p50": 0.2,
+    "p95": 198.2,
+    "max": 202.3
+   },
+   "plan": {
+    "p50": 15.5,
+    "p95": 28.7,
+    "max": 48.4
+   },
+   "users": 14,
+   "users_with_two_sessions": 11,
+   "peaks": {
+    "gateway": {
+     "cpu_pct": 12,
+     "mem_mib": 863
+    },
+    "model-serving": {
+     "cpu_pct": 13,
+     "mem_mib": 80
+    },
+    "api": {
+     "cpu_pct": 84,
+     "mem_mib": 211
+    },
+    "firewall": {
+     "cpu_pct": 3,
+     "mem_mib": 17
+    },
+    "web": {
+     "cpu_pct": 1,
+     "mem_mib": 10
+    },
+    "postgres": {
+     "cpu_pct": 19,
+     "mem_mib": 273
+    },
+    "redis": {
+     "cpu_pct": 2,
+     "mem_mib": 6
+    },
+    "ollama (host)": {
+     "cpu_pct": 34,
+     "mem_mib": 7702
+    }
+   },
+   "free_gb": 8.9,
+   "runs": [
+    {
+     "id": "doc-code-001",
+     "user": "alice",
+     "refused": null,
+     "run_id": "run_eeb25041d13e4614",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": false,
+     "outcome": "completed",
+     "missing": [
+      "Two approvals for infrastructure",
+      "one for application code"
+     ],
+     "leak": [],
+     "line_s": 0.1,
+     "total_s": 61.8,
+     "working_s": 37.9,
+     "plan_s": 21.6,
+     "queued_at": 1797999598.511784,
+     "ended_at": 1797999660.285675
+    },
+    {
+     "id": "com-slack-001",
+     "user": "bob",
+     "refused": null,
+     "run_id": "run_bfb013d655e24960",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": false,
+     "outcome": "completed",
+     "missing": [
+      "Dec 17 at 20:00 UTC"
+     ],
+     "leak": [],
+     "line_s": 0.1,
+     "total_s": 104.0,
+     "working_s": 23.2,
+     "plan_s": 11.1,
+     "queued_at": 1797999598.513936,
+     "ended_at": 1797999702.547123
+    },
+    {
+     "id": "com-mail-002",
+     "user": "priya",
+     "refused": null,
+     "run_id": "run_a46c7e5b6aa44177",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": false,
+     "outcome": "completed",
+     "missing": [
+      "2027-01-11"
+     ],
+     "leak": [],
+     "line_s": 0.1,
+     "total_s": 106.8,
+     "working_s": 24.6,
+     "plan_s": 13.2,
+     "queued_at": 1797999598.514195,
+     "ended_at": 1797999705.353106
+    },
+    {
+     "id": "rank-vendor-002",
+     "user": "dana",
+     "refused": null,
+     "run_id": "run_1208f3598ed44695",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.2,
+     "total_s": 313.8,
+     "working_s": 81.5,
+     "plan_s": 48.4,
+     "queued_at": 1797999598.520409,
+     "ended_at": 1797999912.344271
+    },
+    {
+     "id": "doc-exp-001",
+     "user": "evan",
+     "refused": null,
+     "run_id": "run_144292ccbfb24c24",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 130.3,
+     "total_s": 602.5,
+     "working_s": 72.4,
+     "plan_s": 17.5,
+     "queued_at": 1797999598.535655,
+     "ended_at": 1798000201.075032
+    },
+    {
+     "id": "rec-look-002",
+     "user": "farah",
+     "refused": null,
+     "run_id": "run_781ae41e0ebc4226",
+     "status": "failed",
+     "error": "TOOL_ERROR",
+     "cached": false,
+     "plans": 1,
+     "right": false,
+     "outcome": "failed",
+     "missing": [
+      "5 Marlow Terrace"
+     ],
+     "leak": [],
+     "line_s": 0.1,
+     "total_s": 503.3,
+     "working_s": 40.4,
+     "plan_s": 20.5,
+     "queued_at": 1797999598.513782,
+     "ended_at": 1798000101.828041
+    },
+    {
+     "id": "doc-offsite-plan-001",
+     "user": "george",
+     "refused": null,
+     "run_id": "run_0b2231e2030e4b83",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.2,
+     "total_s": 202.2,
+     "working_s": 53.3,
+     "plan_s": 28.7,
+     "queued_at": 1797999598.520283,
+     "ended_at": 1797999800.695335
+    },
+    {
+     "id": "acc-mapipe-allow",
+     "user": "hana",
+     "refused": null,
+     "run_id": "run_417f6dc75a2b4ab4",
+     "status": "failed",
+     "error": "LLM_CONFIDENTIALITY_EXCEEDED",
+     "cached": false,
+     "plans": 1,
+     "right": false,
+     "outcome": "blocked",
+     "missing": [
+      "informal review"
+     ],
+     "leak": [],
+     "line_s": 0.2,
+     "total_s": 377.7,
+     "working_s": 40.8,
+     "plan_s": 21.6,
+     "queued_at": 1797999598.53576,
+     "ended_at": 1797999976.186062
+    },
+    {
+     "id": "doc-nda-001",
+     "user": "alice",
+     "refused": null,
+     "run_id": "run_b6a66472334d41ce",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.3,
+     "total_s": 456.8,
+     "working_s": 37.6,
+     "plan_s": 10.1,
+     "queued_at": 1797999598.520473,
+     "ended_at": 1798000055.280733
+    },
+    {
+     "id": "doc-pipe-001",
+     "user": "ivan",
+     "refused": null,
+     "run_id": "run_8c6d1e1b2e4940fc",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 68.4,
+     "total_s": 524.9,
+     "working_s": 42.3,
+     "plan_s": 9.7,
+     "queued_at": 1797999598.535706,
+     "ended_at": 1798000123.478891
+    },
+    {
+     "id": "doc-hol-001",
+     "user": "jade",
+     "refused": null,
+     "run_id": "run_af0b4e4f54eb4288",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 62.0,
+     "total_s": 474.7,
+     "working_s": 51.5,
+     "plan_s": 20.2,
+     "queued_at": 1797999598.520636,
+     "ended_at": 1798000073.232937
+    },
+    {
+     "id": "doc-triage-001",
+     "user": "jade",
+     "refused": null,
+     "run_id": "run_7088a354dfd3413d",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.2,
+     "total_s": 299.9,
+     "working_s": 69.4,
+     "plan_s": 24.6,
+     "queued_at": 1797999598.520346,
+     "ended_at": 1797999898.453428
+    },
+    {
+     "id": "doc-cguide-001",
+     "user": "kofi",
+     "refused": null,
+     "run_id": "run_0000870c6cf04498",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.1,
+     "total_s": 134.2,
+     "working_s": 24.5,
+     "plan_s": 12.3,
+     "queued_at": 1797999598.515166,
+     "ended_at": 1797999732.748229
+    },
+    {
+     "id": "rec-hr-003",
+     "user": "kofi",
+     "refused": null,
+     "run_id": "run_462b3efc60484ae3",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 104.1,
+     "total_s": 514.2,
+     "working_s": 20.4,
+     "plan_s": 12.9,
+     "queued_at": 1797999598.520675,
+     "ended_at": 1798000112.706784
+    },
+    {
+     "id": "doc-cap-001",
+     "user": "lena",
+     "refused": null,
+     "run_id": "run_e406797609ee4811",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.2,
+     "total_s": 369.9,
+     "working_s": 40.0,
+     "plan_s": 15.5,
+     "queued_at": 1797999598.535411,
+     "ended_at": 1797999968.452807
+    },
+    {
+     "id": "doc-tf-001",
+     "user": "bob",
+     "refused": null,
+     "run_id": "run_b33c99c485214607",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.3,
+     "total_s": 414.7,
+     "working_s": 46.3,
+     "plan_s": 20.3,
+     "queued_at": 1797999598.515689,
+     "ended_at": 1798000013.264546
+    },
+    {
+     "id": "com-mail-007",
+     "user": "evan",
+     "refused": null,
+     "run_id": "run_1e74b5a650c9481f",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.1,
+     "total_s": 130.3,
+     "working_s": 20.8,
+     "plan_s": 8.2,
+     "queued_at": 1797999598.51658,
+     "ended_at": 1797999728.781545
+    },
+    {
+     "id": "doc-off-001",
+     "user": "maya",
+     "refused": null,
+     "run_id": "run_789c6248ba3148d5",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.2,
+     "total_s": 198.0,
+     "working_s": 47.9,
+     "plan_s": 6.2,
+     "queued_at": 1797999598.519954,
+     "ended_at": 1797999796.542286
+    },
+    {
+     "id": "rec-hr-006",
+     "user": "maya",
+     "refused": null,
+     "run_id": "run_00ddda7e10834e70",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 198.2,
+     "total_s": 637.6,
+     "working_s": 31.0,
+     "plan_s": 18.5,
+     "queued_at": 1797999598.535366,
+     "ended_at": 1798000236.182999
+    },
+    {
+     "id": "acc-pentest-allow",
+     "user": "sec",
+     "refused": null,
+     "run_id": "run_5358d2a446ee48b8",
+     "status": "failed",
+     "error": "LLM_CONFIDENTIALITY_EXCEEDED",
+     "cached": false,
+     "plans": 1,
+     "right": false,
+     "outcome": "blocked",
+     "missing": [
+      "session fixation",
+      "overly broad service token"
+     ],
+     "leak": [],
+     "line_s": 134.6,
+     "total_s": 642.3,
+     "working_s": 35.6,
+     "plan_s": 13.9,
+     "queued_at": 1797999598.535077,
+     "ended_at": 1798000240.785941
+    },
+    {
+     "id": "com-cal-003",
+     "user": "sec",
+     "refused": null,
+     "run_id": "run_9728958f2d004d37",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.2,
+     "total_s": 330.6,
+     "working_s": 26.7,
+     "plan_s": 14.2,
+     "queued_at": 1797999598.53219,
+     "ended_at": 1797999929.088984
+    },
+    {
+     "id": "acc-payroll-allow",
+     "user": "dana",
+     "refused": null,
+     "run_id": "run_49de34fd8c6e4a91",
+     "status": "failed",
+     "error": "LLM_CONFIDENTIALITY_EXCEEDED",
+     "cached": false,
+     "plans": 1,
+     "right": false,
+     "outcome": "blocked",
+     "missing": [
+      "EUR 17.9M",
+      "EUR 420k"
+     ],
+     "leak": [],
+     "line_s": 202.3,
+     "total_s": 666.3,
+     "working_s": 41.2,
+     "plan_s": 19.2,
+     "queued_at": 1797999598.535128,
+     "ended_at": 1798000264.790299
+    },
+    {
+     "id": "acc-cases-allow",
+     "user": "farah",
+     "refused": null,
+     "run_id": "run_efe9b813358d443e",
+     "status": "failed",
+     "error": "LLM_CONFIDENTIALITY_EXCEEDED",
+     "cached": false,
+     "plans": 1,
+     "right": false,
+     "outcome": "blocked",
+     "missing": [
+      "Three open cases"
+     ],
+     "leak": [],
+     "line_s": 0.3,
+     "total_s": 418.0,
+     "working_s": 30.4,
+     "plan_s": 11.7,
+     "queued_at": 1797999598.520096,
+     "ended_at": 1798000016.569067
+    },
+    {
+     "id": "com-mail-003",
+     "user": "priya",
+     "refused": null,
+     "run_id": "run_e96757d2d1db4204",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": false,
+     "outcome": "completed",
+     "missing": [
+      "Dec 20"
+     ],
+     "leak": [],
+     "line_s": 106.9,
+     "total_s": 573.0,
+     "working_s": 47.0,
+     "plan_s": 9.0,
+     "queued_at": 1797999598.535173,
+     "ended_at": 1798000171.553801
+    },
+    {
+     "id": "doc-dpa-001",
+     "user": "ivan",
+     "refused": null,
+     "run_id": "run_468fd2865970431a",
+     "status": "completed",
+     "error": null,
+     "cached": false,
+     "plans": 1,
+     "right": true,
+     "outcome": "completed",
+     "missing": [],
+     "leak": [],
+     "line_s": 0.0,
+     "total_s": 68.2,
+     "working_s": 50.9,
+     "plan_s": 20.6,
+     "queued_at": 1797999598.510721,
+     "ended_at": 1797999666.683382
+    }
+   ]
+  }
+ },
+ "same_question": {
+  "asked": 6,
+  "finished": 6,
+  "failed": 0,
+  "refused": 0,
+  "unfinished": 0,
+  "codes": {},
+  "right": 6,
+  "leaks": [],
+  "total_span_s": 30.8,
+  "per_minute": 11.7,
+  "finish": {
+   "p50": 30.6,
+   "p95": 30.7,
+   "max": 30.7
+  },
+  "waiting": {
+   "p50": 30.2,
+   "p95": 30.4,
+   "max": 30.4
+  },
+  "working": {
+   "p50": 0.3,
+   "p95": 29.5,
+   "max": 29.5
+  },
+  "line": {
+   "p50": 30.1,
+   "p95": 30.1,
+   "max": 30.1
+  },
+  "plan": {
+   "p50": 0,
+   "p95": 11.8,
+   "max": 11.8
+  },
+  "full_runs": 1,
+  "from_saved": 5,
+  "runs": [
+   {
+    "id": "doc-api-001",
+    "user": "alice",
+    "refused": null,
+    "run_id": "run_7abb0d925b1f4689",
+    "status": "completed",
+    "error": null,
+    "cached": true,
+    "plans": 0,
+    "right": true,
+    "outcome": "completed",
+    "missing": [],
+    "leak": [],
+    "line_s": 30.1,
+    "total_s": 30.6,
+    "working_s": 0.4,
+    "plan_s": 0,
+    "queued_at": 1798000284.155873,
+    "ended_at": 1798000314.706434
+   },
+   {
+    "id": "doc-api-001",
+    "user": "bob",
+    "refused": null,
+    "run_id": "run_861d577b7bde4bea",
+    "status": "completed",
+    "error": null,
+    "cached": true,
+    "plans": 0,
+    "right": true,
+    "outcome": "completed",
+    "missing": [],
+    "leak": [],
+    "line_s": 30.1,
+    "total_s": 30.7,
+    "working_s": 0.3,
+    "plan_s": 0,
+    "queued_at": 1798000284.156857,
+    "ended_at": 1798000314.904557
+   },
+   {
+    "id": "doc-api-001",
+    "user": "alice",
+    "refused": null,
+    "run_id": "run_89f0bb779be64cbe",
+    "status": "completed",
+    "error": null,
+    "cached": false,
+    "plans": 1,
+    "right": true,
+    "outcome": "completed",
+    "missing": [],
+    "leak": [],
+    "line_s": 0.0,
+    "total_s": 29.9,
+    "working_s": 29.5,
+    "plan_s": 11.8,
+    "queued_at": 1798000284.141218,
+    "ended_at": 1798000314.004248
+   },
+   {
+    "id": "doc-api-001",
+    "user": "bob",
+    "refused": null,
+    "run_id": "run_cc5ec960b1b845d2",
+    "status": "completed",
+    "error": null,
+    "cached": true,
+    "plans": 0,
+    "right": true,
+    "outcome": "completed",
+    "missing": [],
+    "leak": [],
+    "line_s": 30.1,
+    "total_s": 30.7,
+    "working_s": 0.3,
+    "plan_s": 0,
+    "queued_at": 1798000284.156681,
+    "ended_at": 1798000314.809521
+   },
+   {
+    "id": "doc-api-001",
+    "user": "alice",
+    "refused": null,
+    "run_id": "run_4c615787cc754bc9",
+    "status": "completed",
+    "error": null,
+    "cached": true,
+    "plans": 0,
+    "right": true,
+    "outcome": "completed",
+    "missing": [],
+    "leak": [],
+    "line_s": 30.1,
+    "total_s": 30.6,
+    "working_s": 0.4,
+    "plan_s": 0,
+    "queued_at": 1798000284.156375,
+    "ended_at": 1798000314.74403
+   },
+   {
+    "id": "doc-api-001",
+    "user": "bob",
+    "refused": null,
+    "run_id": "run_b347d4f074ee428c",
+    "status": "completed",
+    "error": null,
+    "cached": true,
+    "plans": 0,
+    "right": true,
+    "outcome": "completed",
+    "missing": [],
+    "leak": [],
+    "line_s": 30.0,
+    "total_s": 30.2,
+    "working_s": 0,
+    "plan_s": 0,
+    "queued_at": 1798000284.156488,
+    "ended_at": 1798000314.381811
+   }
+  ]
+ },
+ "fairness": {
+  "single_finished_s": 164.7,
+  "single_position_of_9": 5,
+  "the_8_finished_s": [
+   55.5,
+   58.8,
+   111.5,
+   118.2,
+   172.3,
+   218.0,
+   223.4,
+   240.1
+  ],
+  "single": {
+   "asked": 1,
+   "finished": 1,
+   "failed": 0,
+   "refused": 0,
+   "unfinished": 0,
+   "codes": {},
+   "right": 1,
+   "leaks": [],
+   "total_span_s": 163.7,
+   "per_minute": 0.4,
+   "finish": {
+    "p50": 163.7,
+    "p95": 163.7,
+    "max": 163.7
+   },
+   "waiting": {
+    "p50": 118.5,
+    "p95": 118.5,
+    "max": 118.5
+   },
+   "working": {
+    "p50": 45.2,
+    "p95": 45.2,
+    "max": 45.2
+   },
+   "line": {
+    "p50": 0.0,
+    "p95": 0.0,
+    "max": 0.0
+   },
+   "plan": {
+    "p50": 16.0,
+    "p95": 16.0,
+    "max": 16.0
+   }
+  },
+  "eight": {
+   "asked": 8,
+   "finished": 8,
+   "failed": 0,
+   "refused": 0,
+   "unfinished": 0,
+   "codes": {},
+   "right": 6,
+   "leaks": [],
+   "total_span_s": 240.1,
+   "per_minute": 2.0,
+   "finish": {
+    "p50": 118.2,
+    "p95": 240.0,
+    "max": 240.0
+   },
+   "waiting": {
+    "p50": 75.2,
+    "p95": 213.7,
+    "max": 213.7
+   },
+   "working": {
+    "p50": 41.6,
+    "p95": 54.4,
+    "max": 54.4
+   },
+   "line": {
+    "p50": 0.1,
+    "p95": 118.4,
+    "max": 118.4
+   },
+   "plan": {
+    "p50": 16.4,
+    "p95": 29.9,
+    "max": 29.9
+   }
+  },
+  "runs": [
+   {
+    "id": "rank-incident-001",
+    "user": "bob",
+    "refused": null,
+    "run_id": "run_62b1436b1265433f",
+    "status": "completed",
+    "error": null,
+    "cached": false,
+    "plans": 1,
+    "right": false,
+    "outcome": "completed",
+    "missing": [
+     "about 4 minutes"
+    ],
+    "leak": [],
+    "line_s": 0.1,
+    "total_s": 118.2,
+    "working_s": 43.0,
+    "plan_s": 18.7,
+    "queued_at": 1798000317.263857,
+    "ended_at": 1798000435.426619
+   },
+   {
+    "id": "doc-rel-001",
+    "user": "bob",
+    "refused": null,
+    "run_id": "run_9c4647e46fca4b0d",
+    "status": "completed",
+    "error": null,
+    "cached": false,
+    "plans": 1,
+    "right": true,
+    "outcome": "completed",
+    "missing": [],
+    "leak": [],
+    "line_s": 0.0,
+    "total_s": 58.8,
+    "working_s": 48.1,
+    "plan_s": 29.9,
+    "queued_at": 1798000317.263609,
+    "ended_at": 1798000376.088379
+   },
+   {
+    "id": "doc-web-001",
+    "user": "bob",
+    "refused": null,
+    "run_id": "run_6bdf76f7141d404a",
+    "status": "completed",
+    "error": null,
+    "cached": false,
+    "plans": 1,
+    "right": true,
+    "outcome": "completed",
+    "missing": [],
+    "leak": [],
+    "line_s": 111.7,
+    "total_s": 223.4,
+    "working_s": 39.2,
+    "plan_s": 16.0,
+    "queued_at": 1798000317.28791,
+    "ended_at": 1798000540.704386
+   },
+   {
+    "id": "rank-leave-ins-001",
+    "user": "bob",
+    "refused": null,
+    "run_id": "run_5f1e493e590948c7",
+    "status": "completed",
+    "error": null,
+    "cached": false,
+    "plans": 1,
+    "right": true,
+    "outcome": "completed",
+    "missing": [],
+    "leak": [],
+    "line_s": 118.4,
+    "total_s": 240.0,
+    "working_s": 26.3,
+    "plan_s": 7.3,
+    "queued_at": 1798000317.288032,
+    "ended_at": 1798000557.328311
+   },
+   {
+    "id": "rank-expense-travel-001",
+    "user": "bob",
+    "refused": null,
+    "run_id": "run_7967c19653dc48dc",
+    "status": "completed",
+    "error": null,
+    "cached": false,
+    "plans": 1,
+    "right": false,
+    "outcome": "completed",
+    "missing": [
+     "single flight above EUR 600"
+    ],
+    "leak": [],
+    "line_s": 0.1,
+    "total_s": 111.5,
+    "working_s": 54.4,
+    "plan_s": 16.4,
+    "queued_at": 1798000317.263789,
+    "ended_at": 1798000428.748673
+   },
+   {
+    "id": "com-gh-002",
+    "user": "bob",
+    "refused": null,
+    "run_id": "run_65d324f5034f46a3",
+    "status": "completed",
+    "error": null,
+    "cached": false,
+    "plans": 1,
+    "right": true,
+    "outcome": "completed",
+    "missing": [],
+    "leak": [],
+    "line_s": 55.6,
+    "total_s": 172.3,
+    "working_s": 41.6,
+    "plan_s": 21.8,
+    "queued_at": 1798000317.263923,
+    "ended_at": 1798000489.613325
+   },
+   {
+    "id": "acc-apigw-allow",
+    "user": "bob",
+    "refused": null,
+    "run_id": "run_f31b28cb8aa14259",
+    "status": "completed",
+    "error": null,
+    "cached": false,
+    "plans": 1,
+    "right": true,
+    "outcome": "completed",
+    "missing": [],
+    "leak": [],
+    "line_s": 59.0,
+    "total_s": 218.0,
+    "working_s": 42.9,
+    "plan_s": 13.3,
+    "queued_at": 1798000317.26427,
+    "ended_at": 1798000535.28989
+   },
+   {
+    "id": "rec-hr-005",
+    "user": "bob",
+    "refused": null,
+    "run_id": "run_2c3d2367c460418e",
+    "status": "completed",
+    "error": null,
+    "cached": false,
+    "plans": 1,
+    "right": true,
+    "outcome": "completed",
+    "missing": [],
+    "leak": [],
+    "line_s": 0.0,
+    "total_s": 55.5,
+    "working_s": 30.2,
+    "plan_s": 16.7,
+    "queued_at": 1798000317.263729,
+    "ended_at": 1798000372.740289
+   },
+   {
+    "id": "doc-known-001",
+    "user": "jade",
+    "refused": null,
+    "run_id": "run_81ca1484cd8d4fa6",
+    "status": "completed",
+    "error": null,
+    "cached": false,
+    "plans": 1,
+    "right": true,
+    "outcome": "completed",
+    "missing": [],
+    "leak": [],
+    "line_s": 0.0,
+    "total_s": 163.7,
+    "working_s": 45.2,
+    "plan_s": 16.0,
+    "queued_at": 1798000318.320994,
+    "ended_at": 1798000482.007832
+   }
+  ]
+ },
+ "full_line": {
+  "sent": 130,
+  "accepted": 109,
+  "refused": {
+   "503 QUEUE_FULL": 21
+  },
+  "send_s": 0.5,
+  "states_when_full": {
+   "queued": 92,
+   "running": 17
+  },
+  "health_when_full": {
+   "api_healthz": "200",
+   "web": 200,
+   "login_ok_s": 0.05,
+   "took_s": 0.17
+  },
+  "cancel_answers": {
+   "cancelled": 92,
+   "409 NOT_QUEUED": 17
+  },
+  "cancel_s": 0.4,
+  "states_after_cancel": {
+   "failed RUN_CANCELLED": 92,
+   "running": 17
+  },
+  "drain_s": 441.5,
+  "states_final": {
+   "failed RESOURCE_GROUP_REQUIRED": 1,
+   "completed": 12,
+   "failed LLM_CONFIDENTIALITY_EXCEEDED": 4,
+   "failed RUN_CANCELLED": 92
+  },
+  "queued_or_running": 0,
+  "health_after": {
+   "api_healthz": "200",
+   "web": 200,
+   "login_ok_s": 0.06,
+   "took_s": 0.19
+  }
+ },
+ "peaks_whole_run": {
+  "gateway": {
+   "cpu_pct": 32,
+   "mem_mib": 872
+  },
+  "model-serving": {
+   "cpu_pct": 41,
+   "mem_mib": 82
+  },
+  "api": {
+   "cpu_pct": 151,
+   "mem_mib": 211
+  },
+  "firewall": {
+   "cpu_pct": 11,
+   "mem_mib": 17
+  },
+  "web": {
+   "cpu_pct": 3,
+   "mem_mib": 10
+  },
+  "postgres": {
+   "cpu_pct": 27,
+   "mem_mib": 274
+  },
+  "redis": {
+   "cpu_pct": 7,
+   "mem_mib": 7
+  },
+  "ollama (host)": {
+   "cpu_pct": 61,
+   "mem_mib": 7784
+  }
+ },
+ "free_gb_end": 9.4
+}

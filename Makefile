@@ -7,7 +7,7 @@ COMPOSE := docker compose --env-file env.example $(if $(wildcard .env),--env-fil
 OPA := go run github.com/open-policy-agent/opa@v1.17.1
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
-.PHONY: eval-stack eval-golden capacity test-web web purge-test-principals recreate test-web-live test-db test-db-reset test-integration-py db-restore check-migrations test-web-isolation ui-users labels-invalidate rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password bank-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
+.PHONY: eval-stack eval-golden load-questions capacity test-web web purge-test-principals recreate test-web-live test-db test-db-reset test-integration-py db-restore check-migrations test-web-isolation ui-users labels-invalidate rag-ingest rag-ingest-check test-scenarios test-migrations psql test-sandbox sandbox-probes-off test-live warden policy-test activate-policy demo-rugpull tools-sync images sandboxmgr-db-password bank-db-password tools-approve opa-test test-integration demo-a1 apply-keys test lint fmt env check-runtime eval-c0 up-infra migrate migrate-new bootstrap-gateway models up down logs ps smoke
 
 test: opa-test
 	uv run pytest -m "not integration and not live and not sandbox"
@@ -60,6 +60,10 @@ test-integration-py: test-db
 # Then: uv run python -m tests.golden.judge claude-opus-5-5 <run>.jsonl, and tests.golden.report <run>.jsonl <result>.json
 eval-golden:
 	COMPOSE="$(COMPOSE)" ./scripts/eval_golden.sh
+
+# Many users asking at once on the running stack; same backup and restore as eval-golden.
+load-questions:
+	COMPOSE="$(COMPOSE)" ./scripts/eval_golden.sh eval/load/questions.py
 
 capacity:
 	@set -a; . ./env.example; [ ! -f .env ] || . ./.env; [ ! -f .env.local ] || . ./.env.local; set +a; \

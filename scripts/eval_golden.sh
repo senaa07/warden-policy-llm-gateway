@@ -2,7 +2,8 @@
 # `make eval-golden`: ask the running stack the 200 golden questions, between a backup and a restore.
 #   1. dump Postgres, stop the stack and copy the Redis volume   2. start with a high run limit, empty answer cache
 #   3. collect (tests/golden/collect.py)                          4. ALWAYS put the database, Redis and limits back
-# Do not use the app meanwhile: what happens during the run is gone after the restore. The traces stay.
+# With arguments it runs that Python script instead of collect.py, under the same protection
+# (`make load-questions`). Do not use the app meanwhile: what happens during the run is gone after the restore. The traces stay.
 # A stopped run goes on when it is started again with the same RUN=<name>. Judging needs no stack.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -35,6 +36,7 @@ $COMPOSE restart cache-redis >/dev/null
 	[ ! -f .env ] || . ./.env
 	[ ! -f .env.local ] || . ./.env.local
 	set +a
-	uv run python tests/golden/collect.py "$out"
+	[ $# -gt 0 ] || set -- tests/golden/collect.py "$out"
+	uv run python "$@"
 )
-echo "answers: $out"
+[ $# -gt 0 ] || echo "answers: $out"
