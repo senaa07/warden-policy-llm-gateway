@@ -8,16 +8,8 @@ import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/ui/page-header";
 import { Textarea } from "@/components/ui/textarea";
 import { QUERY_MAX } from "@/runs/details";
+import { startText } from "@/runs/format";
 import { RunView } from "@/runs/RunView";
-
-// Fixed texts: the server message is never shown.
-const MESSAGES: Record<string, string> = {
-  RUN_LIMIT: "You started too many runs recently. Try again later.",
-  QUEUE_FULL: "Too many runs are waiting right now. Try again in a minute.",
-  QUEUE_USER_LIMIT: "You already have several questions waiting. Let one finish or cancel one.",
-  RESTRICTED_REFUSED: "This could not be started again with restricted data. Ask the question again.",
-  STARTING: "The service is starting. Try again shortly.",
-};
 
 // Each only fills the box: nothing runs until the person presses Start.
 const EXAMPLES = [
@@ -76,7 +68,8 @@ export function Chat() {
     if (!busy && query.trim() !== "") void start(null);
   }
 
-  const fixed = error instanceof ApiError ? MESSAGES[error.code] : undefined;
+  // fixed texts: the server message is never shown
+  const fixed = error instanceof ApiError ? startText(error.code) : undefined;
   return (
     <div className="flex flex-col gap-4">
       <PageHeader title="Chat" description="Ask about company documents, mail, calendar or records, or make a transfer." />

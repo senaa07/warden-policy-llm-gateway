@@ -226,7 +226,7 @@ test("queued run waits without a place in line and can be cancelled; saved answe
   await page.goto("/runs/run-mock");
   await expect(page.getByText("Waiting to start.")).toBeVisible();
   await page.getByRole("button", { name: "Cancel" }).click();
-  await expect(page.getByText("This run was cancelled before it started.")).toBeVisible();
+  await expect(page.getByText("This run was cancelled. Check what already happened before you ask again.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Cancel" })).toHaveCount(0);
   state = { ...base, status: "completed", cached: true, cached_at: new Date(Date.now() - 12 * 60_000).toISOString() };
   await page.goto("/runs/run-mock");

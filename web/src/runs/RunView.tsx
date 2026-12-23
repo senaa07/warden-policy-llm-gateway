@@ -18,7 +18,7 @@ import { Answer } from "@/runs/Answer";
 import { ConfirmCard } from "@/runs/ConfirmCard";
 import { DetailsForm } from "@/runs/DetailsForm";
 import { OutcomeLabel, UnknownWarning } from "@/runs/Outcome";
-import { workingText } from "@/runs/events";
+import { isFinal, workingText } from "@/runs/events";
 import { agoText, codeText, queueText } from "@/runs/format";
 import { ProgressList } from "@/runs/ProgressList";
 import { progressSteps } from "@/runs/progress";
@@ -59,7 +59,7 @@ export function RunView({
       const d = q.state.data;
       const waits =
         d?.status === "queued" ||
-        (!d?.ended_at && d?.approvals.some((a) => a.status === "pending"));
+        (!isFinal(d?.status) && d?.approvals.some((a) => a.status === "pending"));
       return waits ? QUEUE_POLL_MS : false;
     },
   });
@@ -104,7 +104,7 @@ export function RunView({
   const errText = codeText(r?.error_code);
   // the timeline may already show the firewall's own message for this code: say it once
   const saidInTimeline = errText !== undefined && events.some((e) => e.message === errText);
-  const over = ended || ["completed", "failed", "halted"].includes(r?.status ?? "");
+  const over = ended || isFinal(r?.status);
   const wentWrong =
     r?.status === "failed" || r?.status === "halted" || events.some((e) => e.decision === "blocked");
   const hasAnswer = (r?.answer_parts.length ?? 0) > 0;

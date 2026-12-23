@@ -3,13 +3,14 @@
 
 const MAX_CHARS = 100_000;
 const MAX_ROWS = 1000;
-const MAX_COLUMNS = 12;
+const MAX_COLUMNS = 50; // a wide table scrolls; over this the content stays text
 const MAX_DEPTH = 8;
 const MAX_FAILS = 50; // failed starts, so hostile output cannot make the parser quadratic
 
 // A number keeps its source text: it is never converted, so it is never rounded.
 export type Cell = { kind: "string" | "number" | "word"; text: string };
-export type TableData = { columns: string[]; rows: (Cell | undefined)[][] };
+// `named`: a dict's "Name"/"Value" rows, so each row's name says what its number is.
+export type TableData = { columns: string[]; rows: (Cell | undefined)[][]; named?: boolean };
 export type Segment = { kind: "text"; text: string } | { kind: "table"; table: TableData };
 
 type Node = Cell | { kind: "list"; items: Node[] } | { kind: "object"; entries: [string, Node][] };
@@ -123,7 +124,9 @@ function toTable(node: Node): TableData | null {
       if (!isCell(v)) return null;
       rows.push([{ kind: "string", text: key }, v]);
     }
-    return rows.length > 0 && rows.length <= MAX_ROWS ? { columns: ["Name", "Value"], rows } : null;
+    return rows.length > 0 && rows.length <= MAX_ROWS
+      ? { columns: ["Name", "Value"], rows, named: true }
+      : null;
   }
   if (node.kind !== "list") return null;
   const list = node.items;
@@ -151,6 +154,24 @@ function toTable(node: Node): TableData | null {
     rows.push(v.items as Cell[]);
   }
   return { columns: rows[0]!.map((_, i) => `Column ${i + 1}`), rows };
+}
+
+function jsonCell(v: unknown): Cell {
+  if (v === null) return { kind: "word", text: "" };
+  if (typeof v === "number") return { kind: "number", text: String(v) };
+  if (typeof v === "boolean") return { kind: "word", text: String(v) };
+  return { kind: "string", text: typeof v === "string" ? v : JSON.stringify(v) };
+}
+
+// A tool result's list of records (parsed JSON): a nested value is its JSON text, null is empty.
+export function recordsTable(v: unknown): TableData | null {
+  if (!Array.isArray(v)) return null;
+  const items: Node[] = [];
+  for (const r of v) {
+    if (typeof r !== "object" || r === null || Array.isArray(r)) return null;
+    items.push({ kind: "object", entries: Object.entries(r).map(([k, x]) => [k, jsonCell(x)]) });
+  }
+  return toTable({ kind: "list", items });
 }
 
 // Data is looked for only where a line starts with a bracket, and must end its line.
@@ -195,7 +216,8 @@ const MAX_PADDING = 4;
 
 // One column's numbers, written alike: the same decimals (only zeros are added or dropped) and
 // thousands separators. Integers below 10000 stay as they are, so a year is not "2,026".
-export function formatNumbers(texts: string[]): string[] {
+// `keepIntegers`: the numbers are of different kinds, so an integer never gets decimals.
+export function formatNumbers(texts: string[], keepIntegers = false): string[] {
   const parts = texts.map((t) => PLAIN.exec(t));
   const fraction = (p: RegExpExecArray) => (p[3] ?? "").replace(/0+$/, "");
   const decimals = Math.max(0, ...parts.map((p) => (p ? fraction(p).length : 0)));
@@ -205,7 +227,8 @@ export function formatNumbers(texts: string[]): string[] {
     if (!p) return text.replace(/^-/, "−"); // exponent form: left as written
     const [, sign, int] = p;
     const whole = group ? int!.replace(/\B(?=(\d{3})+$)/g, ",") : int!;
-    const frac = decimals > MAX_PADDING ? fraction(p) : fraction(p).padEnd(decimals, "0");
+    const asWritten = decimals > MAX_PADDING || (keepIntegers && p[3] === undefined);
+    const frac = asWritten ? fraction(p) : fraction(p).padEnd(decimals, "0");
     return (sign ? "−" : "") + whole + (frac ? `.${frac}` : "");
   });
 }

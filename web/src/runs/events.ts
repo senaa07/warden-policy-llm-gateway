@@ -44,6 +44,10 @@ export function workingText(events: RunEvent[]): string | null {
   return null;
 }
 
+// A run is over only with a final status: `ended_at` alone can be set before the status is.
+export const isFinal = (status: string | undefined): boolean =>
+  status === "completed" || status === "failed" || status === "halted";
+
 export type BadgeVariant = "default" | "secondary" | "destructive" | "outline";
 
 // Sorted by seq; a seq already present is dropped (the replay after a reconnect).
