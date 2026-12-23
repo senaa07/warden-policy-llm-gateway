@@ -26,7 +26,7 @@ from warden_api.extractor import NOT_FOUND, ExtractionFailed, Extractor, ModelBu
 from warden_api.firewall_client import FirewallClient, ToolCallResult, reader_clauses
 from warden_api.plan.validate import Catalog
 from warden_api.rag_manifest import chunk_values_of, parse_manifest
-from warden_api.results import TEXTS
+from warden_api.results import ACTIONS, TEXTS, action_facts
 from warden_api.spans import Span, flag_message, label, span, tool_outcome
 
 
@@ -100,6 +100,41 @@ async def receipt_of(content: ContentClient, run_id: str, value_id: str) -> dict
     except (WardenError, ValueError, AttributeError, RecursionError) as e:
         log.warning("receipt of %s not read: %s", run_id, type(e).__name__)
         return {}
+
+
+async def action_of(
+    content: ContentClient, run_id: str, entry: dict[str, Any]
+) -> tuple[dict[str, Any], list[str]]:
+    """(facts, value ids of the args they name) of an action that ran, for `results.tell`. All is
+    read as the run's own user: an arg they may not read is left out, an unread result is unclear."""
+
+    async def read(value_id: str) -> str | None:
+        try:
+            return await content.read(value_id, "answer", run_id)
+        except WardenError as e:
+            log.warning("action of %s not read: %s", run_id, e.code)
+            return None
+
+    def parsed(text: str | None) -> Any:
+        try:
+            return json.loads(text or "")
+        except (ValueError, RecursionError):
+            return None
+
+    result = parsed(await read(entry["ref"]))
+    args: dict[str, Any] = {}
+    used: list[str] = []
+    for name, a in entry["args"].items():
+        if "literal" in a:
+            args[name] = a["literal"]
+        elif (text := await read(a["ref"])) is not None:
+            used.append(a["ref"])
+            many = parsed(text)  # several recipients are stored as a JSON list
+            args[name] = many if isinstance(many, list) else text
+    facts = action_facts(
+        entry["tool"], result if isinstance(result, dict) else {}, args, entry["approved"]
+    )
+    return facts, used
 
 
 class ExternalTools(Protocol):
@@ -523,8 +558,16 @@ class Executor:
                 "executed": state["executed"] + 1,
                 "pending_args": None,
             }
-            if step["tool"] == TRANSFER_TOOL:
-                done["receipts"] = [*state.get("receipts", []), out_id]
+            act = ACTIONS.get(step["tool"])
+            if act is not None or step["tool"] == TRANSFER_TOOL:
+                # descriptors only: the result's value id and the args a sentence may name
+                entry = {
+                    "tool": step["tool"],
+                    "ref": out_id,
+                    "args": {n: fw_args[n] for n in (act.args if act else ()) if n in fw_args},
+                    "approved": resubmit and state.get("approval_kind") == "approver",
+                }
+                done["receipts"] = [*state.get("receipts", []), entry]
             elif step["tool"] == BALANCE_TOOL:
                 done["balance"] = out_id
             return StepOutcome("continue", done)

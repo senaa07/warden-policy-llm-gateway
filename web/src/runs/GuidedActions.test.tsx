@@ -129,3 +129,23 @@ describe("missing details", () => {
     expect(nextQuestion("Q", [missing[0]!], ["5\nCurrency: USD"])).toBe("Q\nAmount: 5 Currency: USD");
   });
 });
+
+describe("answer of an action", () => {
+  it("names the origin quietly, without a dangling dot or a second reason", async () => {
+    server.run = {
+      ...base,
+      status: "failed",
+      error_code: "APPROVAL_REJECTED",
+      result: { outcome: "declined", code: "APPROVAL_REJECTED" },
+      answer_parts: [
+        { value_id: "v1", label: "answer", integrity: "untrusted", confidentiality: "internal", readers: [] },
+      ],
+    };
+    show();
+    const origin = await screen.findByText("from a tool or document");
+    expect(origin.getAttribute("title")).toContain("never takes instructions");
+    expect(origin.parentElement?.textContent).toBe("Internal·from a tool or document");
+    expect(screen.queryByText("untrusted")).toBeNull();
+    expect(screen.queryByText(/An approver said no/)).toBeNull();
+  });
+});

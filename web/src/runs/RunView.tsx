@@ -258,7 +258,8 @@ export function RunView({
             </Alert>
           )}
           {r?.error_code && cancelled && <p>{errText}</p>}
-          {r?.error_code && !cancelled && !saidInTimeline && (errText || showCode) && (
+          {/* a worded answer already says why: once is enough (an admin keeps the code) */}
+          {r?.error_code && !cancelled && !saidInTimeline && (showCode || (errText && !hasAnswer)) && (
             <p className={calm ? "" : "rounded-lg bg-destructive-soft px-3 py-2 text-destructive-soft-foreground"}>
               {errText ? `${errText} ` : "Ended with "}
               {showCode && (

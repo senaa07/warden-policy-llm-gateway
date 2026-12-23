@@ -4,9 +4,9 @@ import json
 from typing import Any
 
 import pytest
-from test_graph import FakeExtractor, allowed, answer, blocked, inputs, make
+from test_graph import FakeContent, FakeExtractor, allowed, answer, blocked, inputs, make
 from warden_api.catalog import catalog_from_rows
-from warden_api.executor import EMPTY_LIST_TEXT
+from warden_api.executor import EMPTY_LIST_TEXT, action_of
 from warden_api.firewall_client import ToolCallResult
 from warden_api.graph import resume_graph, run_graph
 from warden_api.results import Result, fixed_text
@@ -15,13 +15,14 @@ from warden_api.topic import OFF_TOPIC_TEXT, Topic
 
 PAY, BALANCE, RAG = "banking.schedule_transfer", "banking.account_balance", "rag.search"
 OBJ = {"type": "object"}
+MAIL, SLACK = "mail.send_email", "slack.post_message"
 CATALOG = catalog_from_rows(
     [
         {"tool_name": t, "description": t, "input_schema": OBJ, "risk": "low"}
-        for t in (PAY, BALANCE, RAG)
+        for t in (PAY, BALANCE, RAG, MAIL, SLACK)
     ]
 )
-BANK = Skill("mail", "bank", (PAY, BALANCE, RAG), ("pay",), "GUIDE")
+BANK = Skill("mail", "bank", (PAY, BALANCE, RAG, MAIL, SLACK), ("pay",), "GUIDE")
 RECEIPT = json.dumps(
     {
         "status": "sent",
@@ -142,7 +143,8 @@ async def test_confirmation_then_approver_then_receipt() -> None:
     out = await resume_graph(g, deps, "run_1", "ap1", "approved")
     assert out["status"] == "waiting_approval" and out["approval_id"] == "ap2"
     out = await resume_graph(g, deps, "run_1", "ap2", "approved")
-    assert out["status"] == "completed" and out["answer"] == SENT
+    assert out["status"] == "completed"
+    assert out["answer"] == SENT.replace("sent.", "sent, after an approver approved it.", 1)
     assert [c["approval_id"] for c in fw.calls] == [None, "ap1", "ap2"]
     assert stored(pool) == {"outcome": "done", "code": "OK", "missing": [], "sources": []}
 
@@ -183,3 +185,60 @@ async def test_a_payment_that_was_never_planned_is_not_done() -> None:
     out = await run_graph(g, deps, ask())
     assert stored(pool)["code"] == "NOT_AVAILABLE" and fw.calls == [] and out["answer"]
     assert planner.seen[1]["feedback"] == [{"code": "NO_PAYMENT", "path": "/steps"}]
+
+
+def act(tool: str, out: str, sid: str, **args: str) -> dict[str, Any]:
+    return {**call(tool, out, sid), "args": {k: {"literal": v} for k, v in args.items()}}
+
+
+SEND = act(MAIL, "m", "s1", to="a@acme.test", subject="Hi", body="SECRET BODY")
+POST = act(SLACK, "p", "s2", channel="general", text="SECRET TEXT")
+MAILED = 'Your email to a@acme.test with the subject "Hi" was sent. Reference sent-1.'
+POSTED = "Your message in #general was posted. Reference msg-1."
+ACTED = {"v_m": '{"id": "sent-1", "status": "sent"}', "v_p": '{"id": "msg-1", "status": "posted"}'}
+
+
+async def test_actions_are_named_with_their_status() -> None:
+    # one mail: the sentence replaces the raw result; it carries the result's labels
+    g, deps, *_ = bank([{"steps": [SEND, answer({"ref": "$m"})]}], [allowed("v_m")], ACTED)
+    out = await run_graph(g, deps, ask())
+    assert out["answer"] == MAILED and len(out["parts"]) == 1
+
+    # after an approver
+    wait = ToolCallResult("pending_approval", approval_id="ap1", kind="approver")
+    g, deps, *_ = bank([{"steps": [SEND, answer({"ref": "$m"})]}], [wait, allowed("v_m")], ACTED)
+    await run_graph(g, deps, ask())
+    out = await resume_graph(g, deps, "run_1", "ap1", "approved")
+    assert "was sent, after an approver approved it. Reference sent-1." in out["answer"]
+
+    # two actions, and what else the answer holds stays
+    steps = [SEND, POST, call(BALANCE, "x", "s3"), answer({"ref": "$m"}, {"ref": "$x"})]
+    data = {**ACTED, "v_x": "forty two"}
+    g, deps, *_ = bank([{"steps": steps}], [allowed(v) for v in ("v_m", "v_p", "v_x")], data)
+    out = await run_graph(g, deps, ask())
+    assert out["answer"] == f"{MAILED}\n{POSTED}forty two"
+
+    # an action ran, the next one was stopped: the first is named first
+    plan = {"steps": [SEND, POST, answer({"ref": "$p"})]}
+    g, deps, *_ = bank([plan], [allowed("v_m"), blocked()], ACTED)
+    out = await run_graph(g, deps, ask())
+    assert out["status"] == "failed" and out["answer"].startswith(MAILED + "\n")
+
+    # a result that does not show it: never "sent"
+    g, deps, *_ = bank([{"steps": [SEND, answer({"ref": "$m"})]}], [allowed("v_m")], {"v_m": "ok"})
+    out = await run_graph(g, deps, ask())
+    assert "does not say that it was sent" in out["answer"]
+
+
+async def test_an_argument_the_user_may_not_read_is_left_out() -> None:
+    content = FakeContent({**ACTED, "v_to": "boss@acme.test", "v_sub": "[urgent] hi"})
+    content.denied = {"v_to"}
+    entry = {
+        "tool": MAIL,
+        "ref": "v_m",
+        "args": {"to": {"ref": "v_to"}, "subject": {"ref": "v_sub"}},
+        "approved": False,
+    }
+    facts, used = await action_of(content, "run_1", entry)
+    assert "recipient" not in facts and facts["subject"] == "[urgent] hi" and used == ["v_sub"]
+    assert set(content.purposes) == {"answer"}

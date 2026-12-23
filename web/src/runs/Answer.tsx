@@ -9,21 +9,30 @@ import { Skeleton } from "@/components/ui/skeleton";
 import type { Ref } from "@/runs/events";
 import { classifyRevealed, sourceLabel, readersText } from "@/runs/format";
 
-// One subdued line per part: confidentiality first, then integrity, then readers.
+// "untrusted" only says where a text came from, so here it is said in plain words, not as an alarm.
+// The Details timeline and the approvals keep the technical word.
+const ORIGIN =
+  "This text came from a tool or a document, so Warden never takes instructions, recipients or accounts from it.";
+
+// One subdued line per part: confidentiality first, then origin, then readers.
 function Labels({ r }: { r: Ref }) {
   const conf = r.confidentiality.charAt(0).toUpperCase() + r.confidentiality.slice(1);
   const high = r.confidentiality === "confidential" || r.confidentiality === "restricted";
   return (
     <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
       {high ? <Badge variant="secondary">{conf}</Badge> : <span>{conf}</span>}
-      <span>·</span>
+      <span aria-hidden="true">·</span>
       {r.integrity === "untrusted" ? (
-        <Badge variant="destructive">untrusted</Badge>
+        <span title={ORIGIN}>from a tool or document</span>
       ) : (
         <span>{r.integrity}</span>
       )}
-      <span>·</span>
-      <span>readers: {readersText(r.readers)}</span>
+      {r.readers.length > 0 && (
+        <>
+          <span aria-hidden="true">·</span>
+          <span>readers: {readersText(r.readers)}</span>
+        </>
+      )}
     </p>
   );
 }
