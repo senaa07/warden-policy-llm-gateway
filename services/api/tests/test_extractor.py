@@ -397,3 +397,29 @@ async def test_a_document_answer_is_quoted_or_not_found() -> None:
     # "no" at the start of a real answer is not "nothing found"
     for real in ("No, unused days expire on 31 March.", "No information is shared abroad."):
         assert not nothing_said(real)
+
+
+async def test_a_value_for_an_action_is_read_once_more_as_content_only() -> None:
+    """ "send the leave policy to X": no passage answers that, but the step only asks for the policy."""
+    ask_for, good = "send the leave policy to x@y.test", "28 days of paid vacation"
+    nothing = said("", found=False)
+
+    async def run(schema: dict[str, Any], *replies: httpx.Response, act: bool = True) -> Any:
+        wire = Search(list(replies))
+        await make(wire).extract("run-1", ["v_m"], schema, "x", ask_for, for_action=act)
+        asked = [json.loads(r.content)["messages"][1]["content"] for r in wire.to("gateway")]
+        return json.loads(json.loads(wire.requests[-1].content)["content"]), asked
+
+    got, asked = await run(ANSWER, nothing, said(good, good))
+    assert got == {"answer": good}
+    assert ["Another program" in a for a in asked] == [False, True] and ask_for in asked[1]
+    got, asked = await run(ANSWER, nothing, nothing)  # really not there: still nothing
+    assert got == {"answer": NOT_FOUND} and len(asked) == 2
+    got, asked = await run(ANSWER, nothing, act=False)  # an answer for the user: asked once
+    assert got == {"answer": NOT_FOUND} and len(asked) == 1
+
+    blank, mail = chat('{"email": ""}'), chat('{"email": "hr@acme.test"}')
+    got, asked = await run(SCHEMA, blank, mail)
+    assert got == {"email": "hr@acme.test"} and "Another program" in asked[1]
+    for second in (blank, chat("no json"), chat('{"email": "call 555"}')):  # 555: in no document
+        assert (await run(SCHEMA, blank, second))[0] == {"email": ""}

@@ -255,7 +255,8 @@ class Executor:
                     step["instruction"],
                     state.get("query", ""),
                     restricted=step.get("restricted") is True,
-                    **({"used": used} if sources == [RAG_TOOL] else {}),
+                    used=used if sources == [RAG_TOOL] else None,
+                    for_action=self._feeds_call(step["out"]),
                 )
             env[step["out"]] = vid
             update = {"todo": rest, "env": env, "executed": state["executed"] + 1}
@@ -322,6 +323,22 @@ class Executor:
         tools = {made.get(r[1:], "") for r in refs}
         known = sorted(label(t) for t in tools if t in self._catalog.tools)
         return known[:3]
+
+    def _feeds_call(self, name: str) -> bool:
+        """An argument of some tool call in the plan refers to this result directly."""
+
+        def walk(steps: list[dict[str, Any]]) -> bool:
+            return any(
+                any(
+                    isinstance(v, dict) and v.get("ref") == f"${name}"
+                    for v in (st.get("args") or {}).values()
+                )
+                or walk(st.get("body") or [])
+                or any(walk(case) for case in (st.get("cases") or {}).values())
+                for st in steps
+            )
+
+        return walk(self._plan.get("steps") or [])
 
     def _arg_summary(self, tool: Any, fw_args: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         """Per argument: its name (from the tool schema), integrity, confidentiality, tags and the

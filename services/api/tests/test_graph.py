@@ -161,6 +161,7 @@ class FakeExtractor(Extractor):
         question: str = "",
         restricted: bool = False,
         used: list[str] | None = None,
+        for_action: bool = False,
     ) -> str:
         self.questions.append(question)
         if self.error:
@@ -1595,6 +1596,10 @@ async def test_an_extract_over_nothing_fits_its_schema_and_never_feeds_a_call() 
         with pytest.raises(RunStop) as e:
             await ex._call(step, [], {"e": "v_e"}, state, None)
         assert e.value.code == "NOTHING_FOUND"
+
+    # the reader is told which results go into a call (it reads those once more when empty)
+    ex._plan = {"steps": [{"op": "for_each", "body": [step]}, {"op": "answer", "parts": []}]}
+    assert ex._feeds_call("e") and not ex._feeds_call("m")
 
 
 async def test_a_web_run_is_never_resumed_in_process_by_the_service() -> None:
