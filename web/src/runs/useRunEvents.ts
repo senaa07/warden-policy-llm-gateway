@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ApiError, api } from "@/api/client";
-import { EVENT_KINDS, mergeEvents, parseEvent } from "@/runs/events";
+import { EVENT_KINDS, isFinal, mergeEvents, parseEvent } from "@/runs/events";
 import type { RunEvent } from "@/runs/events";
 
 const MAX_ERRORS = 5;
@@ -44,10 +44,10 @@ export function useRunEvents(runId: string): {
       // The browser retries a dropped stream itself, but a run that ended without a run_ended
       // event is closed cleanly by the server and would be retried forever: ask the run.
       // A 401 goes through onUnauthorized in the client.
-      api<{ ended_at: string | null }>(`/api/v1/runs/${encodeURIComponent(runId)}`).then(
+      api<{ status: string }>(`/api/v1/runs/${encodeURIComponent(runId)}`).then(
         (r) => {
           if (done) return;
-          if (r.ended_at !== null) {
+          if (isFinal(r.status)) {
             done = true;
             setEnded(true);
             es.close();

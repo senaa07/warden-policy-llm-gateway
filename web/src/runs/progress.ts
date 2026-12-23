@@ -1,7 +1,7 @@
 // The live progress of a run, derived only from what the server said: its status, the planned tool
 // names and the events. Nothing is invented: no percentages, and a tool row exists only when the
 // plan or an event names it.
-import type { RunEvent } from "@/runs/events";
+import { isFinal, type RunEvent } from "@/runs/events";
 
 export type StepState =
   | "planned"
@@ -104,7 +104,7 @@ export function progressSteps({ events, planTools, status, ended, answered }: Pr
     } else if (e.kind === "answer") set(answer, "done", e.at);
   }
 
-  const over = ended || status === "completed" || status === "failed" || status === "halted";
+  const over = ended || isFinal(status);
   if (over) {
     // what never got an end of its own did not happen, or stopped with the run
     for (const s of [plan, ...tools]) {
