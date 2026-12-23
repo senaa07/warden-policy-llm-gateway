@@ -30,7 +30,10 @@ def wrap(figure_class: Any) -> None:
     save = figure_class.savefig
 
     def savefig(self: Any, *args: Any, **kwargs: Any) -> Any:
-        turn_labels(self)
+        try:
+            turn_labels(self)
+        except Exception as e:  # noqa: BLE001 - only the looks: the chart is still saved
+            print(f"chart labels not adjusted: {type(e).__name__}: {e}", file=sys.stderr)
         return save(self, *args, **kwargs)
 
     figure_class.savefig = savefig

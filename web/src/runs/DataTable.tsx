@@ -4,6 +4,8 @@ import { Table, TableBody, TableCaption, TableCell, TableHead, TableHeader, Tabl
 import { formatNumbers, type TableData } from "@/runs/structured";
 
 const FOLD = 20;
+// names of columns whose numbers are labels, not amounts: "448123" must not become "448,123"
+const LABEL = /(^|[\s_-])(id|no|nr|number|code|phone|zip|year)$|[a-z]Id$/i;
 
 export function DataTable({ table: { columns, rows } }: { table: TableData }) {
   const [all, setAll] = useState(false);
@@ -13,7 +15,8 @@ export function DataTable({ table: { columns, rows } }: { table: TableData }) {
     const numeric =
       cells.some((c) => c?.kind === "number") && cells.every((c) => !c || c.kind === "number" || c.kind === "word");
     const at = cells.flatMap((c, i) => (c?.kind === "number" ? [i] : []));
-    const formatted = formatNumbers(at.map((i) => cells[i]!.text));
+    const texts = at.map((i) => cells[i]!.text);
+    const formatted = LABEL.test(name) ? texts : formatNumbers(texts);
     const text = cells.map((c) => c?.text ?? "");
     at.forEach((i, k) => (text[i] = formatted[k]!));
     return { name, numeric, text };

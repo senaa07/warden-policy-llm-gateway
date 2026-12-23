@@ -3,7 +3,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Answer } from "./Answer";
 import type { Ref } from "./events";
-import { formatNumbers, splitOutput } from "./structured";
+import { DataTable } from "./DataTable";
+import { formatNumbers, splitOutput, type TableData } from "./structured";
 
 const reveal = vi.hoisted(() => ({ value: {} as unknown }));
 vi.mock("@/api/client", async (orig) => ({
@@ -95,4 +96,10 @@ it("shows a python result as text, a folded table and the chart", async () => {
 
 it("reads the user's example as nine rows", () => {
   expect(read(SPEND)).toMatchObject([{ length: 10 }]);
+});
+
+it("leaves the numbers of an id column as they are", () => {
+  render(<DataTable table={(splitOutput('[{"invoice_id": 448123, "amount": 12500}]')[0] as { table: TableData }).table} />);
+  expect(screen.getByText("448123")).toBeTruthy();
+  expect(screen.getByText("12,500")).toBeTruthy();
 });
