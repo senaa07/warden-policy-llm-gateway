@@ -8,6 +8,7 @@ import pytest
 import yaml
 from warden_api.results import (
     ACTIONS,
+    CODE_TEXTS,
     TEXTS,
     Result,
     action_facts,
@@ -17,6 +18,7 @@ from warden_api.results import (
     tell,
 )
 from warden_api.spans import BLOCKED_CODES, FAILED_CODES
+from warden_common.codes import CODES, REASONS, code_of, ran
 
 RECEIPT = {
     "status": "sent",
@@ -32,7 +34,19 @@ RECEIPT = {
 def test_every_code_has_a_text() -> None:
     assert BLOCKED_CODES | FAILED_CODES <= TEXTS.keys()
     go = (Path(__file__).parents[3] / "firewall/internal/pipeline/codes.go").read_text()
-    assert set(re.findall(r'Code\w+\s+= "([A-Z_]+)"', go)) <= TEXTS.keys()
+    made = set(re.findall(r'Code\w+\s+= "([A-Z_]+)"', go))
+    assert made <= TEXTS.keys() | REASONS.keys() and CODE_TEXTS.keys() == CODES.keys()
+
+
+def test_a_text_never_denies_or_repeats_a_step_that_may_have_run() -> None:
+    for reason in [*REASONS, "NEW_REASON"]:
+        said = fixed_text(result_of("failed", reason), {})
+        if ran(reason) == "unknown":
+            assert "Check before you try again." in said or "Do not send it again" in said, reason
+        if code_of(reason) == 507:
+            assert "The step ran" in said and "Do not repeat it" in said, reason
+        if ran(reason) != "no":
+            assert not re.search(r"(?i)nothing was|please try|start a new", said), reason
 
 
 def test_outcomes() -> None:
@@ -74,7 +88,7 @@ async def test_the_model_words_the_result_and_code_checks_it(
     async def say(result: Result, message: str) -> str:
         return await tell(result, "send 50 EUR", "run_1", model(message, seen))
 
-    for code, outcome in [("INSUFFICIENT_FUNDS", "blocked"), ("TOOL_ERROR", "failed")]:
+    for code, outcome in [("INSUFFICIENT_FUNDS", "blocked"), ("RAG_UNAVAILABLE", "failed")]:
         r = Result(outcome, code)
         for bad in (
             "Your money was sent.",
@@ -97,6 +111,8 @@ async def test_the_model_words_the_result_and_code_checks_it(
         ("CONFIRM_DECLINED", "declined"),
         ("APPROVAL_TIMEOUT", "declined"),
         ("OUTCOME_UNKNOWN", "unknown"),
+        ("TOOL_ERROR", "failed"),
+        ("OUTPUT_SHAPE_MISMATCH", "ran"),
         ("OFF_TOPIC", "off_topic"),
         ("RESOURCE_GROUP_REQUIRED", "blocked"),
     ]:
@@ -108,8 +124,8 @@ async def test_the_model_words_the_result_and_code_checks_it(
     def down(req: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("slow")
 
-    r = Result("failed", "TOOL_ERROR")
-    assert await tell(r, "q", None, httpx.MockTransport(down)) == TEXTS["TOOL_ERROR"]
+    r = Result("failed", "RAG_UNAVAILABLE")
+    assert await tell(r, "q", None, httpx.MockTransport(down)) == TEXTS["RAG_UNAVAILABLE"]
 
 
 MAIL = ("mail.send_email", {"id": "sent-1003", "status": "sent"})

@@ -1,12 +1,14 @@
 """Guided actions through the whole run graph: topic, missing values, refusals, confirmation, wording."""
 
 import json
-from typing import Any
+import re
+from typing import Any, cast
 
 import pytest
 from test_graph import FakeContent, FakeExtractor, allowed, answer, blocked, inputs, make
 from warden_api.catalog import catalog_from_rows
 from warden_api.executor import EMPTY_LIST_TEXT, action_of
+from warden_api.extractor import ExtractionFailed
 from warden_api.firewall_client import ToolCallResult
 from warden_api.graph import abort_run, resume_graph, run_graph
 from warden_api.results import Result, fixed_text
@@ -146,7 +148,13 @@ async def test_confirmation_then_approver_then_receipt() -> None:
     assert out["status"] == "completed"
     assert out["answer"] == SENT.replace("sent.", "sent, after an approver approved it.", 1)
     assert [c["approval_id"] for c in fw.calls] == [None, "ap1", "ap2"]
-    assert stored(pool) == {"outcome": "done", "code": "OK", "missing": [], "sources": []}
+    assert stored(pool) == {
+        "outcome": "done",
+        "code": "OK",
+        "result_code": 200,
+        "missing": [],
+        "sources": [],
+    }
 
 
 async def test_money_that_moved_is_named_even_when_a_later_step_fails() -> None:
@@ -228,6 +236,39 @@ async def test_actions_are_named_with_their_status() -> None:
     g, deps, *_ = bank([{"steps": [SEND, answer({"ref": "$m"})]}], [allowed("v_m")], {"v_m": "ok"})
     out = await run_graph(g, deps, ask())
     assert "does not say that it was sent" in out["answer"]
+
+
+@pytest.mark.parametrize("cause", ["NUMBER_NOT_IN_SOURCE", "GATEWAY_ERROR"])
+async def test_an_action_ran_and_the_answer_failed(cause: str) -> None:
+    """The run's reason speaks of its last step only: the mail is still named as sent."""
+
+    class Broken:
+        async def extract(self, *_a: Any, **_k: Any) -> str:
+            raise ExtractionFailed("x", cause)
+
+    schema = {"type": "object", "properties": {"n": {"type": "number"}}}
+    read = {"id": "e", "op": "extract", "from": ["$m"], "schema": schema, "instruction": "x"}
+    plan = {"steps": [SEND, {**read, "out": "x"}, answer({"ref": "$x"})]}
+    g, deps, *_ = bank([plan], [allowed("v_m")], ACTED)
+    deps.extractor = cast(Any, Broken())
+    out = await run_graph(g, deps, ask())
+    assert out["error_code"] == cause and out["answer"].startswith(MAILED + "\n")
+    assert not re.search(r"(?i)nothing was|please try again", out["answer"])
+
+
+async def test_a_transfer_that_may_have_run_ends_unknown() -> None:
+    plan = {"steps": [call(PAY, "t"), answer({"ref": "$t"})]}
+    for code, outcome, number in [
+        ("TOOL_REPLY_LOST", "unknown", 504),
+        ("NEW_REASON", "unknown", 520),
+        ("RESULT_NOT_SAVED", "ran", 507),
+        ("BANK_UNAVAILABLE", "failed", 503),
+    ]:
+        g, deps, _, pool, _, _ = bank([plan], [ToolCallResult("failed", code=code)])
+        out = await run_graph(g, deps, ask())
+        got = stored(pool)
+        assert out["error_code"] == code
+        assert (got["outcome"], got["code"], got["result_code"]) == (outcome, code, number)
 
 
 async def test_an_argument_the_user_may_not_read_is_left_out() -> None:
