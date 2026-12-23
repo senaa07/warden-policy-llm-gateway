@@ -7,8 +7,9 @@ import type { ApprovalView } from "@/api/types";
 import { ErrorState } from "@/app/ErrorState";
 import { useSession } from "@/auth/session";
 import { ProvenanceTree } from "@/approvals/ProvenanceTree";
-import { reasonText } from "@/approvals/reasons";
+import { reasonLines } from "@/approvals/reasons";
 import { TimeLeft } from "@/approvals/TimeLeft";
+import { onlyRecipient, WhatWouldRun } from "@/approvals/WhatWouldRun";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -123,9 +124,6 @@ export function ApprovalDetail() {
       <Card>
         <CardContent className="flex flex-col gap-3 text-sm">
           <dl className="grid gap-3 sm:grid-cols-2">
-            <Fact label="Will run">
-              <span className="font-mono break-all">{a.tool}</span>
-            </Fact>
             <Fact label="For">{a.run_user}</Fact>
             <Fact label="Requested from">{a.requested_from}</Fact>
             <Fact label={pending ? "Decide before" : "Expiry"}>
@@ -148,10 +146,9 @@ export function ApprovalDetail() {
         </CardHeader>
         <CardContent>
           <ul className="flex flex-col gap-2 text-sm">
-            {a.reasons.map((r, i) => (
-              <li key={`${i}-${r}`} className="flex flex-col gap-0.5">
-                {reasonText(r) && <span>{reasonText(r)}</span>}
-                <span className="font-mono text-xs break-all text-muted-foreground">{r}</span>
+            {reasonLines(a.tool, a.reasons, onlyRecipient(a.shown_provenance)).map((line) => (
+              <li key={line} className="break-words">
+                {line}
               </li>
             ))}
           </ul>
@@ -162,9 +159,20 @@ export function ApprovalDetail() {
           <CardTitle>What would run</CardTitle>
         </CardHeader>
         <CardContent>
-          <ProvenanceTree provenance={a.shown_provenance} />
+          <WhatWouldRun provenance={a.shown_provenance} />
         </CardContent>
       </Card>
+      <details className="rounded-lg border bg-card px-4 text-sm">
+        <summary className="flex min-h-10 cursor-pointer items-center font-medium">Technical details</summary>
+        <div className="flex flex-col gap-3 pb-4">
+          <ul aria-label="Reason codes" className="flex flex-col gap-1 font-mono text-xs break-all text-muted-foreground">
+            {a.reasons.map((r, i) => (
+              <li key={`${i}-${r}`}>{r}</li>
+            ))}
+          </ul>
+          <ProvenanceTree provenance={a.shown_provenance} />
+        </div>
+      </details>
       {decide.isError &&
         (fixed ? (
           <Alert variant="destructive">
