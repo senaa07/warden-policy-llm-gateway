@@ -126,3 +126,28 @@ def test_runner_reports_a_crash_when_the_code_cannot_start(
     assert time.monotonic() - start < 5  # no hang until the wall clock
     assert res["exit_code"] == 1
     assert b"could not start" in base64.b64decode(res["stderr_b64"])
+
+
+def test_label_hook_turns_overlapping_x_labels_only(tmp_path: Path) -> None:
+    # needs matplotlib, which only the sandbox image has: uv run --with matplotlib==3.11.2 pytest
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    plt = pytest.importorskip("matplotlib.pyplot")
+    hook = importlib.util.spec_from_file_location(
+        "hook", Path(__file__).parent / "sitecustomize.py"
+    )
+    assert hook is not None and hook.loader is not None
+    module = importlib.util.module_from_spec(hook)
+    before = list(sys.meta_path)
+    hook.loader.exec_module(module)
+    sys.meta_path[:] = before
+    for names, angle in [
+        (["a", "b"], 0),
+        ([f"Company {i} GmbH" for i in range(8)], 45),
+        ([f"A rather long company name {i}" for i in range(60)], 90),
+    ]:
+        fig, ax = plt.subplots(figsize=(8, 5))
+        ax.bar(names, range(len(names)))
+        module.turn_labels(fig)
+        assert ax.get_xticklabels()[0].get_rotation() == angle, names[0]
+        plt.close(fig)
