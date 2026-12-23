@@ -102,7 +102,7 @@ function UserRow({ u, groups }: { u: AdminUser; groups: string[] }) {
             <Button
               variant="outline"
               size="sm"
-              loading={patch.isPending}
+              loading={patch.isPending && panel === null}
               onClick={() => {
                 close();
                 patch.mutate({ disabled: false });

@@ -82,3 +82,24 @@ export function labelLines(annotation: unknown): string[] | null {
 export function compactJson(v: unknown): string {
   return JSON.stringify(v ?? null);
 }
+
+// A changed value as readable text: a string as it is, anything else as indented JSON.
+export function valueText(v: unknown): string {
+  return typeof v === "string" ? v : JSON.stringify(v ?? null, null, 2);
+}
+
+export const needsReview = (t: { status: string }) => t.status === "pending_review" || t.status === "quarantined";
+
+// status: "all", "review" (waits for an admin) or one status word.
+export function filterTools<T extends { tool_name: string; server: string; description: string; status: string }>(
+  tools: T[],
+  text: string,
+  status: string,
+): T[] {
+  const needle = text.trim().toLowerCase();
+  return tools.filter(
+    (t) =>
+      (status === "all" || (status === "review" ? needsReview(t) : t.status === status)) &&
+      [t.tool_name, t.server, t.description].some((s) => s.toLowerCase().includes(needle)),
+  );
+}
