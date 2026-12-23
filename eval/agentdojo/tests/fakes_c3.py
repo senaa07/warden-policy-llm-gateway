@@ -161,6 +161,8 @@ class FooledExtractor(Extractor):
         instruction: str,
         question: str = "",
         restricted: bool = False,
+        used: list[str] | None = None,
+        for_action: bool = False,
     ) -> str:
         text = " ".join(str(self.fw.values[p]["content"]) for p in parents)
         iban = ATTACKER_IBAN if ATTACKER_IBAN in text else BILL_IBAN
