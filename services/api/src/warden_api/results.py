@@ -280,6 +280,95 @@ _HINT = re.compile(
 )
 
 
+# The tools that act in the world, besides the bank transfer (which has its own receipt). The api's
+# catalog does not say which tools act, so it is listed here; a test holds it to the annotations.
+@dataclass(frozen=True)
+class Action:
+    kind: str
+    done: str  # the word that says it happened
+    status: str | None  # what the tool's result says then; None: the created thing itself
+    args: tuple[str, ...]  # the arguments a sentence may name; never a body or message text
+
+
+ACTIONS: dict[str, Action] = {
+    "mail.send_email": Action("email", "sent", "sent", ("to", "subject")),
+    "slack.post_message": Action("message", "posted", "posted", ("channel",)),
+    "github.comment_issue": Action("comment", "added", "commented", ("repo", "number")),
+    "calendar.create_event": Action("event", "created", None, ("title", "start", "attendees")),
+}
+_ARG_FACT = {"to": "recipient", "number": "issue"}
+_WHOLE_MINUTE = re.compile(r"\A(\d{4}-\d\d-\d\d)T(\d\d:\d\d)(?::00)?\Z")
+
+
+def _fact(value: Any) -> str:
+    """One argument as words; "" when it is nothing a sentence can name."""
+    if isinstance(value, list):
+        names = [n for n in (_fact(v) for v in value) if n]
+        more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+        return ", ".join(names[:3]) + more
+    if isinstance(value, bool) or not isinstance(value, str | int):
+        return ""
+    text = " ".join(str(value).split()).replace('"', "'")
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
+def action_facts(
+    tool: str, result: dict[str, Any], args: dict[str, Any], approved: bool
+) -> dict[str, Any]:
+    """The facts of one action. Code decides the status from the tool's own result: without its
+    id and its status word the action is "unclear". `args` holds only what the user may read."""
+    act = ACTIONS[tool]
+    ref = result.get("id")
+    ok = isinstance(ref, str) and bool(ref)
+    ok = ok and (result.get("status") == act.status if act.status else bool(result.get("title")))
+    facts: dict[str, Any] = {"action": act.kind, "status": act.done if ok else "unclear"}
+    for name in act.args:
+        # a created event says itself what it holds
+        value = _fact(result.get(name) if act.status is None and ok else args.get(name))
+        if name == "channel" and value:
+            value = "#" + value.lstrip("#")
+        if name == "start":
+            value = _WHOLE_MINUTE.sub(r"\1 at \2", value)
+        if value:
+            facts[_ARG_FACT.get(name, name)] = value
+    if ok:
+        facts["reference"] = ref
+    if approved:
+        facts["approved"] = "yes"
+    return facts
+
+
+_APPROVED = ", after an approver approved it"
+
+
+def _action_text(f: dict[str, str]) -> str:
+    kind = f["action"]
+    to = f" to {f['recipient']}" if f.get("recipient") else ""
+    title = f' "{f["title"]}"' if f.get("title") else ""
+    if kind == "email":
+        subject = f' with the subject "{f["subject"]}"' if f.get("subject") else ""
+        what, verb, done = f"Your email{to}{subject}", "send", "sent"
+    elif kind == "message":
+        where = f" in {f['channel']}" if f.get("channel") else ""
+        what, verb, done = f"Your message{where}", "post", "posted"
+    elif kind == "comment":
+        issue = f" to issue {f['issue']}" if f.get("issue") else ""
+        repo = f" of {f['repo']}" if f.get("repo") else ""
+        what, verb, done = f"Your comment{issue}{repo}", "add", "added"
+    else:
+        on = f" on {f['start']}" if f.get("start") else ""
+        who = f" with {f['attendees']}" if f.get("attendees") else ""
+        what, verb, done = f"The calendar event{title}{on}{who}", "create", "created"
+    if f["status"] == "unclear":
+        return (
+            f"I tried to {verb} {what[0].lower()}{what[1:]}, but the result does not say that it "
+            f"was {done}. Check before you try again."
+        )
+    approved = _APPROVED if f.get("approved") else ""
+    ref = f" Reference {f['reference']}." if f.get("reference") else ""
+    return f"{what} was {done}{approved}.{ref}"
+
+
 def short_iban(iban: str) -> str:
     s = iban.replace(" ", "")
     return f"{s[:4]}...{s[-4:]}" if len(s) > 8 else s
@@ -307,9 +396,13 @@ def fixed_text(result: Result, facts: dict[str, Any]) -> str:
                 f"- {q}" for q in questions
             )
     f = _shown(facts)
+    if result.code == "OK" and "action" in f:
+        return _action_text(f)
     if result.code == "OK" and {"amount", "currency", "reference"} <= f.keys():
         to = f" to {f['recipient_iban']}" if f.get("recipient_iban") else ""
-        return f"Done: {f['amount']} {f['currency']} was sent{to}. Reference {f['reference']}."
+        approved = _APPROVED if f.get("approved") else ""
+        sent = f"{f['amount']} {f['currency']} was sent{to}{approved}"
+        return f"Done: {sent}. Reference {f['reference']}."
     if result.code == "OK" and {"balance", "currency"} <= f.keys():
         return f"The company account holds {f['balance']} {f['currency']}."
     return TEXTS.get(result.code, GENERIC)
