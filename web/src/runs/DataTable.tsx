@@ -50,7 +50,12 @@ export function DataTable({
               {cols.map((c, j) => (
                 <TableCell
                   key={j}
-                  className={c.numeric ? "text-right tabular-nums" : "break-words whitespace-pre-wrap"}
+                  className={
+                    c.numeric
+                      ? "text-right tabular-nums"
+                      : // a sentence keeps a readable width when a wide table scrolls
+                        `break-words whitespace-pre-wrap ${c.text[i]!.length > 24 ? "min-w-48" : ""}`
+                  }
                 >
                   {c.text[i]}
                 </TableCell>
