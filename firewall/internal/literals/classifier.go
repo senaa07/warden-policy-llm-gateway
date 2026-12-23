@@ -37,8 +37,9 @@ const (
 const TagUnclassified = "unclassified"
 
 const (
-	// DefaultTimeout bounds the whole model step (both attempts).
-	DefaultTimeout = 10 * time.Second
+	// DefaultTimeout bounds the whole model step (both attempts). The step may wait for one long
+	// model call; the api gives a whole tool call 30 s.
+	DefaultTimeout = 20 * time.Second
 	// CacheSize is the number of results kept.
 	CacheSize = 4096
 	// MaxLLMRunes is the longest text sent to the model; longer text is not classifiable (fallback).

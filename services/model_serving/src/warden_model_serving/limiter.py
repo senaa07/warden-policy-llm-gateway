@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from time import monotonic
@@ -17,7 +18,8 @@ class ModelBusy(WardenError):
 
 
 class ModelLimiter:
-    """Per-model concurrency cap with a bounded wait queue (no leaked permits on cancel)."""
+    """Per-model concurrency cap with a bounded wait queue (no leaked permits on cancel). Urgent
+    waiters go first; each kind in order of arrival."""
 
     def __init__(
         self,
@@ -32,7 +34,11 @@ class ModelLimiter:
         self._queue_max = queue_max
         self._timeout = queue_timeout_s
         self._metrics = metrics
-        self._sems: dict[str, asyncio.Semaphore] = {}
+        self._busy: dict[str, int] = {}
+        # model id -> (urgent, normal)
+        self._queues: dict[
+            str, tuple[deque[asyncio.Future[None]], deque[asyncio.Future[None]]]
+        ] = {}
         self._waiting: dict[str, int] = {}
 
     def _depth(self, mid: str, delta: int) -> None:
@@ -40,18 +46,35 @@ class ModelLimiter:
         if self._metrics:
             self._metrics.queue_depth.labels(mid).set(self._waiting[mid])
 
+    def _release(self, mid: str) -> None:
+        """Hand the slot to the next waiter, so a newcomer never overtakes the queue."""
+        for q in self._queues.get(mid, ()):
+            while q:
+                fut = q.popleft()
+                if not fut.done():  # done: timed out or cancelled
+                    fut.set_result(None)
+                    return
+        self._busy[mid] -= 1
+
+    async def _wait(self, mid: str, urgent: bool) -> None:
+        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._queues.setdefault(mid, (deque(), deque()))[0 if urgent else 1].append(fut)
+        try:
+            await asyncio.wait_for(fut, self._timeout)
+        except BaseException:
+            if fut.done() and not fut.cancelled():  # granted just as we left: pass it on
+                self._release(mid)
+            raise
+
     @asynccontextmanager
-    async def slot(self, m: ServedModel) -> AsyncIterator[float]:
-        if m.id not in self._sems:
-            self._sems[m.id] = asyncio.Semaphore(max(m.max_concurrency, self._floor))
-        sem = self._sems[m.id]
+    async def slot(self, m: ServedModel, urgent: bool = False) -> AsyncIterator[float]:
         start = monotonic()
-        if sem.locked():
+        if self._busy.get(m.id, 0) >= max(m.max_concurrency, self._floor):
             if self._waiting.get(m.id, 0) >= self._queue_max:
                 raise ModelBusy()
             self._depth(m.id, 1)
             try:
-                await asyncio.wait_for(sem.acquire(), self._timeout)
+                await self._wait(m.id, urgent)
             except TimeoutError:
                 if self._metrics:
                     self._metrics.queue_wait.labels(m.id).observe(monotonic() - start)
@@ -59,7 +82,7 @@ class ModelLimiter:
             finally:
                 self._depth(m.id, -1)
         else:
-            await sem.acquire()
+            self._busy[m.id] = self._busy.get(m.id, 0) + 1
         waited = monotonic() - start
         if self._metrics:
             self._metrics.active.labels(m.id).inc()
@@ -68,4 +91,4 @@ class ModelLimiter:
         finally:
             if self._metrics:
                 self._metrics.active.labels(m.id).dec()
-            sem.release()
+            self._release(m.id)

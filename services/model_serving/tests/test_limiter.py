@@ -90,3 +90,37 @@ async def test_measure_floor_raises_the_cap_only_when_set() -> None:
             pass
     ev2.set()
     await t
+
+
+async def test_urgent_goes_first_and_a_left_waiter_costs_nothing() -> None:
+    lim, ev, order = ModelLimiter(9, 5.0), asyncio.Event(), []
+
+    async def ask(name: str, urgent: bool = False) -> None:
+        async with lim.slot(M, urgent):
+            order.append(name)
+
+    tasks = [asyncio.create_task(_hold(lim, ev))]
+    await asyncio.sleep(0)
+    for name, urgent in (("plan1", False), ("left", False), ("plan2", False), ("label", True)):
+        tasks.append(asyncio.create_task(ask(name, urgent)))
+        await asyncio.sleep(0)
+    ev.set()
+    await tasks[0]  # the slot is handed to "label" here
+    tasks[2].cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert order == ["label", "plan1", "plan2"]
+    assert lim._busy[M.id] == 0
+
+    # cancelled in the moment it is granted: the slot goes on, it is not lost
+    ev2 = asyncio.Event()
+    holder = asyncio.create_task(_hold(lim, ev2))
+    await asyncio.sleep(0)
+    waiter = asyncio.create_task(ask("gone"))
+    await asyncio.sleep(0)
+    lim._release(M.id)
+    waiter.cancel()
+    await asyncio.gather(waiter, return_exceptions=True)
+    assert "gone" not in order and lim._busy[M.id] == 0
+    lim._busy[M.id] = 1  # the holder still gives its own back
+    ev2.set()
+    await holder

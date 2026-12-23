@@ -126,7 +126,9 @@ async def fence() -> None:
 
 def stage_of(node: str, values: Mapping[str, Any]) -> str:
     """The stage that runs a node, from the checkpoint and never from a message."""
-    if node in ("plan", "plan_round2"):
+    # select_skills asks the local model for the topic: it waits in the model queue like a plan, a
+    # step of its own, so topic checks that wait together run together (the model reuses their prompt)
+    if node in ("select_skills", "plan", "plan_round2"):
         return "plan"
     if node == "execute_step":
         todo = values.get("todo") or []

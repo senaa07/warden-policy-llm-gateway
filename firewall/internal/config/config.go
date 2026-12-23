@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/senaa07/warden/firewall/internal/literals"
 )
 
 // Config is the firewall's runtime configuration.
@@ -69,7 +71,7 @@ func Load() (Config, error) {
 		LiteralClassifierModel: os.Getenv("WARDEN_LITERAL_CLASSIFIER_MODEL"),
 	}
 	var errs []error
-	c.LiteralClassifierTimeout = 10 * time.Second
+	c.LiteralClassifierTimeout = literals.DefaultTimeout
 	if v := os.Getenv("WARDEN_LITERAL_CLASSIFIER_TIMEOUT"); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil || d <= 0 {

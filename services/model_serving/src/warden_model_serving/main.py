@@ -150,7 +150,8 @@ def create_app(
             f"model-serving · {endpoint} ({role})", request.headers.get("traceparent")
         ) as span:
             try:
-                async with limiter.slot(model) as queue_s:
+                # the firewall holds a tool call open for the classifier's label: it goes first
+                async with limiter.slot(model, urgent=role == "classifier") as queue_s:
                     metrics.queue_wait.labels(model.id).observe(queue_s)
                     if await request.is_disconnected():  # gone while queued: skip the call
                         raise WardenError("CLIENT_DISCONNECTED", "client disconnected", 499)

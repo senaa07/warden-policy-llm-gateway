@@ -54,6 +54,8 @@ Redis no model step starts. The halving after a busy model server stays per copy
 - A run ends `RUN_TIMEOUT` after 1 h of age (approval waits left out) or 300 s of working time
   (every try counts, also failed ones); the reconciler ends it even if its step is never picked up.
 - A busy model server (429, 503, timeout) on a plan or extract sends the step back and halves the stage limit.
+- The topic check runs as a `plan` step, so it waits for the model slot like a plan. The firewall's label check takes no
+  slot: model-serving lets it go ahead of waiting calls (`WARDEN_LITERAL_CLASSIFIER_TIMEOUT`, 20 s).
 
 ## Looking
 Admin, Platform page: per stage the waiting and working steps, the limit, how busy it is, the oldest
