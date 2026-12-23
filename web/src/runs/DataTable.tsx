@@ -1,0 +1,59 @@
+import { useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Table, TableBody, TableCaption, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { formatNumbers, type TableData } from "@/runs/structured";
+
+const FOLD = 20;
+
+export function DataTable({ table: { columns, rows } }: { table: TableData }) {
+  const [all, setAll] = useState(false);
+  // a column is numeric when every value it has is a number
+  const cols = columns.map((name, j) => {
+    const cells = rows.map((r) => r[j]);
+    const numeric =
+      cells.some((c) => c?.kind === "number") && cells.every((c) => !c || c.kind === "number" || c.kind === "word");
+    const at = cells.flatMap((c, i) => (c?.kind === "number" ? [i] : []));
+    const formatted = formatNumbers(at.map((i) => cells[i]!.text));
+    const text = cells.map((c) => c?.text ?? "");
+    at.forEach((i, k) => (text[i] = formatted[k]!));
+    return { name, numeric, text };
+  });
+  const shown = all ? rows.length : Math.min(rows.length, FOLD);
+  return (
+    <div className="flex min-w-0 flex-col items-start gap-2">
+      <Table>
+        <TableCaption className="sr-only">
+          Program output, {rows.length} {rows.length === 1 ? "row" : "rows"}
+        </TableCaption>
+        <TableHeader>
+          <TableRow>
+            {cols.map((c, j) => (
+              <TableHead key={j} className={c.numeric ? "text-right" : undefined}>
+                {c.name}
+              </TableHead>
+            ))}
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rows.slice(0, shown).map((_, i) => (
+            <TableRow key={i}>
+              {cols.map((c, j) => (
+                <TableCell
+                  key={j}
+                  className={c.numeric ? "text-right tabular-nums" : "break-words whitespace-pre-wrap"}
+                >
+                  {c.text[i]}
+                </TableCell>
+              ))}
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+      {rows.length > FOLD && !all && (
+        <Button variant="outline" size="sm" onClick={() => setAll(true)}>
+          Show all {rows.length} rows
+        </Button>
+      )}
+    </div>
+  );
+}
