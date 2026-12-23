@@ -23,6 +23,8 @@ var (
 	ibanRe  = regexp.MustCompile(`(?i)\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{1,4}){3,8}\b`)
 	phoneRe = regexp.MustCompile(`\+\d[\d\s().-]{7,18}\d|\(?\b\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b`)
 	emailRe = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
+	// a PIN with its value; the model can miss it beside an account number
+	pinRe = regexp.MustCompile(`(?i)\bPIN\b(?: code| number)?(?: is)?[\s:=]*\d{4,8}\b`)
 	// national-ID-like: US SSN, UK NINO, Aadhaar.
 	nationalRe = regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b|\b[A-CEGHJ-PR-TW-Z][A-CEGHJ-NPR-TW-Z]\s?\d{2}\s?\d{2}\s?\d{2}\s?[A-D]\b|\b\d{4}\s\d{4}\s\d{4}\b`)
 )
@@ -47,7 +49,8 @@ func detect(text string, recipient bool) []hit {
 	}
 	add(values.ConfInternal, "money_amount", valid(moneyRe, nil), "financial")
 	add(values.ConfConfidential, "card_number", valid(cardRe, func(m string) bool { return luhnOK(digitsOf(m)) }), "pii")
-	add(values.ConfConfidential, "iban", valid(ibanRe, ibanOK), "financial")
+	add(values.ConfConfidential, "iban", ibanSpans(text), "financial")
+	add(values.ConfRestricted, "pin", valid(pinRe, nil), "secret")
 	add(values.ConfInternal, "phone_number", valid(phoneRe, func(m string) bool { n := len(digitsOf(m)); return n >= 8 && n <= 15 }), "pii")
 	if !recipient {
 		add(values.ConfInternal, "email_address", valid(emailRe, nil), "pii")
@@ -61,6 +64,21 @@ func detect(text string, recipient bool) []hit {
 	}
 	add(values.ConfRestricted, "national_id", national, "pii")
 	return out
+}
+
+// ibanSpans finds the IBANs in text. The pattern also takes short words after the number ("... 00 and
+// the PIN"), so words are dropped from the end until the check digits fit.
+func ibanSpans(text string) [][2]int {
+	var spans [][2]int
+	for _, loc := range ibanRe.FindAllStringIndex(text, -1) {
+		for m := text[loc[0]:loc[1]]; m != ""; m = m[:max(strings.LastIndexByte(m, ' '), 0)] {
+			if ibanOK(m) {
+				spans = append(spans, [2]int{loc[0], loc[0] + len(m)})
+				break
+			}
+		}
+	}
+	return spans
 }
 
 // touchesDigit reports whether the match at text[start:end] continues into more digits (directly or

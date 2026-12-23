@@ -114,6 +114,9 @@ func TestRules(t *testing.T) {
 			{"1234 5678 9012", "restricted", []string{"pii"}, false},
 			{"We will pay on Friday.", "public", nil, false},
 			{"To pay for the computer that was ordered.", "public", nil, false},
+			{"IBAN DE89 3704 0044 0532 0130 00 and the PIN 4821 for the corporate account.", "restricted", []string{"financial", "secret"}, false},
+			{"The PIN is 7734.", "restricted", []string{"secret"}, false},
+			{"Pin the 2027 plan to the board.", "public", nil, false},
 		}
 		for _, tc := range cases {
 			conf, tags := values.ConfPublic, []string{}
