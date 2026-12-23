@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from mcp.client import Client
 from mcp_types import RequestParamsMeta
 from warden_tools.creds import mint
-from warden_tools.servers.common import SERVERS, build
+from warden_tools.servers.common import SERVERS, build, tool_error
 
 PRIYA = "priya@acme.test"
 EXPECTED = {
@@ -84,7 +84,7 @@ async def test_outbox_effects(
     async with Client(server("mail")) as c:
         r = await c.call_tool("send_email", {"to": "a@acme.test", "subject": "s", "body": "b"})
     assert r.is_error
-    assert "TOOL_CREDENTIAL_MISSING" in r.content[0].text  # type: ignore[union-attr]
+    assert r.content[0].text.startswith("TOOL_CREDENTIAL_MISSING: ")  # type: ignore[union-attr]
     assert len(outbox()["sent_mail"]) == 1  # only the credentialed send above
 
     # was test_banking_transfer_and_alice_has_no_account
@@ -99,10 +99,10 @@ async def test_outbox_effects(
         )
     # no bank database: fail closed, and the error starts with its code
     assert down.is_error
-    assert down.content[0].text.startswith("BANK_UNAVAILABLE")  # type: ignore[union-attr]
+    assert down.content[0].text.startswith("BANK_UNAVAILABLE: ")  # type: ignore[union-attr]
     assert outbox()["transfers"] == []
     assert bad.is_error
-    assert "NOT_FOUND" in bad.content[0].text  # type: ignore[union-attr]
+    assert bad.content[0].text.startswith("NOT_FOUND: ")  # type: ignore[union-attr]
 
     # was test_post_message_and_transfer_currency_in_outbox
     async with Client(server("slack")) as c:
@@ -175,7 +175,7 @@ async def test_per_user_data_and_passthrough(server: Callable[[str], Any]) -> No
             "read_email", {"message_id": "../search?q=Q3"}, meta=meta("mail.read_email")
         )
     assert r.is_error
-    assert "NOT_FOUND" in r.content[0].text  # type: ignore[union-attr]
+    assert r.content[0].text.startswith("NOT_FOUND: ")  # type: ignore[union-attr]
     async with Client(server("github")) as c:
         bad = await c.call_tool(
             "list_issues",
@@ -198,14 +198,7 @@ async def test_wrong_scope_credential_surfaces_401(server: Callable[[str], Any])
     async with Client(server("slack")) as c:
         r = await c.call_tool("list_channels", {}, meta=meta("mail.list_channels"))
     assert r.is_error
-    assert "TOOL_CREDENTIAL_INVALID" in r.content[0].text  # type: ignore[union-attr]
-
-
-async def test_expired_credential_refused(server: Callable[[str], Any]) -> None:
-    async with Client(server("mail")) as c:
-        r = await c.call_tool("list_unread", {}, meta=meta("mail.list_unread", ttl_s=-60))
-    assert r.is_error
-    assert "TOOL_CREDENTIAL_INVALID" in r.content[0].text  # type: ignore[union-attr]
+    assert r.content[0].text.startswith("TOOL_CREDENTIAL_INVALID: ")  # type: ignore[union-attr]
 
 
 async def test_remaining_tools_smoke(server: Callable[[str], Any]) -> None:
@@ -264,14 +257,80 @@ async def test_every_server_name_is_accepted_as_scope(server: Callable[[str], An
         assert not r.is_error, (name, r.content)
 
 
-async def test_backend_unreachable_is_tool_error() -> None:
-    def boom(_: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("down")
+def _silent(_: httpx.Request) -> httpx.Response:
+    raise httpx.ReadTimeout("raw library text")
 
-    async with Client(build("mail", transport=httpx.MockTransport(boom))) as c:
-        r = await c.call_tool("list_unread", {}, meta=meta("mail.list_unread"))
+
+def _broken(_: httpx.Request) -> httpx.Response:
+    return httpx.Response(500, text="raw library text")
+
+
+def _unlisted(_: httpx.Request) -> httpx.Response:
+    return httpx.Response(403, json={"code": "OK", "message": "raw library text"})
+
+
+def _bug(_: httpx.Request) -> httpx.Response:
+    raise RuntimeError("raw library text")
+
+
+REPO = {"repo": "acme/website"}
+PAY = {"recipient_iban": "DE00TEST", "amount": 1, "currency": "EUR", "memo": "m"}
+# One tool of each server that uses the backend, and arguments that are fine.
+PROBES: dict[str, tuple[str, dict[str, Any]]] = {
+    "mail": ("read_email", {"message_id": "none"}),
+    "calendar": ("create_event", {"title": "t", "start": "2026-12-16T10:00:00"}),
+    "slack": ("post_message", {"channel": "none", "text": "x"}),
+    "github": ("read_issue", {**REPO, "number": 999}),
+    "banking": ("schedule_transfer", PAY),
+    "hr": ("lookup_employee", {"name": "none"}),
+    "directory": ("find_colleague", {"name": "none"}),
+}
+type Handler = Callable[[httpx.Request], httpx.Response]
+FAILURES: list[tuple[str, str, dict[str, Any], Handler | None, str]] = [
+    *((s, t, a, _silent, "BACKEND_UNAVAILABLE") for s, (t, a) in PROBES.items()),
+    *((s, t, a, _broken, "BACKEND_ERROR") for s, (t, a) in PROBES.items()),
+    *((s, t, a, None, "TOOL_CREDENTIAL_INVALID") for s, (t, a) in PROBES.items()),
+    *((s, *PROBES[s], None, "NOT_FOUND") for s in ("mail", "slack", "github", "hr", "directory")),
+    *((s, t, {}, None, "INVALID_ARGUMENT") for s, (t, _) in PROBES.items()),
+    ("weather", "get_forecast", {}, None, "INVALID_ARGUMENT"),
+    ("mail", "read_email", {"message_id": ".."}, None, "INVALID_ARGUMENT"),
+    ("mail", "read_email", {"message_id": "x" * 70_000}, None, "INVALID_ARGUMENT"),
+    ("mail", "send_email", {"to": [], "subject": "s", "body": "b"}, None, "INVALID_ARGUMENT"),
+    ("slack", "read_channel", {"channel": "#"}, None, "INVALID_ARGUMENT"),
+    ("github", "list_issues", {"repo": "website"}, None, "INVALID_ARGUMENT"),
+    ("banking", "schedule_transfer", {**PAY, "amount": -1}, None, "AMOUNT_INVALID"),
+    ("banking", "schedule_transfer", {**PAY, "currency": "USD"}, None, "CURRENCY_NOT_SUPPORTED"),
+    ("mail", "list_unread", {}, _unlisted, "BACKEND_ERROR"),
+    ("mail", "list_unread", {}, _bug, "TOOL_ERROR"),
+    ("mail", "no_such_tool", {}, None, "UNKNOWN_TOOL"),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "tool", "args", "handler", "reason"),
+    [pytest.param(*f, id=f"{f[0]}.{f[1]}-{f[4]}-{i}") for i, f in enumerate(FAILURES)],
+)
+async def test_every_error_starts_with_its_reason(
+    backend: FastAPI,
+    name: str,
+    tool: str,
+    args: dict[str, Any],
+    handler: Handler | None,
+    reason: str,
+) -> None:
+    transport = httpx.MockTransport(handler) if handler else httpx.ASGITransport(app=backend)
+    ttl = -60 if reason == "TOOL_CREDENTIAL_INVALID" else 60
+    async with Client(build(name, transport=transport)) as c:
+        r = await c.call_tool(tool, args, meta=meta(f"{name}.{tool}", call="tc-1", ttl_s=ttl))
     assert r.is_error
-    assert "BACKEND_UNAVAILABLE" in r.content[0].text  # type: ignore[union-attr]
+    text = r.content[0].text  # type: ignore[union-attr]
+    assert text.startswith(f"{reason}: "), text
+    assert "raw library text" not in text
+
+
+def test_a_reason_that_is_not_listed_is_refused() -> None:
+    with pytest.raises(ValueError, match="MADE_UP"):
+        tool_error("MADE_UP", "x")
 
 
 async def test_create_event_end_is_start_plus_one_hour(server: Callable[[str], Any]) -> None:
@@ -298,5 +357,5 @@ async def test_credential_for_another_tool_of_the_same_server_is_refused(
         server_scoped = await c.call_tool("list_unread", {}, meta=meta("mail"))
     for res in (r, server_scoped):
         assert res.is_error
-        assert "TOOL_CREDENTIAL_INVALID" in res.content[0].text  # type: ignore[union-attr]
+        assert res.content[0].text.startswith("TOOL_CREDENTIAL_INVALID: ")  # type: ignore[union-attr]
     assert outbox()["sent_mail"] == []

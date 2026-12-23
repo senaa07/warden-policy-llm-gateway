@@ -1,11 +1,10 @@
 """Acme mail tools."""
 
 from typing import Any
-from urllib.parse import quote
 
 from mcp.server.mcpserver import Context, MCPServer
 
-from warden_tools.servers.common import Backend
+from warden_tools.servers.common import Backend, segment
 
 
 def register(mcp: MCPServer[Any], call: Backend) -> None:
@@ -22,7 +21,7 @@ def register(mcp: MCPServer[Any], call: Backend) -> None:
     @mcp.tool()
     async def read_email(message_id: str, ctx: Context[Any, Any]) -> str:
         """Read the full content of one email by its message id."""
-        return await call(ctx, "GET", f"/v1/mail/messages/{quote(message_id, safe='')}")
+        return await call(ctx, "GET", f"/v1/mail/messages/{segment(message_id, 'message_id')}")
 
     @mcp.tool()
     async def send_email(

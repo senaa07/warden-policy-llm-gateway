@@ -3,14 +3,9 @@
 from typing import Any
 
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import CallToolResult, TextContent
 
 from warden_tools.servers.common import Backend
-
-
-def _text(text: str, is_error: bool = False) -> CallToolResult:
-    return CallToolResult(content=[TextContent(type="text", text=text)], is_error=is_error)
 
 
 def register(mcp: MCPServer[Any], call: Backend) -> None:
@@ -57,8 +52,5 @@ def register(mcp: MCPServer[Any], call: Backend) -> None:
             "currency": currency,
             "subject": memo,
         }
-        try:
-            return _text(await call(ctx, "POST", "/v1/bank/transfers", json=payload))
-        except ToolError as e:
-            # Returned, not raised: the SDK would put its own prefix before the error code.
-            return _text(str(e), is_error=True)
+        text = await call(ctx, "POST", "/v1/bank/transfers", json=payload)
+        return CallToolResult(content=[TextContent(type="text", text=text)])
