@@ -100,7 +100,6 @@ class WebRuns:
         self.runner: StageRunner | None = None
         self.driver: StepDriver | None = None
         self._unended: dict[str, bool] = {}  # run id -> only if not yet started (Postgres failed)
-        self._refused: dict[str, str] = {}  # run id -> the refusal code
 
     def capacity(self) -> int:
         """Runs in flight at most, over all live api copies (admission counts them all)."""
@@ -202,7 +201,7 @@ class WebRuns:
         not ready (nothing is claimed and failed one by one)."""
         assert self.admission is not None
         adm, pool = self.admission, await self.service.pool()
-        skip = {*self._parked, *self._refused}
+        skip = set(self._parked)
         await self.service.preflight()
         while await adm.in_flight() < self.capacity():
             ids = await adm.candidates(skip)
@@ -219,6 +218,7 @@ class WebRuns:
                 raise
             if got is not None and got.expired:
                 await self._emit_ended(run_id, "RUN_EXPIRED")  # never started: no firewall run
+                self._nopark.discard(run_id)
             if got is None or got.expired:
                 self._release_slot(run_id)
             if got is not None and not got.expired and self.runner is not None:
@@ -227,6 +227,7 @@ class WebRuns:
     async def _settled(self, run_id: str, out: dict[str, Any]) -> None:
         """A run ended or paused: there is room in the line."""
         self._release_slot(run_id)
+        self._nopark.discard(run_id)  # no longer queued: it can never be parked again
         if self.admission is not None:
             self.admission.kick()
 
@@ -246,8 +247,6 @@ class WebRuns:
             await self.runner.stop()
 
     async def _retry_ends(self) -> None:
-        for run_id, code in list(self._refused.items()):
-            await self._end_refused(run_id, code)  # leaves the dict itself when it ends or is moot
         if self._unended:
             rt = await self.service.runtime()
             for run_id, unstarted in list(self._unended.items()):
@@ -294,28 +293,6 @@ class WebRuns:
                 hashlib.sha256(query.encode()).digest(),
             )
         )
-
-    async def _end_refused(self, run_id: str, code: str) -> bool:
-        """End a run the queue refused: failed, question wiped, `run_ended` emitted. False when it
-        was not ended: no row matched (already claimed) or Postgres failed (the id is then kept in
-        `_refused`, retried each round, and reconcile will not push it back)."""
-        try:
-            done = await (await self.service.pool()).fetchval(
-                "UPDATE runs SET status = 'failed', error = $2, ended_at = now(),"
-                " queued_query = NULL WHERE id = $1 AND status = 'queued' RETURNING id",
-                run_id,
-                code,
-            )
-        except Exception as e:  # noqa: BLE001 - reconcile would otherwise start it: say so loudly
-            log.error("refused run %s could not be ended: %s", run_id, type(e).__name__)
-            self._refused[run_id] = code
-            return False
-        if done is None:
-            self._refused.pop(run_id, None)
-            return False
-        self._refused.pop(run_id, None)
-        await self._emit_ended(run_id, code)
-        return True
 
     async def _emit_ended(self, run_id: str, code: str) -> None:
         try:
@@ -695,6 +672,7 @@ class WebRuns:
             if done is None:
                 raise RuntimeError("run no longer running")
             await deps.events.emit(run_id, "run_ended", decision="completed")
+            await _drop_answer_ctx(deps, run_id)  # not the graph's end: nothing else drops it
             return {"run_id": run_id, "status": "completed", "parts": []}
         except Exception as e:  # noqa: BLE001 - class only; the run ends failed
             log.error("saved answer of %s failed to end: %s", run_id, type(e).__name__)
