@@ -55,7 +55,7 @@ func (x *ToolExecutor) readInputs(ctx context.Context, c *Call) ([]pyexecInput, 
 			} else if b, err := json.Marshal(a.JSON); err == nil {
 				in.Content = b
 			} else {
-				return nil, CodeExecutionFailed, err
+				return nil, CodeNotStarted, err
 			}
 			out = append(out, in)
 			continue
@@ -85,7 +85,7 @@ func (x *ToolExecutor) executePyexec(ctx context.Context, c *Call) Outcome {
 	}
 	floor, err := x.outputLabel(c.Req.Tool, c.Run.User, false)
 	if err != nil {
-		return x.failed(ctx, c, CodeExecutionFailed, err)
+		return x.failed(ctx, c, CodeNotStarted, err)
 	}
 	var codeArg any
 	if a := c.Args["code"]; a != nil {
@@ -96,7 +96,7 @@ func (x *ToolExecutor) executePyexec(ctx context.Context, c *Call) Outcome {
 	}
 	code, _ := codeArg.(string)
 	if code == "" {
-		return x.failed(ctx, c, CodeExecutionFailed, errors.New("code is not a string"))
+		return x.failed(ctx, c, CodeNotStarted, errors.New("code is not a string"))
 	}
 	ins, code2, err := x.readInputs(ctx, c)
 	if err != nil {
@@ -135,10 +135,10 @@ func (x *ToolExecutor) executePyexec(ctx context.Context, c *Call) Outcome {
 	switch {
 	case err != nil && errors.Is(callCtx.Err(), context.DeadlineExceeded):
 		return x.failed(ctx, c, CodeSandboxTimeout, err)
-	case errors.Is(err, sandboxclient.ErrUnavailable):
+	case errors.Is(err, sandboxclient.ErrUnavailable) && !errors.Is(err, sandboxclient.ErrReplyLost):
 		return x.failed(ctx, c, CodeSandboxUnavailable, err)
 	case err != nil:
-		return x.failed(ctx, c, CodeExecutionFailed, err)
+		return x.failed(ctx, c, CodeToolReplyLost, err)
 	case res.KilledReason == "timeout":
 		return x.failed(ctx, c, CodeSandboxTimeout, errors.New("code exceeded the wall clock"))
 	}
@@ -148,7 +148,7 @@ func (x *ToolExecutor) executePyexec(ctx context.Context, c *Call) Outcome {
 	}
 	id, err := x.storePyexec(ctx, c, label, ids, res, status, errCode)
 	if err != nil {
-		return x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("store output: %w", err))
+		return x.failed(ctx, c, CodeResultNotSaved, fmt.Errorf("store output: %w", err))
 	}
 	if status == "failed" {
 		return Outcome{Status: StatusFailed, Code: errCode, SafeMessage: SafeMessage(errCode), ToolCallID: c.ToolCallID, OutputValueID: id}

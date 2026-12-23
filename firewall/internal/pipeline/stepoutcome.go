@@ -6,6 +6,8 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/senaa07/warden/firewall/internal/codes"
 )
 
 // ErrStepRunNotFound is returned by StepOutcome for an unknown run.
@@ -100,7 +102,10 @@ func (p *Pipeline) StepOutcome(ctx context.Context, runID string, step int) (Ste
 		case pick.Status == "succeeded":
 			res.Outcome, res.OutputValueID = "done", pick.Out
 		case pick.Status == "executing" || (pick.Status == "failed" && pick.Started):
-			res.Outcome, res.Code = "unknown", ""
+			res.Outcome = "unknown"
+			if pick.Code != "" && codes.Ran(pick.Code) != "no" {
+				res.Code = pick.Code // a reason that says "did not run" would contradict unknown
+			}
 		case pick.Status == "pending_approval" && pick.Approval != "":
 			res.Outcome, res.ApprovalID = "pending_approval", pick.Approval
 			if err := tx.QueryRow(ctx, `SELECT kind FROM approvals WHERE id = $1`, pick.Approval).Scan(&res.Kind); err != nil {

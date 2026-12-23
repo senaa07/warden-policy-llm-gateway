@@ -784,7 +784,7 @@ func TestStepOutcomeRoute(t *testing.T) {
 		t.Fatalf("unknown run: %d %s", rec.Code, rec.Body)
 	}
 	rec := get("api", e.run, "2")
-	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"outcome":"done","changes":true,"output_value_id":"v_1"}` {
+	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"outcome":"done","changes":true,"output_value_id":"v_1","result_code":200}` {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 }
