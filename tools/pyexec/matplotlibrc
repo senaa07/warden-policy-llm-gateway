@@ -1,0 +1,5 @@
+# Chart defaults of the sandbox image: long labels stay inside a sharp picture.
+figure.figsize: 8, 5
+figure.autolayout: True
+savefig.bbox: tight
+savefig.dpi: 150

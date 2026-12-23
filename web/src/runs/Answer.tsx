@@ -6,8 +6,10 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { DataTable } from "@/runs/DataTable";
 import type { Ref } from "@/runs/events";
 import { classifyRevealed, sourceLabel, readersText } from "@/runs/format";
+import { splitOutput } from "@/runs/structured";
 
 // "untrusted" only says where a text came from, so here it is said in plain words, not as an alarm.
 // The Details timeline and the approvals keep the technical word.
@@ -67,16 +69,26 @@ function Part({ runId, r, index }: { runId: string; r: Ref; index: number }) {
     const py = q.data.python;
     if (py) {
       const base = `/api/v1/runs/${encodeURIComponent(runId)}/values/${encodeURIComponent(r.value_id)}/files/`;
+      const output = splitOutput(q.data.content);
+      const rows = output.reduce((n, s) => (s.kind === "table" ? n + s.table.rows.length : n), 0);
       body = (
-        <div className="flex flex-col gap-2">
+        <div className="flex min-w-0 flex-col gap-3">
           {py.failed && <p className="text-sm text-destructive">The program failed.</p>}
-          {q.data.content !== "" && <pre className="whitespace-pre-wrap break-words text-sm">{q.data.content}</pre>}
+          {output.map((s, i) =>
+            s.kind === "table" ? (
+              <DataTable key={i} table={s.table} />
+            ) : (
+              <pre key={i} className="whitespace-pre-wrap break-words text-sm">
+                {s.text}
+              </pre>
+            ),
+          )}
           {py.images.map((im) => (
             <img
               key={im.file_id}
               src={base + encodeURIComponent(im.file_id)}
-              alt="Chart made by the program"
-              className="max-w-full"
+              alt={`Chart made by the program: ${im.name}${rows > 0 ? `. The program also printed a table with ${rows} rows, shown before the chart.` : ""}`}
+              className="h-auto max-w-full self-start rounded-lg border"
             />
           ))}
         </div>
