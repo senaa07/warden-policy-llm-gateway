@@ -97,6 +97,7 @@ def create_app(
             task.cancel()  # do not wait on an in-flight warm
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+            await ollama.aclose()
             if lazy is not None:
                 await lazy.close()
 

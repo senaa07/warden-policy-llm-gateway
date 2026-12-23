@@ -15,6 +15,7 @@ from warden_common.errors import WardenError
 from warden_common.service_token import mint
 from warden_common.tracing import traceparent_headers
 
+from warden_api.firewall_client import shared_client
 from warden_api.ids import path_id
 
 Purpose = Literal["extract", "answer", "control", "view"]
@@ -69,16 +70,16 @@ class ContentClient:
         if purpose == "view" and viewer:
             headers["X-Warden-Viewer"] = viewer
         try:
-            async with httpx.AsyncClient(timeout=10, transport=self._transport) as c:
-                r = await c.get(
-                    f"{self._base}/v1/values/{value_id}/content",
-                    params={
-                        "purpose": purpose,
-                        **({"run_id": run_id} if run_id else {}),
-                        **({"declared": "true"} if declared and purpose == "extract" else {}),
-                    },
-                    headers=headers,
-                )
+            r = await shared_client(self._transport).get(
+                f"{self._base}/v1/values/{value_id}/content",
+                params={
+                    "purpose": purpose,
+                    **({"run_id": run_id} if run_id else {}),
+                    **({"declared": "true"} if declared and purpose == "extract" else {}),
+                },
+                headers=headers,
+                timeout=10,
+            )
         except httpx.HTTPError as e:
             raise WardenError("FIREWALL_UNAVAILABLE", "firewall unreachable", 503) from e
         if r.status_code != 200:

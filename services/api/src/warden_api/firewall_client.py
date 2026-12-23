@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Collection
 from dataclasses import dataclass, field
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -179,6 +180,39 @@ def _parse_outcome(r: httpx.Response, external: bool = False) -> ToolCallResult:
     return res
 
 
+# One long-lived HTTP client per event loop and transport, for every internal call of the api:
+# building one takes about 10 ms of CPU on the loop, so it is not paid per request. It keeps no
+# cookies and no header of a call (each call passes its own token and timeout) and never sends a
+# request twice. An idle connection is dropped after KEEPALIVE_S, well before a server closes it
+# (uvicorn and so LiteLLM: 5 s), so a request is not written into a closing connection; one the
+# server already closed (a restart) is seen as closed when taken from the pool and replaced.
+KEEPALIVE_S = 2.0
+_Key = tuple[asyncio.AbstractEventLoop, httpx.AsyncBaseTransport | None]
+_clients: dict[_Key, httpx.AsyncClient] = {}
+
+
+def shared_client(transport: httpx.AsyncBaseTransport | None = None) -> httpx.AsyncClient:
+    """The running loop's client. Pass `timeout` on every request."""
+    key = (asyncio.get_running_loop(), transport)
+    client = _clients.get(key)
+    if client is None:
+        for old in [k for k in _clients if k[0].is_closed()]:
+            del _clients[old]
+        client = _clients[key] = httpx.AsyncClient(
+            transport=transport,
+            # no cap on connections, as when every call had a client of its own
+            limits=httpx.Limits(max_keepalive_connections=20, keepalive_expiry=KEEPALIVE_S),
+            cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
+        )
+    return client
+
+
+async def close_clients() -> None:
+    loop = asyncio.get_running_loop()
+    for key in [k for k in _clients if k[0] is loop]:
+        await _clients.pop(key).aclose()
+
+
 class FirewallClient:
     def __init__(
         self,
@@ -201,16 +235,13 @@ class FirewallClient:
     ) -> httpx.Response:
         checked_path(path)  # an id with `/`, dots or `#` never reaches a URL
         try:
-            async with httpx.AsyncClient(timeout=30, transport=self._transport) as c:
-                return await c.request(
-                    method,
-                    f"{self._base}{path}",
-                    json=body,
-                    headers={
-                        **headers,
-                        **traceparent_headers(),
-                    },  # the firewall's spans join the run
-                )
+            return await shared_client(self._transport).request(
+                method,
+                f"{self._base}{path}",
+                json=body,
+                headers={**headers, **traceparent_headers()},  # the firewall's spans join the run
+                timeout=30,
+            )
         except httpx.HTTPError as e:
             raise WardenError("FIREWALL_UNAVAILABLE", "firewall unreachable", 503) from e
 
@@ -470,8 +501,9 @@ class FirewallValues:
         """GET /v1/values/{id}: metadata and effective label, never content."""
         path_id(value_id)
         try:
-            async with httpx.AsyncClient(timeout=10, transport=self._transport) as c:
-                r = await c.get(f"{self._base}/v1/values/{value_id}", headers=self._headers())
+            r = await shared_client(self._transport).get(
+                f"{self._base}/v1/values/{value_id}", headers=self._headers(), timeout=10
+            )
         except httpx.HTTPError as e:
             raise WardenError("FIREWALL_UNAVAILABLE", "firewall unreachable", 503) from e
         if r.status_code != 200:
@@ -498,10 +530,9 @@ class FirewallValues:
         if run_id:
             body["run_id"] = run_id  # the firewall refuses parents outside this run
         try:
-            async with httpx.AsyncClient(timeout=10, transport=self._transport) as c:
-                r = await c.post(
-                    f"{self._base}/v1/values/derive", json=body, headers=self._headers()
-                )
+            r = await shared_client(self._transport).post(
+                f"{self._base}/v1/values/derive", json=body, headers=self._headers(), timeout=10
+            )
         except httpx.HTTPError as e:
             raise WardenError("FIREWALL_UNAVAILABLE", "firewall unreachable", 503) from e
         if r.status_code != 201:

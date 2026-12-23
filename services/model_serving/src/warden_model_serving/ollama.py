@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
 
 import httpx
@@ -14,6 +15,7 @@ log = logging.getLogger(__name__)
 CONNECT_TIMEOUT_S = 2.0
 CONTEXT_TTL_S = 10.0
 GET_TIMEOUT_S = 2.0
+KEEPALIVE_S = 2.0  # an idle connection is dropped well before the other side closes it
 
 
 def _unavailable(e: Exception) -> WardenError:
@@ -27,12 +29,28 @@ class OllamaClient:
         self._base = base_url.rstrip("/")
         self._timeout = timeout_s
         self._ctx: dict[str, tuple[int, float]] = {}  # normalized tag -> (context_length, seen_at)
+        self._http: tuple[asyncio.AbstractEventLoop, httpx.AsyncClient] | None = None
+
+    def _client(self) -> httpx.AsyncClient:
+        """One long-lived client (building one blocks the loop); it keeps no cookies."""
+        loop = asyncio.get_running_loop()
+        if self._http is None or self._http[0] is not loop:
+            client = httpx.AsyncClient(
+                limits=httpx.Limits(max_keepalive_connections=20, keepalive_expiry=KEEPALIVE_S),
+                cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
+            )
+            self._http = (loop, client)
+        return self._http[1]
+
+    async def aclose(self) -> None:
+        if self._http is not None and self._http[0] is asyncio.get_running_loop():
+            await self._http[1].aclose()
+        self._http = None
 
     async def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         try:
             timeout = httpx.Timeout(self._timeout, connect=CONNECT_TIMEOUT_S)
-            async with httpx.AsyncClient(timeout=timeout) as c:
-                r = await c.post(f"{self._base}{path}", json=body)
+            r = await self._client().post(f"{self._base}{path}", json=body, timeout=timeout)
         except (httpx.HTTPError, TimeoutError) as e:
             raise _unavailable(e) from e
         if r.status_code >= 500:
@@ -58,8 +76,7 @@ class OllamaClient:
     async def _get(self, path: str) -> dict[str, Any]:
         try:
             async with asyncio.timeout(GET_TIMEOUT_S):
-                async with httpx.AsyncClient(timeout=httpx.Timeout(GET_TIMEOUT_S)) as c:
-                    r = await c.get(f"{self._base}{path}")
+                r = await self._client().get(f"{self._base}{path}", timeout=GET_TIMEOUT_S)
         except (httpx.HTTPError, TimeoutError) as e:
             raise _unavailable(e) from e
         if r.status_code >= 400:

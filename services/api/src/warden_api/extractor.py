@@ -30,7 +30,7 @@ from warden_api.figures import (
     periods_text,
     unsupported,
 )
-from warden_api.firewall_client import FirewallValues
+from warden_api.firewall_client import FirewallValues, shared_client
 from warden_api.plan.extract_schema import schema_problem
 from warden_api.planner import now_local, today_text
 from warden_api.rag_manifest import chunk_values_of
@@ -388,6 +388,9 @@ class Extractor:
         body = {
             "model": MODEL,
             "temperature": 0,
+            # no legal reply is longer (MAX_OUTPUT_CHARS; a token is at least one character); a cut
+            # reply is not valid JSON and is refused like any other
+            "max_tokens": MAX_OUTPUT_CHARS,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
@@ -399,12 +402,12 @@ class Extractor:
             "metadata": {"run_id": run_id, **llm_trace_meta("extract")},
         }
         try:
-            async with httpx.AsyncClient(timeout=120, transport=self._transport) as c:
-                r = await c.post(
-                    f"{self._gateway}/v1/chat/completions",
-                    json=body,
-                    headers={"Authorization": f"Bearer {self._key}"},
-                )
+            r = await shared_client(self._transport).post(
+                f"{self._gateway}/v1/chat/completions",
+                json=body,
+                headers={"Authorization": f"Bearer {self._key}"},
+                timeout=120,
+            )
         except httpx.TimeoutException as e:
             raise ModelBusy(f"extractor gateway timed out: {type(e).__name__}") from e
         except httpx.HTTPError as e:
