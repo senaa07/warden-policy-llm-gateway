@@ -84,7 +84,6 @@ function UserRow({ u, groups }: { u: AdminUser; groups: string[] }) {
         <div className="flex flex-wrap gap-2">
           <Button
             variant="outline"
-            size="sm"
             aria-expanded={panel === "roles"}
             onClick={(e) => openPanel("roles", e.currentTarget)}
           >
@@ -92,7 +91,6 @@ function UserRow({ u, groups }: { u: AdminUser; groups: string[] }) {
           </Button>
           <Button
             variant="outline"
-            size="sm"
             aria-expanded={panel === "password"}
             onClick={(e) => openPanel("password", e.currentTarget)}
           >
@@ -101,7 +99,6 @@ function UserRow({ u, groups }: { u: AdminUser; groups: string[] }) {
           {u.disabled ? (
             <Button
               variant="outline"
-              size="sm"
               loading={patch.isPending && panel === null}
               onClick={() => {
                 close();
@@ -113,7 +110,6 @@ function UserRow({ u, groups }: { u: AdminUser; groups: string[] }) {
           ) : (
             <Button
               variant="outline"
-              size="sm"
               className="text-destructive hover:text-destructive"
               aria-expanded={panel === "disable"}
               onClick={(e) => openPanel("disable", e.currentTarget)}
@@ -130,10 +126,10 @@ function UserRow({ u, groups }: { u: AdminUser; groups: string[] }) {
             <Automatic groups={u.automatic_groups} />
             {patch.isError && <AdminError error={patch.error} />}
             <div className="flex flex-wrap gap-2">
-              <Button size="sm" loading={patch.isPending} onClick={() => patch.mutate({ roles, groups: grp })}>
+              <Button loading={patch.isPending} onClick={() => patch.mutate({ roles, groups: grp })}>
                 Save
               </Button>
-              <Button size="sm" variant="outline" onClick={close}>
+              <Button variant="outline" onClick={close}>
                 Cancel
               </Button>
             </div>
@@ -166,10 +162,10 @@ function UserRow({ u, groups }: { u: AdminUser; groups: string[] }) {
             <PasswordField id={`pw-${u.id}`} value={password} onChange={setPassword} />
             {reset.isError && <AdminError error={reset.error} />}
             <div className="flex flex-wrap gap-2">
-              <Button type="submit" size="sm" loading={reset.isPending} disabled={password.length < MIN_PW}>
+              <Button type="submit" loading={reset.isPending} disabled={password.length < MIN_PW}>
                 Set password
               </Button>
-              <Button type="button" size="sm" variant="outline" onClick={close}>
+              <Button type="button" variant="outline" onClick={close}>
                 Cancel
               </Button>
             </div>
