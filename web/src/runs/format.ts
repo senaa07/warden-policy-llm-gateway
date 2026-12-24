@@ -67,6 +67,7 @@ export function classifyRevealed(content: string): Revealed {
 // A run can fail after one of its actions already ran, so a code that can end a run never says to
 // simply ask or try again: it says to check first. Only a code of a run that never ran may.
 const CHECK = "Check what already happened before you ask again.";
+const MAYBE = `It may or may not have happened. ${CHECK}`;
 const NO_ACCESS = "You can't read this item, or it doesn't exist.";
 const NEEDS_APPROVAL = "This step needs someone to approve it first.";
 const TRY_LATER = `A part of Warden is not available right now. ${CHECK}`;
@@ -113,13 +114,29 @@ export const CODE_TEXT: Record<string, string> = {
   EXTRACTION_FAILED: `Warden could not read the answer from the data. ${CHECK}`,
   NUMBER_NOT_IN_SOURCE: `The answer had a number or date that is not in the data, so it was not shown. ${CHECK}`,
   LLM_CONFIDENTIALITY_EXCEEDED: "This data is too sensitive for the model, so the step was stopped.",
-  TOOL_ERROR: "The tool could not find this item, or it failed.",
+  TOOL_ERROR: `The tool reported an error. ${CHECK}`,
+  NOT_FOUND: NO_ACCESS,
+  INVALID_ARGUMENT: "The tool did not accept a detail of this step, so it was not done.",
+  IDEMPOTENCY_CONFLICT: "This was already used for something else, so it was not done.",
+  TOOL_CREDENTIAL_MISSING: `The tool had no permission for this step. ${CHECK}`,
+  TOOL_CREDENTIAL_INVALID: `The tool had no permission for this step. ${CHECK}`,
+  EXECUTION_NOT_STARTED: `This step could not be started, so it was not done. ${CHECK}`,
+  BANK_UNAVAILABLE: "The bank is not available, so nothing was sent.",
+  FIREWALL_UNAVAILABLE: TRY_LATER,
+  TOOL_REPLY_LOST: `The tool was called, but its answer was lost. ${MAYBE}`,
+  FIREWALL_REPLY_LOST: `The step was sent, but no answer came back. ${MAYBE}`,
+  FIREWALL_ERROR: `The answer about this step could not be read. ${MAYBE}`,
+  BACKEND_ERROR: `The service behind the tool reported an error. ${MAYBE}`,
+  BACKEND_UNAVAILABLE: `The service behind the tool did not answer. ${MAYBE}`,
+  WORKER_LOST: `Warden restarted while this step was running. ${MAYBE}`,
+  RESULT_NOT_SAVED: `This step ran, but its result could not be saved. ${CHECK}`,
+  RESULT_UNAVAILABLE: `This step ran, but its result could not be saved. ${CHECK}`,
   TOOL_OUTCOME_UNKNOWN:
     "The tool did not answer, so Warden does not know if it worked. Check before you ask again.",
   EXECUTION_FAILED: `The tool failed, and the action may have happened. ${CHECK}`,
   EXECUTION_INTERRUPTED: "The step was interrupted. Check the result before you ask again.",
   EXTERNAL_RESULT_TIMEOUT: "The tool took too long. Check the result before you ask again.",
-  OUTPUT_SHAPE_MISMATCH: "The tool gave an answer in an unexpected form, so it was not used.",
+  OUTPUT_SHAPE_MISMATCH: `The step ran, but the tool answered in an unexpected form, so the result was dropped. ${CHECK}`,
   SANDBOX_TIMEOUT: `The program ran too long and was stopped. ${CHECK}`,
   SANDBOX_UNAVAILABLE: TRY_LATER,
   STEP_FAILED: `A step failed, so the run stopped. ${CHECK}`,

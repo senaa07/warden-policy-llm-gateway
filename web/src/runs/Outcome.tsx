@@ -10,6 +10,7 @@ const LABELS: Record<string, string> = {
   blocked: "Blocked",
   unknown: "Outcome unknown",
   failed: "Failed",
+  ran: "Ran, result not saved",
 };
 
 export function OutcomeLabel({ outcome }: { outcome: string | undefined }) {
