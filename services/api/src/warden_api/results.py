@@ -98,6 +98,8 @@ TEXTS: dict[str, str] = {
     ),
     "EXECUTION_NOT_STARTED": f"This step could not be started. {_NOTHING} {_AGAIN}",
     "INVALID_ARGUMENT": f"The tool did not accept a detail of the action. {_NOTHING}",
+    "TOOL_CREDENTIAL_MISSING": f"The tool had no permission for this step. {_NOTHING}",
+    "TOOL_CREDENTIAL_INVALID": f"The tool had no permission for this step. {_NOTHING}",
     "BANK_UNAVAILABLE": f"The bank is not available right now. Nothing was sent. {_AGAIN}",
     "IDEMPOTENCY_CONFLICT": f"This was already used for something else. {_NOTHING}",
     "GROUP_REQUIRED": f"This is limited to certain groups and you are not a member. {_NOTHING}",
@@ -434,7 +436,7 @@ def later_text(result: Result) -> str:
     "try again" would repeat it."""
     text = re.sub(r"\bNothing was (?=done|sent)", "That step was not ", fixed_text(result, {}))
     text = re.sub(r"\bnothing was (?=done|sent)", "that step was not ", text)
-    return re.sub(r"(Please try again|Try again later)\.", _NO_REPEAT, text)
+    return re.sub(r"(Please try again|Try again later|Start a new request)\.", _NO_REPEAT, text)
 
 
 def _invented(message: str, sources: list[str]) -> bool:

@@ -12,6 +12,8 @@ API = "services/api/src/warden_api"
 MADE = {
     "firewall/internal/pipeline/*.go": r'\bCode\w+\s*=\s*"([A-Z_]+)"',
     "firewall/internal/capability/capability.go": r'"((?:CAPABILITY|BUDGET)_[A-Z_]+)"',
+    "firewall/internal/api/runs.go": r'WriteError\([^"]*"([A-Z_]+)"',
+    "firewall/internal/api/values.go": r'WriteError\([^"]*"([A-Z_]+)"',
     "policies/rego/toolcall.rego": r'"([A-Z]+(?:_[A-Z]+)+)"',
     "tools/warden_tools/**/*.py": r'(?:tool_error|WardenError)\(\s*"([A-Z_]+)"',
     f"{API}/executor.py": r'RunStop\(\s*"\w+",\s*"([A-Z_]+)"',

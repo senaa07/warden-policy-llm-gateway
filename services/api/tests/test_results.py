@@ -180,6 +180,8 @@ def test_every_tool_with_a_recipient_has_a_sentence() -> None:
 def test_a_later_stop_never_denies_the_action_that_ran() -> None:
     for code in TEXTS:
         said = later_text(result_of("failed", code))
-        assert not re.search(r"(?i)nothing was (done|sent)|(?<!before you )try again", said), code
+        assert not re.search(
+            r"(?i)nothing was (done|sent)|(?<!before you )try again|start a new", said
+        ), code
     rejected = later_text(result_of("failed", "APPROVAL_REJECTED"))
     assert rejected == "An approver rejected this, so that step was not done."

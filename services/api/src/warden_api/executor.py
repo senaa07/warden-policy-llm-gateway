@@ -669,11 +669,14 @@ class Executor:
         if found is not None:
             return found
         try:
-            return await send(n)
+            out = await send(n)
         except WardenError as e:
             if ran(e.code) == "no":
                 raise
             raise stop(e.code) from None
+        if out.status == "blocked" and out.code == "STEP_ALREADY_USED" and ran(why) != "no":
+            raise stop(why)  # the first send arrived after all: that one may have run
+        return out
 
     async def _trace_decided(
         self, tool: str, res: ToolCallResult, fw_args: dict[str, dict[str, Any]], resubmit: bool

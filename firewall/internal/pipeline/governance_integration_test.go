@@ -1052,6 +1052,16 @@ func TestStepOutcomeAndSingleStep(t *testing.T) {
 	if r := outcome(55); r.Code != CodeToolReplyLost {
 		t.Fatalf("lost reply code: %+v", r)
 	}
+	// approved (or confirmed) but not used in time: it never ran, and the reason says so
+	for step, kind := range map[int]string{58: "approver", 59: "user_confirm"} {
+		seed(step, "pending_approval", "", false)
+		x.q(`INSERT INTO approvals (id, tool_call_id, decision_id, requested_from, status, shown_provenance, expires_at, kind)
+			SELECT 'ap_seed' || ($1::int)::text, 'tc_seed' || ($1::int)::text, max(id), 'role:x', 'approved', '{}', now() - interval '1 minute', $2
+			FROM policy_decisions RETURNING id`, step, kind)
+	}
+	if a, c := outcome(58), outcome(59); a.Outcome != "failed" || a.Code != CodeApprovalTimeout || c.Outcome != "failed" || c.Code != CodeConfirmTimeout {
+		t.Fatalf("unused approvals: %+v %+v", a, c)
+	}
 	// a started call that changes something blocks its step for ever; one that never started may go again
 	if b := send(53); b.Status != StatusBlocked || b.Code != CodeStepAlreadyUsed {
 		t.Fatalf("a started failed sending call may not run again: %+v", b)

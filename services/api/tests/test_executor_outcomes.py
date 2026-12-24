@@ -93,6 +93,16 @@ async def test_a_call_ends_with_the_exact_reason() -> None:
                 step(tool), [], {}, dict(STATE), None
             )
         assert r.value.code == "FIREWALL_REPLY_LOST"
+        # the first send arrives after the record was read: "already used" would deny it
+        late = Fw(sent, CallOutcome("none"))
+        answers: Any = iter([sent, ToolCallResult("blocked", code="STEP_ALREADY_USED")])
+
+        async def toolcall(*a: Any, **k: Any) -> ToolCallResult:
+            late.result = next(answers)  # noqa: B023
+            return await Fw.toolcall(late)  # noqa: B023
+
+        late.toolcall = toolcall  # type: ignore[method-assign]
+        assert (await ended(late, tool)).code == "FIREWALL_REPLY_LOST"
 
 
 async def test_the_receipt_id_is_kept() -> None:

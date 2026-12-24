@@ -121,7 +121,7 @@ export const CODE_TEXT: Record<string, string> = {
   TOOL_CREDENTIAL_MISSING: `The tool had no permission for this step. ${CHECK}`,
   TOOL_CREDENTIAL_INVALID: `The tool had no permission for this step. ${CHECK}`,
   EXECUTION_NOT_STARTED: `This step could not be started, so it was not done. ${CHECK}`,
-  BANK_UNAVAILABLE: "The bank is not available, so nothing was sent.",
+  BANK_UNAVAILABLE: "The bank is not available, so this transfer was not made.",
   FIREWALL_UNAVAILABLE: TRY_LATER,
   TOOL_REPLY_LOST: `The tool was called, but its answer was lost. ${MAYBE}`,
   FIREWALL_REPLY_LOST: `The step was sent, but no answer came back. ${MAYBE}`,

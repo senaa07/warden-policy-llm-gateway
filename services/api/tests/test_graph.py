@@ -1150,7 +1150,7 @@ async def test_trace_failure_never_stops_a_run(monkeypatch: pytest.MonkeyPatch) 
     assert outcome_of("failed", "GROUP_REQUIRED", [{"code": "GROUP_REQUIRED"}]) == "blocked"
     assert outcome_of("failed", "NO_SKILL_MATCH", []) == "blocked"
     assert outcome_of("failed", "PLANNER_FAILED", []) == "failed"
-    for infra in ("EXECUTION_FAILED", "TOOL_ERROR", "SANDBOX_UNAVAILABLE", "RAG_UNAVAILABLE"):
+    for infra in ("EXECUTION_FAILED", "TOOL_ERROR", "RAG_UNAVAILABLE", "INVALID_ARGUMENT"):
         assert outcome_of("failed", infra, [{"code": infra}]) == "failed"  # never `blocked`
     assert outcome_of("failed", "OUTPUT_SHAPE_MISMATCH", [{"code": "x"}]) == "blocked"
     assert outcome_of("waiting_approval", "", []) == "approval"
