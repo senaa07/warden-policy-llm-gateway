@@ -12,7 +12,7 @@ def _end(start: str) -> str:
     """One-hour default duration; falls back to the start text if it is not ISO 8601."""
     try:
         return (datetime.fromisoformat(start) + timedelta(hours=1)).isoformat()
-    except ValueError:
+    except (ValueError, OverflowError):
         return start
 
 

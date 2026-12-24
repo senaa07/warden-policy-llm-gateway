@@ -47,7 +47,7 @@ def scope_of(token: str) -> str:
     try:
         claims = jwt.decode(token, options={"verify_signature": False})
     except jwt.PyJWTError as e:
-        raise CredentialError(f"invalid credential: {e}") from e
+        raise CredentialError("the credential is invalid or expired") from e
     scope = claims.get("scope")
     if not isinstance(scope, str):
         raise CredentialError("credential has no scope")
@@ -96,4 +96,4 @@ def _claims(token: str, key: str | None) -> dict[str, Any]:
             options={"require": ["exp", "jti", "sub", "scope"]},
         )
     except jwt.PyJWTError as e:
-        raise CredentialError(f"invalid credential: {e}") from e
+        raise CredentialError("the credential is invalid or expired") from e

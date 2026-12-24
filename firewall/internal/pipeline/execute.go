@@ -154,8 +154,8 @@ func (x *ToolExecutor) failed(ctx context.Context, c *Call, code string, cause e
 		x.logger().Error("tool_calls update after failure", "tool_call", c.ToolCallID, "err", err)
 		if code == CodeOutputShapeMismatch {
 			// The audit row could not be written, so the status update rolled back with it. Never leave
-			// the call executing: close it on its own as AUDIT_UNAVAILABLE (the output is never stored).
-			code = CodeAuditUnavailable
+			// the call executing: close it on its own as RESULT_NOT_SAVED (the tool ran; its output is never stored).
+			code = CodeResultNotSaved
 			if _, uerr := x.DB.Pool.Exec(ctx, `UPDATE tool_calls SET status='failed', error_code=$2, finished_at=now()
 				WHERE id=$1 AND status IN ('decided','executing')`, c.ToolCallID, code); uerr != nil {
 				x.logger().Error("tool_calls fallback update", "tool_call", c.ToolCallID, "err", uerr)
@@ -199,23 +199,23 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 	// Everything that can fail without side effects happens before the tool is called.
 	label, err := x.outputLabel(c.Req.Tool, c.Run.User, false)
 	if err != nil {
-		return x.failed(ctx, c, CodeExecutionFailed, err)
+		return x.failed(ctx, c, CodeNotStarted, err)
 	}
 	c.OutputLabel = &label
 	var email string
 	if err := x.DB.Pool.QueryRow(ctx, `SELECT COALESCE(attributes->>'email','') FROM principals WHERE id = $1`, c.Run.User).Scan(&email); err != nil || email == "" {
-		return x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("mailbox of %s: %w", c.Run.User, errors.Join(err, errors.New("empty email"))))
+		return x.failed(ctx, c, CodeNotStarted, fmt.Errorf("mailbox of %s: %w", c.Run.User, errors.Join(err, errors.New("empty email"))))
 	}
 	limit, err := x.timeout(ctx)
 	if err != nil {
-		return x.failed(ctx, c, CodeExecutionFailed, err)
+		return x.failed(ctx, c, CodeNotStarted, err)
 	}
 	sess, err := x.Callers(ctx, c.Req.RunID, server)
 	if errors.Is(err, sandboxclient.ErrUnavailable) {
 		return x.failed(ctx, c, CodeSandboxUnavailable, err)
 	}
 	if err != nil || sess == nil {
-		return x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("session: %w", errors.Join(err, errors.New("no session"))))
+		return x.failed(ctx, c, CodeNotStarted, fmt.Errorf("session: %w", errors.Join(err, errors.New("no session"))))
 	}
 	args := resolveArgs(c)
 
@@ -225,7 +225,7 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 	// The credential is minted last so session setup does not eat into its 60 s.
 	cred, err := x.Broker.Mint(email, c.Req.Tool, c.ToolCallID)
 	if err != nil {
-		return x.failed(ctx, c, CodeExecutionFailed, err)
+		return x.failed(ctx, c, CodeNotStarted, err)
 	}
 	if out := x.markExecuting(ctx, c); out != nil {
 		return *out
@@ -242,7 +242,9 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 	case err != nil && errors.Is(callCtx.Err(), context.DeadlineExceeded):
 		return x.failed(ctx, c, CodeSandboxTimeout, toolErr{err})
 	case err != nil:
-		return x.failed(ctx, c, CodeExecutionFailed, toolErr{err})
+		// Every error counts as a lost reply: the SDK reports a refused connection, a reset after the
+		// request was written and an unreadable answer alike.
+		return x.failed(ctx, c, CodeToolReplyLost, toolErr{err})
 	}
 
 	parents := parentsOf(c)
@@ -251,29 +253,30 @@ func (x *ToolExecutor) execute(ctx context.Context, c *Call, server, name string
 		if text == "" {
 			text = "tool reported an error"
 		}
+		code := x.toolReason(ctx, c.ToolCallID, c.Req.Tool, text)
 		el, lerr := x.outputLabel(c.Req.Tool, c.Run.User, true)
 		if lerr != nil {
-			return x.failed(ctx, c, CodeToolError, lerr)
+			return x.failed(ctx, c, code, lerr)
 		}
-		id, serr := x.finish(ctx, c, "failed", CodeToolError, el, "text", []byte(text), parents)
+		id, serr := x.finish(ctx, c, "failed", code, el, "text", []byte(text), parents)
 		if serr != nil {
-			return x.failed(ctx, c, CodeToolError, serr)
+			return x.failed(ctx, c, code, serr)
 		}
-		return Outcome{Status: StatusFailed, Code: CodeToolError, SafeMessage: SafeMessage(CodeToolError), ToolCallID: c.ToolCallID, OutputValueID: id}
+		return Outcome{Status: StatusFailed, Code: code, SafeMessage: SafeMessage(code), ToolCallID: c.ToolCallID, OutputValueID: id}
 	}
 	if res.Text == "" && res.Structured == nil && res.NonText > 0 {
-		return x.failed(ctx, c, CodeExecutionFailed, errors.New("result has only non-text content, which is not carried"))
+		return x.failed(ctx, c, CodeResultNotSaved, errors.New("result has only non-text content, which is not carried"))
 	}
 	content, vtype, cerr := contentOf(res, x.hasFields(c.Req.Tool))
 	if errors.Is(cerr, errShapeMismatch) {
 		return x.failed(ctx, c, CodeOutputShapeMismatch, cerr)
 	}
 	if cerr != nil {
-		return x.failed(ctx, c, CodeExecutionFailed, cerr)
+		return x.failed(ctx, c, CodeResultNotSaved, cerr)
 	}
 	id, serr := x.finish(ctx, c, "succeeded", "", label, vtype, content, parents)
 	if serr != nil {
-		return x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("store output: %w", serr))
+		return x.failed(ctx, c, CodeResultNotSaved, fmt.Errorf("store output: %w", serr))
 	}
 	return Outcome{Status: StatusAllowed, ToolCallID: c.ToolCallID, OutputValueID: id}
 }
@@ -421,7 +424,7 @@ func (x *ToolExecutor) markExecuting(ctx context.Context, c *Call) *Outcome {
 	tag, err := x.DB.Pool.Exec(ctx, `UPDATE tool_calls tc SET status='executing', started_at=now() FROM runs r
 		WHERE tc.id=$1 AND tc.status='decided' AND r.id = tc.run_id AND r.status IN ('running','waiting_approval')`, c.ToolCallID)
 	if err != nil {
-		out := x.failed(ctx, c, CodeExecutionFailed, fmt.Errorf("mark executing: %w", err))
+		out := x.failed(ctx, c, CodeNotStarted, fmt.Errorf("mark executing: %w", err))
 		return &out
 	}
 	if tag.RowsAffected() != 1 {

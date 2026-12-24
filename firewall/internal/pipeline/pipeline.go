@@ -100,7 +100,7 @@ func (p *Pipeline) Decide(ctx context.Context, req Request, token string) Outcom
 		res, err := p.Exec.Execute(ctx, c, out.DecisionID)
 		if err != nil {
 			p.logger().Error("execution failed", "run", req.RunID, "tool", req.Tool, "err", err)
-			return Outcome{Status: StatusFailed, Code: CodeExecutionFailed, SafeMessage: SafeMessage(CodeExecutionFailed), ToolCallID: out.ToolCallID, DecisionID: out.DecisionID}
+			return Outcome{Status: StatusFailed, Code: CodeToolReplyLost, SafeMessage: SafeMessage(CodeToolReplyLost), ToolCallID: out.ToolCallID, DecisionID: out.DecisionID}
 		}
 		return res
 	}

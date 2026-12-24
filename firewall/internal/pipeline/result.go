@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/senaa07/warden/firewall/internal/capability"
+	"github.com/senaa07/warden/firewall/internal/codes"
 	"github.com/senaa07/warden/firewall/internal/values"
 )
 
@@ -28,6 +30,24 @@ type ResultOutcome struct {
 	Status        string `json:"status"` // succeeded | failed
 	ToolCallID    string `json:"tool_call_id"`
 	OutputValueID string `json:"output_value_id"`
+	Code          string `json:"code,omitempty"`
+}
+
+// toolReason is the reason of an error the tool itself reported (codes.FromTool), from its untrusted
+// text. A read error counts as a tool that changes something.
+func (x *ToolExecutor) toolReason(ctx context.Context, toolCallID, tool, text string) string {
+	changes := true
+	if err := x.DB.Pool.QueryRow(context.WithoutCancel(ctx), `SELECT `+changesSQL+` FROM tool_calls tc WHERE tc.id = $1`, toolCallID).Scan(&changes); err != nil {
+		changes = true
+		x.logger().Error("tool error: read the tool record", "tool_call", toolCallID, "err", err)
+	}
+	return reasonFromTool(tool, changes, text)
+}
+
+// reasonFromTool drops the prefix FastMCP puts before a tool's own error text.
+func reasonFromTool(tool string, changes bool, text string) string {
+	_, name, _ := strings.Cut(tool, ".")
+	return codes.FromTool(tool, changes, strings.TrimPrefix(text, "Error executing tool "+name+": "))
 }
 
 type extCall struct {
@@ -113,7 +133,7 @@ func (x *ToolExecutor) Result(ctx context.Context, toolCallID, token, content st
 	}
 	final, errCode := "succeeded", ""
 	if isError {
-		final, errCode = "failed", CodeToolError
+		final, errCode = "failed", x.toolReason(ctx, toolCallID, tool, content)
 	}
 	var id string
 	err = x.DB.Tx(ctx, func(tx pgx.Tx) error {
@@ -146,5 +166,5 @@ func (x *ToolExecutor) Result(ctx context.Context, toolCallID, token, content st
 		return ResultOutcome{}, fmt.Errorf("store result: %w", err)
 	}
 	x.Metrics.ToolCall(tool, final)
-	return ResultOutcome{Status: final, ToolCallID: toolCallID, OutputValueID: id}, nil
+	return ResultOutcome{Status: final, ToolCallID: toolCallID, OutputValueID: id, Code: errCode}, nil
 }

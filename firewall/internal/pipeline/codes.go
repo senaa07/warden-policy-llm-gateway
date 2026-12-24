@@ -3,8 +3,11 @@
 package pipeline
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
+
+	"github.com/senaa07/warden/firewall/internal/codes"
 )
 
 // Stage-level codes produced by Go (the Rego produces the rest).
@@ -49,7 +52,14 @@ const (
 	// CodeSandboxUnavailable: the sandbox manager could not provide a sandbox (infrastructure).
 	CodeSandboxUnavailable = "SANDBOX_UNAVAILABLE"
 	CodeToolError          = "TOOL_ERROR"
-	CodeExecutionFailed    = "EXECUTION_FAILED"
+	// CodeNotStarted: it failed before the tool was called.
+	CodeNotStarted = "EXECUTION_NOT_STARTED"
+	// CodeToolReplyLost: the tool was called and no usable reply came back; it may have run.
+	CodeToolReplyLost = "TOOL_REPLY_LOST"
+	// CodeResultNotSaved: the tool answered, but the result was unreadable or could not be stored.
+	CodeResultNotSaved = "RESULT_NOT_SAVED"
+	// CodeExecutionFailed is on old rows only; the three codes above replaced it.
+	CodeExecutionFailed = "EXECUTION_FAILED"
 	// CodeOutputShapeMismatch: a field-labelled tool's wrapped output could not be read as the
 	// annotated JSON shape, so nothing was stored.
 	CodeOutputShapeMismatch = "OUTPUT_SHAPE_MISMATCH"
@@ -83,7 +93,7 @@ func deny(code string, err error, reasons ...string) *Deny {
 }
 
 // safeMessages is the only text a blocked response carries besides the code (spec 12.2).
-var safeMessages = map[string]string{
+var safeMessages = map[string]string{ //nolint:gosec // G101: messages about credentials, none in here
 	CodeUnauthenticated:               "The caller is not authenticated.",
 	CodeRunNotFound:                   "The run does not exist.",
 	CodeStepAlreadyUsed:               "This step already has a call that is running, waiting for approval or finished.",
@@ -123,7 +133,10 @@ var safeMessages = map[string]string{
 	CodeSandboxUnavailable:            "The sandbox for this tool could not be started, so the call was not run.",
 	CodeSandboxTimeout:                "The tool did not finish in time; whether it ran is unknown, and the call was not retried.",
 	CodeToolError:                     "The tool reported an error; its message is stored as an untrusted value.",
-	CodeExecutionFailed:               "The call was allowed but could not be executed; it was not retried.",
+	CodeNotStarted:                    "The call was allowed but failed before the tool was called, so it was not run.",
+	CodeToolReplyLost:                 "The tool was called but its reply was lost; whether it ran is unknown, and the call was not retried.",
+	CodeResultNotSaved:                "The tool ran, but its result could not be read or saved; the call was not retried.",
+	CodeExecutionFailed:               "The call was allowed but could not be completed; whether it ran is unknown, and it was not retried.",
 	CodeOutputShapeMismatch:           "The tool's output did not have the shape its data labels describe, so it was not stored.",
 	CodeNotExecutable:                 "The call is no longer in a state that can be executed.",
 	CodeExecInterrupted:               "The firewall restarted while the call was running; whether it ran is unknown, and it was not retried.",
@@ -138,7 +151,17 @@ var safeMessages = map[string]string{
 	"INSUFFICIENT_FUNDS":              "The company account does not hold enough money for this transfer.",
 	"AMOUNT_INVALID":                  "The amount must be a positive number with at most two decimals.",
 	"CURRENCY_NOT_SUPPORTED":          "Only transfers in EUR are supported.",
-	"approval_required":               "A human approval is required before this call runs.",
+	CodeApprovalPending:               "The approval is still undecided.",
+	CodeReaderDenied:                  "You can't read this item, or it doesn't exist.",
+	// reasons a tool gave itself (codes.FromTool)
+	"NOT_FOUND":               "The tool did not find the item, or you can't read it.",
+	"INVALID_ARGUMENT":        "The tool refused an argument as missing or wrong.",
+	"TOOL_CREDENTIAL_MISSING": "The tool got no credential for this call.",
+	"TOOL_CREDENTIAL_INVALID": "The tool refused the credential of this call.",
+	"BACKEND_ERROR":           "The service behind the tool reported an error.",
+	"BACKEND_UNAVAILABLE":     "The service behind the tool did not answer; whether it acted is unknown, and the call was not retried.",
+	"IDEMPOTENCY_CONFLICT":    "This call was already used for a different transfer, so it was refused.",
+	"BANK_UNAVAILABLE":        "The bank is not available, so the transfer was not made.",
 }
 
 const genericMessage = "The call was blocked by policy."
@@ -149,6 +172,52 @@ func SafeMessage(code string) string {
 		return m
 	}
 	return genericMessage
+}
+
+// resultCode is the number beside a reply's reason (docs/result-codes.md), from its status or
+// outcome and its reason; 0 (left out) when no call was made for the step.
+func resultCode(status, reason string) int {
+	switch status {
+	case StatusAllowed, "succeeded", "done":
+		return codes.Of("OK")
+	case StatusPendingApproval:
+		return codes.Of("WAITING")
+	case "none":
+		return 0
+	}
+	return codes.Of(reason)
+}
+
+// MarshalJSON adds result_code. The three replies about a call get it here, when they are written, so
+// no path can miss it.
+func (o Outcome) MarshalJSON() ([]byte, error) {
+	type plain Outcome
+	n := resultCode(o.Status, o.Code)
+	if o.Status == StatusAllowed && o.OutputValueID == "" { // the caller runs it and posts the result
+		n = codes.Of("WAITING")
+	}
+	return json.Marshal(struct {
+		plain
+		ResultCode int `json:"result_code,omitempty"`
+	}{plain(o), n})
+}
+
+// MarshalJSON adds result_code.
+func (o ResultOutcome) MarshalJSON() ([]byte, error) {
+	type plain ResultOutcome
+	return json.Marshal(struct {
+		plain
+		ResultCode int `json:"result_code,omitempty"`
+	}{plain(o), resultCode(o.Status, o.Code)})
+}
+
+// MarshalJSON adds result_code.
+func (r StepResult) MarshalJSON() ([]byte, error) {
+	type plain StepResult
+	return json.Marshal(struct {
+		plain
+		ResultCode int `json:"result_code,omitempty"`
+	}{plain(r), resultCode(r.Outcome, r.Code)})
 }
 
 // codePriority orders reason codes: the first present one becomes the response code.

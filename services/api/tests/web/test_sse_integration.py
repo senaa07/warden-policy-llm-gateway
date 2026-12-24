@@ -185,6 +185,7 @@ async def test_replay_reconnect_then_live_no_gap(env: Env) -> None:
         "tool",
         "decision",
         "code",
+        "result_code",
         "message",
         "refs",
         "approval_id",

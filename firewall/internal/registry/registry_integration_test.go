@@ -76,16 +76,28 @@ func newFixture(t *testing.T, annotated bool) *fixture {
 	f.reg = New(db, rdb, mgr, anns, slog.Default())
 	t.Cleanup(func() {
 		c := context.Background()
+		tx, err := db.Pool.Begin(c)
+		if err != nil {
+			t.Errorf("cleanup: %v", err)
+			return
+		}
+		defer func() { _ = tx.Rollback(c) }()
 		for _, q := range []string{
+			// a list_changed re-check may still be running: the lock keeps it from adding a definition
+			`SELECT 1 FROM tool_servers WHERE id=$1 FOR UPDATE`,
 			`DELETE FROM security_events WHERE tool_server_id=$1`,
 			`DELETE FROM tool_definition_observations WHERE server_id=$1`,
 			`DELETE FROM tool_sinks WHERE tool_definition_id IN (SELECT id FROM tool_definitions WHERE server_id=$1)`,
 			`DELETE FROM tool_definitions WHERE server_id=$1`,
 			`DELETE FROM tool_servers WHERE id=$1`,
 		} {
-			if _, err := db.Pool.Exec(c, q, name); err != nil {
+			if _, err := tx.Exec(c, q, name); err != nil {
 				t.Errorf("cleanup: %v", err)
+				return
 			}
+		}
+		if err := tx.Commit(c); err != nil {
+			t.Errorf("cleanup: %v", err)
 		}
 	})
 	if err := f.reg.LoadPins(ctx); err != nil {

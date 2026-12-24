@@ -225,5 +225,10 @@ async def test_only_the_run_user_confirms(h: Harness, pool: asyncpg.Pool, pw_has
         assert seen[-1] == ("POST", "zz-run-a", {"decision": "reject", "comment": ""})
         assert await wait_status(pool, run, "failed") == "failed"
         done = (await emp.get(f"/api/v1/runs/{run}")).json()
-        assert done["result"] == {"outcome": "declined", "code": "CONFIRM_DECLINED", "missing": []}
+        assert done["result"] == {
+            "outcome": "declined",
+            "code": "CONFIRM_DECLINED",
+            "result_code": 406,
+            "missing": [],
+        }
         assert done["confirmation"] is None

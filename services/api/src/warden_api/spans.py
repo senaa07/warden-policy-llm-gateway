@@ -17,6 +17,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from typing import Any
 
+from warden_common.codes import REASONS
 from warden_common.tracing import observation
 
 ALLOWED = frozenset(
@@ -135,7 +136,8 @@ FAILED_CODES = frozenset(
         "REGISTRY_UNAVAILABLE", "AUDIT_UNAVAILABLE", "PDP_UNAVAILABLE", "VALUE_UNAVAILABLE",
         "RAG_UNAVAILABLE", "EMBEDDER_UNAVAILABLE", "INTERNAL_ERROR", "RUN_TIMEOUT",
         "RUN_CANCELLED", "PLANNER_FAILED", "EXTRACTION_FAILED", "NUMBER_NOT_IN_SOURCE",
-        "OUTCOME_UNKNOWN",
+        "OUTCOME_UNKNOWN", "INVALID_ARGUMENT", "IDEMPOTENCY_CONFLICT", "TOOL_CREDENTIAL_MISSING",
+        "TOOL_CREDENTIAL_INVALID",
     }
 )  # fmt: skip
 OUTCOMES = ("allowed", "approval", "blocked", "failed")
@@ -149,7 +151,8 @@ def outcome_of(status: str, code: str, blocked: list[Any], redacted: bool = Fals
         return "approval"
     if status == "completed":
         return "allowed"
-    if code in FAILED_CODES:
+    broken = REASONS.get(code, 0) >= 500 and code not in BLOCKED_CODES
+    if code in FAILED_CODES or broken:
         return "failed"
     if blocked or status == "halted" or code in BLOCKED_CODES:
         return "blocked"

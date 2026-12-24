@@ -6,6 +6,8 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/senaa07/warden/firewall/internal/codes"
 )
 
 // ErrStepRunNotFound is returned by StepOutcome for an unknown run.
@@ -100,7 +102,10 @@ func (p *Pipeline) StepOutcome(ctx context.Context, runID string, step int) (Ste
 		case pick.Status == "succeeded":
 			res.Outcome, res.OutputValueID = "done", pick.Out
 		case pick.Status == "executing" || (pick.Status == "failed" && pick.Started):
-			res.Outcome, res.Code = "unknown", ""
+			res.Outcome = "unknown"
+			if pick.Code != "" && codes.Ran(pick.Code) != "no" {
+				res.Code = pick.Code // a reason that says "did not run" would contradict unknown
+			}
 		case pick.Status == "pending_approval" && pick.Approval != "":
 			res.Outcome, res.ApprovalID = "pending_approval", pick.Approval
 			if err := tx.QueryRow(ctx, `SELECT kind FROM approvals WHERE id = $1`, pick.Approval).Scan(&res.Kind); err != nil {
@@ -118,6 +123,16 @@ func (p *Pipeline) StepOutcome(ctx context.Context, runID string, step int) (Ste
 			res.Outcome, res.Changes = "none", true
 		case pick.Status == "failed" && !pick.Started && pick.Code == CodeNotExecutable:
 			res.Outcome, res.Changes = "none", true // closed by an earlier question: it never started
+		case pick.Status == "pending_approval": // approved, but not used in time: it never started
+			var own bool
+			if err := tx.QueryRow(ctx, `SELECT coalesce(bool_and(kind = 'user_confirm'), false) FROM approvals WHERE tool_call_id = $1`,
+				pick.ID).Scan(&own); err != nil {
+				return fmt.Errorf("approval kind: %w", err)
+			}
+			res.Outcome, res.Code = "failed", CodeApprovalTimeout
+			if own {
+				res.Code = CodeConfirmTimeout
+			}
 		default: // failed before it started, or blocked
 			res.Outcome, res.Code = "failed", pick.Code
 			if res.Code == "" {

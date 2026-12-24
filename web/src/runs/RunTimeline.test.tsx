@@ -191,11 +191,13 @@ describe("queue and saved answer texts", () => {
     expect(codeText("RECIPIENT_NOT_IN_REQUEST")).toBe("The address was not in your question, so someone must approve it first.");
   });
 
-  // the list is services/api/src/warden_api/results.py UNCLEAR: the action may have run
+  // codes 502, 504, 507 and 520 (docs/result-codes.md): the action ran or may have run
   it("tells to check before trying again wherever an action may have run", () => {
     const unclear = [
       "OUTCOME_UNKNOWN", "TOOL_OUTCOME_UNKNOWN", "SANDBOX_TIMEOUT", "EXECUTION_INTERRUPTED",
       "EXTERNAL_RESULT_TIMEOUT", "EXECUTION_FAILED", "RUN_TIMEOUT", "RUN_CANCELLED",
+      "TOOL_ERROR", "TOOL_REPLY_LOST", "FIREWALL_REPLY_LOST", "FIREWALL_ERROR", "BACKEND_ERROR",
+      "BACKEND_UNAVAILABLE", "WORKER_LOST", "RESULT_NOT_SAVED", "OUTPUT_SHAPE_MISMATCH",
     ];
     for (const c of unclear) expect(codeText(c), c).toMatch(/check/i);
     // only these can never follow an action: every other "again" comes with a check

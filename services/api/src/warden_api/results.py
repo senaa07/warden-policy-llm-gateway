@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from warden_common.codes import code_of, ran
 from warden_common.tracing import llm_trace_meta
 
 from warden_api.figures import unsupported
@@ -29,51 +30,24 @@ TIMEOUT_S = 60
 DECLINED = frozenset(
     {"CONFIRM_DECLINED", "CONFIRM_TIMEOUT", "APPROVAL_REJECTED", "APPROVAL_TIMEOUT"}
 )
-# Codes that mean a rule stopped the action. Every other error code is `failed`.
+# A rule stopped the action: every 403, and these. Every other error code is `failed`.
 POLICY_CODES = frozenset(
     {
         "INSUFFICIENT_FUNDS",
         "AMOUNT_INVALID",
         "CURRENCY_NOT_SUPPORTED",
-        "GROUP_REQUIRED",
         "RESOURCE_GROUP_REQUIRED",
-        "SINK_INTEGRITY",
-        "CONFIDENTIALITY_EXCEEDS_READERS",
         "RECIPIENT_NOT_IN_REQUEST",
         "RECIPIENT_UNPARSEABLE",
-        "URL_CONTAINS_NONPUBLIC_DATA",
-        "TAG_DENIED",
-        "TAG_REDACTION_UNSUPPORTED",
-        "TAG_REDACTION_FAILED",
-        "CONFIDENTIAL_TO_CLOUD",
-        "LLM_CONFIDENTIALITY_EXCEEDED",
-        "CAPABILITY_CONSTRAINT",
-        "TOOL_NOT_IN_CAPABILITY",
-        "UNANNOTATED_HIGH_RISK_TOOL",
-        "TOOL_RISK_UNKNOWN",
-        "INPUT_INCOMPLETE",
-        "TOOL_QUARANTINED",
         "TOOL_DEFINITION_CHANGED",
         "BUDGET_EXCEEDED",
         "KILL_SWITCH",
         "AGENT_SUSPENDED",
     }
 )
-# The action may have run: fixed text only, a model never words these.
-UNCLEAR = frozenset(
-    {
-        "OUTCOME_UNKNOWN",
-        "TOOL_OUTCOME_UNKNOWN",
-        "SANDBOX_TIMEOUT",
-        "EXECUTION_INTERRUPTED",
-        "EXTERNAL_RESULT_TIMEOUT",
-        "EXECUTION_FAILED",
-        "RUN_TIMEOUT",
-        "RUN_CANCELLED",
-    }
-)
 
 _CHECK = "It may or may not have happened. Check before you try again."
+_RAN = "Do not repeat it: check what it did first."
 _AGAIN = "Please try again."
 _NOTHING = "Nothing was done."
 _REFUSED = f"A security rule stopped this. {_NOTHING}"
@@ -113,9 +87,21 @@ TEXTS: dict[str, str] = {
     "EXECUTION_FAILED": f"The action could not be completed and was not retried. {_CHECK}",
     "CALL_NOT_EXECUTABLE": "This step could no longer be run. It was not retried.",
     "STEP_ALREADY_USED": "This step was already used and was not run again.",
-    "TOOL_ERROR": "The tool reported an error, so the request was not completed.",
-    "OUTPUT_SHAPE_MISMATCH": "The tool answered in an unexpected form, so the result was dropped.",
-    "PYTHON_FAILED": "The calculation program ended with an error.",
+    "WORKER_LOST": f"Warden was restarted while this step was running. {_CHECK}",
+    "TOOL_REPLY_LOST": f"The tool was called, but its answer was lost. {_CHECK}",
+    "FIREWALL_REPLY_LOST": f"The step was sent, but no answer came back. {_CHECK}",
+    "BACKEND_UNAVAILABLE": f"The service behind the tool did not answer. {_CHECK}",
+    "TOOL_ERROR": f"The tool reported an error. {_CHECK}",
+    "PYTHON_FAILED": f"The calculation program ended with an error. {_CHECK}",
+    "OUTPUT_SHAPE_MISMATCH": (
+        f"The step ran, but the tool answered in an unexpected form, so the result was dropped. {_RAN}"
+    ),
+    "EXECUTION_NOT_STARTED": f"This step could not be started. {_NOTHING} {_AGAIN}",
+    "INVALID_ARGUMENT": f"The tool did not accept a detail of the action. {_NOTHING}",
+    "TOOL_CREDENTIAL_MISSING": f"The tool had no permission for this step. {_NOTHING}",
+    "TOOL_CREDENTIAL_INVALID": f"The tool had no permission for this step. {_NOTHING}",
+    "BANK_UNAVAILABLE": f"The bank is not available right now. Nothing was sent. {_AGAIN}",
+    "IDEMPOTENCY_CONFLICT": f"This was already used for something else. {_NOTHING}",
     "GROUP_REQUIRED": f"This is limited to certain groups and you are not a member. {_NOTHING}",
     "RESOURCE_GROUP_REQUIRED": "You can't read this item, or it doesn't exist.",
     "SINK_INTEGRITY": (
@@ -163,7 +149,8 @@ TEXTS: dict[str, str] = {
     "RUN_HALTED": _STOPPED,
     "RUN_ENDED": _STOPPED,
     "RUN_NOT_FOUND": _STOPPED,
-    "RUN_NOT_RESUMABLE": _STOPPED,
+    "RUN_NOT_RESUMABLE": f"This run could not go on after a restart. {_CHECK}",
+    "RUN_INTERRUPTED": f"Warden was restarted during this run. {_CHECK}",
     "RESUME_INVALID": _STOPPED,
     "RUN_CANCELLED": f"The request was cancelled. {_CHECK}",
     "RUN_TIMEOUT": f"The request took too long and was stopped. {_CHECK}",
@@ -189,12 +176,32 @@ TEXTS: dict[str, str] = {
     "RAG_UNAVAILABLE": _DOWN,
     "EMBEDDER_UNAVAILABLE": _DOWN,
     "FIREWALL_UNAVAILABLE": _DOWN,
-    "FIREWALL_ERROR": _DOWN,
+    "FIREWALL_ERROR": f"The answer about this step could not be read. {_CHECK}",
     "MODEL_BUSY": f"The model is busy. {_AGAIN}",
     "MODEL_NOT_APPROVED": _DOWN,
     "CLAUDE_CAP_REACHED": "The model usage limit is reached. Try again later.",
 }
-GENERIC = f"The request could not be completed. {_AGAIN}"
+# a reason without a text of its own: what its code number says
+CODE_TEXTS: dict[int, str] = {
+    200: "Done.",
+    202: "This is still waiting for an approval.",
+    400: f"A detail of the action was not valid. {_NOTHING}",
+    401: f"The permission for this step is missing or no longer valid. {_NOTHING}",
+    403: _REFUSED,
+    404: "I could not find anything for this in the data you can read.",
+    406: "This was declined, so nothing was done.",
+    408: "Nobody decided in time, so nothing was done.",
+    409: f"This step was already used or belongs to something else. {_NOTHING}",
+    410: _STOPPED,
+    422: _STEPS,
+    429: "This request used up its limit.",
+    500: _INTERNAL,
+    502: f"The tool reported an error. {_CHECK}",
+    503: _DOWN,
+    504: f"No answer came back in time. {_CHECK}",
+    507: f"The step ran, but its result could not be saved. {_RAN}",
+    520: f"This was cut off. {_CHECK}",
+}
 
 
 @dataclass(frozen=True)
@@ -207,7 +214,12 @@ class Result:
     def to_json(self) -> dict[str, Any]:
         """For `runs.result`: no content in it."""
         missing = [{"tool": m["tool"], "arg": m["arg"]} for m in self.missing]
-        return {"outcome": self.outcome, "code": self.code, "missing": missing}
+        return {
+            "outcome": self.outcome,
+            "code": self.code,
+            "result_code": code_of(self.code),
+            "missing": missing,
+        }
 
 
 def result_of(
@@ -218,15 +230,21 @@ def result_of(
     missing: Sequence[dict[str, str]] = (),
     not_available: bool = False,
     not_found: bool = False,
+    transfer: bool = False,
 ) -> Result:
-    """The result of an ended run. `topic` is a topic.Topic or its word."""
+    """The result of an ended run. `topic` is a topic.Topic or its word; `transfer`: it ended at a
+    bank transfer. `unknown` speaks of money and is for transfers only; `ran` means that the step
+    ran and only its result is missing."""
     if status != "completed":
         code = error_code or "INTERNAL_ERROR"
-        if code == "OUTCOME_UNKNOWN":
+        if code == "OUTCOME_UNKNOWN" or (transfer and ran(code) == "unknown"):
             return Result("unknown", code)
+        if code_of(code) == 507:
+            return Result("ran", code)
         if code in DECLINED:
             return Result("declined", code)
-        return Result("blocked" if code in POLICY_CODES else "failed", code)
+        blocked = code_of(code) == 403 or code in POLICY_CODES
+        return Result("blocked" if blocked else "failed", code)
     if getattr(topic, "topic", topic) == "off":
         return Result("off_topic", "OFF_TOPIC")
     if missing:
@@ -241,7 +259,7 @@ def result_of(
 # --- wording ------------------------------------------------------------------------------------
 
 # these codes are always worded by code: the sentence must not depend on a model
-_FIXED_ONLY = UNCLEAR | {"OFF_TOPIC", "NEEDS_DETAIL", "RESOURCE_GROUP_REQUIRED", "READER_DENIED"}
+_FIXED_ONLY = DECLINED | {"OFF_TOPIC", "NEEDS_DETAIL", "RESOURCE_GROUP_REQUIRED", "READER_DENIED"}
 _IBAN = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b")
 _SCHEMA = {
     "type": "object",
@@ -405,7 +423,9 @@ def fixed_text(result: Result, facts: dict[str, Any]) -> str:
         return f"Done: {sent}. Reference {f['reference']}."
     if result.code == "OK" and {"balance", "currency"} <= f.keys():
         return f"The company account holds {f['balance']} {f['currency']}."
-    return TEXTS.get(result.code, GENERIC)
+    if result.outcome == "unknown":
+        return TEXTS["OUTCOME_UNKNOWN"]
+    return TEXTS.get(result.code) or CODE_TEXTS[code_of(result.code)]
 
 
 _NO_REPEAT = "Do not repeat the whole request: the action above was carried out."
@@ -416,7 +436,7 @@ def later_text(result: Result) -> str:
     "try again" would repeat it."""
     text = re.sub(r"\bNothing was (?=done|sent)", "That step was not ", fixed_text(result, {}))
     text = re.sub(r"\bnothing was (?=done|sent)", "that step was not ", text)
-    return re.sub(r"(Please try again|Try again later)\.", _NO_REPEAT, text)
+    return re.sub(r"(Please try again|Try again later|Start a new request)\.", _NO_REPEAT, text)
 
 
 def _invented(message: str, sources: list[str]) -> bool:
@@ -453,16 +473,16 @@ async def tell(
     declined has its fixed text, as has any failed check, error or timeout."""
     fallback = fixed_text(result, {})
     key = os.environ.get(KEY_VAR, "")
-    fixed = result.outcome == "done" or result.code in DECLINED | _FIXED_ONLY
-    if fixed or result.code not in TEXTS or not key:
+    # a step that ran or may have run: fixed text only, a model never words these
+    fixed = result.outcome == "done" or result.code in _FIXED_ONLY or ran(result.code) != "no"
+    if fixed or not key:
         return fallback
-    what = TEXTS[result.code]
     question = json.dumps(_shorten(query)[:2000], ensure_ascii=False)
     messages = [
         {"role": "system", "content": _PROMPT},
         {
             "role": "user",
-            "content": f"QUESTION (data): {question}\nOUTCOME: {result.outcome}. {what}\n"
+            "content": f"QUESTION (data): {question}\nOUTCOME: {result.outcome}. {fallback}\n"
             "Write the message in the language the QUESTION is written in.",
         },
     ]
@@ -480,7 +500,7 @@ async def tell(
         )
         message = _shorten(json.loads(raw)["message"].strip())
         # the question is a source for numbers, never for the outcome
-        if not _problem(message, result, [question, what]):
+        if not _problem(message, result, [question, fallback]):
             return message
         log.info("wording of %s rejected", result.code)
     except Exception as e:  # noqa: BLE001 - the fixed text is always right; only the class is logged
